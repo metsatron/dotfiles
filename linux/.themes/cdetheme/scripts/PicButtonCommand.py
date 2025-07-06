@@ -130,11 +130,12 @@ class PicButtonClock(PicButtonCommandLauncher1):
             QtCore.QPoint(-7, 8),
             QtCore.QPoint(0, -60) ])
         self.secondHand = QtGui.QPolygon([
-            QtCore.QPoint(2, 19),#foot left side
-            QtCore.QPoint(-2, 19),#foot right side
+            QtCore.QPoint(3, 19),#foot left side
+            QtCore.QPoint(-3, 19),#foot right side
             QtCore.QPoint(0, -60)
             ]) #the top point
-        rdot,ddot=44,6
+        #length,diameter
+        rdot,ddot=44,7
         self.secondDot = QtGui.QPolygon([
             QtCore.QPoint(0, -(rdot+ddot)),
             QtCore.QPoint(ddot, -rdot),
@@ -143,7 +144,7 @@ class PicButtonClock(PicButtonCommandLauncher1):
         timer = QtCore.QTimer(self)
         timer.timeout.connect(self.update)
         #'sweeping' hand ;)
-        self.ntickspersec=5
+        self.ntickspersec=3
         self.mspertick=1000/float(self.ntickspersec)
         print self.mspertick
         timer.start(self.mspertick)
@@ -161,14 +162,16 @@ class PicButtonClock(PicButtonCommandLauncher1):
         else: pixbgcur=Globals.IMG[self.filebgtag].img
         painter = JosQPainter(self)
         #painter.setRenderHint(QPainter.Antialiasing)
-        #draw the icon
-        if Globals.smoothTransform:
-            painter.setRenderHint(QtGui.QPainter.SmoothPixmapTransform);
-        painter.setRenderHint(QtGui.QPainter.HighQualityAntialiasing)
+        #draw the icon/ no smooth for H/M hands:crisp pixel . 
+        #if Globals.smoothTransform:
+        painter.setRenderHint(QtGui.QPainter.SmoothPixmapTransform)
+        #painter.setRenderHint(QtGui.QPainter.HighQualityAntialiasing)
         painter.drawPixmap(event.rect(), pixbgcur)
         if self.displayArrows: painter.setOpacity(0.2)
         else: painter.setOpacity(1)
-        painter.drawPixmapCenter1(event.rect(),0.75,Globals.IMG['iconclock'].img)
+        #hier
+        #size of iconclock is 43x43 so use this VVVVVVVVVVVVVVVVVVV  frac so that no scaling when panel is original size
+        painter.drawPixmapCenter(event.rect(),self.imgclock.height()/61.0,Globals.IMG['iconclock'].img)
         #for moving the button
         if self.displayArrows:
             painter.setOpacity(1)
@@ -182,7 +185,7 @@ class PicButtonClock(PicButtonCommandLauncher1):
         self.prevtime=second
         subsecond=second+self.ms/1000.0
         #time = time.addSecs(self.timeZoneOffset * 3600)#??
-        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        #painter.setRenderHint(QtGui.QPainter.Antialiasing)
         painter.translate(self.width() / 2, self.height() / 2)
         side = min(self.width(), self.height())
         painter.scale(side / 200.0, side / 200.0)
@@ -201,6 +204,8 @@ class PicButtonClock(PicButtonCommandLauncher1):
         painter.restore()
         #secondshand
         painter.save()
+        #only second hand gets antialias, otherwise too much moving pix
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
         painter.rotate(subsecond*360/60.0)
         painter.drawConvexPolygon(self.secondHand)
         painter.drawConvexPolygon(self.secondDot)

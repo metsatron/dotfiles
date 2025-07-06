@@ -102,8 +102,8 @@ class Drawer(QtGui.QWidget):
         self.setFixedHeight(Y)
         self.setFixedWidth(largestWidth)
     def resizeEvent(self, e):
-        print 'resize'
-        self.positionEntriesAndResizeDrawer()
+        print 'resize...'
+        #self.positionEntriesAndResizeDrawer()
     #is called 2 times for some reason maybe qpushbut and parent or somehting?
     #so test if it is still there before deleting:
     def deleteEntry(self,entry):
@@ -168,6 +168,7 @@ class Drawer(QtGui.QWidget):
 
 
 #todo dit in ext bestand
+#margin toegevoegd
 class JosQPainter1 (QtGui.QPainter):
    def __init__(self, parent=None):
       super(JosQPainter1, self).__init__(parent)
@@ -352,7 +353,8 @@ class DrawerEntryHBorderSpacer(DrawerEntryBase):
 class DrawerEntry1(DrawerEntryBase):
     def __init__(self,desktopentrypath,opts,parent=None):
     #def __init__(self,labeltext,iconfile,command,desktopentrypath,opts,parent=None):
-        super(DrawerEntry1,self).__init__(38,1.2,parent)
+        H0=38
+        super(DrawerEntry1,self).__init__(H0,1.2,parent)
         #self.iconfile=iconfile
         #self.labeltext=labeltext
         #self.command=command
@@ -368,13 +370,12 @@ class DrawerEntry1(DrawerEntryBase):
         icon=d.getIcon()#'desktopentry' icon without path and extension
         self.iconfile=findIconFromName1(icon)
 
-
         self.setToolTip(self.command)
 
         #children labels of drawerentry must have w0/h0
         self.borderleft = ButtonLabel('',1,None,'drawerentryleft','drawerentryleftpressed',self)
         self.borderleft.w0=9
-        self.borderleft.h0=38
+        self.borderleft.h0=H0
         self.borderleft.setScaledContents(True)
 
         self.iconimgheight=self.height()*0.7
@@ -382,33 +383,35 @@ class DrawerEntry1(DrawerEntryBase):
         #self.iconboxwidth=self.H
         #self.iconboxheight=self.H
         self.setFocusPolicy(0)
-        self.icon=ButtonLabel(self.iconfile,.95,'center','drawerentry','drawerentrypressed',self)
+        self.icon=ButtonLabel(self.iconfile,.85,'center','drawerentry','drawerentrypressed',self)
         self.icon.isIcon=True
-        self.icon.w0=38
-        self.icon.h0=38
+        self.icon.w0=H0
+        self.icon.h0=H0
         self.icon.setScaledContents(True)
         self.icon.setAttribute(QtCore.Qt.WA_TranslucentBackground, True)
         
-        Globals.filecounter=1
-        tempiconfile='/tmp/CDEpanel-iconlabel'+str(Globals.filecounter)+'.png'
+
+        tempiconfile=os.path.join(Globals.tmpdir,'CDEpanel-iconlabel.png')
         #self.labelwidth=createTextIcon(tempiconfile,labeltext)+20
+        #20221106 global fontsize seems to have no effect: because icon size is scaled to draweritem height
         self.labelwidth=createTextIcon(self.labeltext,Globals.fontSize,tempiconfile,self.opts)+20
 
+        #20221109
         #todo use fontmetrics for this--------v
         self.label= ButtonLabel(tempiconfile,.4,'left','drawerentry','drawerentrypressed',self)
         self.label.w0=self.labelwidth
-        self.label.h0=38
+        self.label.h0=H0
         self.label.setScaledContents(True)
         self.label.setFixedHeight(self.label.h0)
 
         self.spacer=ButtonLabel('',1,None,'drawerentry','drawerentrypressed',self)
         self.spacer.w0=0#initial
-        self.spacer.h0=38
+        self.spacer.h0=H0
         self.spacer.setScaledContents(True)
 
         self.borderright=ButtonLabel('',1,None,'drawerentryright','drawerentryrightpressed',self)
         self.borderright.w0=9
-        self.borderright.h0=38
+        self.borderright.h0=H0
         self.borderright.setScaledContents(True)
         
         self.mousePressPos=None

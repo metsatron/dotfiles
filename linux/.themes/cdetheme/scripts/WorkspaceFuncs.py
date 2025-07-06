@@ -9,6 +9,7 @@ import Globals
 from PyQt4 import QtCore, QtGui
 from functools import partial
 from xdg import BaseDirectory, DesktopEntry
+from MiscFun import *
 
 
 def which(cmd, mode=os.F_OK | os.X_OK, path=None):
@@ -138,6 +139,7 @@ def is_running(process):
             return True
     return False
 
+#(unused)
 def set_wallpaper(file_loc, first_run):
     # Note: There are two common Linux desktop environments where 
     # I have not been able to set the desktop background from 
@@ -382,7 +384,8 @@ def Run(command,desktopentrypath=None):
         p=None
         try:
             print 'TRYING TO RUN "'+str(cmd)+'"'
-            p = subprocess.Popen(cmd,shell=True) 
+            p = execWithShellThread(cmd)
+            #p = subprocess.Popen(cmd,shell=True) 
         except OSError as e:
             print >>sys.stderr, "Extzecyootschn wailed temm eeeet:", e
 
@@ -423,7 +426,8 @@ def RunDesktopEntry(desktopentrypath):
     p=None
     try:
         print 'TRYING TO RUN "'+str(cmd)+'"'
-        p = subprocess.Popen(cmd,shell=True) 
+        #p = subprocess.Popen(cmd,shell=True) 
+        p = execWithShellThread(cmd)
     except OSError as e:
         print >>sys.stderr, "Extzecyootschn wailed temm eeeet:", e
 

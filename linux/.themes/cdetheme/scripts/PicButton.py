@@ -10,6 +10,7 @@ from Opts import Opts
 from WorkspaceFuncs import purgeBlinkerList
 
 #tags are global resource images from Globals.IMG[tag]
+#hier iconsizefac erij
 class PicButton(QtGui.QAbstractButton):
     def __init__(self, filebgtag, filebgpressedtag, fileicon, opts, parent=None):
     #def __init__(self, parent=None):
@@ -32,11 +33,15 @@ class PicButton(QtGui.QAbstractButton):
         #remember list of all instances to easy access attr or fun from all instances in one go
         #specifically: used to set transparent/opaque and color all imgbg simultaneously
         self.setFocusPolicy(0);
-        self.imgbg=Globals.IMG[self.filebgtag].img
         #these contain screen grabbed pixmaps form the original cde frontpanel. 
         #store here the unscaled size
-        self.w0=self.imgbg.width()
-        self.h0=self.imgbg.height()
+        #imgbg is not used only to get the w/h
+        #self.imgbg=Globals.IMG[self.filebgtag].img
+        #self.w0=self.imgbg.width()
+        #self.h0=self.imgbg.height()
+        self.w0=Globals.IMG[self.filebgtag].img.width()
+        self.h0=Globals.IMG[self.filebgtag].img.height()
+        #self.imgbg=None
         self.imgicon = QtGui.QPixmap(fileicon)
         #to make the updated background visible if state changes:
         self.pressed.connect(self.update)
@@ -68,12 +73,13 @@ class PicButton(QtGui.QAbstractButton):
             painter.setRenderHint(QtGui.QPainter.SmoothPixmapTransform);
         painter.setRenderHint(QtGui.QPainter.HighQualityAntialiasing)
         painter.drawPixmap(event.rect(), pixbgcur)
-        if self.displayArrows: painter.setOpacity(0.2)
-        else: painter.setOpacity(0.9)
-        painter.drawPixmapCenter(event.rect(), self.imgicon)
-        if self.displayArrows:
-            painter.setOpacity(1)
-            painter.drawPixmapCenter(event.rect(), self.arrowspng)
+        #wat was dit?
+        #if self.displayArrows: painter.setOpacity(0.2)
+        #else: painter.setOpacity(0.9)
+        painter.setOpacity(0.9)
+        #painter.drawPixmapCenter(event.rect(), self.imgicon)
+        painter.drawPixmapCenter(event.rect(), Globals.paneliconsize/61.0, self.imgicon)
+            #hierxjc
     #some mystery redrawing for some reason need
     def enterEvent(self, event):
         self.update()
@@ -132,7 +138,6 @@ def main():
     defaultopts.contrast=0
     defaultopts.saturation=100
     defaultopts.sharp=0.1
-    defaultopts.antialias=20
     defaultopts.ncolors=8
     defaultopts.nworkspaces=6
     defaultopts.workspacecolors=[0, 8, 5, 6, 7, 2, 2, 2, 2, 2, 2]

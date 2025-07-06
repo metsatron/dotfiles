@@ -3,6 +3,8 @@
 #https://stackoverflow.com/questions/2035657/what-is-my-current-desktop-environment/21213358#21213358
 import sys
 import os
+import subprocess
+import re
 
 APP_NAME=''
 
@@ -50,6 +52,9 @@ class DesktopEnv():
 		return "xfce4"
 	    elif self.is_running("ksmserver"):
 		return "kde"
+            #hm yes
+	    elif self.is_running("xfwm4"):
+		return "xfce4"
 	return "unknown"
 
     def is_running(self, process):
@@ -72,6 +77,7 @@ class DesktopEnv():
 
 
 
+    #(unused) for testing purpouses
     def set_wallpaper(self,file_loc, first_run):
 	# Note: There are two common Linux desktop environments where 
 	# I have not been able to set the desktop background from 
@@ -113,6 +119,12 @@ class DesktopEnv():
 		    args0 = ["xfconf-query", "-c", "xfce4-desktop", "-p", "/backdrop/screen0/monitor0/image-path", "-s", file_loc]
 		    args1 = ["xfconf-query", "-c", "xfce4-desktop", "-p", "/backdrop/screen0/monitor0/image-style", "-s", "3"]
 		    args2 = ["xfconf-query", "-c", "xfce4-desktop", "-p", "/backdrop/screen0/monitor0/image-show", "-s", "true"]
+		    subprocess.Popen(args0)
+		    subprocess.Popen(args1)
+		    subprocess.Popen(args2)
+		    args0 = ["xfconf-query", "-c", "xfce4-desktop", "-p", "/backdrop/screen0/monitorVirtual1/image-path", "-s", file_loc]
+		    args1 = ["xfconf-query", "-c", "xfce4-desktop", "-p", "/backdrop/screen0/monitorVirtual1/image-style", "-s", "3"]
+		    args2 = ["xfconf-query", "-c", "xfce4-desktop", "-p", "/backdrop/screen0/monitorVirtual1/image-show", "-s", "true"]
 		    subprocess.Popen(args0)
 		    subprocess.Popen(args1)
 		    subprocess.Popen(args2)

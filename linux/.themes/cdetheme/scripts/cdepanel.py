@@ -1,9 +1,10 @@
 #!/usr/bin/python
-#VER 1.2
+#VER 1.4
 import signal
 signal.signal(signal.SIGINT, signal.SIG_DFL)
 import sys
-from PyQt4.QtTest import QTest
+#??:
+#from PyQt4.QtTest import QTest
 from PyQt4 import QtCore, QtGui
 from JosQPainter import JosQPainter
 from ColorFun import *
@@ -27,7 +28,9 @@ import re
 #from xdg import BaseDirectory, DesktopEntry, IconTheme
 from xdg import DesktopEntry
 import subprocess
+from pprint import pprint
 from ColorDialog import ColorDialog
+from HelpDialog import HelpDialog
 from MotifColors import readMotifColors2, colorize_bg
 from MiscFun import *
 import shutil
@@ -35,6 +38,8 @@ from DesktopEnv import DesktopEnv
 from SpritesResourcex import spriteLWHXY
 import ThemeGtk
 from Theme import Theme
+import GenDefaultDrawersAndLayout
+
 
 #positioning of contained vboxes
 class HBox(QtGui.QWidget):
@@ -82,10 +87,9 @@ class CdePanel(QtGui.QWidget):
         defaultopts.currentpalettefile='Broica.dp'
         defaultopts.defaultworkspacecolor=2
         defaultopts.initialheight=85 
-        defaultopts.contrast=0
         defaultopts.environment='xfce'
         defaultopts.saturation=100
-        defaultopts.sharp=0.9
+        defaultopts.sharp=2
         defaultopts.ncolors=8
         defaultopts.nworkspaces=6
         defaultopts.panelcolor=5
@@ -100,7 +104,15 @@ class CdePanel(QtGui.QWidget):
         defaultopts.themeGtk=True
         defaultopts.themeBackdrops='xfce'
         defaultopts.themeWindecs='xfce'
-        #add defaults to given opts if missing there, else leave unchanged
+        defaultopts.font='DejaVu Serif'
+        defaultopts.fontStyle='Book'
+        defaultopts.fontSize=14
+        defaultopts.workspacebuttonfontsize=12
+        defaultopts.titlefontfactor=.65
+        defaultopts.fontantialias=True
+        defaultopts.greyicons=True
+
+        #add defaults to given opts in 'config' file  if missing in 'config' file, else leave unchanged
         opts.addMissing(defaultopts)
         #store reference. Note: all classes/instances should only store a reference, not create new
         #copy of Opts() so that when opts are changed during run, chages are effected everywhere
@@ -109,6 +121,9 @@ class CdePanel(QtGui.QWidget):
         self.theme=Theme(self.opts)
         self.theme.initTheme()
 
+        Globals.paneliconsize=40
+
+        Globals.helptxt=Globals.configdir+"/helptxt"
         #init some globals from opts. How to organize this.... todo
         #go for 1 panel (or more than one with smae cols) and save not the colros but only settings
         #todo move this fun out of opts
@@ -117,7 +132,9 @@ class CdePanel(QtGui.QWidget):
         Globals.colorshash=readMotifColors2(self.opts.ncolors,Globals.palettedir+'/'+self.opts.currentpalettefile)
         #scale fac is calcualted from initialheight!
         Globals.scalefactor=float(self.opts.initialheight)/85
-        self.setWindowFlags(QtCore.Qt.FramelessWindowHint)
+        #overschrijven elkaar dus kan niet apart
+        #self.setWindowFlags(QtCore.Qt.WindowStaysOnBottomHint)
+        self.setWindowFlags(QtCore.Qt.FramelessWindowHint | QtCore.Qt.WindowStaysOnBottomHint)
 
         #RESOURCE IMAGE MANAGEMENT
         Globals.IMG={}
@@ -139,7 +156,6 @@ class CdePanel(QtGui.QWidget):
         self.initUpdateResourceImgs()
         self.updateStyleSheet()
 
-#__2
         self.theme.updateTheme()#hmm not sure if this is necessary... yes yes it is for updating the gtkrc etc. Maybe do that in initTheme instead
             #store reference to workspace buttons here for looping in updateWorkspaceButtons
         self.workspaceButtonList=[]
@@ -159,12 +175,14 @@ class CdePanel(QtGui.QWidget):
         #reat layout from file cdepanel/layout, inserting combobuttons and workspacebuttons if requested
         self.insertFromLayoutFile()
         self.insertRightHandle(self.opts)
+        #self.insertRightHandle(self)
         self.insertRightBorder(self.opts)
             #post-init hbox and adjust main window to hbox
         self.hbox.initAfterFilling()
         self.adjustWidthToMainWidget()
 
         self.configDialog=None
+        self.helpDialog=None
         self.movingComboButton=None
         self.moveComboButtonInProgress=False
             #init workspacebutton states (up/pressed) to reflect current workspace and poll every N ms 
@@ -193,9 +211,48 @@ class CdePanel(QtGui.QWidget):
         self.timer2.start(1000)
         print 'setting timer'#__debug
 
+
+        #show iconCacheMessageBox for first run
+        #should be in iconcache but that is in a different thread, so how to show gui?..
+        #maybe make separate app
+        firstrunfile=Globals.configdir+'/firstrun'
+        if not os.path.isfile(firstrunfile):
+            with open(firstrunfile, 'w') as f:
+                f.write('firstrun')
+            self.saveTimer=QtCore.QTimer()
+            self.saveTimer.setSingleShot(True)
+            self.saveTimer.timeout.connect(self.iconCacheMessageBox)
+            self.saveTimer.start(1)
+
+        #cde-ize and cache all icons in the drawers in advance
+        icon_cache_thread = threading.Thread(target=cacheIcons, name="cdeiconcacher")
+        #icon_cache_thread.deamon=True
+        icon_cache_thread.start()
+
+
+        print 'READY'
+
     # METHODS ############################################################################
     # METHODS ############################################################################
     # METHODS ############################################################################
+    # METHODS ############################################################################
+    # METHODS ############################################################################
+    # METHODS ############################################################################
+    # METHODS ############################################################################
+    # METHODS ############################################################################
+
+    def iconCacheMessageBox (self):
+        print 'MESSAGE'
+        msg = QtGui.QMessageBox()
+        msg.setIcon(QtGui.QMessageBox.Information)
+        msg.setText("Converting icons to CDE style on initial run. May slow down opening the drawers for a couple of minutes...")
+        #msg.setInformativeText("This is additional information")
+        msg.setStandardButtons(QtGui.QMessageBox.Ok)
+        msg.exec_()
+        self.updateStyleSheet()
+        #msg.show()
+        return
+
 
     def setEnvironment(self,environment):
         if environment=='xfce':
@@ -247,7 +304,7 @@ class CdePanel(QtGui.QWidget):
             ['#CDD2D5','ts_color_2'],  #31: (205,210,213) #CDD2D5 srgb(205,210,213)    #fg_color_7 #ffffffffffff
             ['#FAD9BE','ts_color_1'],  #32: (250,217,190) #FAD9BE srgb(250,217,190)    #sel_color_7 #9b8c72c077d9
             #['#DDDFDC',''],            #33: (221,223,220) #DDDFDC srgb(221,223,220)   #ts_color_7 #dfd6cab1cd56
-            #['#E7DED7',''],            #34: (231,222,215) #E7DED7 srgb(231,222,215)   #bs_color_7 #5ef8460f492c
+            ['#E7DED7','ts_color_'+panelColor],            #34: (231,222,215) #E7DED7 srgb(231,222,215)   #bs_color_7 #5ef8460f492c
             #['#FFFF01',''],            #35: (255,255,  1) #FFFF01 srgb(255,255,1)     #bg_color_8 #938eab73bf00
             #['#FEFFFC',''],            #36: (254,255,252) #FEFFFC srgb(254,255,252)   #fg_color_8 #ffffffffffff
             #['#C5B3A8','']             #37: (197,179,168) #C5B3A8 srgb(197,179,168)   #sel_color_8 #7d6b91bba259
@@ -304,12 +361,12 @@ class CdePanel(QtGui.QWidget):
                 self.replaceColorsInPixmap(tmppixmap,'#8998AB',motifcolors['bg_color_'+str(wscol)])
                 self.replaceColorsInPixmap(tmppixmap,'#464D54',motifcolors['bs_color_'+str(wscol)])
                 self.replaceColorsInPixmap(tmppixmap,'#C9D1DA',motifcolors['ts_color_'+str(wscol)])
-                #label must be inserted here so it will also sharpen/soften
-                drawTextOnPixmap(wl[n],Globals.fontSize-1,.1,0.05,tmppixmap)
-                #sharpen etc. uses PIL. can of worms see above 
+                #label must be inserted here so it will also sharpen/soften workspace label font size workspace font size fontsize
+                #same because size of panel is constant sharpen etc.  uses PIL. can of worms see above 
+                drawTextOnPixmap(wl[n],self.opts.workspacebuttonfontsize,.1,0.05,tmppixmap,self.opts)
                 tmppixmap=convertPixmap(tmppixmap,1,1,self.opts.saturation,self.opts.sharp)
                 i=josImg()
-                drawTextOnPixmap(wl[n],Globals.fontSize-1,.1,0.05,tmppixmap)
+                drawTextOnPixmap(wl[n],self.opts.workspacebuttonfontsize,.1,0.05,tmppixmap,self.opts)
                 label=key+str(n)#eg pagerbutton3 and pagerbuttonpressed3:
                 i.rect=gi.rect
                 i.img=tmppixmap
@@ -471,10 +528,93 @@ class CdePanel(QtGui.QWidget):
         #(hide pixelgap at bottom of panel by giving it the same color as the bottom shadow
         # maybe try and remove it later in another way, shouldnt be there):
         cdepanelbackground=Globals.colorshash['bs_color_2']
+        #20221114 
+        #define qt4 styles relevant for cdepanel and dialogs, because they are
+        #not present on qt5 systems. see
+        #https://het.as.utexas.edu/HET/Software/html/stylesheet-examples.html
+        bg_menu=Globals.colorshash['bg_color_6']
+        ts_menu=Globals.colorshash['ts_color_6']
+        bs_menu=Globals.colorshash['bs_color_6']
+        sel_menu=Globals.colorshash['sel_color_6']
+        fg_menu=Globals.colorshash['fg_color_6']
+        ts_gen=Globals.colorshash['ts_color_5']
+        bs_gen=Globals.colorshash['bs_color_5']
+        background6=Globals.colorshash['bg_color_6']
+        foreground6=Globals.colorshash['fg_color_6']
+        background4=Globals.colorshash['bg_color_4']
+        foreground4=Globals.colorshash['fg_color_4']
+        font=Globals.font
+        fontStyle=Globals.fontStyle
+        fontSize=Globals.fontSize
+        #oh oh oh oh oh the font-size cant have quotes so 10px instead of "10px". 3hours...
         style="""
+            * {{
+            background-color:{background6}; color:{foreground6};
+            font-family:"{font}"; font-size:{fontSize}px;
+            }}
+
             CdePanel {{ background-color:{cdepanelbackground}; }}
             QToolTip {{ background-color:{tooltipbackground}; color:{tooltipforeground}; border-color:{tooltipborder}; border-width: 1px; border-style:solid;}}
+
+            QtGui.QWidget {{ background-color:{background6}; color:{foreground6};}}
+            QObject {{ background-color:{background6}; color:{foreground6};}}
+            QGridLayout {{ background-color:{background6}; color:{foreground6};}}
+            QTabWidget {{ background-color:{background6}; color:{foreground6};}}
+            QScrollBar {{ background-color:{background6}; color:{foreground6};}}
+            QSlider {{ background-color:{background6}; color:{foreground6};}}
+            QWidget {{ background-color:{background6}; color:{foreground6};}}
+            QListWidget {{ background-color:{background4}; color:{foreground4};}}
+            QListWidgetItem {{ background-color:{background4}; color:{foreground4};}}
+
+
+
+
+
+         QMenu {{
+        border-top-color:	{ts_menu};
+        border-left-color:	{ts_menu};
+        border-right-color:	{bs_menu};
+        border-bottom-color:	{bs_menu};
+        background-color:	{bs_menu};
+        border-style: 		solid;
+        border-width: 		2px;
+        padding:		0px;
+        }}
+
+        QMenu::item {{
+	border-top-color:	{bg_menu};
+	border-left-color:	{bg_menu};
+	border-right-color:	{bg_menu};
+	border-bottom-color:	{bg_menu};
+	background-color:	{bg_menu};
+	border-style:		solid;
+	padding: 		2px;
+	color:			{fg_menu};
+	border-width: 		1px;
+        }}
+
+        QMenu::item::selected {{
+	border-top-color:	{bs_menu};
+	border-left-color:	{bs_menu};
+	border-right-color:	{ts_menu};
+	border-bottom-color:	{ts_menu};
+	background-color:	{sel_menu};
+	color:			{fg_menu};
+	border-style: 		solid;
+	padding: 		2px;
+	border-width: 		1px;
+        }}
+
+        QMenu::separator {{
+        height: 1px;
+        background: {bs_menu};
+        margin-left: 1px;
+        margin-right: 1px;
+        }}
+
+            
         """.format(**locals())
+        #this is a qtgui function, not mine:
         self.setStyleSheet(style)
 
 
@@ -656,21 +796,52 @@ class CdePanel(QtGui.QWidget):
         if self.moveComboButtonInProgress:return
         #display different menus for different buttons, always display 'configure panel'
         b=self.childAt(event.pos())#these are picbuttons of various kinds
-        pickdrawerfile=deletebutton=insertbutton=clearbutton=movebutton=deletedrawer=newdrawer=0
+        quitpanel=restartpanel=pickdrawerfile=deletebutton=insertbutton=0
+        reposition=helpme=clearbutton=movebutton=deletedrawer=newdrawer=minimize=0
         menu = QtGui.QMenu(self)
+        #self.positionBottomCenter()
         if b.isLauncher:
             vbox=b.parent()
+            restartpanel = menu.addAction('Restart')
+            quitpanel = menu.addAction('Quit')
+            menu.addSeparator()
+            configure = menu.addAction('Settings')
+            helpme = menu.addAction('Help')
+            menu.addSeparator()
             deletebutton = menu.addAction('Delete button')
             insertbutton= menu.addAction('New')
             clearbutton = menu.addAction('Show empty')
             movebutton = menu.addAction('Move')
-        if b.isDrawer:
+        elif b.isDrawer:
+            restartpanel = menu.addAction('Restart')
+            quitpanel = menu.addAction('Quit')
+            menu.addSeparator()
+            configure = menu.addAction('Settings')
+            helpme = menu.addAction('Help')
+            menu.addSeparator()
             deletedrawer= menu.addAction('Hide drawer')
             pickdrawerfile = menu.addAction('Pick drawer file')
             newdrawer = menu.addAction('New drawer')
-        menu.addSeparator()
-        configure = menu.addAction('Configure Panel')
+        else:
+            restartpanel = menu.addAction('Restart')
+            quitpanel = menu.addAction('Quit')
+            menu.addSeparator()
+            minimize = menu.addAction('Minimize')
+            reposition = menu.addAction('Re-position')
+            menu.addSeparator()
+            configure = menu.addAction('Settings')
+            helpme = menu.addAction('Help')
         action = menu.exec_(self.mapToGlobal(event.pos()))
+        if action == minimize:
+            self.minimizePanel()
+        if action == reposition:
+            self.positionBottomCenter()
+        if action == restartpanel:
+            self.restartPanel()
+        if action == quitpanel:
+            self.exitProgram()
+        if action == helpme:
+            self.openHelpDialog()
         if action == configure:
             self.openConfigDialog()
         if action == deletebutton:
@@ -688,7 +859,27 @@ class CdePanel(QtGui.QWidget):
             #self.newDrawerButton(b)
         if action == pickdrawerfile:
             self.newDrawerButton(b,self.pickDrawerFile())
-            
+
+    def minimizePanel(self):
+        self.closeAllDrawers()
+        self.showMinimized()
+
+    def restartPanel(self):
+        subprocess.Popen(sys.argv[0])
+        #just exit man
+        os.kill(os.getpid(), signal.SIGINT)
+        sys.exit(0)
+        return
+
+
+    def openHelpDialog(self):
+        try: 
+            self.helpDialog.close()
+            self.helpDialog.setParent(None)
+        except: pass
+        self.helpDialog=HelpDialog(self)
+        self.helpDialog.show()
+
     def openConfigDialog(self):
         try: 
             self.configDialog.close()
@@ -896,6 +1087,7 @@ class CdePanel(QtGui.QWidget):
        self.vbox.setToolTip('Try ctrl- and shift-mousewheel')
        b = PicButton('bordertopsquareunfocussed','bordertopsquareunfocussed','empty',opts,self.vbox)
        b = PicButton('handlerightbutton','handlerightbutton','empty',opts,self.vbox)
+       b.clicked.connect(self.minimizePanel)
        b = PicButton('handlerightmiddle','handlerightmiddle','empty',opts,self.vbox)
        b.clicked.connect(self.activateAllWindows)
        b = PicButton('borderbottomsquareunfocussed','borderbottomsquareunfocussed','empty',opts,self.vbox)
@@ -958,8 +1150,10 @@ class CdePanel(QtGui.QWidget):
         self.vbox.desktopentrypath=desktopentrypath
         self.vbox.drawerfile=drawerfile
         self.vbox.isComboButton=True
+        #top edge:
         b = PicButton('bordertopsquareunfocussed','bordertopsquareunfocussed','empty',opts,self.vbox)
         #IF DRAWERFILE GIVEN AND IT EXISTS, ADD A DRAWER BUTTON
+        #drawer:
         if os.path.isfile(drawerfile):
             b = PicButtonToggle('drawerbuttonclosed','drawerbuttonpressed','empty',opts,self.vbox)
             b.isDrawer=True
@@ -972,22 +1166,13 @@ class CdePanel(QtGui.QWidget):
             #else add en empty drawer button
             b = PicButtonToggle('drawerbuttonempty','drawerbuttonempty','empty',opts,self.vbox)
             b.isDrawer=True
-        #IF DESKTOPENTRYPATH GIVEN AND IT EXISTS:
-        if os.path.isfile(desktopentrypath):
-            #this is icon name without path or extension. is stored in the freedeskotp desktopentry
-            #eg for xterm it could be xterm-icon-32 if actual icon name is xterm-icon-32.png etc
-            #xdg module doesnt find icons well so do myself:
-            d=DesktopEntry.DesktopEntry(desktopentrypath)
-            iconnamenoext=d.getIcon()
-            icon=findIconFromName1(iconnamenoext)
-            command=d.getExec()
-        else:
-            icon=''
-            command=''
+        #launcher with icon:
         b = PicButtonCommandLauncher1('launcher','launcherpressed',desktopentrypath,opts,self.vbox)
         b.isLauncher=True
+        #bottom edge:
         b = PicButton('borderbottomsquareunfocussed','borderbottomsquareunfocussed','empty',opts,self.vbox)
         self.vbox.initAfterFilling()
+        #sizes are fixed by size of resource image (1st/2nd arg) see Sprites.py
 
     def insertClock(self,opts,desktopentrypath,drawerfile):
         #b = PicButtonToggle('drawerbuttonempty','drawerbuttonempty','empty',opts,self.vbox)
@@ -1152,8 +1337,11 @@ class CdePanel(QtGui.QWidget):
         print 'ncolors '+str(self.opts.ncolors)#__debug
         print 'initialheight '+str(self.opts.initialheight)#__debug
         print '\nBYE... '
+        #just exit all thread man
+        os.kill(os.getpid(), signal.SIGINT)
         sys.exit()
 
+    #is this focus?
     def activateAllWindows(self):
         alldrawers=Drawer.instancelist[:] 
         for i in alldrawers:
@@ -1219,6 +1407,7 @@ class CdePanel(QtGui.QWidget):
         for w in wins:
             #<class 'Xlib.display.Window'>(0x04600002)
             #[0] is kleine letters/[1] is hoofdletters (exec/name?)
+            #print 'w '+str(w)#__debug
             pid=ewmh.getWmPid(w)
             #print 'pid '+str(pid)#__debug
             if pid in Globals.blinkerList: Globals.blinkerList.remove(pid)
@@ -1236,21 +1425,25 @@ class CdePanel(QtGui.QWidget):
             if os.path.isfile(pa):
                 desktopentrypath=pa
                 break
+        return desktopentrypath
+
+        #20221106 look at this some time for custom item for the applauncher
         #darn whats with the % this %that make it work or skip it
-        command=DesktopEntry.DesktopEntry(desktopentrypath).getExec().split(' ')[0]
-        s="""\
-[Desktop Entry]
-Name=App Finder
-Exec={command} /usr/share/applications
-Icon=edit-find
-Terminal=false
-StartupNotify=true
-Type=Application
-Categories=System;Utility;Core;FileTools;FileManager;
-        """.format(**locals())
-        newdesktopentrypath=os.path.join(Globals.configdir,'cdepanel-app-manager.desktop')
-        with open(newdesktopentrypath, 'w') as f: f.write(s)
-        return newdesktopentrypath
+        #command=DesktopEntry.DesktopEntry(desktopentrypath).getExec().split(' ')[0]
+        #s="""\
+#[Desktop Entry]
+#Name=App Finder
+#Exec={command} /usr/share/applications
+#Icon=edit-find
+#Terminal=false
+#StartupNotify=true
+#Type=Application
+#Categories=System;Utility;Core;FileTools;FileManager;
+        #""".format(**locals())
+        #newdesktopentrypath=os.path.join(Globals.configdir,'cdepanel-app-manager.desktop')
+        #with open(newdesktopentrypath, 'w') as f: f.write(s)
+        #return newdesktopentrypath
+
 
 # CONFIG FILES AND SUCH ###################################################################
 
@@ -1277,10 +1470,11 @@ def findConfigDir(sysargv):
         if not os.path.isdir(configdir):
             print """
                 Given configdir not found '{configdir}'
+                Using default.
             """.format(**locals())
-            sys.exit()
-        print 'Expanding configdir to '+os.path.abspath(configdir)
-        return configdir
+        else:
+            print 'Expanding configdir to '+os.path.abspath(configdir)
+            return configdir
     #no input args given use default configdirbasename
     configdirbasename='CdePanel'
     userhome=os.path.expanduser("~")
@@ -1316,15 +1510,18 @@ def findConfigDir(sysargv):
         sys.exit()
     print 'Successfully copied '+configdirdefault+' to '+configdiruserhome
     #SETTINGS FOR INITIAL RUN###############################################
-    defaultcfgscript=os.path.join(configdiruserhome,'gendefaultdrawersandlayout')
-    cmd=defaultcfgscript
-    execWithShell(cmd)
-    writeConfigFileForFirstRun(configdiruserhome)
+    GenDefaultDrawersAndLayout.generate(configdiruserhome)
+    #no longer necessary... WELL maybe for initial panel height??
+    #writeConfigFileForFirstRun(configdiruserhome)
     return configdiruserhome
 
     sys.exit()
         
+#NOT USED
+#20221106 NOW DONE DIFFERENTLY BUT KEEP FOR NOW
 #some initial guess for config on the first run
+#maybe better do this for initial height=faction of screenheight? 
+#now it is scale 1
 def writeConfigFileForFirstRun(configdiruserhome):
     configfile=os.path.join(configdiruserhome,'config')
     screenHeight = QtGui.QDesktopWidget().screenGeometry().height()
@@ -1338,9 +1535,6 @@ def writeConfigFileForFirstRun(configdiruserhome):
 
     print initialheight
     s="""
-antialias: 21
-brightness: 0 
-contrast: 0
 currentpalettefile: Broica.dp
 defaultworkspacecolor: 2
 environment: {environment}
@@ -1351,7 +1545,6 @@ palettedir: palettes
 panelcolor: 8
 pycdeconfig: pycdeconfig
 saturation: 1.0
-scale: 1.1403931925618036
 sharp: 1.5
 themeBackdrops: {environment}
 themeGtk: true
@@ -1379,11 +1572,28 @@ def findConfigFile1():
 # MASTER CONTROL PROGRAM #####################################################################
 
 def main():
+    print 'starting cdepanel VER 1.4...'
+
+
+    print 'checking for some required executables..'
+    if not cmd_exists('convert'):
+        print """Image magick convert not found. Please do 'sudo apt install imagemagick' or something similar """
+
+    cmd="convert --version"
+    out = subprocess.Popen(cmd,shell=True,stdin=subprocess.PIPE, stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    (stdout, stderr) = out.communicate()
+    print stdout
+    print stderr
+
+
+
+    #damn why this preload error in appimage????
+    #print 'LD_PRELOAD:'
+    #print(os.environ['LD_PRELOAD'])
+
     app = QtGui.QApplication(sys.argv)
     app.setStyle("Gtk+")
-    #app.setStyle("CDE")
-
-    print 'cdepanel VER 1.2'
+    #app.setStyle("cde")
 
     Globals.app=app
 
@@ -1392,6 +1602,7 @@ def main():
     if hasattr(sys,'_MEIPASS'):
         Globals.distdir=sys._MEIPASS
     else:
+        #path to cdepanel.py
         Globals.distdir=os.path.dirname(__file__)
     print 'Distdir: '+Globals.distdir
 
@@ -1409,6 +1620,7 @@ def main():
     Globals.userhome=os.path.expanduser("~")
     Globals.themedir=os.path.join(Globals.userhome,'.themes/cdetheme')
     Globals.configdir=findConfigDir(sys.argv)
+    Globals.tmpdir=os.path.join(Globals.configdir,'tmp')
 #__1
     #Globals.themedir=os.path.join(Globals.configdir,'cdetheme')
     Globals.drawerdir=os.path.join(Globals.configdir,'drawers')
@@ -1424,7 +1636,7 @@ def main():
     Globals.xpmdir=os.path.join(Globals.configdir,'xpm')
     #xpm search paths
     Globals.xpmdirs=[Globals.xpmdir,Globals.configdir,'.']
-    Globals.defaultxpm=os.path.join(Globals.xpmdir,'empty.xpm')
+    Globals.defaultxpm=os.path.join(Globals.xpmdir,'unknown.png')
     Globals.cache=os.path.join(Globals.configdir,'cache')
     Globals.backdropdir=os.path.join(Globals.themedir,'backdrops')
     #for hdd light
@@ -1432,15 +1644,32 @@ def main():
     Globals.smoothTransform=True
     #Globals.smoothTransform=False
 
-    Globals.font='DejaVu Serif'
-    Globals.fontStyle='Book'
-    Globals.fontSize=14
+
+
+
 
     #init opts (options) for main panel. Loaded from default file pycdeconfig
     #note: the opts are passed down to PicButton.py objects, so they can set their backgrounds to the right colors
     mainopts=Opts() 
     mainopts.load(Globals.configfile)
-    print 'mainopts '+str(mainopts)#__debug
+    #see also writeConfigFileForFirstRun
+
+    print 'mainopts:'
+    pprint(vars(mainopts))
+
+    #todo change this
+    #20221106 this must come after init, because of opts.font i believe
+    Globals.font=mainopts.font
+    Globals.fontStyle=mainopts.fontStyle
+    Globals.fontSize=mainopts.fontSize
+    #do via opts later
+    Globals.greyicons=mainopts.greyicons
+
+    #print '%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%'
+    #hier
+    #print ">"+str(Globals.font)+"<"
+    #print ">"+str(Globals.fontStyle)+"<"
+    #print ">"+str(Globals.fontSize)+"<"
     cdepanel = CdePanel(mainopts)
     print 'cdepanel '+str(cdepanel)#__debug
     cdepanel.positionBottomCenter()

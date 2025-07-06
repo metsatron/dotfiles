@@ -5,6 +5,7 @@ import re
 import os
 
 #see resourcex.xcf
+#alleen om de sprites te splitsen na ontwerp. niet nodig voor cdepanel script
 
 def jos_sprites(img, layer) :
     print 'Looking for layers'

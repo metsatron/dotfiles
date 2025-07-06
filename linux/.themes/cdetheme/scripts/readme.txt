@@ -1,3 +1,5 @@
+20221106: old file
+--------------------------------------------
 CDE Panel emulation and xfce/gtk themes. Please see Wiki or install.txt
 
 Unpack, and run 'cdepanel'. (Maybe do chmod u+x cdepanel first.) 
@@ -10,3 +12,5 @@ panel app and gtk/xfce theme are now combined into a single package
 
 To generate theme files without using the panel app, use the 'switchtheme' script.
 
+edit AppImage...yml file
+dan run appimage-builder

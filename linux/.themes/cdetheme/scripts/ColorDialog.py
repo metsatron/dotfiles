@@ -3,9 +3,11 @@
 # 
 # cb .jos https://github.com/mattrobenolt/colors.py/blob/master/colors/base.py
 #
+import sys
 import signal
 signal.signal(signal.SIGINT, signal.SIG_DFL)
 from PyQt4 import QtGui,QtCore 
+from PyQt4.QtCore import QString
 import subprocess
 import re
 from functools import partial
@@ -15,6 +17,7 @@ import Globals
 import ui_ColorDialog
 import WorkspaceFuncs
 import os
+from pprint import pprint
 
 class ColorPicker(QtGui.QColorDialog):
     def __init__(self, bgcol,parent=None):
@@ -42,6 +45,7 @@ class ColorDialog(QtGui.QDialog, ui_ColorDialog.Ui_Dialog):
         self.tabWidget.setTabText(self.tabWidget.indexOf(self.tab_1), "Colors")
         self.tabWidget.setTabText(self.tabWidget.indexOf(self.tab_2), "Backdrops")
         self.tabWidget.setTabText(self.tabWidget.indexOf(self.tab_3), "Desktop Theme")
+        self.tabWidget.setTabText(self.tabWidget.indexOf(self.tab_5), "Advanced")
         self.tabWidget.setCurrentIndex(0)   
         #TAB 1 COLORS #############################################
         self.colorButton=[ self.colorbutton1, self.colorbutton2, self.colorbutton3, self.colorbutton4, 
@@ -102,6 +106,57 @@ class ColorDialog(QtGui.QDialog, ui_ColorDialog.Ui_Dialog):
         #self.mainwindow.readPaletteFile()#hmmm..??
         self.updateStyleSheet()
         self.delayedApplyStyleSheet(delay=self.applyStyleSheetDelay)
+
+        #TAB 5 EDIT CONFIG ##############################################
+
+        self.loadConfigFile()
+        self.pushButton_18.clicked.connect(partial(self.saveConfigFileAndRestart))
+        self.pushButton_19.clicked.connect(self.cancelCloseDialog)
+        self.pushButton_20.clicked.connect(self.restoreConfigFileToDefault)
+        self.pushButton_21.clicked.connect(self.clearIconCache)
+
+    def restoreConfigFileToDefault(self):
+        configfile=Globals.configfile
+        defaultconfigfile=Globals.configdir+'/config.default'
+        print defaultconfigfile
+        if os.path.exists(defaultconfigfile):
+            cmd=""" cp {defaultconfigfile} {configfile} """.format(**locals())
+            print cmd
+            os.system(cmd)
+        self.loadConfigFile()
+        return
+
+    def loadConfigFile(self):
+        configstr=QString("")
+        #self.plainTextEdit.appendPlainText(configstr)
+        with open(Globals.configfile) as f:lines=f.read()
+        self.plainTextEdit.setPlainText(lines)
+        self.plainTextEdit.moveCursor(QtGui.QTextCursor.Start)
+        
+    def saveConfigFileAndRestart(self):
+        configfile=Globals.configfile
+        backup=Globals.configfile+'.backup'
+        cache=Globals.cache
+
+        cmd=""" cp {configfile} {backup}""".format(**locals())
+        print cmd
+        os.system(cmd)
+
+        newconfigstr=self.plainTextEdit.toPlainText()
+        with open(configfile, 'w') as f:
+                f.write(newconfigstr)
+
+        subprocess.Popen(sys.argv[0])
+        os.kill(os.getpid(), signal.SIGINT)
+        sys.exit(0)
+
+    def clearIconCache(self):
+        print "Emptying icon cache. At next startup, icons will be refreshed"
+        cache=Globals.cache
+        cmd="""rm -rf {cache}/* """.format(**locals())
+        print cmd
+        os.system(cmd)
+
 
     def spinTitleHeight(self):
         self.mainwindow.opts.internaltitleheight=self.spinBox_2.value()
@@ -256,7 +311,8 @@ class ColorDialog(QtGui.QDialog, ui_ColorDialog.Ui_Dialog):
     #save  a copy of the palette file to be able to revert changes after editing
     def backupPalette(self):
         filename=Globals.palettedir+'/'+self.mainwindow.opts.currentpalettefile
-        tmpfilename='/tmp/'+self.mainwindow.opts.currentpalettefile
+        #hier
+        tmpfilename=os.path.join(Globals.tmpdir,self.mainwindow.opts.currentpalettefile)
         cmd=""" cp {filename} {tmpfilename} """.format(**locals())
         output = subprocess.check_output(cmd, shell=True)
         print output
@@ -322,7 +378,7 @@ class ColorDialog(QtGui.QDialog, ui_ColorDialog.Ui_Dialog):
     def restorePalette(self):
         filename=Globals.palettedir+'/'+self.mainwindow.opts.currentpalettefile
         #copy back old paletefile
-        tmpfilename='/tmp/'+self.mainwindow.opts.currentpalettefile
+        tmpfilename=os.path.join(Globals.tmpdir,self.mainwindow.opts.currentpalettefile)
         cmd=""" cp {tmpfilename} {filename} """.format(**locals())
         output = subprocess.check_output(cmd, shell=True)
         self.mainwindow.readPaletteFile()
@@ -367,7 +423,6 @@ class ColorDialog(QtGui.QDialog, ui_ColorDialog.Ui_Dialog):
                 recursive_set(child)
         recursive_set(self)
     def updateStyleSheet(self):
-#hier
         for i in range(Globals.ncolorstosave):
             n=i+1
             bgcol=Globals.colorshash['bg_color_'+str(n)]
@@ -383,11 +438,24 @@ class ColorDialog(QtGui.QDialog, ui_ColorDialog.Ui_Dialog):
         foreground6=Globals.colorshash['fg_color_6']
         background4=Globals.colorshash['bg_color_4']
         foreground4=Globals.colorshash['fg_color_4']
+        ts_gen=Globals.colorshash['ts_color_5']
+        bs_gen=Globals.colorshash['bs_color_5']
+        fg_gen=Globals.colorshash['fg_color_5']
+        bg_gen=Globals.colorshash['bg_color_5']
+        sel_gen=Globals.colorshash['sel_color_5']
+        font=Globals.font
+        fontStyle=Globals.fontStyle
+        fontSize=Globals.fontSize
         #updated gtk styles dont for some reason take effect for Qt GTK+ style so hmmmf do manually
         #at least for this window
         #how give everything the same color?
+        #20221114 fonts erbij gezet
+        #added some styles for qt4, because they dont render on qt5 systems
         styles="""
-            * {{ background-color:{background6}; color:{foreground6};}}
+            * {{ 
+            background-color:{background6}; color:{foreground6};
+            font-family:"{font}"; font-size:{fontSize}px;}}
+            }}
             QtGui.QWidget {{ background-color:{background6}; color:{foreground6};}}
             QObject {{ background-color:{background6}; color:{foreground6};}}
             QGridLayout {{ background-color:{background6}; color:{foreground6};}}
@@ -397,11 +465,43 @@ class ColorDialog(QtGui.QDialog, ui_ColorDialog.Ui_Dialog):
             QWidget {{ background-color:{background6}; color:{foreground6};}}
             QListWidget {{ background-color:{background4}; color:{foreground4};}}
             QListWidgetItem {{ background-color:{background4}; color:{foreground4};}}
-            #QPushButton {{ background-color:{background6}; color:{foreground6};\
-                    #border-style:solid; border-width:1px;\
-                    #border-left-color:#000000
-             #}}
+
+
+            QTabBar::tab {{
+                padding: 5px;
+                margin: 1px;
+                color:			{fg_gen};
+                background-color: 	{sel_gen};
+                border-style:solid;
+                border-width:1px;
+                border-top-color:	{ts_gen};
+                border-left-color:	{ts_gen};
+                border-right-color:	{bs_gen};
+                border-bottom-color:	{bs_gen};
+             }}
+
+            QTabBar::tab::selected {{
+                padding: 5px;
+                margin: 1px;
+                color:			{fg_gen};
+                background-color: 	{bg_gen};
+                border-style:solid;
+                border-width:1px;
+                border-top-color:	{ts_gen};
+                border-left-color:	{ts_gen};
+                border-right-color:	{bs_gen};
+                border-bottom-color:	{bs_gen};
+             }}
+
+
+
         """.format(**locals())
+
+
+
+
+
+
         #styles="""
             #* {{ background-color:{background6}; color:{foreground6};}}
             #QtGui.QWidget {{ background-color:{background6}; color:{foreground6};}}
@@ -420,12 +520,15 @@ class ColorDialog(QtGui.QDialog, ui_ColorDialog.Ui_Dialog):
             #QListWidget {{ background-color:{background4}; color:{foreground4};}}
             #QtGui.QWidget {{ background-color:{background6}; color:{foreground6};}}
         #""".format(**locals())
-#hier
         self.setStyleSheet(styles)
             #this simply turns the entire slider into a single block of color
             #QSlider::groove:horizontal {{background-color:red;}}
             #QSlider::handle:horizontal {{background-color:green; height:10px; width:10px;}}
         #for i in range(self.mainwindow.opts.ncolors):
+
+        #20221114 do this for now to also apply qt4 style chagnes to popup menu of panel
+        #put this in one file later 
+        Globals.cdepanel.updateStyleSheet();
 def main():
 
     print 'debugme'

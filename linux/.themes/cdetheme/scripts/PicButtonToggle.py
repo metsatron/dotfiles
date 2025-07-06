@@ -7,6 +7,7 @@ from PicButton import PicButton
 from JosQPainter import JosQPainter
 import Globals
 
+#used for drawer buttons and as base for other buttons
 class PicButtonToggle(PicButton):
    def __init__(self, filebgtag, filebgpressedtag, fileicon, htop, parent):
       super(PicButtonToggle, self).__init__(filebgtag, filebgpressedtag, fileicon, htop, parent)
@@ -22,7 +23,9 @@ class PicButtonToggle(PicButton):
             painter.setRenderHint(QtGui.QPainter.SmoothPixmapTransform);
        painter.setRenderHint(QtGui.QPainter.HighQualityAntialiasing)
        painter.drawPixmap(event.rect(), pixbgcur)
-       painter.drawPixmapCenter(event.rect(), self.imgicon)
+       #not actually used in the case of drawerbutton, arrow is in the backgroudn image:
+       painter.drawPixmapCenter(event.rect(),1, self.imgicon)
+
 
 class PicButtonWorkspace(PicButton):
    def __init__(self, filebgtag, filebgpressedtag, fileicon, htop, parent):

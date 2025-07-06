@@ -20,6 +20,7 @@ class Theme():
         #some dummy val
         self.screenHeight='1024'
     def initTheme(self):
+        print "initTheme...."
         N=self.opts.nworkspaces
         userhome=expanduser("~")
         #checkDir(userhome)
@@ -47,9 +48,11 @@ class Theme():
 
         #pick chosent components here
         if self.opts.themeBackdrops=='xfce':
+            print "ThemeBackdrops.initXfceBackdrops"
             ThemeBackdrops.initXfceBackdrops(self.opts)
         if self.opts.themeWindecs=='xfce':
-            XfceDecor.init()
+            print "calling XfceDecor.init"
+            XfceDecor.init(self.opts)
         if self.opts.themeGtk:
             ThemeGtk.init()
 
@@ -91,6 +94,7 @@ class Theme():
             #dirname=Globals.configdir+'/cdetheme/xfwm4'
             dirname=Globals.themedir+'/xfwm4'
             XfceDecor.genXfceDecor(dirname,self.opts)
+            XfceDecor.init(self.opts)
 
         if self.opts.themeGtk:
             #filename=Globals.configdir+'/cdetheme/gtk-2.0/cdecolors.rc'

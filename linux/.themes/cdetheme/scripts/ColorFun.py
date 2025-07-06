@@ -12,8 +12,12 @@ from JosQPainter import JosQPainter
 #(someting with py hook something):
 #import gtk
 #gtk.set_interactive(0)
+import threading
+import time
+from glob import glob
 
 from xdg import IconTheme
+from xdg import DesktopEntry
 
 #create text icon the size of baseimage=QPixmap, save to destination file
 def textIconSameSizeAsFile(baseimage,destinationfile,text):
@@ -68,15 +72,14 @@ def convertPixmap(pixmap,brightness,contrast,saturation,sharpness):
 
 #icon in pixbut is no global resource yet,but file. maybe later
 #returns the width
+#for drawer entries
 def createTextIcon(text,pixelsize,destinationfile,opts=None):
-    #font=QtGui.QFont('Lucida Bright') #werkt wel
+    #font=QtGui.QFont('Lucida Bright') #werkt wel #font.setStyleName('Book') 
     font=QtGui.QFont(Globals.font) #werkt wel
-    #font.setStyleName('Book') 
     font.setStyleName(Globals.fontStyle) 
     font.setPixelSize (pixelsize)
     spacing=1
     font.setLetterSpacing(QtGui.QFont.PercentageSpacing,spacing*100)
-    #font=QtGui.QFont('Helvetica')
     fm=QtGui.QFontMetrics(font)
     fm.width(text)
     r=fm.boundingRect(text)
@@ -90,9 +93,15 @@ def createTextIcon(text,pixelsize,destinationfile,opts=None):
     y=-r.y()
     painter = JosQPainter(xpm)
     painter.setCompositionMode(QtGui.QPainter.CompositionMode_Source)
-    #if Globals.smoothTransform:
+    #20221109
     painter.setRenderHint(QtGui.QPainter.SmoothPixmapTransform);
     painter.setRenderHint(QtGui.QPainter.HighQualityAntialiasing)
+    #toch beter met antialias
+    if opts:
+        if opts.fontantialias:
+            font.setStyleStrategy(QtGui.QFont.PreferAntialias)
+        else:
+            font.setStyleStrategy(QtGui.QFont.NoAntialias)
     painter.setFont(font)
     painter.setPen(QtGui.QColor('#000000'))
     painter.drawText(x,y,text)
@@ -100,12 +109,16 @@ def createTextIcon(text,pixelsize,destinationfile,opts=None):
     painter.drawText(x-1,y-1,text)
     painter.end()
     if opts:
-	xpm=convertPixmap(xpm,1,1,opts.saturation,opts.sharp)
+        xpm=convertPixmap(xpm,1,1,opts.saturation,opts.sharp)
     xpm.save(destinationfile)
 
     return r.width()
 
-def drawTextOnPixmap(text,pixelsize,leftmarginfrac,yoffsetfrac,pixmap):
+
+
+
+#for workspacebuttons
+def drawTextOnPixmap(text,pixelsize,leftmarginfrac,yoffsetfrac,pixmap,opts=None):
     #font=QtGui.QFont('Lucida Bright') #werkt wel
     #font=QtGui.QFont('DejaVu Serif') #werkt wel
     font=QtGui.QFont(Globals.font) #werkt wel
@@ -137,8 +150,19 @@ def drawTextOnPixmap(text,pixelsize,leftmarginfrac,yoffsetfrac,pixmap):
     painter = JosQPainter(pixmap)
     painter.setCompositionMode(QtGui.QPainter.CompositionMode_Source)
     #if Globals.smoothTransform:
+    #20221109
     painter.setRenderHint(QtGui.QPainter.SmoothPixmapTransform);
     painter.setRenderHint(QtGui.QPainter.HighQualityAntialiasing)
+    #BIG NOTE:
+        #these antialias etc functions also take into account the font settings
+        #in qt5c / fonts.conf of qt. So even if I set 'preferantialias' here
+        #then if in fonts.conf is set 'noantialias' , there is NO ANTIALIAS.
+        #!!!^#&^@#@#@ WAS ZUM FUCK. 3 HOUERZE LETEEERE
+    if opts:
+        if opts.fontantialias==0:
+            font.setStyleStrategy(QtGui.QFont.NoAntialias)
+        else:
+            font.setStyleStrategy(QtGui.QFont.PreferAntialias)
     painter.setFont(font)
     painter.setPen(QtGui.QColor('#111111'))
     painter.drawText(x,y,text)
@@ -146,19 +170,6 @@ def drawTextOnPixmap(text,pixelsize,leftmarginfrac,yoffsetfrac,pixmap):
     painter.drawText(x-1,y-1,text)
     painter.end()
 
-
-#QFont myFont(fontName, fontSize);;
-#QString str("I wonder how wide this is?");
-
-#QFontMetrics fm(myFont);
-#int width=fm.width(str);
-
-        
-
-
-#d = {'x': 1, 'y': 2, 'z': 3} 
-#for key in d:
-    #print key, 'corresponds to', d[key]
 
 
 #take python 
@@ -174,187 +185,230 @@ def replaceColors(colors,xpm1):
     return xpm
 
 
-def copyToCacheAndGenCdeIcon(filename):
-#hier
+#copy icon to cache dir and (attempt to) cde-ify it. return full path of cached 1996-style icon
+# genicon96
+#filename has full path
+def copyToCacheAndGenCdeIcon(filename,newfilename=None):
+        print 'processing icon '+filename
         basename=os.path.basename(filename)
+        if newfilename:
+            basename=newfilename
         basenamenoext, file_extension = os.path.splitext(basename)
         fullname=os.path.join(Globals.cache,basenamenoext)+'.png'
+        #20221114 reworked 1996-style icon generator
+        #tried to do everyting in a single convert command using -write mpr:cachfile but that
+        #didn't work entirely. so still use a few separate convert commands 
+        iconsmall=os.path.join(Globals.tmpdir,'iconsmall.png')
+        alpha=os.path.join(Globals.tmpdir,'alpha.png')
+        edgebw=os.path.join(Globals.tmpdir,'edgebw.png')
+
+        #/b/iconcdescript
+        #alternatieven
+        #convert {iconsmall} {edgebw} -composite -ordered-dither o4x4,3 {fullname}
+        #convert {iconsmall} {edgebw} -composite -ordered-dither h4x4a,4 {fullname}
+        #convert {iconsmall} {edgebw} -composite -dither None -remap /tmp/colortable.gif {fullname}
+        #convert {iconsmall} {edgebw} -composite -posterize 4 {fullname}
+        #convert {iconsmall} {edgebw} -composite -posterize 5 -ordered-dither o4x4,4 {fullname}
+        #convert {iconsmall} {edgebw} -composite -posterize 5 -ordered-dither o8x8,3 {fullname}
+        #convert {iconsmall} {edgebw} -composite -posterize 5 -ordered-dither h4x4a,3 {fullname}
+
+        #convert {iconsmall} -posterize 5 -ordered-dither o8x8,3  {iconsmall}
+
+        #OMG SVGS 20221109
+        #imagemagic convert doesnt work with pyinstaller due to mixed libraries on
+        #different sys.  so first convert to png using qt...  
+        #but pixmap doesnt work because not allowed to use outside gui thread (so not in
+        #backgroudn icon cache thread)
+        #tmppixmap=QtGui.QPixmap(filename)
+        #tmppixmap=tmppixmap.scaled(48,48)
+        #tmppixmap.save(iconsmall)
+        #tmppixmap.save(Globals.tmpdir+'/'+basenamenoext+'.png')
+
+        #this does work for svg conv so first conv to png, and do the rest with convert
+        img = QtGui.QImage()
+        img.load(filename)
+        img.save(iconsmall)
+        img.save(Globals.tmpdir+'/'+basenamenoext+'.png')
+        #convert {iconsmall} -posterize 8 -dither FloydSteinberg -colors 8  {iconsmall}
+        #convert {iconsmall} -posterize 8 -ordered-dither o8x8,3  {iconsmall}
+        black='black'
+        white='white'
+
+        convertgrey=""
+        if Globals.greyicons:
+            convertgrey="""convert {fullname} -colorspace Gray {fullname}""".format(**locals()) 
+
+        #sharpen="""  -sharpen 0x1.5""".format(**locals())
+        sharpen=""
+
+        #waar komt die 40 vandaan hier
+        #zat schaling in josqpainter/drawpixmapcenter
+        #here MUST be %, not only a number man--------------------------------V
+        #=diepterandjeeen beetje doorzichtig zodat panel kleur wordt
+        iconsize=str(Globals.paneliconsize)+'x'+str(Globals.paneliconsize)
         cmd="""
-        convert -background none -stroke black -fill white \
-        {filename}\
-          \( +clone -background '#222222' -shadow 80x0-1-1 \) \
-          \( +clone -background black -shadow 80x0+2+1 \) \
-          \( +clone -background white -shadow 80x0+3+2 \) \
-          -background none -compose DstOver -flatten  {fullname}
+        convert {iconsmall} -resize {iconsize} {sharpen} -channel alpha -threshold 80% -write mpr:out -write {iconsmall} \
+        -alpha extract {alpha}
+        convert {iconsmall} -posterize 8 -dither FloydSteinberg -colors 8  {iconsmall}
+        convert {alpha} -morphology edgeout diamond:1:1 -threshold 90% -write mpr:edge \
+        -transparent {black}  -write mpr:edget \
+        -channel RGB -negate -write mpr:edgetn \
+        -sparse-color voronoi "%[fx:(w-h)/2],%[fx:(h-w)/2] {black} %[fx:(w+h)/2],%[fx:(h+w)/2] {white}" mpr:edgen mpr:edgetn -reverse -composite -fill '#ffffff' -opaque white -fill '#222222' -opaque black {edgebw}
+        convert {edgebw} -alpha set -background none -channel A -evaluate multiply 0.65 +channel {iconsmall} -composite  -auto-level -gamma 1.1 -brightness-contrast 0x10 {fullname}
+        {convertgrey}
         """.format(**locals())
+        #---------------------------------------------------------------------------A doorz van rand
+
         #print 'cmd '+str(cmd)#__debug
-        #cmd=("""cp {filename} {c} """.format(**locals()))
         out = subprocess.Popen(cmd,shell=True,stdin=subprocess.PIPE, stdout=subprocess.PIPE,stderr=subprocess.PIPE)
         (stdout, stderr) = out.communicate()
-def copyToCache(filename):
-        c=Globals.cache
-        cmd=("""cp {filename} {c} """.format(**locals()))
+        print stdout
+        print stderr
+
+        ###########################
+        #__debug image process
+        #buf=Globals.tmpdir+'/out.png'
+        #cmd="""cp {fullname} {buf}""".format(**locals())
+        #os.system(cmd)
+        #if basenamenoext=="edit-find":
+            #sys.exit()
+        ###########################
+
+        return fullname
+
+def copyToCache(filename,newfilename=None):
+        basename=os.path.basename(filename)
+        if newfilename:
+            basename=newfilename
+        basenamenoext, file_extension = os.path.splitext(basename)
+        fullname=os.path.join(Globals.cache,basenamenoext)+'.png'
+        cmd=("""cp {filename} {fullname} """.format(**locals()))
         out = subprocess.Popen(cmd,shell=True,stdin=subprocess.PIPE, stdout=subprocess.PIPE,stderr=subprocess.PIPE)
         (stdout, stderr) = out.communicate()
 
-#xpm / png dond treally need separate cmd call todo
-#darn why is this not built in to qt .. improve 
+
+
+#xpm / png dond treally need separate cmd call todo. later.. later..
 def findIconFromName1(name):
+    print '\n Looking for icon:'+name+'...'
     def err(name):
         print """ICON NOT FOUND {name} PLEASE CHECK. USING DEFAULT ICON """.format(**locals())
 
-    #do this here for quick
-    #IF NONE GIVEN OR WHATEVER, RETURN DEFAULT ICON
+    #IF NO ICON GIVEN OR WHATEVER, RETURN DEFAULT ICON
     if name=='' or name==None: 
         err(name)
         return Globals.defaultxpm
-    basedirs=['/usr/share/icons/elementary-xfce','/usr/share/icons'] #xpmdir only for system xpms. 
-    #basedirs=['/usr/share/icons']
-    extensions=['png','xpm']
 
-    #IF FULL PATH GIVEN 
-    if not os.path.basename(name)==name:
-        #first check if nonfullpath is in cache
-        basenameext=os.path.basename(name)
-        basename, file_extension = os.path.splitext(basenameext)
-        for e in extensions:
-            fullname=os.path.join(Globals.cache,basename+'.'+e)
-            if os.path.isfile(fullname):
-                #print 'icon with substituted extension found in cache'
-                return fullname
-        #if not, get the icon
+    #search icons here. #Globals.xpmdir only for system xpms like exit button.  #/usr/local also later
+    #glob subdirectories of /usr/share/icons
+    sysicondirs=glob('/usr/share/icons/*/')
+    #remove ugly ones
+    sysicondirs = [x for x in sysicondirs if not re.search(r'HighContrast', x)]
+    #search these first
+    icondirsfirst=[Globals.xpmdir, '/usr/share/icons/NsCDE',  '/usr/share/icons/elementary-xfce','/usr/share/icons/gnome'] 
+    #icondirsfirst=[] 
+    #hmmon debian stable HighContrast is about the only one available. Do this better
+    icondirs=icondirsfirst+sysicondirs+['/usr/share/icons/HighContrast']
+    pixmapdir='/usr/share/pixmaps'
+
+
+    extensions=['png','xpm','svg'] 
+
+    #20221106 now icons are sometimes listed as Icon=org.xfce.terminal 
+    #without extension, but with dots! so only remove image extensions
+    basenameext=os.path.basename(name)
+    basename=re.sub(".png|.xpm|.svg|.jpg|.PNG|.XPM|.SVG|.JPG", "", basenameext)
+
+    #check if basename.png is in cache (if not all icons will be put there as png later)
+    cachedicon=os.path.join(Globals.cache,basename+'.png')
+    if os.path.isfile(cachedicon):
+        print 'Icon found in cache '+cachedicon
+        return cachedicon
+
+    #ICON WITH A FULL PATH GIVEN  (because somtimes the icon is not in /usr/share/icons)
+    if not os.path.basename(name)==name: #has full path-check
         if os.path.isfile(name): 
-            #todo
-            #print 'full icon path found, using and copy to cache'
-            print '1'
-            copyToCacheAndGenCdeIcon(name)
-            return name
+            print 'Icon with full path found, copying to cache'+name
+            cachediconwithpath=copyToCacheAndGenCdeIcon(name)
+            return cachediconwithpath
         else: 
-            #'print full icon path not found, use default'
+            #misschien gewoon doorgaan
             err(name)
             return Globals.defaultxpm
 
-    #NO PATH GIVEN...
-    #print 'icon no path given'
-    basename, file_extension = os.path.splitext(name)
-    #if has extension, first only check if exist in cache (mmaybe if has full path always only check if exist)
-    if file_extension:
-        #print 'icon has extension'
-        fullname=os.path.join(Globals.cache,basename)
-        if os.path.isfile(fullname):
-            #print 'icon with extension found in cache'
-            return fullname
+    print 'SEARCHING FOR ICON '+name
 
-    #if no extension first check if exist in cache with .png or .xpmhmm or assume .png?
-    #print 'icon has no extension'
-    for e in extensions:
-        fullname=os.path.join(Globals.cache,basename+'.'+e)
-        if os.path.isfile(fullname):
-            #print 'icon with substituted extension found in cache'
-            return fullname
+    #ICON NAME WITHOUT PATH GIVEN
+    #in case given without extension: search for basename*, with ext: basenameext* also ok
+    #but in the first case, basenameext=basename so search for basenameext* in both cases
 
-    print 'LOOKING FOR ICONS (No icon in cache)'
 
-    #search my own icons first, 
-    print 'trying cdepanel/xpm'
-    b=Globals.xpmdir
-    for e in extensions:
-        #mayb use 'basename' here (de-extensioned version of name)
-        #always QUOTE globs in 'find' statements WHY!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-        cmd=("""find {b} -name "{basename}*" -print|grep {e}""".format(**locals()))
+
+    #more extensive search and copy to cache if found #always QUOTE globs in 'find' statements WHY #in som icon dirs it is not
+    #48x48 so grep only 48 #20221108 moet zijn eerst basename, dan evt die naar cache copieren anders basename * voor alternatief
+    #maar dan basenamen aar cache clop
+    print 'MORE EXTENSIVE SEARCH...'
+    print 'looking for icon in system icon dirs...'
+    for b in icondirs:
+        #hier uitgaan van een grotere levert een beter resultaat voor kleine icon na omlaag schalen
+        #cmd=("""find {b} -name "{basenameext}*" -print|grep -E '64|72|96|128|256|scalable'""".format(**locals()))
+        cmd=("""find {b} -name "{basenameext}*" -print|grep -E '96|128|256|scalable'""".format(**locals()))
         out = subprocess.Popen(cmd,shell=True,stdin=subprocess.PIPE, stdout=subprocess.PIPE,stderr=subprocess.PIPE)
         (stdout, stderr) = out.communicate()
-        #print stdout
         if stdout:
             l=stdout.splitlines()
             c=Globals.cache
-            #todo make a cache dir for this 
-            copyToCache(l[0])
-            #cmd=("""cp {l[0]} {c} """.format(**locals()))
-            #out = subprocess.Popen(cmd,shell=True,stdin=subprocess.PIPE, stdout=subprocess.PIPE,stderr=subprocess.PIPE)
-            #(stdout, stderr) = out.communicate()
-            return l[0]
-
-    #try try 
-    if QtGui.QIcon.hasThemeIcon(basename):
-        icon = QtGui.QIcon.fromTheme(basename)
-        pixmap=icon.pixmap(48,48)
-        filename='/tmp/'+basename+'.png'
-        pixmap.save(filename)
-        copyToCacheAndGenCdeIcon(filename)
-        return filename
-
-    #try this.. Does this work... maybe
-    print 'trying xdg icon'
-    xdgicon=IconTheme.getIconPath(basename, 48)
-    if xdgicon:
-        if os.path.isfile(xdgicon):
-            print '2'
-            copyToCacheAndGenCdeIcon(xdgicon)
-            return xdgicon
-
-    #when swithing to some gtk themes, this makes the app crash for some reason
-    #try that....any one will do just find it
-    #print 'trying gnome icon'
-    #icon_theme = gtk.icon_theme_get_default()
-    #icon_info = icon_theme.lookup_icon(basename, 48, 0)
-    #if icon_info:
-        #gtkicon=icon_info.get_filename()
-        #if gtkicon:
-            #copyToCacheAndGenCdeIcon(gtkicon)
-            #if os.path.isfile(gtkicon):return gtkicon
-
-    #more extensive search and copy to cache if found
-    #add check exist
-    #note if search 'xterm' can come up with 'xterm-color' eg but then in cache end up: 'xterm-color'
-    #and is not found in cach next time because look for cache/xterm so yes.. change
-    #search for big enough
-    print 'more extensive search'
-    print name
-    for b in basedirs:
-        for e in extensions:
-            #mayb use 'basename' here (de-extensioned version of name)
-            #always QUOTE globs in 'find' statements WHY!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-            cmd=("""find {b} -name "{basename}*" -print|grep -E '48x48'|grep {e}""".format(**locals()))
-            out = subprocess.Popen(cmd,shell=True,stdin=subprocess.PIPE, stdout=subprocess.PIPE,stderr=subprocess.PIPE)
-            (stdout, stderr) = out.communicate()
-            #print stdout
-            if stdout:
-                l=stdout.splitlines()
-                c=Globals.cache
-                #todo make a cache dir for this 
-                print '3'
-                copyToCacheAndGenCdeIcon(l[0])
-                #copyToCacheAndGenCdeIcon(l[0])
-                #cmd=("""cp {l[0]} {c} """.format(**locals()))
-                #out = subprocess.Popen(cmd,shell=True,stdin=subprocess.PIPE, stdout=subprocess.PIPE,stderr=subprocess.PIPE)
-                #(stdout, stderr) = out.communicate()
-                return l[0]
-
+            print 'found icon  '+l[0]
+            cachediconwithpath=copyToCacheAndGenCdeIcon(l[0],basename+'.png')
+            return cachediconwithpath
+        #put in on efunc, larger ones first
+    print 'Trying smaller one...'
+    for b in icondirs:
+        cmd=("""find {b} -name "{basenameext}*" -print|grep -E '48|64'""".format(**locals()))
+        out = subprocess.Popen(cmd,shell=True,stdin=subprocess.PIPE, stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        (stdout, stderr) = out.communicate()
+        if stdout:
+            l=stdout.splitlines()
+            c=Globals.cache
+            print 'found icon  '+l[0]
+            cachediconwithpath=copyToCacheAndGenCdeIcon(l[0],basename+'.png')
+            return cachediconwithpath
+    print 'nope...'
+    print 'looking in pixmap dir'
+    cmd=("""find {pixmapdir} -name "{basenameext}*" -print""".format(**locals()))
+    out = subprocess.Popen(cmd,shell=True,stdin=subprocess.PIPE, stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    (stdout, stderr) = out.communicate()
+    if stdout:
+        l=stdout.splitlines()
+        c=Globals.cache
+        print 'found icon  '+l[0]
+        cachediconwithpath=copyToCacheAndGenCdeIcon(l[0],basename+'.png')
+        return cachediconwithpath
 
     #search everything. maybe step through result with 'identify' later
+    print 'NOTHING... search the entire system now using locate...'
     if which('locate'):
-        for e in extensions:
-            cmd=("""locate {basename}|grep icon|grep {e}""".format(**locals()))
+        for e in extensions: #here we need grep of extensions, because non img results are also in the 'locate' 
+            cmd=("""locate {basenameext}|grep icon|grep -i {e}""".format(**locals()))
             out = subprocess.Popen(cmd,shell=True,stdin=subprocess.PIPE, stdout=subprocess.PIPE,stderr=subprocess.PIPE)
             (stdout, stderr) = out.communicate()
             if stdout:
                 l=stdout.splitlines()
                 c=Globals.cache
-                #this search original eg 'xterm' couldnt be found, so maybe chooses 'xterm-color.png'
-                #so for quick, make copy of that with name xterm in cache
-                #or make cache 'xterm_alt.png' and then check next time also for filname'_alt' or something
-                #.... later later leave for now 
+                ####this search original eg 'xterm' couldnt be found, so maybe chooses 'xterm-color.png'
+                ####so for quick, make copy of that with name xterm in cache
+                ####or make cache 'xterm_alt.png' and then check next time also for filname'_alt' or something
+                ####.... later later leave for now 
+                ####BUT then create 'xterm' to cache directory, not 'xterm-color', otherwise it will next
+                ####time also not find it...
                 print """ICON {name} NOT FOUND SO USING ALTERNATIVE {l[0]} INSTEAD. PLS CHECK """.format(**locals())
-                print '4'
-                copyToCacheAndGenCdeIcon(l[0])
-                #cmd=("""cp {l[0]} {c} """.format(**locals()))
-                #out = subprocess.Popen(cmd,shell=True,stdin=subprocess.PIPE, stdout=subprocess.PIPE,stderr=subprocess.PIPE)
-                #(stdout, stderr) = out.communicate()
-                return l[0]
+                cachediconwithpath=copyToCacheAndGenCdeIcon(l[0],basename+'.png')
+                return cachediconwithpath
 
+    #finally, give up
     err(name)
-    return Globals.defaultxpm
+    cachediconwithpath=copyToCacheAndGenCdeIcon(Globals.defaultxpm,basename+'.png')
+    return cachediconwithpath
 
 def which(program):
     path_ext = [""];
@@ -390,6 +444,45 @@ def which(program):
     return None
 
 
+    #def function_that_downloads(my_args):
+    #import threading
+    #def my_inline_function(some_args):
+        # do some stuff
+        #download_thread = threading.Thread(target=function_that_downloads, name="Downloader", args=some_args)
+        #download_thread.start()
+
+# cde-ize and cache drawer icons in advance
+# called in separate thread from main program
+def cacheIcons():
+
+    #wait a bit
+    print 'CACHING ICONS...'
+    print 'CACHING ICONS...'
+    print 'CACHING ICONS...'
+    print 'CACHING ICONS...'
+    print 'CACHING ICONS...'
+    print 'CACHING ICONS...'
+    print 'CACHING ICONS...'
+
+    drawerdir=Globals.drawerdir
+    print drawerdir
+    cmd="""
+    grep desktop {drawerdir}/*
+    """.format(**locals())
+    out = subprocess.Popen(cmd,shell=True,stdin=subprocess.PIPE, stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    (stdout, stderr) = out.communicate()
+
+    for desktopfile in stdout.splitlines():
+        desktopfile=re.sub('^.*:',"",desktopfile)
+        d=DesktopEntry.DesktopEntry(desktopfile)
+        iconnamenoext=d.getIcon()
+        print '\n\nFind icon for combobutton '+iconnamenoext
+        icon=findIconFromName1(iconnamenoext)
+
+    return None
+
+
+
 if __name__ == '__main__':
 
     #8 or reduced 4 color palette
@@ -422,6 +515,7 @@ if __name__ == '__main__':
     #print findIconFromName1('mozilla.xpm')
     #print findIconFromName1('xterm')
     #print findIconFromName1('firefox.png')
+    #print findIconFromName1('org.xfce.terminal')
     #print findIconFromName1('')
     #print findIconFromName1(None)
     #print findIconFromName1('/x/pycde/scaletest/cdepanel/xpm/terminal.xpm')
@@ -447,9 +541,9 @@ if __name__ == '__main__':
     print 'done'
 
     ###########################3
-    pixmap=QtGui.QPixmap('/tmp/testpagerbutton2.png')
-    drawTextOnPixmap('Hello',14,.1,0.05,pixmap)
-    pixmap.save('/tmp/1.png')
+    #pixmap=QtGui.QPixmap('/tmp/testpagerbutton2.png')
+    #drawTextOnPixmap('Hello',14,.1,0.05,pixmap)
+    #pixmap.save('/tmp/1.png')
     
     sys.exit()
 

@@ -2,7 +2,7 @@
 
 # Form implementation generated from reading ui file 'ui_ColorDialog.ui'
 #
-# Created by: PyQt4 UI code generator 4.11.4
+# Created by: PyQt4 UI code generator 4.12.1
 #
 # WARNING! All changes made in this file will be lost!
 
@@ -41,6 +41,7 @@ class Ui_Dialog(object):
         self.gridLayoutWidget.setGeometry(QtCore.QRect(0, 170, 261, 101))
         self.gridLayoutWidget.setObjectName(_fromUtf8("gridLayoutWidget"))
         self.gridLayout = QtGui.QGridLayout(self.gridLayoutWidget)
+        self.gridLayout.setMargin(0)
         self.gridLayout.setObjectName(_fromUtf8("gridLayout"))
         self.colorbutton3 = QtGui.QPushButton(self.gridLayoutWidget)
         sizePolicy = QtGui.QSizePolicy(QtGui.QSizePolicy.Minimum, QtGui.QSizePolicy.Expanding)
@@ -127,9 +128,10 @@ class Ui_Dialog(object):
         self.pushButton_3.setGeometry(QtCore.QRect(290, 80, 112, 27))
         self.pushButton_3.setObjectName(_fromUtf8("pushButton_3"))
         self.gridLayoutWidget_3 = QtGui.QWidget(self.tab_1)
-        self.gridLayoutWidget_3.setGeometry(QtCore.QRect(0, 270, 261, 91))
+        self.gridLayoutWidget_3.setGeometry(QtCore.QRect(0, 270, 269, 91))
         self.gridLayoutWidget_3.setObjectName(_fromUtf8("gridLayoutWidget_3"))
         self.gridLayout_3 = QtGui.QGridLayout(self.gridLayoutWidget_3)
+        self.gridLayout_3.setMargin(0)
         self.gridLayout_3.setObjectName(_fromUtf8("gridLayout_3"))
         self.pushButton_4 = QtGui.QPushButton(self.gridLayoutWidget_3)
         self.pushButton_4.setObjectName(_fromUtf8("pushButton_4"))
@@ -167,6 +169,7 @@ class Ui_Dialog(object):
         self.verticalLayoutWidget.setGeometry(QtCore.QRect(10, 10, 171, 91))
         self.verticalLayoutWidget.setObjectName(_fromUtf8("verticalLayoutWidget"))
         self.verticalLayout = QtGui.QVBoxLayout(self.verticalLayoutWidget)
+        self.verticalLayout.setMargin(0)
         self.verticalLayout.setObjectName(_fromUtf8("verticalLayout"))
         self.label = QtGui.QLabel(self.verticalLayoutWidget)
         self.label.setObjectName(_fromUtf8("label"))
@@ -181,6 +184,7 @@ class Ui_Dialog(object):
         self.verticalLayoutWidget_2.setGeometry(QtCore.QRect(10, 110, 173, 91))
         self.verticalLayoutWidget_2.setObjectName(_fromUtf8("verticalLayoutWidget_2"))
         self.verticalLayout_2 = QtGui.QVBoxLayout(self.verticalLayoutWidget_2)
+        self.verticalLayout_2.setMargin(0)
         self.verticalLayout_2.setObjectName(_fromUtf8("verticalLayout_2"))
         self.label_5 = QtGui.QLabel(self.verticalLayoutWidget_2)
         self.label_5.setObjectName(_fromUtf8("label_5"))
@@ -204,6 +208,7 @@ class Ui_Dialog(object):
         self.gridLayoutWidget_2.setGeometry(QtCore.QRect(0, 260, 261, 101))
         self.gridLayoutWidget_2.setObjectName(_fromUtf8("gridLayoutWidget_2"))
         self.gridLayout_2 = QtGui.QGridLayout(self.gridLayoutWidget_2)
+        self.gridLayout_2.setMargin(0)
         self.gridLayout_2.setObjectName(_fromUtf8("gridLayout_2"))
         self.wscolorbutton3 = QtGui.QPushButton(self.gridLayoutWidget_2)
         sizePolicy = QtGui.QSizePolicy(QtGui.QSizePolicy.Minimum, QtGui.QSizePolicy.Expanding)
@@ -315,9 +320,30 @@ class Ui_Dialog(object):
         self.label_11.setGeometry(QtCore.QRect(20, 130, 231, 16))
         self.label_11.setObjectName(_fromUtf8("label_11"))
         self.tabWidget.addTab(self.tab_3, _fromUtf8(""))
+        self.tab_5 = QtGui.QWidget()
+        self.tab_5.setObjectName(_fromUtf8("tab_5"))
+        self.plainTextEdit = QtGui.QPlainTextEdit(self.tab_5)
+        self.plainTextEdit.setGeometry(QtCore.QRect(30, 100, 451, 251))
+        self.plainTextEdit.setObjectName(_fromUtf8("plainTextEdit"))
+        self.label_12 = QtGui.QLabel(self.tab_5)
+        self.label_12.setGeometry(QtCore.QRect(30, 20, 451, 61))
+        self.label_12.setObjectName(_fromUtf8("label_12"))
+        self.pushButton_18 = QtGui.QPushButton(self.tab_5)
+        self.pushButton_18.setGeometry(QtCore.QRect(240, 380, 141, 41))
+        self.pushButton_18.setObjectName(_fromUtf8("pushButton_18"))
+        self.pushButton_19 = QtGui.QPushButton(self.tab_5)
+        self.pushButton_19.setGeometry(QtCore.QRect(390, 380, 91, 41))
+        self.pushButton_19.setObjectName(_fromUtf8("pushButton_19"))
+        self.pushButton_20 = QtGui.QPushButton(self.tab_5)
+        self.pushButton_20.setGeometry(QtCore.QRect(390, 30, 81, 41))
+        self.pushButton_20.setObjectName(_fromUtf8("pushButton_20"))
+        self.pushButton_21 = QtGui.QPushButton(self.tab_5)
+        self.pushButton_21.setGeometry(QtCore.QRect(40, 380, 151, 41))
+        self.pushButton_21.setObjectName(_fromUtf8("pushButton_21"))
+        self.tabWidget.addTab(self.tab_5, _fromUtf8(""))
 
         self.retranslateUi(Dialog)
-        self.tabWidget.setCurrentIndex(2)
+        self.tabWidget.setCurrentIndex(3)
         QtCore.QMetaObject.connectSlotsByName(Dialog)
 
     def retranslateUi(self, Dialog):
@@ -357,4 +383,14 @@ class Ui_Dialog(object):
         self.label_10.setText(_translate("Dialog", "Title height", None))
         self.label_11.setText(_translate("Dialog", "Xfce window decorations", None))
         self.tabWidget.setTabText(self.tabWidget.indexOf(self.tab_3), _translate("Dialog", "Page", None))
+        self.label_12.setText(_translate("Dialog", "Edit your config file ~/.config/CdePanel/config. \n"
+"Panel must be restarted for changes to take effect.\n"
+"In case you switch from grey to color icons, the\n"
+"cache must be cleared first.", None))
+        self.pushButton_18.setText(_translate("Dialog", "Save and restart", None))
+        self.pushButton_19.setText(_translate("Dialog", "Cancel", None))
+        self.pushButton_20.setText(_translate("Dialog", "Restore\n"
+"default", None))
+        self.pushButton_21.setText(_translate("Dialog", "Clear icon cache", None))
+        self.tabWidget.setTabText(self.tabWidget.indexOf(self.tab_5), _translate("Dialog", "Page", None))
 
