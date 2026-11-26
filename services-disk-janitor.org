@@ -1,0 +1,867 @@
+#+TITLE: disk-janitor source
+#+DESCRIPTION: Deterministic regenerable-cache cleaner and Kikin cron installer
+#+AUTHOR: Mètsàtron
+#+LANGUAGE: en
+#+OPTIONS: toc:2
+#+PROPERTY: header-args :mkdirp yes :results silent
+
+* disk-janitor
+
+Kikin's root disk reached 99% and nothing cleaned it. Detection already lives
+in [[file:services-fleet-alerts.org][services-fleet-alerts.org]] (the collector run from
+=/etc/cron.d/helmcortex-fleet-alerts=); this module deliberately does not
+duplicate detection. It is the missing cleaner: a deterministic, dry-run-first
+remover of clearly regenerable caches under =~/.npm= and =~/.cache= only.
+
+The cleaner never touches anything outside those two roots, refuses any path
+whose realpath escapes them (symlink escape), refuses any entry owned by
+another uid, and never touches =/tmp=, worktrees, git repositories, the Guix
+store, Flatpak, or containers. Guix and Flatpak are only reported, never
+removed. There is no sudo anywhere in the cleaner.
+
+** Cleaner
+
+Report mode (no flag, or =--report=) prints, per target, the bytes it would
+free and why, and changes nothing. =--apply= acts only when free space on =/=
+is below =--min-free-gb= (default 15), logs every action with bytes freed to
+=~/.local/state/disk-janitor/actions.log= (rotated at 1 MiB, keeping 3), and
+prints a one-line summary. The path-safety helpers (=path_resolves_inside_roots=,
+=path_owned_by_current_uid=, …) are single functions so the deterministic tests
+can stub them by sourcing this file with =DISK_JANITOR_NO_MAIN=1=.
+
+#+BEGIN_SRC bash :tangle linux/.local/bin/disk-janitor :shebang "#!/usr/bin/env bash" :tangle-mode (identity #o755)
+#!/usr/bin/env bash
+set -euo pipefail
+
+TAG="disk-janitor"
+MODE="report"
+MIN_FREE_GB=15
+NPX_MAX_AGE_DAYS=7
+CACHE_MAX_AGE_DAYS=30
+DAY_SECONDS=86400
+LOG_MAX_BYTES=$((1024 * 1024))
+LOG_KEEP=3
+
+# Allowlist of ~/.cache entries that must never be touched.
+CACHE_ALLOWLIST=(
+  whisper-cpp
+  pvox
+  huggingface
+  torch
+  pip
+  uv
+  fontconfig
+  kitten-say
+  pvox-reply.log
+)
+
+KNOWN_TARGETS=(npm-cache npx-cache user-cache)
+SKIPPED=()
+TOTAL_FREED=0
+ACTIONS=0
+FAILURES=0
+
+usage() {
+  cat <<'EOF'
+Usage: disk-janitor [--report|--apply] [--min-free-gb N] [--skip NAME]...
+
+Deterministic cleaner for clearly regenerable caches under ~/.npm and
+~/.cache. Disk detection lives in fleet-health-alerts; this tool only cleans.
+
+Modes:
+  (none) | --report  print per-target bytes that would be freed and why;
+                     changes nothing; exit 0
+  --apply            remove the eligible entries, log each action with the
+                     bytes freed, and print a one-line summary
+
+Options:
+  --min-free-gb N    --apply acts only when / has less than N GB free (default 15)
+  --skip NAME        skip one target (npm-cache, npx-cache, user-cache); repeatable
+  -h, --help         show this help and exit 0
+
+Targets:
+  npm-cache    npm cache clean --force (npm resolved from PATH; absent -> skip)
+  npx-cache    entries under ~/.npm/_npx/ with mtime older than 7 days
+  user-cache   entries directly under ~/.cache/ older than 30 days, except the
+               CACHE_ALLOWLIST names at the top of this script
+
+Safety: only paths whose realpath resolves inside ~/.npm or ~/.cache and that
+are owned by the current uid are ever removed. Never touches /tmp, worktrees,
+git repositories, the Guix store, Flatpak, or containers; Guix and Flatpak are
+only reported. No sudo.
+EOF
+}
+
+# --- path-safety gates -------------------------------------------------------
+# Every candidate must resolve inside one of the two allowed roots and be owned
+# by the current uid. Tests may stub these helpers by sourcing this file with
+# DISK_JANITOR_NO_MAIN=1 and redefining them.
+
+canonical() {
+  if [ -e "$1" ]; then realpath -e -- "$1"; else realpath -m -- "$1"; fi
+}
+
+NPM_ROOT="$(canonical "$HOME/.npm")"
+CACHE_ROOT="$(canonical "$HOME/.cache")"
+LOG_DIR="$HOME/.local/state/disk-janitor"
+LOG_FILE="$LOG_DIR/actions.log"
+
+path_resolves_inside_roots() {
+  local resolved
+  resolved="$(canonical "$1")"
+  case "$resolved" in
+    "$NPM_ROOT"|"$NPM_ROOT"/*|"$CACHE_ROOT"|"$CACHE_ROOT"/*) return 0 ;;
+  esac
+  return 1
+}
+
+path_owned_by_current_uid() {
+  local owner
+  owner="$(stat -c %u -- "$1" 2>/dev/null || echo x)"
+  [ "$owner" = "$(id -u)" ]
+}
+
+path_is_git_worktree() {
+  [ -e "$1/.git" ]
+}
+
+path_is_mountpoint() {
+  local dev parent_dev
+  dev="$(stat -c %d -- "$1" 2>/dev/null || echo x)"
+  parent_dev="$(stat -c %d -- "$(dirname -- "$1")" 2>/dev/null || echo y)"
+  [ "$dev" != "$parent_dev" ]
+}
+
+entry_is_removable() {
+  path_resolves_inside_roots "$1" || return 1
+  path_owned_by_current_uid "$1" || return 1
+  if path_is_git_worktree "$1"; then return 1; fi
+  if path_is_mountpoint "$1"; then return 1; fi
+  return 0
+}
+
+# --- small helpers -----------------------------------------------------------
+
+is_known_target() {
+  case " ${KNOWN_TARGETS[*]} " in *" $1 "*) return 0 ;; esac
+  return 1
+}
+
+is_skipped() {
+  case " ${SKIPPED[*]:-} " in *" $1 "*) return 0 ;; esac
+  return 1
+}
+
+is_allowlisted() {
+  case " ${CACHE_ALLOWLIST[*]} " in *" $(basename -- "$1") "*) return 0 ;; esac
+  return 1
+}
+
+# Informational line: part of the report on stdout in report mode; stderr in
+# apply mode so --apply stdout stays a single summary line.
+say() {
+  if [ "$MODE" = report ]; then printf '%s\n' "$*"; else printf '%s\n' "$*" >&2; fi
+}
+
+entry_age_seconds() {
+  local mtime
+  mtime="$(stat -c %Y -- "$1" 2>/dev/null || echo 0)"
+  echo $(( $(date +%s) - mtime ))
+}
+
+path_bytes() {
+  du -sb -- "$1" 2>/dev/null | awk '{ s = $1 } END { print s + 0 }'
+}
+
+root_free_bytes() {
+  local fixture="${DISK_JANITOR_ROOT_DF_FILE:-}"
+  if [ -n "$fixture" ]; then
+    awk 'NR==2 { print $4 * 1024 }' "$fixture"
+  else
+    local bin="${DISK_JANITOR_ROOT_DF_BIN:-df}"
+    "$bin" -kP / | awk 'NR==2 { print $4 * 1024 }'
+  fi
+}
+
+# --- action log --------------------------------------------------------------
+
+rotate_log() {
+  [ -f "$LOG_FILE" ] || return 0
+  local size
+  size="$(stat -c %s -- "$LOG_FILE")"
+  if [ "$size" -lt "$LOG_MAX_BYTES" ]; then return 0; fi
+  local i=$(( LOG_KEEP - 1 ))
+  while [ "$i" -ge 1 ]; do
+    if [ -f "$LOG_FILE.$i" ]; then mv -f -- "$LOG_FILE.$i" "$LOG_FILE.$(( i + 1 ))"; fi
+    i=$(( i - 1 ))
+  done
+  mv -f -- "$LOG_FILE" "$LOG_FILE.1"
+}
+
+log_action() { # target subject bytes why
+  rotate_log
+  printf '%s target=%s subject=%s bytes=%s why=%s\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$2" "$3" "$4" >>"$LOG_FILE"
+}
+
+# --- targets -----------------------------------------------------------------
+
+run_npm_cache() {
+  local target="npm-cache"
+  local npm_bin="${DISK_JANITOR_NPM_BIN:-$(command -v npm 2>/dev/null || true)}"
+  if [ -z "$npm_bin" ]; then
+    say "target $target: 0 bytes (npm not found on PATH; skipped)"
+    return 0
+  fi
+  local cache_dir="$HOME/.npm/_cacache"
+  local before=0
+  if [ -e "$cache_dir" ]; then
+    if ! path_resolves_inside_roots "$cache_dir"; then
+      say "target $target: refused ($cache_dir resolves outside the allowed roots)"
+      return 0
+    fi
+    before="$(path_bytes "$cache_dir")"
+  fi
+  local rc=0
+  if [ "$MODE" = apply ]; then
+    "$npm_bin" cache clean --force >/dev/null 2>&1 || rc=$?
+  fi
+  local after=0
+  if [ -e "$cache_dir" ]; then after="$(path_bytes "$cache_dir")"; fi
+  local freed=$(( before - after ))
+  if [ "$freed" -lt 0 ]; then freed=0; fi
+  if [ "$MODE" = apply ]; then
+    if [ "$rc" -eq 0 ]; then
+      log_action "$target" "npm cache clean --force" "$freed" "npm at $npm_bin; _cacache was $before bytes"
+      TOTAL_FREED=$(( TOTAL_FREED + freed ))
+      ACTIONS=$(( ACTIONS + 1 ))
+      say "target $target: freed $freed bytes via npm cache clean --force"
+    else
+      say "target $target: npm cache clean --force exited $rc; freed 0 bytes"
+      FAILURES=$(( FAILURES + 1 ))
+    fi
+  else
+    say "target $target: would free $before bytes via npm cache clean --force ($npm_bin)"
+  fi
+}
+
+# sweep_dir <target> <dir> <max-age-days> <use-allowlist>
+sweep_dir() {
+  local target="$1" dir="$2" max_days="$3" use_allowlist="$4"
+  local max_age=$(( max_days * DAY_SECONDS ))
+  if [ ! -d "$dir" ]; then
+    say "target $target: 0 bytes (no such directory: $dir)"
+    return 0
+  fi
+  local entry age bytes freed=0 count=0
+  while IFS= read -r -d '' entry; do
+    if [ "$use_allowlist" = 1 ] && is_allowlisted "$entry"; then
+      say "  allowlisted (never touched): $entry"
+      continue
+    fi
+    age="$(entry_age_seconds "$entry")"
+    if [ "$age" -le "$max_age" ]; then continue; fi
+    if ! entry_is_removable "$entry"; then
+      say "  refused (resolves outside ~/.npm or ~/.cache, foreign uid, git worktree, or mount point): $entry"
+      continue
+    fi
+    bytes="$(path_bytes "$entry")"
+    if [ "$MODE" = apply ]; then
+      if rm -rf -- "$entry"; then
+        log_action "$target" "$entry" "$bytes" "mtime $(( age / DAY_SECONDS )) days old (older than $max_days days)"
+        freed=$(( freed + bytes ))
+        count=$(( count + 1 ))
+        TOTAL_FREED=$(( TOTAL_FREED + bytes ))
+        ACTIONS=$(( ACTIONS + 1 ))
+      else
+        say "  rm failed: $entry"
+        FAILURES=$(( FAILURES + 1 ))
+      fi
+    else
+      say "  entry $entry: $bytes bytes, $(( age / DAY_SECONDS )) days old"
+      freed=$(( freed + bytes ))
+      count=$(( count + 1 ))
+    fi
+  done < <(find "$dir" -mindepth 1 -maxdepth 1 -print0 | sort -z)
+  if [ "$MODE" = apply ]; then
+    say "target $target: freed $freed bytes in $count entries under $dir"
+  else
+    say "target $target: would free $freed bytes in $count entries under $dir (mtime older than $max_days days)"
+  fi
+}
+
+# Guix and Flatpak are report-only: du of /gnu/store is too slow, so report the
+# guix gc --list-dead count when it answers quickly, else say "not measured".
+report_external_sizes() {
+  [ "$MODE" = report ] || return 0
+  local guix_bin="${DISK_JANITOR_GUIX_BIN:-guix}"
+  if command -v "$guix_bin" >/dev/null 2>&1; then
+    local count
+    if count="$(timeout 5 "$guix_bin" gc --list-dead 2>/dev/null | wc -l)"; then
+      say "guix-store: $count dead paths listed by guix gc --list-dead (report only; never removed; du of /gnu/store too slow)"
+    else
+      say "guix-store: not measured (guix gc --list-dead timed out or failed)"
+    fi
+  else
+    say "guix-store: not measured (guix not on PATH)"
+  fi
+  local flatpak_dir="$HOME/.var/app"
+  if [ -d "$flatpak_dir" ]; then
+    say "flatpak-apps: $(path_bytes "$flatpak_dir") bytes under $flatpak_dir (report only; never removed)"
+  else
+    say "flatpak-apps: not present ($flatpak_dir)"
+  fi
+}
+
+# --- argument parsing and main ------------------------------------------------
+
+validate_gb() {
+  case "$1" in
+    ''|*[!0-9]*) echo "$TAG: --min-free-gb needs a non-negative integer, got: $1" >&2; return 1 ;;
+  esac
+  return 0
+}
+
+parse_args() {
+  MODE="report"
+  MIN_FREE_GB=15
+  SKIPPED=()
+  local seen_mode=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --report|--apply)
+        if [ "$seen_mode" = 1 ]; then echo "$TAG: choose one mode" >&2; exit 2; fi
+        seen_mode=1
+        MODE="${1#--}" ;;
+      --min-free-gb)
+        if [ "$#" -lt 2 ]; then echo "$TAG: --min-free-gb needs a value" >&2; exit 2; fi
+        validate_gb "$2" || exit 2
+        MIN_FREE_GB="$2"; shift ;;
+      --min-free-gb=*)
+        validate_gb "${1#*=}" || exit 2
+        MIN_FREE_GB="${1#*=}" ;;
+      --skip)
+        if [ "$#" -lt 2 ]; then echo "$TAG: --skip needs a target name" >&2; exit 2; fi
+        if ! is_known_target "$2"; then
+          echo "$TAG: unknown target: $2 (known: ${KNOWN_TARGETS[*]})" >&2; exit 2
+        fi
+        SKIPPED+=("$2"); shift ;;
+      --skip=*)
+        if ! is_known_target "${1#*=}"; then
+          echo "$TAG: unknown target: ${1#*=} (known: ${KNOWN_TARGETS[*]})" >&2; exit 2
+        fi
+        SKIPPED+=("${1#*=}") ;;
+      -h|--help|help) usage; exit 0 ;;
+      *) echo "$TAG: unknown argument: $1" >&2; usage >&2; exit 2 ;;
+    esac
+    shift
+  done
+}
+
+main() {
+  parse_args "$@"
+  local free_bytes free_gb
+  free_bytes="$(root_free_bytes)"
+  free_gb=$(( free_bytes / 1073741824 ))
+  if [ "$MODE" = apply ]; then
+    umask 077
+    if [ "$free_bytes" -ge $(( MIN_FREE_GB * 1073741824 )) ]; then
+      echo "$TAG: / has ${free_gb} GB free, at or above the ${MIN_FREE_GB} GB threshold; nothing to do"
+      return 0
+    fi
+    mkdir -p "$LOG_DIR"
+    chmod 700 "$LOG_DIR"
+    say "free on /: ${free_gb} GB (below the ${MIN_FREE_GB} GB threshold); applying"
+  else
+    say "free on /: ${free_gb} GB (apply threshold: ${MIN_FREE_GB} GB)"
+  fi
+  local t
+  for t in "${KNOWN_TARGETS[@]}"; do
+    if is_skipped "$t"; then
+      say "target $t: skipped (--skip $t)"
+      continue
+    fi
+    case "$t" in
+      npm-cache) run_npm_cache ;;
+      npx-cache) sweep_dir "$t" "$HOME/.npm/_npx" "$NPX_MAX_AGE_DAYS" 0 ;;
+      user-cache) sweep_dir "$t" "$HOME/.cache" "$CACHE_MAX_AGE_DAYS" 1 ;;
+    esac
+  done
+  report_external_sizes
+  if [ "$MODE" = apply ]; then
+    echo "$TAG: apply complete: freed $TOTAL_FREED bytes in $ACTIONS action(s); log: $LOG_FILE"
+    if [ "$FAILURES" -gt 0 ]; then return 1; fi
+    return 0
+  fi
+  echo "total: would free $TOTAL_FREED bytes across $ACTIONS candidate(s) (report only; nothing changed)"
+  return 0
+}
+
+if [ "${DISK_JANITOR_NO_MAIN:-0}" != "1" ]; then
+  main "$@"
+fi
+#+END_SRC
+
+** Kikin cron installer
+
+This writes one managed `/etc/cron.d` entry for the Devuan cron daemon on
+Kikin, scheduled daily at 04:40 with `--apply`. `--check` only compares the
+rendered contract and never creates a directory, invokes sudo, or changes the
+target. The installer is host-gated to =kikin-kushi=; sudo is used only in the
+install write step, exactly as in =fleet-health-alerts-cron-apply=.
+
+#+BEGIN_SRC bash :tangle linux/.local/bin/disk-janitor-cron-apply :shebang "#!/usr/bin/env bash" :tangle-mode (identity #o755)
+#!/usr/bin/env bash
+set -euo pipefail
+
+TAG="disk-janitor-cron-apply"
+DEFAULT_TARGET="/etc/cron.d/helmcortex-disk-janitor"
+TARGET="${DISK_JANITOR_CRON_TARGET:-$DEFAULT_TARGET}"
+EXPECTED_HOST="kikin-kushi"
+MODE="install"
+MIN_FREE_GB="${DISK_JANITOR_MIN_FREE_GB:-15}"
+
+usage() {
+  cat <<'EOF'
+Usage: disk-janitor-cron-apply [--check|--dry-run]
+
+Install or verify the Kikin daily 04:40 disk-janitor run in
+/etc/cron.d/helmcortex-disk-janitor. The installer is host-gated to
+kikin-kushi; --check never changes the target.
+
+Options:
+  --check     compare the rendered entry with the installed target
+  --dry-run   print the rendered entry without installing it
+  -h, --help  show this help
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --check) [ "$MODE" = install ] || { echo "$TAG: choose one mode" >&2; exit 2; }; MODE=check ;;
+    --dry-run) [ "$MODE" = install ] || { echo "$TAG: choose one mode" >&2; exit 2; }; MODE=dry-run ;;
+    -h|--help|help) usage; exit 0 ;;
+    *) echo "$TAG: unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+  shift
+done
+
+case "$MIN_FREE_GB" in
+  ''|*[!0-9]*) echo "$TAG: DISK_JANITOR_MIN_FREE_GB must be a non-negative integer" >&2; exit 2 ;;
+esac
+
+CURRENT_HOST="${DISK_JANITOR_HOSTNAME:-$(hostname -s 2>/dev/null || hostname)}"
+[ "$CURRENT_HOST" = "$EXPECTED_HOST" ] || {
+  echo "$TAG: refusing installation on $CURRENT_HOST; expected $EXPECTED_HOST" >&2
+  exit 1
+}
+
+TARGET_HOME="${DISK_JANITOR_HOME:-$HOME}"
+USER_NAME="${DISK_JANITOR_USER:-$(id -un)}"
+USER_ID="${DISK_JANITOR_UID:-$(id -u)}"
+JANITOR="${DISK_JANITOR_BIN:-$TARGET_HOME/.local/bin/disk-janitor}"
+STATE_DIR="${DISK_JANITOR_STATE_DIR:-$TARGET_HOME/.local/state/disk-janitor}"
+CORE_BIN="$TARGET_HOME/.guix-extra-profiles/core/core/bin"
+CRON_PATH="$CORE_BIN:$TARGET_HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+
+case "$TARGET_HOME:$USER_NAME:$USER_ID:$EXPECTED_HOST:$JANITOR:$STATE_DIR:$MIN_FREE_GB" in
+  *[[:space:]]*) echo "$TAG: whitespace is not valid in cron fields" >&2; exit 2 ;;
+esac
+[ "$MODE" = dry-run ] || [ -x "$JANITOR" ] || {
+  echo "$TAG: missing $JANITOR; tangle and stow first" >&2
+  exit 1
+}
+
+rendered="$(mktemp)"
+trap 'rm -f "$rendered"' EXIT
+cat >"$rendered" <<EOF
+# HelmCortex disk-janitor; managed by $TAG.
+SHELL=/bin/sh
+PATH=$CRON_PATH
+40 4 * * * $USER_NAME umask 077; mkdir -p $STATE_DIR && HOME=$TARGET_HOME PATH=$CRON_PATH $JANITOR --apply --min-free-gb $MIN_FREE_GB >>$STATE_DIR/cron.log 2>&1
+EOF
+
+case "$MODE" in
+  dry-run) cat "$rendered" ;;
+  check)
+    cmp -s "$rendered" "$TARGET" || {
+      echo "$TAG: drift or missing target: $TARGET" >&2
+      exit 1
+    }
+    echo "$TAG: installed contract matches $TARGET"
+    ;;
+  install)
+    if [ "$TARGET" = "$DEFAULT_TARGET" ]; then
+      if [ "$(id -u)" = 0 ]; then install -o root -g root -m 0644 "$rendered" "$TARGET"; else sudo -n install -o root -g root -m 0644 "$rendered" "$TARGET"; fi
+    else
+      install -m 0644 "$rendered" "$TARGET"
+    fi
+    echo "$TAG: installed $TARGET"
+    ;;
+esac
+#+END_SRC
+
+** Deterministic tests
+
+The tests use a temp HOME fixture, a fake `npm` and a fake `guix` on PATH, and
+a synthetic `df` fixture for the root free-space threshold, so they never touch
+the real home or the real root filesystem. They cover: report changes nothing;
+apply below the threshold removes old npx and old cache entries while keeping
+young and allowlisted ones; apply above the threshold does nothing; symlink
+escape is refused; a foreign-uid entry is refused through a stubbed
+=path_owned_by_current_uid=; --skip works; help and unknown flags behave; log
+rotation at 1 MiB keeps 3; and the installer's --check/--dry-run are
+side-effect-free.
+
+#+BEGIN_SRC python :tangle linux/.local/share/dotcortex/tests/test-disk-janitor.py :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
+#!/usr/bin/env python3
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parents[5]
+CLEANER = ROOT / "linux/.local/bin/disk-janitor"
+INSTALLER = ROOT / "linux/.local/bin/disk-janitor-cron-apply"
+
+DAY = 86400
+BELOW_THRESHOLD_AVAIL_KB = 10_000_000   # ~9.5 GiB free on / -> below the 15 GiB default
+ABOVE_THRESHOLD_AVAIL_KB = 100_000_000  # ~95 GiB free on / -> above the threshold
+
+
+def write_df(path: Path, avail_kb: int) -> None:
+    path.write_text(
+        "Filesystem 1024-blocks Used Available Capacity Mounted on\n"
+        "/dev/fixture 1000000000 500000000 %d 50%% /\n" % avail_kb,
+        encoding="utf-8",
+    )
+
+
+class DiskJanitorTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.home = self.root / "home"
+        (self.home / ".npm" / "_npx").mkdir(parents=True)
+        (self.home / ".cache").mkdir(parents=True)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.npm_log = self.root / "npm.log"
+        fake_npm = self.bin / "npm"
+        fake_npm.write_text(
+            "#!/bin/sh\n"
+            'printf "%s\\n" "$*" >> "' + str(self.npm_log) + '"\n'
+            'rm -rf "$HOME/.npm/_cacache"\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        fake_npm.chmod(0o755)
+        fake_guix = self.bin / "guix"
+        fake_guix.write_text(
+            "#!/bin/sh\n"
+            'printf "/gnu/store/dead-a\\n/gnu/store/dead-b\\n"\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        fake_guix.chmod(0o755)
+        self.df = self.root / "df.txt"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def env(self, avail_kb: int = BELOW_THRESHOLD_AVAIL_KB) -> dict[str, str]:
+        write_df(self.df, avail_kb)
+        env = os.environ.copy()
+        env.update(
+            {
+                "HOME": str(self.home),
+                "PATH": "%s:%s" % (self.bin, os.environ["PATH"]),
+                "DISK_JANITOR_ROOT_DF_FILE": str(self.df),
+                "DISK_JANITOR_GUIX_BIN": str(self.bin / "guix"),
+            }
+        )
+        return env
+
+    def run_cleaner(self, *args: str, avail_kb: int = BELOW_THRESHOLD_AVAIL_KB) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(CLEANER), *args], env=self.env(avail_kb), text=True, capture_output=True
+        )
+
+    def make_entry(self, base: Path, name: str, age_days: int, size: int) -> Path:
+        entry = base / name
+        entry.mkdir(parents=True, exist_ok=True)
+        (entry / "data.bin").write_bytes(b"x" * size)
+        stamp = int(time.time()) - age_days * DAY
+        os.utime(entry, (stamp, stamp))
+        return entry
+
+    def populate(self) -> dict[str, Path]:
+        npx = self.home / ".npm" / "_npx"
+        cache = self.home / ".cache"
+        cacache = self.home / ".npm" / "_cacache"
+        cacache.mkdir(parents=True, exist_ok=True)
+        (cacache / "index-v5").mkdir(parents=True, exist_ok=True)
+        (cacache / "index-v5" / "entry").write_bytes(b"z" * 2048)
+        outside = self.root / "outside"
+        outside.mkdir(exist_ok=True)
+        (outside / "keep.txt").write_bytes(b"keep")
+        escape = cache / "escape-link"
+        escape.symlink_to(outside)
+        stamp = int(time.time()) - 40 * DAY
+        os.utime(escape, (stamp, stamp), follow_symlinks=False)
+        return {
+            "npx_old": self.make_entry(npx, "old-npx", 10, 1024),
+            "npx_young": self.make_entry(npx, "young-npx", 1, 512),
+            "cache_old": self.make_entry(cache, "old-cache", 40, 4096),
+            "cache_allowlisted": self.make_entry(cache, "pip", 40, 8192),
+            "cache_young": self.make_entry(cache, "young-cache", 5, 256),
+            "cacache": cacache,
+            "escape": escape,
+            "outside": outside,
+        }
+
+    def all_fixture_paths(self, made: dict[str, Path]) -> list[Path]:
+        return [
+            made["npx_old"], made["npx_young"], made["cache_old"],
+            made["cache_allowlisted"], made["cache_young"], made["cacache"],
+            made["escape"], made["outside"], made["outside"] / "keep.txt",
+        ]
+
+    def test_report_changes_nothing(self) -> None:
+        made = self.populate()
+        for args in ((), ("--report",)):
+            with self.subTest(args=args):
+                result = self.run_cleaner(*args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                out = result.stdout
+                for target in ("npm-cache", "npx-cache", "user-cache"):
+                    self.assertIn("target %s:" % target, out)
+                self.assertIn("would free", out)
+                self.assertIn("guix-store: 2 dead paths", out)
+                self.assertIn("flatpak-apps:", out)
+                self.assertIn("refused", out)
+                self.assertIn("total: would free", out)
+                self.assertIn("report only; nothing changed", out)
+                for path in self.all_fixture_paths(made):
+                    self.assertTrue(path.exists(), str(path))
+                self.assertFalse(self.npm_log.exists())
+                self.assertFalse((self.home / ".local").exists())
+
+    def test_apply_below_threshold_cleans_eligible_entries(self) -> None:
+        made = self.populate()
+        result = self.run_cleaner("--apply")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = [line for line in result.stdout.strip().splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1, result.stdout)
+        self.assertIn("apply complete", lines[0])
+        self.assertIn("freed", lines[0])
+        self.assertFalse(made["npx_old"].exists())
+        self.assertFalse(made["cache_old"].exists())
+        self.assertFalse(made["cacache"].exists())
+        self.assertTrue(made["npx_young"].exists())
+        self.assertTrue(made["cache_young"].exists())
+        self.assertTrue(made["cache_allowlisted"].exists())
+        self.assertTrue(made["escape"].exists())
+        self.assertTrue((made["outside"] / "keep.txt").exists())
+        self.assertIn("refused", result.stderr)
+        self.assertEqual(self.npm_log.read_text().strip(), "cache clean --force")
+        log_dir = self.home / ".local/state/disk-janitor"
+        self.assertEqual(log_dir.stat().st_mode & 0o777, 0o700)
+        log = log_dir / "actions.log"
+        entries = [line for line in log.read_text().splitlines() if line.strip()]
+        self.assertGreaterEqual(len(entries), 3)
+        self.assertTrue(all("bytes=" in line and "target=" in line for line in entries))
+        self.assertTrue(any("target=npm-cache" in line for line in entries))
+        self.assertTrue(any("target=npx-cache" in line for line in entries))
+        self.assertTrue(any("target=user-cache" in line for line in entries))
+        self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+
+    def test_apply_above_threshold_does_nothing(self) -> None:
+        made = self.populate()
+        result = self.run_cleaner("--apply", avail_kb=ABOVE_THRESHOLD_AVAIL_KB)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("nothing to do", result.stdout)
+        self.assertIn("threshold", result.stdout)
+        for path in self.all_fixture_paths(made):
+            self.assertTrue(path.exists(), str(path))
+        self.assertFalse(self.npm_log.exists())
+        self.assertFalse((self.home / ".local").exists())
+
+    def test_symlink_escape_is_refused(self) -> None:
+        cache = self.home / ".cache"
+        outside = self.root / "elsewhere"
+        outside.mkdir()
+        precious = outside / "precious.txt"
+        precious.write_bytes(b"p" * 100)
+        link = cache / "escape"
+        link.symlink_to(precious)
+        stamp = int(time.time()) - 40 * DAY
+        os.utime(link, (stamp, stamp), follow_symlinks=False)
+        result = self.run_cleaner("--apply")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(link.exists())
+        self.assertTrue(precious.exists())
+        self.assertIn("refused", result.stderr)
+
+    def test_foreign_uid_entry_is_refused(self) -> None:
+        cache = self.home / ".cache"
+        foreign = self.make_entry(cache, "foreign-old", 40, 512)
+        normal = self.make_entry(cache, "normal-old", 40, 512)
+        driver = self.root / "driver.sh"
+        driver.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "DISK_JANITOR_NO_MAIN=1\n"
+            "source %s\n"
+            "path_owned_by_current_uid() {\n"
+            "  case \"$1\" in *foreign-old*) return 1 ;; esac\n"
+            "  return 0\n"
+            "}\n"
+            "main --apply --min-free-gb 15\n" % CLEANER,
+            encoding="utf-8",
+        )
+        driver.chmod(0o755)
+        result = subprocess.run([str(driver)], env=self.env(), text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(foreign.exists())
+        self.assertFalse(normal.exists())
+
+    def test_help_and_unknown_flag(self) -> None:
+        for flag in ("-h", "--help"):
+            result = self.run_cleaner(flag)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Usage:", result.stdout)
+            self.assertFalse((self.home / ".local").exists())
+        result = self.run_cleaner("--bogus")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("Usage:", result.stderr)
+        result = self.run_cleaner("--skip", "bogus-target")
+        self.assertEqual(result.returncode, 2)
+        result = self.run_cleaner("--min-free-gb", "abc")
+        self.assertEqual(result.returncode, 2)
+
+    def test_skip_target(self) -> None:
+        made = self.populate()
+        result = self.run_cleaner("--apply", "--skip", "npx-cache", "--skip", "user-cache")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(made["cacache"].exists())
+        self.assertTrue(made["npx_old"].exists())
+        self.assertTrue(made["cache_old"].exists())
+        log = (self.home / ".local/state/disk-janitor/actions.log").read_text()
+        self.assertIn("target=npm-cache", log)
+        self.assertNotIn("target=npx-cache", log)
+        self.assertNotIn("target=user-cache", log)
+        result = self.run_cleaner("--report", "--skip", "npm-cache")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("target npm-cache: skipped", result.stdout)
+        self.assertIn("target npx-cache:", result.stdout)
+        self.assertTrue(made["npx_old"].exists())
+
+    def test_log_rotation_at_1_mib_keeps_3(self) -> None:
+        log_dir = self.home / ".local/state/disk-janitor"
+        log_dir.mkdir(parents=True)
+        log = log_dir / "actions.log"
+        big = b"A" * (1024 * 1024 + 10)
+        log.write_bytes(big)
+        (log_dir / "actions.log.1").write_bytes(b"old-1")
+        (log_dir / "actions.log.2").write_bytes(b"old-2")
+        (log_dir / "actions.log.3").write_bytes(b"old-3")
+        driver = self.root / "rotate-driver.sh"
+        driver.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "DISK_JANITOR_NO_MAIN=1\n"
+            "source %s\n"
+            "rotate_log\n" % CLEANER,
+            encoding="utf-8",
+        )
+        driver.chmod(0o755)
+        env = self.env()
+        result = subprocess.run([str(driver)], env=env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(log.exists())
+        self.assertEqual((log_dir / "actions.log.1").read_bytes(), big)
+        self.assertEqual((log_dir / "actions.log.2").read_bytes(), b"old-1")
+        self.assertEqual((log_dir / "actions.log.3").read_bytes(), b"old-2")
+        self.assertFalse((log_dir / "actions.log.4").exists())
+        log.write_bytes(b"small")
+        result = subprocess.run([str(driver)], env=env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(log.read_bytes(), b"small")
+        self.assertEqual((log_dir / "actions.log.1").read_bytes(), big)
+
+    def installer_env(self, target: Path) -> dict[str, str]:
+        env = os.environ.copy()
+        env.update(
+            {
+                "DISK_JANITOR_CRON_TARGET": str(target),
+                "DISK_JANITOR_HOSTNAME": "kikin-kushi",
+                "DISK_JANITOR_HOME": str(self.home),
+                "DISK_JANITOR_USER": "test-user",
+                "DISK_JANITOR_UID": "1234",
+                "DISK_JANITOR_BIN": str(CLEANER),
+            }
+        )
+        return env
+
+    def expected_entry(self) -> str:
+        cron_path = "%s/.guix-extra-profiles/core/core/bin:%s/.local/bin:/usr/local/bin:/usr/bin:/bin" % (
+            self.home, self.home
+        )
+        state_dir = self.home / ".local/state/disk-janitor"
+        return (
+            "# HelmCortex disk-janitor; managed by disk-janitor-cron-apply.\n"
+            "SHELL=/bin/sh\n"
+            "PATH=%s\n"
+            "40 4 * * * test-user umask 077; mkdir -p %s && HOME=%s PATH=%s %s --apply --min-free-gb 15 >>%s/cron.log 2>&1\n"
+            % (cron_path, state_dir, self.home, cron_path, CLEANER, state_dir)
+        )
+
+    def test_installer_check_is_non_mutating(self) -> None:
+        target = self.root / "cron-entry"
+        target.write_text(self.expected_entry(), encoding="utf-8")
+        before = target.read_bytes()
+        result = subprocess.run(
+            [str(INSTALLER), "--check"], env=self.installer_env(target), text=True, capture_output=True
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(target.read_bytes(), before)
+        self.assertFalse((self.home / ".local").exists())
+        target.write_text("drifted\n", encoding="utf-8")
+        result = subprocess.run(
+            [str(INSTALLER), "--check"], env=self.installer_env(target), text=True, capture_output=True
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("drift", result.stderr)
+
+    def test_installer_dry_run_renders_0440_apply_entry(self) -> None:
+        target = self.root / "cron-entry"
+        result = subprocess.run(
+            [str(INSTALLER), "--dry-run"], env=self.installer_env(target), text=True, capture_output=True
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, self.expected_entry())
+        self.assertIn("40 4 * * *", result.stdout)
+        self.assertIn("--apply", result.stdout)
+        self.assertFalse(target.exists())
+
+    def test_installer_refuses_other_hosts(self) -> None:
+        target = self.root / "cron-entry"
+        env = self.installer_env(target)
+        env["DISK_JANITOR_HOSTNAME"] = "some-other-host"
+        result = subprocess.run(
+            [str(INSTALLER), "--dry-run"], env=env, text=True, capture_output=True
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("refusing", result.stderr)
+        self.assertFalse(target.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
+#+END_SRC
