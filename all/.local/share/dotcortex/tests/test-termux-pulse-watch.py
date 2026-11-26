@@ -5,6 +5,7 @@
 """
 import os
 import pathlib
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -36,7 +37,7 @@ class PulseWatchTests(unittest.TestCase):
         env = {
             "PATH": os.environ["PATH"], "HOME": self.tmp.name,
             "PULSE_WATCH_RUNDIR": str(self.rundir), "PULSE_WATCH_PACTL": str(self.pactl),
-            "PULSE_WATCH_SV": str(self.sv), "PULSE_WATCH_STALE_DIR": str(self.stale),
+            "PULSE_WATCH_SV": str(self.sv), "PULSE_WATCH_TIMEOUT": shutil.which("timeout"), "PULSE_WATCH_STALE_DIR": str(self.stale),
             "PULSE_WATCH_INTERVAL": "0", **extra,
         }
         return subprocess.run(["bash", str(SCRIPT), *args], env=env, capture_output=True, text=True, timeout=30)
@@ -44,8 +45,13 @@ class PulseWatchTests(unittest.TestCase):
     def restarts(self):
         return self.calls.read_text().splitlines() if self.calls.exists() else []
 
+    def dead_pid(self):
+        process = subprocess.Popen(["true"])
+        process.wait()
+        return process.pid
+
     def test_a_pid_file_with_no_answering_daemon_is_moved_aside_not_deleted(self):
-        (self.rundir / "pid").write_text("16722\n")
+        (self.rundir / "pid").write_text(f"{self.dead_pid()}\n")
         (self.rundir / "native").write_text("")
         self.run_script("--clear-stale")
         self.assertFalse((self.rundir / "pid").exists())
@@ -58,6 +64,26 @@ class PulseWatchTests(unittest.TestCase):
         (self.rundir / "pid").write_text("16722\n")
         self.run_script("--clear-stale")
         self.assertTrue((self.rundir / "pid").exists())
+
+    def test_a_pid_file_naming_a_live_process_is_not_cleared(self):
+        live = subprocess.Popen(["sleep", "30"])
+        try:
+            (self.rundir / "pid").write_text(f"{live.pid}\n")
+            (self.rundir / "native").write_text("")
+            result = self.run_script("--clear-stale")
+            self.assertEqual(result.returncode, 0)
+            self.assertTrue((self.rundir / "pid").exists())
+            self.assertTrue((self.rundir / "native").exists())
+            self.assertFalse(self.stale.exists())
+            self.assertIn("not clearing", result.stdout)
+        finally:
+            live.kill()
+            live.wait()
+
+    def test_the_default_tools_are_absolute_paths_under_prefix(self):
+        self.assertIn('PACTL="${PULSE_WATCH_PACTL:-$PREFIX/bin/pactl}"', SCRIPT.read_text())
+        self.assertIn('SV="${PULSE_WATCH_SV:-$PREFIX/bin/sv}"', SCRIPT.read_text())
+        self.assertIn('TIMEOUT_BIN="${PULSE_WATCH_TIMEOUT:-$PREFIX/bin/timeout}"', SCRIPT.read_text())
 
     def test_nothing_to_clear_changes_nothing(self):
         result = self.run_script("--clear-stale")
