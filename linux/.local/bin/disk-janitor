@@ -1,0 +1,371 @@
+#!/usr/bin/env bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+TAG="disk-janitor"
+MODE="report"
+MIN_FREE_GB=15
+NPX_MAX_AGE_DAYS=7
+CACHE_MAX_AGE_DAYS=30
+DAY_SECONDS=86400
+LOG_MAX_BYTES=$((1024 * 1024))
+LOG_KEEP=3
+
+# Allowlist of ~/.cache entries that must never be touched.
+CACHE_ALLOWLIST=(
+  whisper-cpp
+  pvox
+  huggingface
+  torch
+  pip
+  uv
+  fontconfig
+  kitten-say
+  pvox-reply.log
+)
+
+KNOWN_TARGETS=(npm-cache npx-cache user-cache)
+SKIPPED=()
+TOTAL_FREED=0
+ACTIONS=0
+FAILURES=0
+
+usage() {
+  cat <<'EOF'
+Usage: disk-janitor [--report|--apply] [--min-free-gb N] [--skip NAME]...
+
+Deterministic cleaner for clearly regenerable caches under ~/.npm and
+~/.cache. Disk detection lives in fleet-health-alerts; this tool only cleans.
+
+Modes:
+  (none) | --report  print per-target bytes that would be freed and why;
+                     changes nothing; exit 0
+  --apply            remove the eligible entries, log each action with the
+                     bytes freed, and print a one-line summary
+
+Options:
+  --min-free-gb N    --apply acts only when / has less than N GB free (default 15)
+  --skip NAME        skip one target (npm-cache, npx-cache, user-cache); repeatable
+  -h, --help         show this help and exit 0
+
+Targets:
+  npm-cache    npm cache clean --force (npm resolved from PATH; absent -> skip)
+  npx-cache    entries under ~/.npm/_npx/ with mtime older than 7 days
+  user-cache   entries directly under ~/.cache/ older than 30 days, except the
+               CACHE_ALLOWLIST names at the top of this script
+
+Safety: only paths whose realpath resolves inside ~/.npm or ~/.cache and that
+are owned by the current uid are ever removed. Never touches /tmp, worktrees,
+git repositories, the Guix store, Flatpak, or containers; Guix and Flatpak are
+only reported. No sudo.
+EOF
+}
+
+# --- path-safety gates -------------------------------------------------------
+# Every candidate must resolve inside one of the two allowed roots and be owned
+# by the current uid. Tests may stub these helpers by sourcing this file with
+# DISK_JANITOR_NO_MAIN=1 and redefining them.
+
+canonical() {
+  if [ -e "$1" ]; then realpath -e -- "$1"; else realpath -m -- "$1"; fi
+}
+
+NPM_ROOT="$(canonical "$HOME/.npm")"
+CACHE_ROOT="$(canonical "$HOME/.cache")"
+LOG_DIR="$HOME/.local/state/disk-janitor"
+LOG_FILE="$LOG_DIR/actions.log"
+
+path_resolves_inside_roots() {
+  local resolved
+  resolved="$(canonical "$1")"
+  case "$resolved" in
+    "$NPM_ROOT"|"$NPM_ROOT"/*|"$CACHE_ROOT"|"$CACHE_ROOT"/*) return 0 ;;
+  esac
+  return 1
+}
+
+path_owned_by_current_uid() {
+  local owner
+  owner="$(stat -c %u -- "$1" 2>/dev/null || echo x)"
+  [ "$owner" = "$(id -u)" ]
+}
+
+path_is_git_worktree() {
+  [ -e "$1/.git" ]
+}
+
+path_is_mountpoint() {
+  local dev parent_dev
+  dev="$(stat -c %d -- "$1" 2>/dev/null || echo x)"
+  parent_dev="$(stat -c %d -- "$(dirname -- "$1")" 2>/dev/null || echo y)"
+  [ "$dev" != "$parent_dev" ]
+}
+
+entry_is_removable() {
+  path_resolves_inside_roots "$1" || return 1
+  path_owned_by_current_uid "$1" || return 1
+  if path_is_git_worktree "$1"; then return 1; fi
+  if path_is_mountpoint "$1"; then return 1; fi
+  return 0
+}
+
+# --- small helpers -----------------------------------------------------------
+
+is_known_target() {
+  case " ${KNOWN_TARGETS[*]} " in *" $1 "*) return 0 ;; esac
+  return 1
+}
+
+is_skipped() {
+  case " ${SKIPPED[*]:-} " in *" $1 "*) return 0 ;; esac
+  return 1
+}
+
+is_allowlisted() {
+  case " ${CACHE_ALLOWLIST[*]} " in *" $(basename -- "$1") "*) return 0 ;; esac
+  return 1
+}
+
+# Informational line: part of the report on stdout in report mode; stderr in
+# apply mode so --apply stdout stays a single summary line.
+say() {
+  if [ "$MODE" = report ]; then printf '%s\n' "$*"; else printf '%s\n' "$*" >&2; fi
+}
+
+entry_age_seconds() {
+  local mtime
+  mtime="$(stat -c %Y -- "$1" 2>/dev/null || echo 0)"
+  echo $(( $(date +%s) - mtime ))
+}
+
+path_bytes() {
+  du -sb -- "$1" 2>/dev/null | awk '{ s = $1 } END { print s + 0 }'
+}
+
+root_free_bytes() {
+  local fixture="${DISK_JANITOR_ROOT_DF_FILE:-}"
+  if [ -n "$fixture" ]; then
+    awk 'NR==2 { print $4 * 1024 }' "$fixture"
+  else
+    local bin="${DISK_JANITOR_ROOT_DF_BIN:-df}"
+    "$bin" -kP / | awk 'NR==2 { print $4 * 1024 }'
+  fi
+}
+
+# --- action log --------------------------------------------------------------
+
+rotate_log() {
+  [ -f "$LOG_FILE" ] || return 0
+  local size
+  size="$(stat -c %s -- "$LOG_FILE")"
+  if [ "$size" -lt "$LOG_MAX_BYTES" ]; then return 0; fi
+  local i=$(( LOG_KEEP - 1 ))
+  while [ "$i" -ge 1 ]; do
+    if [ -f "$LOG_FILE.$i" ]; then mv -f -- "$LOG_FILE.$i" "$LOG_FILE.$(( i + 1 ))"; fi
+    i=$(( i - 1 ))
+  done
+  mv -f -- "$LOG_FILE" "$LOG_FILE.1"
+}
+
+log_action() { # target subject bytes why
+  rotate_log
+  printf '%s target=%s subject=%s bytes=%s why=%s\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$2" "$3" "$4" >>"$LOG_FILE"
+}
+
+# --- targets -----------------------------------------------------------------
+
+run_npm_cache() {
+  local target="npm-cache"
+  local npm_bin="${DISK_JANITOR_NPM_BIN:-$(command -v npm 2>/dev/null || true)}"
+  if [ -z "$npm_bin" ]; then
+    say "target $target: 0 bytes (npm not found on PATH; skipped)"
+    return 0
+  fi
+  local cache_dir="$HOME/.npm/_cacache"
+  local before=0
+  if [ -e "$cache_dir" ]; then
+    if ! path_resolves_inside_roots "$cache_dir"; then
+      say "target $target: refused ($cache_dir resolves outside the allowed roots)"
+      return 0
+    fi
+    before="$(path_bytes "$cache_dir")"
+  fi
+  local rc=0
+  if [ "$MODE" = apply ]; then
+    "$npm_bin" cache clean --force >/dev/null 2>&1 || rc=$?
+  fi
+  local after=0
+  if [ -e "$cache_dir" ]; then after="$(path_bytes "$cache_dir")"; fi
+  local freed=$(( before - after ))
+  if [ "$freed" -lt 0 ]; then freed=0; fi
+  if [ "$MODE" = apply ]; then
+    if [ "$rc" -eq 0 ]; then
+      log_action "$target" "npm cache clean --force" "$freed" "npm at $npm_bin; _cacache was $before bytes"
+      TOTAL_FREED=$(( TOTAL_FREED + freed ))
+      ACTIONS=$(( ACTIONS + 1 ))
+      say "target $target: freed $freed bytes via npm cache clean --force"
+    else
+      say "target $target: npm cache clean --force exited $rc; freed 0 bytes"
+      FAILURES=$(( FAILURES + 1 ))
+    fi
+  else
+    say "target $target: would free $before bytes via npm cache clean --force ($npm_bin)"
+  fi
+}
+
+# sweep_dir <target> <dir> <max-age-days> <use-allowlist>
+sweep_dir() {
+  local target="$1" dir="$2" max_days="$3" use_allowlist="$4"
+  local max_age=$(( max_days * DAY_SECONDS ))
+  if [ ! -d "$dir" ]; then
+    say "target $target: 0 bytes (no such directory: $dir)"
+    return 0
+  fi
+  local entry age bytes freed=0 count=0
+  while IFS= read -r -d '' entry; do
+    if [ "$use_allowlist" = 1 ] && is_allowlisted "$entry"; then
+      say "  allowlisted (never touched): $entry"
+      continue
+    fi
+    age="$(entry_age_seconds "$entry")"
+    if [ "$age" -le "$max_age" ]; then continue; fi
+    if ! entry_is_removable "$entry"; then
+      say "  refused (resolves outside ~/.npm or ~/.cache, foreign uid, git worktree, or mount point): $entry"
+      continue
+    fi
+    bytes="$(path_bytes "$entry")"
+    if [ "$MODE" = apply ]; then
+      if rm -rf -- "$entry"; then
+        log_action "$target" "$entry" "$bytes" "mtime $(( age / DAY_SECONDS )) days old (older than $max_days days)"
+        freed=$(( freed + bytes ))
+        count=$(( count + 1 ))
+        TOTAL_FREED=$(( TOTAL_FREED + bytes ))
+        ACTIONS=$(( ACTIONS + 1 ))
+      else
+        say "  rm failed: $entry"
+        FAILURES=$(( FAILURES + 1 ))
+      fi
+    else
+      say "  entry $entry: $bytes bytes, $(( age / DAY_SECONDS )) days old"
+      freed=$(( freed + bytes ))
+      count=$(( count + 1 ))
+    fi
+  done < <(find "$dir" -mindepth 1 -maxdepth 1 -print0 | sort -z)
+  if [ "$MODE" = apply ]; then
+    say "target $target: freed $freed bytes in $count entries under $dir"
+  else
+    say "target $target: would free $freed bytes in $count entries under $dir (mtime older than $max_days days)"
+  fi
+}
+
+# Guix and Flatpak are report-only: du of /gnu/store is too slow, so report the
+# guix gc --list-dead count when it answers quickly, else say "not measured".
+report_external_sizes() {
+  [ "$MODE" = report ] || return 0
+  local guix_bin="${DISK_JANITOR_GUIX_BIN:-guix}"
+  if command -v "$guix_bin" >/dev/null 2>&1; then
+    local count
+    if count="$(timeout 5 "$guix_bin" gc --list-dead 2>/dev/null | wc -l)"; then
+      say "guix-store: $count dead paths listed by guix gc --list-dead (report only; never removed; du of /gnu/store too slow)"
+    else
+      say "guix-store: not measured (guix gc --list-dead timed out or failed)"
+    fi
+  else
+    say "guix-store: not measured (guix not on PATH)"
+  fi
+  local flatpak_dir="$HOME/.var/app"
+  if [ -d "$flatpak_dir" ]; then
+    say "flatpak-apps: $(path_bytes "$flatpak_dir") bytes under $flatpak_dir (report only; never removed)"
+  else
+    say "flatpak-apps: not present ($flatpak_dir)"
+  fi
+}
+
+# --- argument parsing and main ------------------------------------------------
+
+validate_gb() {
+  case "$1" in
+    ''|*[!0-9]*) echo "$TAG: --min-free-gb needs a non-negative integer, got: $1" >&2; return 1 ;;
+  esac
+  return 0
+}
+
+parse_args() {
+  MODE="report"
+  MIN_FREE_GB=15
+  SKIPPED=()
+  local seen_mode=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --report|--apply)
+        if [ "$seen_mode" = 1 ]; then echo "$TAG: choose one mode" >&2; exit 2; fi
+        seen_mode=1
+        MODE="${1#--}" ;;
+      --min-free-gb)
+        if [ "$#" -lt 2 ]; then echo "$TAG: --min-free-gb needs a value" >&2; exit 2; fi
+        validate_gb "$2" || exit 2
+        MIN_FREE_GB="$2"; shift ;;
+      --min-free-gb=*)
+        validate_gb "${1#*=}" || exit 2
+        MIN_FREE_GB="${1#*=}" ;;
+      --skip)
+        if [ "$#" -lt 2 ]; then echo "$TAG: --skip needs a target name" >&2; exit 2; fi
+        if ! is_known_target "$2"; then
+          echo "$TAG: unknown target: $2 (known: ${KNOWN_TARGETS[*]})" >&2; exit 2
+        fi
+        SKIPPED+=("$2"); shift ;;
+      --skip=*)
+        if ! is_known_target "${1#*=}"; then
+          echo "$TAG: unknown target: ${1#*=} (known: ${KNOWN_TARGETS[*]})" >&2; exit 2
+        fi
+        SKIPPED+=("${1#*=}") ;;
+      -h|--help|help) usage; exit 0 ;;
+      *) echo "$TAG: unknown argument: $1" >&2; usage >&2; exit 2 ;;
+    esac
+    shift
+  done
+}
+
+main() {
+  parse_args "$@"
+  local free_bytes free_gb
+  free_bytes="$(root_free_bytes)"
+  free_gb=$(( free_bytes / 1073741824 ))
+  if [ "$MODE" = apply ]; then
+    umask 077
+    if [ "$free_bytes" -ge $(( MIN_FREE_GB * 1073741824 )) ]; then
+      echo "$TAG: / has ${free_gb} GB free, at or above the ${MIN_FREE_GB} GB threshold; nothing to do"
+      return 0
+    fi
+    mkdir -p "$LOG_DIR"
+    chmod 700 "$LOG_DIR"
+    say "free on /: ${free_gb} GB (below the ${MIN_FREE_GB} GB threshold); applying"
+  else
+    say "free on /: ${free_gb} GB (apply threshold: ${MIN_FREE_GB} GB)"
+  fi
+  local t
+  for t in "${KNOWN_TARGETS[@]}"; do
+    if is_skipped "$t"; then
+      say "target $t: skipped (--skip $t)"
+      continue
+    fi
+    case "$t" in
+      npm-cache) run_npm_cache ;;
+      npx-cache) sweep_dir "$t" "$HOME/.npm/_npx" "$NPX_MAX_AGE_DAYS" 0 ;;
+      user-cache) sweep_dir "$t" "$HOME/.cache" "$CACHE_MAX_AGE_DAYS" 1 ;;
+    esac
+  done
+  report_external_sizes
+  if [ "$MODE" = apply ]; then
+    echo "$TAG: apply complete: freed $TOTAL_FREED bytes in $ACTIONS action(s); log: $LOG_FILE"
+    if [ "$FAILURES" -gt 0 ]; then return 1; fi
+    return 0
+  fi
+  echo "total: would free $TOTAL_FREED bytes across $ACTIONS candidate(s) (report only; nothing changed)"
+  return 0
+}
+
+if [ "${DISK_JANITOR_NO_MAIN:-0}" != "1" ]; then
+  main "$@"
+fi
