@@ -26,6 +26,107 @@ def load_ai_usage():
     return module
 
 
+class BareEnvironmentCaBundleTests(unittest.TestCase):
+    """28 Nov 2026: in a bare environment (ssh command, cron) the Guix python3 had no CA
+    bundle, every HTTPS call failed, and a HelmAstra account switch could never pass its
+    quota gate. ai-usage now sets SSL_CERT_FILE itself when the caller left it unset."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.ai_usage = load_ai_usage()
+
+    def test_unset_takes_the_first_readable_bundle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing.crt"
+            real = Path(tmp) / "real.crt"
+            real.write_text("x")
+            env = {}
+            got = self.ai_usage.ensure_ca_bundle(env, (missing, real))
+            self.assertEqual(got, str(real))
+            self.assertEqual(env["SSL_CERT_FILE"], str(real))
+
+    def test_a_caller_choice_is_never_overridden(self):
+        env = {"SSL_CERT_FILE": "/caller/chose.crt"}
+        self.assertEqual(self.ai_usage.ensure_ca_bundle(env, (Path("/etc/ssl/certs/ca-certificates.crt"),)), "/caller/chose.crt")
+        self.assertEqual(env["SSL_CERT_FILE"], "/caller/chose.crt")
+
+    def test_no_readable_bundle_leaves_the_environment_alone(self):
+        env = {}
+        self.assertIsNone(self.ai_usage.ensure_ca_bundle(env, (Path("/nonexistent/a.crt"),)))
+        self.assertNotIn("SSL_CERT_FILE", env)
+
+    def test_a_bare_environment_gets_a_bundle_at_import(self):
+        # The real failure mode: env -i with only HOME and a Guix-first PATH.
+        probe = (
+            "import importlib.machinery as m, importlib.util as u, os, sys;"
+            "l=m.SourceFileLoader('aiu', sys.argv[1]);s=u.spec_from_loader(l.name,l);"
+            "mod=u.module_from_spec(s);l.exec_module(mod);print(os.environ.get('SSL_CERT_FILE',''))"
+        )
+        env = {"HOME": os.environ["HOME"], "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        out = subprocess.run([sys.executable, "-c", probe, str(SCRIPT)], env=env,
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        bundle = out.stdout.strip()
+        self.assertTrue(bundle and os.access(bundle, os.R_OK), out.stdout + out.stderr)
+
+
+class CodexCacheLoginBindingTests(unittest.TestCase):
+    """28 Nov 2026: `nurse-joy switch helmastra gillean` failed every time because the quota
+    gate's fresh read was served the previous login's cached Codex result (fixed cache key,
+    rewritten every 2 minutes by usage-refresh) and refused it as account-binding."""
+
+    def setUp(self):
+        self.ai_usage = load_ai_usage()
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.auth = root / "auth.json"
+        self.ai_usage.CODEX_AUTH_FILE = self.auth
+        self.ai_usage.CACHE_DIR = str(root / "cache")
+        self.spec = next(s for s in self.ai_usage.PROVIDERS if s.key == "codex")
+        self.fetches = []
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def login(self, account_id, email):
+        self.auth.write_text(json.dumps({"tokens": {"access_token": "t", "account_id": account_id}}))
+        self.email = email
+
+    def fake_fetch(self, spec, timeout):
+        self.fetches.append(self.email)
+        return {"provider": "codex", "label": "Codex", "state": "ok", "source": "codex-native",
+                "raw": {"provider": "codex", "source": "codex-native",
+                        "usage": {"identity": {"email": self.email}}}}
+
+    def fetch(self):
+        with patch.object(self.ai_usage, "_fetch_provider_uncached", side_effect=self.fake_fetch):
+            return self.ai_usage.fetch_provider(self.spec, 5.0)
+
+    def email_of(self, result):
+        return result["raw"]["usage"]["identity"]["email"]
+
+    def test_a_switched_login_is_never_served_the_previous_logins_cache(self):
+        self.login("acct-metsatron", "metsatron@example")
+        self.assertEqual(self.email_of(self.fetch()), "metsatron@example")
+        self.login("acct-gillean", "gillean@example")  # the switch
+        self.assertEqual(self.email_of(self.fetch()), "gillean@example")
+        self.assertEqual(self.fetches, ["metsatron@example", "gillean@example"])
+
+    def test_the_same_login_still_reads_its_fresh_cache(self):
+        self.login("acct-metsatron", "metsatron@example")
+        self.fetch()
+        self.fetch()
+        self.assertEqual(self.fetches, ["metsatron@example"])
+
+    def test_the_cache_file_keeps_its_name_and_stores_no_raw_account_id(self):
+        # MailCortex's reset alert reads ~/.cache/ai-usage/codex-v2.json directly.
+        self.login("acct-metsatron", "metsatron@example")
+        self.fetch()
+        stored = Path(self.ai_usage.CACHE_DIR, "codex-v2.json").read_text()
+        self.assertNotIn("acct-metsatron", stored)
+        self.assertIn('"login"', stored)
+
+
 class CodexAllowanceWindowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
