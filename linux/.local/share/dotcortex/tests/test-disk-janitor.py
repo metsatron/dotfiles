@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -68,6 +69,8 @@ class DiskJanitorTests(unittest.TestCase):
                 "PATH": "%s:%s" % (self.bin, os.environ["PATH"]),
                 "DISK_JANITOR_ROOT_DF_FILE": str(self.df),
                 "DISK_JANITOR_GUIX_BIN": str(self.bin / "guix"),
+                # the live host's own npm/npx processes must not leak into these tests
+                "DISK_JANITOR_PGREP": "false",
             }
         )
         return env
@@ -82,6 +85,8 @@ class DiskJanitorTests(unittest.TestCase):
         entry.mkdir(parents=True, exist_ok=True)
         (entry / "data.bin").write_bytes(b"x" * size)
         stamp = int(time.time()) - age_days * DAY
+        # age is the newest mtime anywhere inside, so date the contents as well as the dir
+        os.utime(entry / "data.bin", (stamp, stamp))
         os.utime(entry, (stamp, stamp))
         return entry
 
@@ -183,6 +188,59 @@ class DiskJanitorTests(unittest.TestCase):
             self.assertTrue(path.exists(), str(path))
         self.assertFalse(self.npm_log.exists())
         self.assertFalse((self.home / ".local").exists())
+
+    def test_an_old_dir_with_a_fresh_file_inside_is_kept(self) -> None:
+        # Fable's review: ~/.cache/borg's top mtime was a month old while its chunk cache was fresh.
+        cache = self.home / ".cache"
+        live = self.make_entry(cache, "live-cache", 60, 512)
+        (live / "fresh.bin").write_bytes(b"f")  # written now
+        old = int(time.time()) - 60 * DAY
+        os.utime(live, (old, old))
+        result = self.run_cleaner("--apply")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(live.exists(), result.stdout + result.stderr)
+
+    def test_borg_keyring_and_state_dirs_are_never_removed(self) -> None:
+        cache = self.home / ".cache"
+        borg = self.make_entry(cache, "borg", 90, 256)
+        keyring = self.make_entry(cache, "keyring-AB12CD", 90, 64)
+        state = self.make_entry(cache, "ductor-candidates", 90, 128)
+        report = self.run_cleaner("--report").stdout
+        self.assertIn("report only (looks like state; owner to decide): %s" % state, report)
+        self.run_cleaner("--apply")
+        for kept in (borg, keyring, state):
+            self.assertTrue(kept.exists(), kept)
+
+    def test_an_npx_entry_a_live_process_runs_from_is_kept(self) -> None:
+        npx = self.home / ".npm" / "_npx"
+        server = self.make_entry(npx, "mcp-server", 30, 256)
+        proc = subprocess.Popen(["sleep", "60"], cwd=server)
+        try:
+            result = self.run_cleaner("--apply")
+        finally:
+            proc.kill()
+            proc.wait()
+        self.assertTrue(server.exists(), result.stdout + result.stderr)
+        self.assertIn("in use by a live process", result.stderr)
+
+    def test_npm_cache_is_skipped_while_npm_runs(self) -> None:
+        made = self.populate()
+        busy = self.root / "busybin"
+        busy.mkdir()
+        fake = busy / "pnpm"
+        fake.write_text("#!/bin/sh\nsleep 60\n")
+        fake.chmod(0o755)
+        # an install-type verb is what blocks the clean (its argv reads "pnpm install")
+        proc = subprocess.Popen(["/bin/sh", str(fake), "install"])
+        try:
+            env = self.env()
+            env["DISK_JANITOR_PGREP"] = shutil.which("pgrep")
+            result = subprocess.run([str(CLEANER), "--report"], env=env, text=True, capture_output=True)
+        finally:
+            proc.kill()
+            proc.wait()
+        self.assertIn("target npm-cache: skipped (an npm, npx or pnpm process", result.stdout)
+        self.assertTrue(made["cacache"].exists())
 
     def test_symlink_escape_is_refused(self) -> None:
         cache = self.home / ".cache"
