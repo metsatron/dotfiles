@@ -70,6 +70,63 @@ class BareEnvironmentCaBundleTests(unittest.TestCase):
         self.assertTrue(bundle and os.access(bundle, os.R_OK), out.stdout + out.stderr)
 
 
+class CodexCacheLoginBindingTests(unittest.TestCase):
+    """28 Nov 2026: `nurse-joy switch helmastra gillean` failed every time because the quota
+    gate's fresh read was served the previous login's cached Codex result (fixed cache key,
+    rewritten every 2 minutes by usage-refresh) and refused it as account-binding."""
+
+    def setUp(self):
+        self.ai_usage = load_ai_usage()
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.auth = root / "auth.json"
+        self.ai_usage.CODEX_AUTH_FILE = self.auth
+        self.ai_usage.CACHE_DIR = str(root / "cache")
+        self.spec = next(s for s in self.ai_usage.PROVIDERS if s.key == "codex")
+        self.fetches = []
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def login(self, account_id, email):
+        self.auth.write_text(json.dumps({"tokens": {"access_token": "t", "account_id": account_id}}))
+        self.email = email
+
+    def fake_fetch(self, spec, timeout):
+        self.fetches.append(self.email)
+        return {"provider": "codex", "label": "Codex", "state": "ok", "source": "codex-native",
+                "raw": {"provider": "codex", "source": "codex-native",
+                        "usage": {"identity": {"email": self.email}}}}
+
+    def fetch(self):
+        with patch.object(self.ai_usage, "_fetch_provider_uncached", side_effect=self.fake_fetch):
+            return self.ai_usage.fetch_provider(self.spec, 5.0)
+
+    def email_of(self, result):
+        return result["raw"]["usage"]["identity"]["email"]
+
+    def test_a_switched_login_is_never_served_the_previous_logins_cache(self):
+        self.login("acct-metsatron", "metsatron@example")
+        self.assertEqual(self.email_of(self.fetch()), "metsatron@example")
+        self.login("acct-gillean", "gillean@example")  # the switch
+        self.assertEqual(self.email_of(self.fetch()), "gillean@example")
+        self.assertEqual(self.fetches, ["metsatron@example", "gillean@example"])
+
+    def test_the_same_login_still_reads_its_fresh_cache(self):
+        self.login("acct-metsatron", "metsatron@example")
+        self.fetch()
+        self.fetch()
+        self.assertEqual(self.fetches, ["metsatron@example"])
+
+    def test_the_cache_file_keeps_its_name_and_stores_no_raw_account_id(self):
+        # MailCortex's reset alert reads ~/.cache/ai-usage/codex-v2.json directly.
+        self.login("acct-metsatron", "metsatron@example")
+        self.fetch()
+        stored = Path(self.ai_usage.CACHE_DIR, "codex-v2.json").read_text()
+        self.assertNotIn("acct-metsatron", stored)
+        self.assertIn('"login"', stored)
+
+
 class CodexAllowanceWindowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
