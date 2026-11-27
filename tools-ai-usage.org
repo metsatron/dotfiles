@@ -4960,8 +4960,10 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 
 SCRIPT = Path(__file__).resolve().parents[3] / "bin" / "ai-usage"
@@ -5074,6 +5076,131 @@ class CodexCacheLoginBindingTests(unittest.TestCase):
         stored = Path(self.ai_usage.CACHE_DIR, "codex-v2.json").read_text()
         self.assertNotIn("acct-metsatron", stored)
         self.assertIn('"login"', stored)
+
+
+class ExplicitCodexReadTests(unittest.TestCase):
+    def setUp(self):
+        self.ai_usage = load_ai_usage()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        self.selected = root / "saved.json"
+        self.active = root / "active.json"
+        self.cache = root / "cache"
+        self.ai_usage.CODEX_AUTH_FILE = self.active
+        self.ai_usage.CACHE_DIR = str(self.cache)
+        self.spec = next(spec for spec in self.ai_usage.PROVIDERS if spec.key == "codex")
+        self.requests = []
+        opener = patch.object(self.ai_usage.urllib.request, "urlopen", side_effect=self.respond)
+        self.url_open = opener.start()
+        self.addCleanup(opener.stop)
+        fallback = patch.object(self.ai_usage, "fetch_codexbar", side_effect=AssertionError("unbound fallback"))
+        self.fallback = fallback.start()
+        self.addCleanup(fallback.stop)
+        self.write_login(self.selected, "fixture-chosen", "fixture-parked")
+        self.write_login(self.active, "fixture-active", "fixture-active-token")
+
+    def write_login(self, path, account, token):
+        path.write_text(json.dumps({"tokens": {"account_id": account, "access_token": token}}))
+
+    def respond(self, request, timeout):
+        headers = dict(request.header_items())
+        self.requests.append((request.full_url, headers["Chatgpt-account-id"], headers["Authorization"]))
+        if request.full_url == self.ai_usage.CODEX_USAGE_URL:
+            data = {"rate_limit": {"primary_window": {"used_percent": 30, "limit_window_seconds": 18000}}}
+        elif request.full_url == self.ai_usage.CODEX_RESET_CREDITS_URL:
+            data = {"credits": [], "available_count": 0}
+        else:
+            raise AssertionError("unexpected endpoint")
+        return io.BytesIO(json.dumps(data).encode())
+
+    def fetch(self, path=None):
+        selected = self.selected if path is None else path
+        return self.ai_usage.fetch_provider(self.spec, 5, codex_auth_file=selected)
+
+    def test_two_endpoints_and_cache_bound_to_one_snapshot(self):
+        def switch_during_usage(request, timeout):
+            response = self.respond(request, timeout)
+            if request.full_url == self.ai_usage.CODEX_USAGE_URL:
+                self.write_login(self.selected, "fixture-replacement", "fixture-replacement-token")
+                self.write_login(self.active, "fixture-replacement", "fixture-new-active-token")
+            return response
+
+        self.url_open.side_effect = switch_during_usage
+        result = self.fetch()
+        self.assertEqual(result["state"], "ok")
+        self.assertEqual(result["raw"]["resetCredits"]["availableCount"], 0)
+        self.assertEqual(self.requests, [
+            (self.ai_usage.CODEX_USAGE_URL, "fixture-chosen", "Bearer fixture-parked"),
+            (self.ai_usage.CODEX_RESET_CREDITS_URL, "fixture-chosen", "Bearer fixture-parked"),
+        ])
+        cache_name = "codex-explicit-v1-" + sha256(b"fixture-chosen").hexdigest() + ".json"
+        self.assertEqual([path.name for path in self.cache.iterdir()], [cache_name])
+        self.assertNotIn("fixture-", (self.cache / cache_name).read_text())
+
+    def test_same_account_uses_active_credentials(self):
+        self.write_login(self.active, "fixture-chosen", "fixture-active-new")
+        self.assertEqual(self.fetch()["state"], "ok")
+        self.assertEqual([request[2] for request in self.requests], ["Bearer fixture-active-new"] * 2)
+
+    def test_missing_and_invalid_file_do_not_borrow_active_or_cached_account(self):
+        self.assertEqual(self.fetch()["state"], "ok")
+        self.requests.clear()
+        self.selected.unlink()
+        self.assertEqual(self.fetch()["state"], "missing")
+        self.write_login(self.active, "fixture-chosen", "fixture-active-new")
+        self.write_login(self.selected, "fixture-chosen", "")
+        self.assertEqual(self.fetch()["state"], "missing")
+        self.selected.write_text("not json")
+        self.assertEqual(self.fetch()["state"], "missing")
+        self.assertEqual(self.requests, [])
+        self.fallback.assert_not_called()
+
+    def test_rejected_parked_token_does_not_fall_back(self):
+        url = self.ai_usage.CODEX_USAGE_URL
+        self.url_open.side_effect = HTTPError(url, 401, "fixture", None, None)
+        result = self.fetch()
+        self.assertEqual(result["state"], "error")
+        self.assertEqual(result["summary"], "HTTP 401")
+        self.fallback.assert_not_called()
+
+    def test_explicit_caches_are_partitioned_from_each_other_and_default(self):
+        other = self.cache.parent / "second.json"
+        self.write_login(other, "fixture-other", "fixture-other-token")
+        self.assertEqual(self.ai_usage.fetch_provider(self.spec, 5)["state"], "ok")
+        self.assertEqual(self.fetch()["state"], "ok")
+        self.assertEqual(self.fetch(other)["state"], "ok")
+        self.assertEqual(len(self.requests), 6)
+        self.fetch()
+        self.fetch(other)
+        self.ai_usage.fetch_provider(self.spec, 5)
+        self.assertEqual(len(self.requests), 6)
+        self.assertEqual(len(list(self.cache.iterdir())), 3)
+        self.assertTrue((self.cache / "codex-v2.json").exists())
+
+    def test_default_fallback_still_works(self):
+        self.fallback.side_effect = None
+        self.fallback.return_value = {"provider": "codex", "state": "ok", "source": "codexbar", "raw": {}}
+
+        def reject_active_usage(request, timeout):
+            if request.full_url == self.ai_usage.CODEX_USAGE_URL:
+                raise HTTPError(request.full_url, 401, "fixture", None, None)
+            return self.respond(request, timeout)
+
+        self.url_open.side_effect = reject_active_usage
+        self.assertEqual(self.ai_usage.fetch_provider(self.spec, 5)["source"], "codexbar")
+        self.fallback.assert_called_once_with(self.spec, 5)
+
+    def test_cli_selects_local_file(self):
+        output = io.StringIO()
+        argv = [str(SCRIPT), "--json", "--providers", "codex", "--no-remote",
+                "--codex-auth-file", str(self.selected)]
+        with patch.object(sys, "argv", argv), redirect_stdout(output):
+            self.assertEqual(self.ai_usage.main(), 0)
+        result, = json.loads(output.getvalue())
+        self.assertEqual(result["state"], "ok")
+        self.assertEqual(self.requests[0][1], "fixture-chosen")
+        self.assertNotIn(str(self.selected), output.getvalue())
 
 
 class CodexAllowanceWindowTests(unittest.TestCase):
