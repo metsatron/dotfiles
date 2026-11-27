@@ -26,6 +26,50 @@ def load_ai_usage():
     return module
 
 
+class BareEnvironmentCaBundleTests(unittest.TestCase):
+    """28 Nov 2026: in a bare environment (ssh command, cron) the Guix python3 had no CA
+    bundle, every HTTPS call failed, and a HelmAstra account switch could never pass its
+    quota gate. ai-usage now sets SSL_CERT_FILE itself when the caller left it unset."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.ai_usage = load_ai_usage()
+
+    def test_unset_takes_the_first_readable_bundle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing.crt"
+            real = Path(tmp) / "real.crt"
+            real.write_text("x")
+            env = {}
+            got = self.ai_usage.ensure_ca_bundle(env, (missing, real))
+            self.assertEqual(got, str(real))
+            self.assertEqual(env["SSL_CERT_FILE"], str(real))
+
+    def test_a_caller_choice_is_never_overridden(self):
+        env = {"SSL_CERT_FILE": "/caller/chose.crt"}
+        self.assertEqual(self.ai_usage.ensure_ca_bundle(env, (Path("/etc/ssl/certs/ca-certificates.crt"),)), "/caller/chose.crt")
+        self.assertEqual(env["SSL_CERT_FILE"], "/caller/chose.crt")
+
+    def test_no_readable_bundle_leaves_the_environment_alone(self):
+        env = {}
+        self.assertIsNone(self.ai_usage.ensure_ca_bundle(env, (Path("/nonexistent/a.crt"),)))
+        self.assertNotIn("SSL_CERT_FILE", env)
+
+    def test_a_bare_environment_gets_a_bundle_at_import(self):
+        # The real failure mode: env -i with only HOME and a Guix-first PATH.
+        probe = (
+            "import importlib.machinery as m, importlib.util as u, os, sys;"
+            "l=m.SourceFileLoader('aiu', sys.argv[1]);s=u.spec_from_loader(l.name,l);"
+            "mod=u.module_from_spec(s);l.exec_module(mod);print(os.environ.get('SSL_CERT_FILE',''))"
+        )
+        env = {"HOME": os.environ["HOME"], "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        out = subprocess.run([sys.executable, "-c", probe, str(SCRIPT)], env=env,
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        bundle = out.stdout.strip()
+        self.assertTrue(bundle and os.access(bundle, os.R_OK), out.stdout + out.stderr)
+
+
 class CodexAllowanceWindowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

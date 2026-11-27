@@ -79,6 +79,34 @@ import termios
 import tty
 
 
+# A bare environment (ssh <host> <command>, cron, a supervisor's minimal env) has no
+# SSL_CERT_FILE. The Guix python3 that leads PATH bakes in a CA path that does not exist,
+# so every HTTPS call failed CERTIFICATE_VERIFY_FAILED there while working in an
+# interactive shell. That is how `nurse-joy switch helmastra gillean` kept failing
+# (28 Nov 2026): the switch needs a fresh quota read for the new account, its ssh command
+# runs with no SSL_CERT_FILE, and the gate refused the start. Point Python at a real CA
+# bundle unless the caller already chose one. Set before any HTTPS call; children inherit
+# it. Same remedy as FORGE/bin/gemma-pi-telegram.
+CA_BUNDLE_CANDIDATES = (
+    Path.home() / ".guix-extra-profiles/core/core/etc/ssl/certs/ca-certificates.crt",
+    Path("/etc/ssl/certs/ca-certificates.crt"),
+)
+
+
+def ensure_ca_bundle(environ=os.environ, candidates=CA_BUNDLE_CANDIDATES) -> str | None:
+    """Return the CA bundle in use, setting SSL_CERT_FILE first if the caller left it unset."""
+    if environ.get("SSL_CERT_FILE"):
+        return environ["SSL_CERT_FILE"]
+    for candidate in candidates:
+        if os.access(candidate, os.R_OK):
+            environ["SSL_CERT_FILE"] = str(candidate)
+            return str(candidate)
+    return None
+
+
+ensure_ca_bundle()
+
+
 def tc(hex_color: str) -> str:
     hex_color = hex_color.lstrip("#")
     r = int(hex_color[0:2], 16)
@@ -4881,6 +4909,50 @@ def load_ai_usage():
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
     return module
+
+
+class BareEnvironmentCaBundleTests(unittest.TestCase):
+    """28 Nov 2026: in a bare environment (ssh command, cron) the Guix python3 had no CA
+    bundle, every HTTPS call failed, and a HelmAstra account switch could never pass its
+    quota gate. ai-usage now sets SSL_CERT_FILE itself when the caller left it unset."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.ai_usage = load_ai_usage()
+
+    def test_unset_takes_the_first_readable_bundle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing.crt"
+            real = Path(tmp) / "real.crt"
+            real.write_text("x")
+            env = {}
+            got = self.ai_usage.ensure_ca_bundle(env, (missing, real))
+            self.assertEqual(got, str(real))
+            self.assertEqual(env["SSL_CERT_FILE"], str(real))
+
+    def test_a_caller_choice_is_never_overridden(self):
+        env = {"SSL_CERT_FILE": "/caller/chose.crt"}
+        self.assertEqual(self.ai_usage.ensure_ca_bundle(env, (Path("/etc/ssl/certs/ca-certificates.crt"),)), "/caller/chose.crt")
+        self.assertEqual(env["SSL_CERT_FILE"], "/caller/chose.crt")
+
+    def test_no_readable_bundle_leaves_the_environment_alone(self):
+        env = {}
+        self.assertIsNone(self.ai_usage.ensure_ca_bundle(env, (Path("/nonexistent/a.crt"),)))
+        self.assertNotIn("SSL_CERT_FILE", env)
+
+    def test_a_bare_environment_gets_a_bundle_at_import(self):
+        # The real failure mode: env -i with only HOME and a Guix-first PATH.
+        probe = (
+            "import importlib.machinery as m, importlib.util as u, os, sys;"
+            "l=m.SourceFileLoader('aiu', sys.argv[1]);s=u.spec_from_loader(l.name,l);"
+            "mod=u.module_from_spec(s);l.exec_module(mod);print(os.environ.get('SSL_CERT_FILE',''))"
+        )
+        env = {"HOME": os.environ["HOME"], "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        out = subprocess.run([sys.executable, "-c", probe, str(SCRIPT)], env=env,
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        bundle = out.stdout.strip()
+        self.assertTrue(bundle and os.access(bundle, os.R_OK), out.stdout + out.stderr)
 
 
 class CodexAllowanceWindowTests(unittest.TestCase):
