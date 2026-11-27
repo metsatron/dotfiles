@@ -38,7 +38,7 @@ class PulseWatchTests(unittest.TestCase):
             "PATH": os.environ["PATH"], "HOME": self.tmp.name,
             "PULSE_WATCH_RUNDIR": str(self.rundir), "PULSE_WATCH_PACTL": str(self.pactl),
             "PULSE_WATCH_SV": str(self.sv), "PULSE_WATCH_TIMEOUT": shutil.which("timeout"), "PULSE_WATCH_STALE_DIR": str(self.stale),
-            "PULSE_WATCH_INTERVAL": "0", **extra,
+            "PULSE_WATCH_INTERVAL": "0", "PULSE_WATCH_SETTLE": "0", **extra,
         }
         return subprocess.run(["bash", str(SCRIPT), *args], env=env, capture_output=True, text=True, timeout=30)
 
@@ -65,8 +65,49 @@ class PulseWatchTests(unittest.TestCase):
         self.run_script("--clear-stale")
         self.assertTrue((self.rundir / "pid").exists())
 
+    def live_pulseaudio(self):
+        # a real process whose /proc/<pid>/comm reads "pulseaudio"
+        binary = pathlib.Path(self.tmp.name) / "pulseaudio"
+        shutil.copy(shutil.which("sleep"), binary)
+        return subprocess.Popen([str(binary), "30"])
+
+    def test_a_reused_pid_held_by_another_program_is_cleared(self):
+        other = subprocess.Popen(["sleep", "30"])
+        try:
+            (self.rundir / "pid").write_text(f"{other.pid}\n")
+            result = self.run_script("--clear-stale")
+            self.assertFalse((self.rundir / "pid").exists())
+            self.assertIn("not pulseaudio: clearing", result.stdout)
+        finally:
+            other.kill()
+            other.wait()
+
+    def test_a_restart_says_whether_the_daemon_came_back(self):
+        result = self.run_script(PULSE_WATCH_LOOPS="3")
+        self.assertIn("still not answering after restart", result.stdout)
+        self.answer.write_text("")
+        self.sv.write_text(f"#!/bin/bash\necho \"$@\" >> {self.calls}\n")
+        self.answer.unlink()
+        recover = pathlib.Path(self.tmp.name) / "sv-recover"
+        recover.write_text(f"#!/bin/bash\necho \"$@\" >> {self.calls}\ntouch {self.answer}\n")
+        recover.chmod(0o755)
+        result = self.run_script(PULSE_WATCH_LOOPS="3", PULSE_WATCH_SV=str(recover))
+        self.assertIn("answering again after restart", result.stdout)
+
+    def test_a_move_that_fails_is_logged_not_silent(self):
+        (self.rundir / "pid").write_text(f"{self.dead_pid()}\n")
+        self.stale.mkdir()
+        self.stale.chmod(0o500)  # the destination cannot be created
+        try:
+            result = self.run_script("--clear-stale")
+        finally:
+            self.stale.chmod(0o700)
+        if os.access(self.stale, os.W_OK) and os.geteuid() == 0:
+            self.skipTest("root ignores directory permissions")
+        self.assertIn("could not move", result.stdout + result.stderr)
+
     def test_a_pid_file_naming_a_live_process_is_not_cleared(self):
-        live = subprocess.Popen(["sleep", "30"])
+        live = self.live_pulseaudio()
         try:
             (self.rundir / "pid").write_text(f"{live.pid}\n")
             (self.rundir / "native").write_text("")
