@@ -22,6 +22,18 @@ CACHE_ALLOWLIST=(
   fontconfig
   kitten-say
   pvox-reply.log
+  borg
+)
+# Name patterns that are never touched (Fable's review): gnome-keyring control dirs live in
+# ~/.cache when there is no XDG_RUNTIME_DIR, and a live daemon's socket dir can be old and quiet.
+CACHE_ALLOWLIST_PATTERNS=(
+  'keyring-*'
+)
+# Entries that look like state, not cache. Reported with their size, never removed, until
+# their owners say otherwise.
+CACHE_REPORT_ONLY=(
+  ductor-candidates
+  redstone-9x
 )
 
 KNOWN_TARGETS=(npm-cache npx-cache user-cache)
@@ -122,8 +134,58 @@ is_skipped() {
 }
 
 is_allowlisted() {
-  case " ${CACHE_ALLOWLIST[*]} " in *" $(basename -- "$1") "*) return 0 ;; esac
+  local name pat
+  name="$(basename -- "$1")"
+  case " ${CACHE_ALLOWLIST[*]} " in *" $name "*) return 0 ;; esac
+  for pat in "${CACHE_ALLOWLIST_PATTERNS[@]}"; do
+    # shellcheck disable=SC2053
+    [[ $name == $pat ]] && return 0
+  done
   return 1
+}
+
+is_report_only() {
+  case " ${CACHE_REPORT_ONLY[*]} " in *" $(basename -- "$1") "*) return 0 ;; esac
+  return 1
+}
+
+# Paths a live process of this uid is using: its cwd, every absolute path in its argv, and
+# every file it has mapped. Built once per run (scanning /proc per entry would be slow) and
+# matched by prefix. Fable's review: a long-running MCP server runs out of ~/.npm/_npx/<hash>
+# whose mtime is from first install.
+IN_USE_FILE=""
+trap '[ -n "$IN_USE_FILE" ] && rm -f -- "$IN_USE_FILE"' EXIT
+in_use_paths() {
+  [ -n "$IN_USE_FILE" ] && return 0
+  IN_USE_FILE="$(mktemp)"
+  local p uid
+  uid="$(id -u)"
+  for p in /proc/[0-9]*; do
+    [ "$(stat -c %u -- "$p" 2>/dev/null)" = "$uid" ] || continue
+    readlink -- "$p/cwd" 2>/dev/null
+    tr '\0' '\n' < "$p/cmdline" 2>/dev/null | grep '^/' || true
+    awk '$6 ~ /^\// { print $6 }' "$p/maps" 2>/dev/null || true
+  done | sort -u > "$IN_USE_FILE"
+}
+entry_in_use() { # entry_in_use <path>: true when a live process of this uid uses anything under it
+  in_use_paths
+  local p
+  # /proc reports resolved paths (cwd, maps), argv may carry either form: check both.
+  for p in "$1" "$(readlink -f -- "$1" 2>/dev/null || echo "$1")"; do
+    grep -qxF -- "$p" "$IN_USE_FILE" && return 0
+    grep -qF -- "$p/" "$IN_USE_FILE" && return 0
+  done
+  return 1
+}
+
+# Fable's review: removing the npm cache while an install runs can fail it with ENOENT.
+# Only package installs touch the cache mid-flight. A long-running server started through npx
+# (Kikin runs brave-search-mcp-server that way; its process title is 'npm exec ...') does not,
+# and must not block the clean forever. Only install-type verbs count.
+npm_is_running() {
+  "${DISK_JANITOR_PGREP:-pgrep}" -u "$(id -u)" -f \
+    '((^|/)(npm|pnpm)|npm-cli\.js) +(install|i|ci|add|update|up|uninstall|rm|remove)( |$)' \
+    >/dev/null 2>&1
 }
 
 # Informational line: part of the report on stdout in report mode; stderr in
@@ -132,9 +194,15 @@ say() {
   if [ "$MODE" = report ]; then printf '%s\n' "$*"; else printf '%s\n' "$*" >&2; fi
 }
 
+# Age of an entry = time since the NEWEST modification anywhere inside it (Fable's review).
+# A directory's own mtime changes only when its direct children are added or removed, so
+# ~/.cache/borg (top 20 Oct, newest file 20 Nov) and ~/.cache/guile (top 28 Jul, newest 26 Nov)
+# looked stale while in daily use.
 entry_age_seconds() {
   local mtime
-  mtime="$(stat -c %Y -- "$1" 2>/dev/null || echo 0)"
+  mtime="$(find "$1" -xdev -printf '%T@\n' 2>/dev/null | sort -n | tail -1)"
+  mtime="${mtime%%.*}"
+  [ -n "$mtime" ] || mtime="$(stat -c %Y -- "$1" 2>/dev/null || echo 0)"
   echo $(( $(date +%s) - mtime ))
 }
 
@@ -180,6 +248,10 @@ run_npm_cache() {
   local npm_bin="${DISK_JANITOR_NPM_BIN:-$(command -v npm 2>/dev/null || true)}"
   if [ -z "$npm_bin" ]; then
     say "target $target: 0 bytes (npm not found on PATH; skipped)"
+    return 0
+  fi
+  if npm_is_running; then
+    say "target $target: skipped (an npm, npx or pnpm process of this user is running; cleaning now could fail it)"
     return 0
   fi
   local cache_dir="$HOME/.npm/_cacache"
@@ -231,8 +303,16 @@ sweep_dir() {
       say "  allowlisted (never touched): $entry"
       continue
     fi
+    if [ "$use_allowlist" = 1 ] && is_report_only "$entry"; then
+      say "  report only (looks like state; owner to decide): $entry, $(path_bytes "$entry") bytes"
+      continue
+    fi
     age="$(entry_age_seconds "$entry")"
     if [ "$age" -le "$max_age" ]; then continue; fi
+    if entry_in_use "$entry"; then
+      say "  in use by a live process (skipped): $entry"
+      continue
+    fi
     if ! entry_is_removable "$entry"; then
       say "  refused (resolves outside ~/.npm or ~/.cache, foreign uid, git worktree, or mount point): $entry"
       continue
