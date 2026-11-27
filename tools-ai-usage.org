@@ -4498,15 +4498,48 @@ def fetch_one_remote(entry: dict[str, Any], default_timeout: float) -> list[dict
         merged["remote"] = label
         out.append(merged)
     if entry.get("also_ssh"):
-        out = _fill_from_same_persons_other_logins(out, label, entry["also_ssh"], timeout)
+        out = _fill_from_same_persons_other_logins(out, label, entry["also_ssh"], timeout, str(target))
     return out or [_remote_error(label, "remote returned no panels")]
 
 
 ALSO_SSH_TARGET_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*(@[A-Za-z0-9_][A-Za-z0-9._-]*)?")
 
 
+def _remote_banked_claude(primary: str, timeout: float) -> list[dict[str, Any]]:
+    """Banked Claude resets on the PRIMARY target, or [] when it cannot say.
+
+    The banked-resets store belongs to the person's own machine and user (Gillean's
+    lives under her own user on Honey).  A panel filled from her other unix user
+    would otherwise lose her banked reset, because that user has no store.  Asked
+    once, bounded, and a failure is simply no banked line, never a failed panel.
+    """
+    ssh_cmd = [
+        "ssh", "-o", "BatchMode=yes", "-o", "PasswordAuthentication=no",
+        "-o", "KbdInteractiveAuthentication=no", "-o", "PreferredAuthentications=publickey",
+        "-o", f"ConnectTimeout={max(1, int(timeout))}", "-o", "ConnectionAttempts=1",
+        "--", primary, "bash -lc " + shlex.quote("ai-usage --bank-list --json"),
+    ]
+    try:
+        proc = subprocess.run(ssh_cmd, capture_output=True, text=True, timeout=timeout + 2.0)
+        data = json.loads(proc.stdout) if proc.returncode == 0 else {}
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        return []
+    accounts = data.get("accounts") if isinstance(data, dict) else None
+    entries: list[dict[str, Any]] = []
+    if isinstance(accounts, dict):
+        for items in accounts.values():
+            for item in items if isinstance(items, list) else []:
+                if (
+                    isinstance(item, dict)
+                    and item.get("provider") == "claude"
+                    and item.get("kind") in BANKED_RESETS_KINDS
+                ):
+                    entries.append(dict(item))
+    return entries
+
+
 def _fill_from_same_persons_other_logins(
-    panels: list[dict[str, Any]], label: str, targets: Any, timeout: float
+    panels: list[dict[str, Any]], label: str, targets: Any, timeout: float, primary: str | None = None
 ) -> list[dict[str, Any]]:
     """Fill a panel that reads as not signed in from the SAME person's other login.
 
@@ -4584,6 +4617,13 @@ def _fill_from_same_persons_other_logins(
                     break
             if replacement is not None:
                 break
+        if replacement is not None and primary:
+            raw = replacement.get("raw") if isinstance(replacement.get("raw"), dict) else {}
+            if not raw.get("banked"):
+                if "banked" not in asked:
+                    asked["banked"] = _remote_banked_claude(primary, timeout)
+                if asked["banked"]:
+                    replacement["raw"] = dict(raw, banked=asked["banked"])
         filled.append(replacement if replacement is not None else panel)
     return filled
 
@@ -6355,6 +6395,34 @@ class SamePersonsOtherLoginTests(unittest.TestCase):
         with patch.object(self.ai_usage.subprocess, "run", side_effect=self.fake_run(outputs, calls)):
             self.ai_usage.fetch_one_remote(self.entry(also_ssh=["agent-claude@honey", "other@honey"]), 5.0)
         self.assertEqual(calls.count("agent-claude@honey"), 1)
+
+    BANK = {"accounts": {"gillean": [
+        {"kind": "wk", "label": "Weekly", "count": 1, "expiresAt": "2026-12-11T09:00:00+11:00", "expired": False, "provider": "claude", "account": "gillean"},
+        {"kind": "xx", "label": "Odd", "count": 1, "provider": "claude", "account": "gillean"},
+        {"kind": "wk", "label": "Weekly", "count": 1, "provider": "codex", "account": "gillean"},
+    ]}}
+
+    def banked_run(self, bank_ok=True):
+        def run(cmd, **kwargs):
+            if "--bank-list" in cmd[-1]:
+                if not bank_ok:
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="boom")
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(self.BANK), stderr="")
+            body = self.PRIMARY_MISSING if "honey" == next((c for c in cmd if c in ("honey", "agent-claude@honey")), None) else self.OTHER_OK
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(body), stderr="")
+        return run
+
+    def test_her_banked_reset_is_carried_over_from_the_primary_store(self):
+        with patch.object(self.ai_usage.subprocess, "run", side_effect=self.banked_run()):
+            panels = self.ai_usage.fetch_one_remote(self.entry(also_ssh=["agent-claude@honey"]), 5.0)
+        banked = panels[0]["raw"]["banked"]
+        self.assertEqual([(b["kind"], b["provider"]) for b in banked], [("wk", "claude")])
+
+    def test_a_failed_bank_lookup_never_fails_the_panel(self):
+        with patch.object(self.ai_usage.subprocess, "run", side_effect=self.banked_run(bank_ok=False)):
+            panels = self.ai_usage.fetch_one_remote(self.entry(also_ssh=["agent-claude@honey"]), 5.0)
+        self.assertEqual(panels[0]["state"], "ok")
+        self.assertFalse(panels[0]["raw"].get("banked"))
 
     def test_an_ok_panel_is_never_replaced(self):
         calls = []

@@ -1542,6 +1542,34 @@ class SamePersonsOtherLoginTests(unittest.TestCase):
             self.ai_usage.fetch_one_remote(self.entry(also_ssh=["agent-claude@honey", "other@honey"]), 5.0)
         self.assertEqual(calls.count("agent-claude@honey"), 1)
 
+    BANK = {"accounts": {"gillean": [
+        {"kind": "wk", "label": "Weekly", "count": 1, "expiresAt": "2026-12-11T09:00:00+11:00", "expired": False, "provider": "claude", "account": "gillean"},
+        {"kind": "xx", "label": "Odd", "count": 1, "provider": "claude", "account": "gillean"},
+        {"kind": "wk", "label": "Weekly", "count": 1, "provider": "codex", "account": "gillean"},
+    ]}}
+
+    def banked_run(self, bank_ok=True):
+        def run(cmd, **kwargs):
+            if "--bank-list" in cmd[-1]:
+                if not bank_ok:
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="boom")
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(self.BANK), stderr="")
+            body = self.PRIMARY_MISSING if "honey" == next((c for c in cmd if c in ("honey", "agent-claude@honey")), None) else self.OTHER_OK
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(body), stderr="")
+        return run
+
+    def test_her_banked_reset_is_carried_over_from_the_primary_store(self):
+        with patch.object(self.ai_usage.subprocess, "run", side_effect=self.banked_run()):
+            panels = self.ai_usage.fetch_one_remote(self.entry(also_ssh=["agent-claude@honey"]), 5.0)
+        banked = panels[0]["raw"]["banked"]
+        self.assertEqual([(b["kind"], b["provider"]) for b in banked], [("wk", "claude")])
+
+    def test_a_failed_bank_lookup_never_fails_the_panel(self):
+        with patch.object(self.ai_usage.subprocess, "run", side_effect=self.banked_run(bank_ok=False)):
+            panels = self.ai_usage.fetch_one_remote(self.entry(also_ssh=["agent-claude@honey"]), 5.0)
+        self.assertEqual(panels[0]["state"], "ok")
+        self.assertFalse(panels[0]["raw"].get("banked"))
+
     def test_an_ok_panel_is_never_replaced(self):
         calls = []
         outputs = {"honey": self.OTHER_OK, "agent-claude@honey": self.PRIMARY_MISSING}
