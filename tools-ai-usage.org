@@ -1488,9 +1488,12 @@ def codexbar_path() -> list[str] | None:
     return None
 
 
-def codex_auth_tokens() -> tuple[str | None, str | None]:
+CodexAuth = tuple[str | None, str | None]
+
+
+def codex_auth_tokens(path: Path | None = None) -> CodexAuth:
     try:
-        data = json.loads(CODEX_AUTH_FILE.read_text(encoding="utf-8"))
+        data = json.loads((path if path is not None else CODEX_AUTH_FILE).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None, None
 
@@ -1507,8 +1510,21 @@ def codex_auth_tokens() -> tuple[str | None, str | None]:
     return access_token, account_id
 
 
-def fetch_codex_reset_credits(timeout_seconds: float) -> tuple[dict[str, Any] | None, str | None]:
-    access_token, account_id = codex_auth_tokens()
+def selected_codex_auth(path: Path) -> CodexAuth:
+    """Use the active token only for the explicitly selected account."""
+    saved = codex_auth_tokens(path)
+    if not all(saved):
+        return saved
+    active = codex_auth_tokens()
+    if active[0] and active[1] == saved[1]:
+        return active
+    return saved
+
+
+def fetch_codex_reset_credits(
+    timeout_seconds: float, *, auth: CodexAuth | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    access_token, account_id = codex_auth_tokens() if auth is None else auth
     if not access_token or not account_id:
         return None, "Codex auth tokens unavailable"
 
@@ -1565,8 +1581,10 @@ def fetch_codex_reset_credits(timeout_seconds: float) -> tuple[dict[str, Any] | 
 def enrich_codex_reset_credits(
     result: dict[str, Any],
     timeout_seconds: float,
+    *,
+    auth: CodexAuth | None = None,
 ) -> dict[str, Any]:
-    reset_credits, error = fetch_codex_reset_credits(timeout_seconds)
+    reset_credits, error = fetch_codex_reset_credits(timeout_seconds, auth=auth)
     raw = result.get("raw")
     if not isinstance(raw, dict):
         raw = {}
@@ -1662,15 +1680,18 @@ def build_codex_native_result(spec: ProviderSpec, data: dict[str, Any]) -> dict[
     }
 
 
-def fetch_codex_native(spec: ProviderSpec, timeout_seconds: float) -> dict[str, Any]:
-    access_token, account_id = codex_auth_tokens()
+def fetch_codex_native(
+    spec: ProviderSpec, timeout_seconds: float, *, auth: CodexAuth | None = None,
+) -> dict[str, Any]:
+    access_token, account_id = codex_auth_tokens() if auth is None else auth
     if not access_token or not account_id:
         return {
             "provider": spec.key,
             "label": spec.label,
             "state": "missing",
             "source": "",
-            "summary": "Codex auth tokens unavailable (~/.codex/auth.json).",
+            "summary": ("Codex auth tokens unavailable (~/.codex/auth.json)." if auth is None
+                        else "Selected Codex auth file has no usable credentials."),
             "raw": None,
         }
 
@@ -3916,9 +3937,18 @@ def _attach_banked_resets(result: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def fetch_provider(spec: ProviderSpec, timeout_seconds: float) -> dict[str, Any]:
+def fetch_provider(
+    spec: ProviderSpec, timeout_seconds: float, *, codex_auth_file: Path | None = None,
+) -> dict[str, Any]:
     now = time.time()
     cache_key = _provider_cache_key(spec)
+    explicit_codex_auth = None
+    if spec.key == "codex" and codex_auth_file is not None:
+        explicit_codex_auth = selected_codex_auth(codex_auth_file)
+        access_token, account_id = explicit_codex_auth
+        if not access_token or not account_id:
+            return fetch_codex_native(spec, timeout_seconds, auth=explicit_codex_auth)
+        cache_key = "codex-explicit-v1-" + hashlib.sha256(account_id.encode()).hexdigest()
     claude_token = None
     if spec.key == "claude":
         # Validate the current identity before any cache/backoff lookup. Missing
@@ -3943,7 +3973,7 @@ def fetch_provider(spec: ProviderSpec, timeout_seconds: float) -> dict[str, Any]
     ):
         entry, cached = {}, None
 
-    if spec.key == "codex" and entry and entry.get("login") != _codex_login_binding():
+    if cache_key == "codex-v2" and entry and entry.get("login") != _codex_login_binding():
         # Another login's result (or an unstamped one from before 28 Nov): neither the
         # fresh cache nor the 429 backoff below may be served for this login.
         entry, cached = {}, None
@@ -3976,6 +4006,10 @@ def fetch_provider(spec: ProviderSpec, timeout_seconds: float) -> dict[str, Any]
         result = _ensure_claude_window_minutes(
             fetch_claude_oauth(spec, timeout_seconds, claude_token)
         )
+    elif explicit_codex_auth is not None:
+        result = fetch_codex_native(spec, timeout_seconds, auth=explicit_codex_auth)
+        if result["state"] == "ok":
+            result = enrich_codex_reset_credits(result, timeout_seconds, auth=explicit_codex_auth)
     else:
         result = _fetch_provider_uncached(spec, timeout_seconds)
 
@@ -4757,6 +4791,12 @@ def parse_args() -> argparse.Namespace:
         help=f"JSON file listing remote fleet feeds (default: {REMOTES_FILE_DEFAULT}).",
     )
     parser.add_argument(
+        "--codex-auth-file",
+        type=lambda value: Path(value).expanduser(),
+        metavar="PATH",
+        help="Read the local Codex meter for this auth file's account without changing the active login.",
+    )
+    parser.add_argument(
         "--bank-set",
         metavar="PROVIDER:ACCOUNT:KIND:COUNT:EXPIRES",
         help="Record a banked limit reset by hand. KIND is fbl (Fable) or wk (weekly); "
@@ -4805,7 +4845,10 @@ def main() -> int:
         def worker(index: int, spec: ProviderSpec, timeout_seconds: float) -> None:
             nonlocal done_count
             try:
-                result = fetch_provider(spec, timeout_seconds)
+                if args.codex_auth_file is not None and spec.key == "codex":
+                    result = fetch_provider(spec, timeout_seconds, codex_auth_file=args.codex_auth_file)
+                else:
+                    result = fetch_provider(spec, timeout_seconds)
             except Exception as exc:
                 result = {
                     "provider": spec.key,
