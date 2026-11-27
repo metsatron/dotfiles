@@ -1564,6 +1564,36 @@ class SamePersonsOtherLoginTests(unittest.TestCase):
         banked = panels[0]["raw"]["banked"]
         self.assertEqual([(b["kind"], b["provider"]) for b in banked], [("wk", "claude")])
 
+    def test_a_panel_that_carries_its_own_banked_line_is_not_overwritten_or_looked_up(self):
+        # Hermes's review of b27199133: the guard that matters most had no test.
+        own = [{"kind": "wk", "label": "Weekly", "count": 2, "expiresAt": "2026-12-20T09:00:00+11:00",
+                "expired": False, "provider": "claude", "account": "agent"}]
+        other = [dict(self.OTHER_OK[0], raw=dict(self.OTHER_OK[0]["raw"], banked=own))]
+        asked = []
+        def run(cmd, **kwargs):
+            if "--bank-list" in cmd[-1]:
+                asked.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(self.BANK), stderr="")
+            body = self.PRIMARY_MISSING if "honey" in cmd else other
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(body), stderr="")
+        with patch.object(self.ai_usage.subprocess, "run", side_effect=run):
+            panels = self.ai_usage.fetch_one_remote(self.entry(also_ssh=["agent-claude@honey"]), 5.0)
+        self.assertEqual(panels[0]["raw"]["banked"], own)
+        self.assertEqual(asked, [])
+
+    def test_a_banked_entry_with_no_provider_is_carried_like_banked_resets_for(self):
+        bank = {"accounts": {"gillean": [
+            {"kind": "wk", "label": "Weekly", "count": 1, "expiresAt": "2026-12-11T09:00:00+11:00", "expired": False, "account": "gillean"},
+        ]}}
+        def run(cmd, **kwargs):
+            if "--bank-list" in cmd[-1]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(bank), stderr="")
+            body = self.PRIMARY_MISSING if "honey" in cmd else self.OTHER_OK
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(body), stderr="")
+        with patch.object(self.ai_usage.subprocess, "run", side_effect=run):
+            panels = self.ai_usage.fetch_one_remote(self.entry(also_ssh=["agent-claude@honey"]), 5.0)
+        self.assertEqual([b["kind"] for b in panels[0]["raw"]["banked"]], ["wk"])
+
     def test_a_failed_bank_lookup_never_fails_the_panel(self):
         with patch.object(self.ai_usage.subprocess, "run", side_effect=self.banked_run(bank_ok=False)):
             panels = self.ai_usage.fetch_one_remote(self.entry(also_ssh=["agent-claude@honey"]), 5.0)
