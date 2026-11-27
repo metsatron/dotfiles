@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+"""Reproducible provisioning for cross-UID Maildirs and sealed-seat wrappers."""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime
+import grp
+import os
+from pathlib import Path
+import pwd
+import stat
+import subprocess
+import sys
+import tempfile
+
+
+DOTCORTEX_ROOT = Path(__file__).resolve().parents[3]
+DEFAULT_MAIL_ROOT = Path("/home/metsatron/Mail")
+DEFAULT_SOURCE_IMPL = DOTCORTEX_ROOT / "all/.local/bin/mailcortex"
+DEFAULT_OPENCODE_TEMPLATE = DOTCORTEX_ROOT / "all/.bots/templates/opencode-mailcortex"
+DEFAULT_AGENT_HOME = Path("/home/agent-opencode")
+
+
+class ProvisionError(Exception):
+    """Expected refusal or verification error."""
+
+
+def verify_template_shebang(path: Path) -> bytes:
+    """Refuse shell wrappers missing a #! shebang on line 1."""
+    raw = path.read_bytes()
+    first = raw.splitlines()[0] if raw else b""
+    if not first.startswith(b"#!"):
+        raise ProvisionError(f"wrapper template missing #! shebang on line 1: {path}")
+    return raw
+
+
+def _existing_users(names: list[str]) -> list[str]:
+    result: list[str] = []
+    for name in names:
+        try:
+            pwd.getpwnam(name)
+            result.append(name)
+        except KeyError:
+            continue
+    return result
+
+
+def _existing_group(name: str | None) -> str | None:
+    if not name:
+        return None
+    try:
+        grp.getgrnam(name)
+        return name
+    except KeyError:
+        return None
+
+
+def _run(cmd: list[str], *, as_user: str | None = None, capture: bool = True) -> subprocess.CompletedProcess[str]:
+    full = cmd
+    if as_user and as_user != pwd.getpwuid(os.geteuid()).pw_name:
+        full = ["sudo", "-n", "-u", as_user, *cmd]
+    proc = subprocess.run(full, capture_output=capture, text=True)
+    if proc.returncode != 0:
+        msg = (proc.stderr or proc.stdout or "").strip()
+        raise ProvisionError(f"command failed ({' '.join(full)}): {msg}")
+    return proc
+
+
+def _read_target_bytes(path: Path, *, as_user: str | None = None) -> bytes | None:
+    if as_user and as_user != pwd.getpwuid(os.geteuid()).pw_name:
+        probe = subprocess.run(
+            [
+                "sudo", "-n", "-u", as_user, "python3", "-c",
+                "import sys,pathlib; p=pathlib.Path(sys.argv[1]); "
+                "sys.exit(3) if not p.exists() else sys.stdout.buffer.write(p.read_bytes())",
+                str(path),
+            ],
+            capture_output=True,
+        )
+        if probe.returncode == 3:
+            return None
+        if probe.returncode != 0:
+            raise ProvisionError(f"cannot read {path} as {as_user}: {probe.stderr.decode(errors='replace').strip()}")
+        return probe.stdout
+    return path.read_bytes() if path.exists() else None
+
+
+def _sync_agent_file(
+    source_bytes: bytes,
+    dest: Path,
+    mode: str,
+    *,
+    as_user: str | None,
+    apply: bool,
+    check: bool,
+    backup_tag: str,
+    findings: list[str],
+    actions: list[str],
+) -> None:
+    current = _read_target_bytes(dest, as_user=as_user)
+    if current == source_bytes:
+        return
+    if check:
+        findings.append(f"drift: {dest} differs from canonical DotCortex source")
+        return
+    if not apply:
+        actions.append(f"DRY-RUN sync {dest} (mode {mode})")
+        return
+    with tempfile.NamedTemporaryFile(dir="/tmp", prefix="dc-mailcortex-", delete=False) as tf:
+        tf.write(source_bytes)
+        tmp_path = Path(tf.name)
+    try:
+        os.chmod(tmp_path, 0o644)
+        _run(["mkdir", "-p", str(dest.parent)], as_user=as_user)
+        if current is not None:
+            _run(["cp", "-p", str(dest), f"{dest}.bak-{backup_tag}"], as_user=as_user)
+        _run(["install", "-m", mode, str(tmp_path), str(dest)], as_user=as_user)
+        actions.append(f"synced {dest} (mode {mode})")
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _get_acl_lines(path: Path) -> set[str]:
+    proc = _run(["getfacl", "-cp", str(path)])
+    return {line.strip() for line in proc.stdout.splitlines() if line.strip() and not line.startswith("#")}
+
+
+def _normalize_acl_spec(spec: str) -> str:
+    prefix = ""
+    rest = spec
+    if rest.startswith("d:"):
+        prefix = "default:"
+        rest = rest[2:]
+    if rest.startswith("u:"):
+        return f"{prefix}user:{rest[2:]}"
+    if rest.startswith("g:"):
+        return f"{prefix}group:{rest[2:]}"
+    return f"{prefix}{rest}"
+
+
+def _check_or_set_acl(
+    path: Path,
+    required: list[str],
+    *,
+    apply: bool,
+    check: bool,
+    findings: list[str],
+    actions: list[str],
+) -> None:
+    if not required:
+        return
+    present = _get_acl_lines(path)
+    missing = [raw for raw in required if _normalize_acl_spec(raw) not in present]
+    if not missing:
+        return
+    if check:
+        findings.append(f"acl missing on {path}: {', '.join(missing)}")
+        return
+    if not apply:
+        actions.append(f"DRY-RUN setfacl -m {','.join(missing)} {path}")
+        return
+    _run(["setfacl", "-m", ",".join(missing), str(path)])
+    actions.append(f"setfacl -m {','.join(missing)} {path}")
+
+
+def _check_or_set_mode(
+    path: Path,
+    expected_mode: int,
+    *,
+    apply: bool,
+    check: bool,
+    findings: list[str],
+    actions: list[str],
+) -> None:
+    current = stat.S_IMODE(path.lstat().st_mode)
+    if current == expected_mode:
+        return
+    if check:
+        findings.append(f"mode mismatch on {path}: {oct(current)} != {oct(expected_mode)}")
+        return
+    if not apply:
+        actions.append(f"DRY-RUN chmod {oct(expected_mode)[2:]} {path}")
+        return
+    os.chmod(path, expected_mode)
+    actions.append(f"chmod {oct(expected_mode)[2:]} {path}")
+
+
+def _verify_private_cur(cur_dir: Path, findings: list[str]) -> None:
+    if not cur_dir.is_dir():
+        findings.append(f"missing cur directory: {cur_dir}")
+        return
+    mode = stat.S_IMODE(cur_dir.lstat().st_mode)
+    if mode & 0o077:
+        findings.append(f"unsafe group/other permissions on {cur_dir}: {oct(mode)}")
+    for line in _get_acl_lines(cur_dir):
+        if (
+            line.startswith(("user:", "group:", "default:user:", "default:group:"))
+            and not line.startswith(("user::", "group::", "default:user::", "default:group::"))
+            and not line.endswith(":---")
+        ):
+            findings.append(f"unexpected peer ACL on private {cur_dir}: {line}")
+
+
+def provision_opencode_seat(
+    *,
+    agent_home: Path,
+    agent_user: str | None,
+    template_path: Path,
+    source_impl: Path,
+    apply: bool,
+    check: bool,
+    findings: list[str],
+    actions: list[str],
+) -> None:
+    wrapper_bytes = verify_template_shebang(template_path)
+    impl_bytes = source_impl.read_bytes()
+    tag = datetime.now().strftime("%Y%m%d-%H%M%S")
+    _sync_agent_file(
+        wrapper_bytes, agent_home / ".local/bin/mailcortex", "0755",
+        as_user=agent_user, apply=apply, check=check, backup_tag=tag,
+        findings=findings, actions=actions,
+    )
+    _sync_agent_file(
+        impl_bytes, agent_home / ".local/lib/mailcortex.py", "0644",
+        as_user=agent_user, apply=apply, check=check, backup_tag=tag,
+        findings=findings, actions=actions,
+    )
+
+
+def provision_mailboxes(
+    *,
+    mail_root: Path,
+    seats: list[str],
+    owner: str,
+    acl_users: list[str],
+    acl_group: str | None,
+    apply: bool,
+    check: bool,
+    findings: list[str],
+    actions: list[str],
+) -> None:
+    consorts_root = mail_root / "consorts"
+    if not consorts_root.is_dir():
+        raise ProvisionError(f"consorts root missing: {consorts_root}")
+
+    traverse_entries = [f"u:{u}:--x" for u in acl_users]
+    owner_defaults = [] if owner in acl_users else [f"d:u:{owner}:rw-"]
+    leaf_entries = [f"u:{u}:rwx" for u in acl_users] + owner_defaults + [f"d:u:{u}:rwx" for u in acl_users]
+    if acl_group:
+        traverse_entries.append(f"g:{acl_group}:--x")
+        leaf_entries.extend([f"g:{acl_group}:rwx", f"d:g:{acl_group}:rwx"])
+
+    ancestor_entries = [f"u:{u}:rwx" for u in acl_users] + ([f"g:{acl_group}:--x"] if acl_group else [])
+    _check_or_set_acl(mail_root, ancestor_entries, apply=apply, check=check, findings=findings, actions=actions)
+    _check_or_set_acl(consorts_root, ancestor_entries, apply=apply, check=check, findings=findings, actions=actions)
+
+    for seat in seats:
+        box = consorts_root / seat
+        if not box.is_dir():
+            raise ProvisionError(f"mailbox missing for seat {seat}: {box}")
+        _check_or_set_acl(box, traverse_entries, apply=apply, check=check, findings=findings, actions=actions)
+        for leaf in ("tmp", "new"):
+            leaf_dir = box / leaf
+            if not leaf_dir.is_dir():
+                raise ProvisionError(f"mailbox leaf missing: {leaf_dir}")
+            _check_or_set_mode(leaf_dir, 0o1770, apply=apply, check=check, findings=findings, actions=actions)
+            _check_or_set_acl(leaf_dir, leaf_entries, apply=apply, check=check, findings=findings, actions=actions)
+        _verify_private_cur(box / "cur", findings)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Provision cross-UID Maildirs and sealed OpenCode MailCortex client")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true", help="apply changes on disk")
+    mode.add_argument("--check", action="store_true", help="verify drift/ACLs cleanly without mutating")
+    parser.add_argument("--mail-root", type=Path, default=DEFAULT_MAIL_ROOT)
+    parser.add_argument("--source-impl", type=Path, default=DEFAULT_SOURCE_IMPL)
+    parser.add_argument("--opencode-template", type=Path, default=DEFAULT_OPENCODE_TEMPLATE)
+    parser.add_argument("--agent-home", type=Path, default=DEFAULT_AGENT_HOME)
+    parser.add_argument("--agent-user", default="agent-opencode")
+    parser.add_argument("--owner", default=pwd.getpwuid(os.geteuid()).pw_name)
+    parser.add_argument("--seat", action="append", dest="seats", default=[], help="consort seat to provision (default: gemma)")
+    parser.add_argument("--acl-user", action="append", dest="acl_users", default=[], help="sender user for Maildir ACLs")
+    parser.add_argument("--acl-group", default="cortex", help="sender group for Maildir ACLs (empty to disable)")
+    parser.add_argument("--skip-agent-sync", action="store_true")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    seats = args.seats or ["gemma"]
+    raw_users = args.acl_users or ["agent-opencode", "agent-deepseek"]
+    acl_users = _existing_users(raw_users)
+    acl_group = _existing_group(args.acl_group) if args.acl_group else None
+    agent_user = args.agent_user if args.agent_user and _existing_users([args.agent_user]) else None
+
+    findings: list[str] = []
+    actions: list[str] = []
+    if not args.skip_agent_sync and (agent_user or args.agent_home.exists()):
+        provision_opencode_seat(
+            agent_home=args.agent_home, agent_user=agent_user,
+            template_path=args.opencode_template, source_impl=args.source_impl,
+            apply=args.apply, check=args.check, findings=findings, actions=actions,
+        )
+    provision_mailboxes(
+        mail_root=args.mail_root, seats=seats, owner=args.owner,
+        acl_users=acl_users, acl_group=acl_group,
+        apply=args.apply, check=args.check, findings=findings, actions=actions,
+    )
+
+    for line in actions:
+        print(line)
+    if args.check:
+        if findings:
+            for item in findings:
+                print(f"FAIL: {item}", file=sys.stderr)
+            return 1
+        print("mailcortex-cross-uid-provision: OK")
+        return 0
+    if not args.apply and not actions:
+        print("mailcortex-cross-uid-provision: already in desired state (dry-run)")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except ProvisionError as error:
+        print(f"mailcortex-cross-uid-provision: {error}", file=sys.stderr)
+        raise SystemExit(2)
