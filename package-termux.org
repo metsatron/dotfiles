@@ -912,10 +912,20 @@ mksv() {
 # daemon's socket out from under it (clients: Connection refused while the
 # daemon ran on). Pin XDG_RUNTIME_DIR outside tmp so the socket lives at
 # var/run/pulse-runtime/pulse/native forever; client.conf names it directly.
+# A pid file left by a dead daemon makes pulseaudio refuse to start (Android hides
+# the old pid, so it assumes the daemon is still running) and runit then retries
+# once a second forever: no audio and a log of failures (2026-11-26). The run
+# script clears a stale pid file and socket first; the pulse-watch service below
+# catches a daemon that is alive but no longer answering.
 mksv pulseaudio \
   'mkdir -p /data/data/com.termux/files/usr/var/run/pulse-runtime' \
   'export XDG_RUNTIME_DIR=/data/data/com.termux/files/usr/var/run/pulse-runtime' \
+  "$TERMUX_HOME/.local/bin/termux-pulse-watch --clear-stale || true" \
   'exec pulseaudio --daemonize=no --exit-idle-time=-1 2>&1'
+mksv pulse-watch \
+  'export XDG_RUNTIME_DIR=/data/data/com.termux/files/usr/var/run/pulse-runtime' \
+  'export SVDIR=/data/data/com.termux/files/usr/var/service' \
+  "exec $TERMUX_HOME/.local/bin/termux-pulse-watch 2>&1"
 mksv herdr "exec $TERMUX_HOME/.local/bin/herdr server 2>&1"
 
 # sshd's dir ships with the packages; enable it (runit skips down'd services)
@@ -944,6 +954,281 @@ fi
 
 echo "service dirs: $(ls "$SV" | tr '\n' ' ')"
 pgrep -x runsvdir >/dev/null && echo "runsvdir: running" || echo "runsvdir: NOT running (starts at boot via Termux:Boot, or start now: setsid runsvdir \$PREFIX/var/service &)"
+#+END_SRC
+
+** Pulse watchdog (2026-11-26)
+
+Mètsàtron could not hear any consort on the phone from about 20:50 on 26 Nov. Every voice line rendered and was delivered, and then the phone's player failed with exit 1. The cause was the audio service: the daemon started at 19:05 died, and the pid file it left made every restart refuse (Android lets Termux see neither the old process nor its state, so pulseaudio assumed the old daemon was still running). runit retried once a second and logged 583 failures. Moving the pid file and the dead socket aside let it start cleanly and the voices came back.
+
+=termux-pulse-watch= makes that durable. =--clear-stale= runs from the pulseaudio run script before the daemon starts: when a pid file or socket exists and =pactl info= gets no answer, both are moved to =~/.cache/pulse-stale/<time>/= (moved, never deleted). With no argument it is the =pulse-watch= service: every 30 seconds it asks the daemon for =pactl info=, and after three failed checks in a row (about 90 seconds) it runs =sv restart pulseaudio=, which clears the stale files through the run script. A restart is held for five minutes after the last one, so a daemon that cannot start does not get restarted in a loop. Everything it does is logged by the service's svlogger. The test fakes =pactl= and =sv=, so it runs on any machine.
+
+#+BEGIN_SRC bash :tangle termux/.local/bin/termux-pulse-watch :shebang "#!/data/data/com.termux/files/usr/bin/bash"
+# ~/DotCortex/termux/.local/bin/termux-pulse-watch
+# Keep the phone's one audio authority (runit-supervised pulseaudio) answering.
+#   termux-pulse-watch               service loop: restart a daemon that stops answering
+#   termux-pulse-watch --clear-stale move a dead daemon's pid file and socket aside, once
+set -euo pipefail
+
+case "${1-}" in
+  -h|--help)
+    echo "usage: termux-pulse-watch [--clear-stale]"
+    echo "  (no argument)  service loop: ask pulseaudio for pactl info every 30s; after 3 failures in a row run sv restart pulseaudio (at most once per 5 minutes)"
+    echo "  --clear-stale  if a pid file or socket exists but the daemon does not answer, move both to ~/.cache/pulse-stale/<time>/ and exit"
+    exit 0 ;;
+  ""|--clear-stale) ;;
+  *) echo "termux-pulse-watch: unknown argument: $1" >&2; exit 2 ;;
+esac
+
+PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+RUNDIR="${PULSE_WATCH_RUNDIR:-$PREFIX/var/run/pulse-runtime/pulse}"
+PACTL="${PULSE_WATCH_PACTL:-$PREFIX/bin/pactl}"
+SV="${PULSE_WATCH_SV:-$PREFIX/bin/sv}"
+TIMEOUT_BIN="${PULSE_WATCH_TIMEOUT:-$PREFIX/bin/timeout}"
+INTERVAL="${PULSE_WATCH_INTERVAL:-30}"
+FAILS_BEFORE_RESTART="${PULSE_WATCH_FAILS:-3}"
+COOLDOWN="${PULSE_WATCH_COOLDOWN:-300}"
+LOOPS="${PULSE_WATCH_LOOPS:-0}"
+STALE_DIR="${PULSE_WATCH_STALE_DIR:-$HOME/.cache/pulse-stale}"
+SETTLE="${PULSE_WATCH_SETTLE:-5}"
+
+log() { printf '%s pulse-watch: %s\n' "$(date '+%F %T')" "$*"; }
+answers() { "$TIMEOUT_BIN" 5 "$PACTL" info >/dev/null 2>&1; }
+
+clear_stale() {
+  [ -e "$RUNDIR/pid" ] || [ -S "$RUNDIR/native" ] || return 0
+  if answers; then return 0; fi
+  # A pid file that names a live process is not stale: a daemon started outside runit may only be slow.
+  # Leave it; the watchdog loop restarts through runit if it never answers.
+  local pid
+  pid="$(head -n1 "$RUNDIR/pid" 2>/dev/null || true)"
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    # pid reuse (Hermes's review): a stale number now held by an unrelated process is not
+    # pulseaudio. When its name can be read and is something else, the file is stale after
+    # all. Android often hides other processes' /proc entries; unreadable stays "live".
+    local comm=""
+    comm="$(cat "/proc/$pid/comm" 2>/dev/null || true)"
+    if [ -n "$comm" ] && [ "$comm" != "pulseaudio" ]; then
+      log "pid file names $pid, which is now '$comm', not pulseaudio: clearing"
+    else
+      log "pid file names live process $pid, not clearing"
+      return 0
+    fi
+  fi
+  local dest="$STALE_DIR/$(date +%Y%m%dT%H%M%S)"
+  if ! mkdir -p "$dest" 2>/dev/null; then
+    log "could not move the stale pid file: cannot create $dest"
+    return 0
+  fi
+  local f
+  for f in pid native; do
+    if [ -e "$RUNDIR/$f" ]; then
+      # Log a failed move rather than let set -e abort silently: pulseaudio would then
+      # start, refuse, and the service log would not say why (Hermes's review).
+      if ! mv "$RUNDIR/$f" "$dest/" 2>/dev/null; then log "could not move $RUNDIR/$f to $dest"; fi
+    fi
+  done
+  log "daemon did not answer: moved its pid file and socket to $dest"
+}
+
+if [ "${1-}" = "--clear-stale" ]; then
+  clear_stale
+  exit 0
+fi
+
+fails=0
+last_restart=0
+loop=0
+while :; do
+  if answers; then
+    if [ "$fails" -gt 0 ]; then log "answering again after $fails failed checks"; fi
+    fails=0
+  else
+    fails=$((fails + 1))
+    log "pulseaudio not answering ($fails of $FAILS_BEFORE_RESTART)"
+    if [ "$fails" -ge "$FAILS_BEFORE_RESTART" ]; then
+      now=$(date +%s)
+      if [ $((now - last_restart)) -ge "$COOLDOWN" ]; then
+        log "restarting pulseaudio"
+        "$SV" restart pulseaudio || log "sv restart pulseaudio failed"
+        last_restart=$now
+        # sv's exit only says the signal was delivered; say whether the daemon came back.
+        sleep "$SETTLE"
+        if answers; then
+          log "answering again after restart"
+          fails=0
+        else
+          log "still not answering after restart"
+        fi
+      else
+        log "restart held: last one was $((now - last_restart))s ago"
+      fi
+    fi
+  fi
+  loop=$((loop + 1))
+  if [ "$LOOPS" -gt 0 ] && [ "$loop" -ge "$LOOPS" ]; then break; fi
+  sleep "$INTERVAL"
+done
+#+END_SRC
+
+#+BEGIN_SRC python :tangle all/.local/share/dotcortex/tests/test-termux-pulse-watch.py :shebang "#!/usr/bin/env python3"
+"""termux-pulse-watch: clear a dead daemon's pid file, restart a daemon that stops answering, never loop on restarts.
+
+2026-11-26: a stale pid file kept the phone's pulseaudio from starting for an hour and no voice played.
+"""
+import os
+import pathlib
+import shutil
+import stat
+import subprocess
+import tempfile
+import unittest
+
+SCRIPT = pathlib.Path(__file__).resolve().parents[5] / "termux/.local/bin/termux-pulse-watch"
+
+
+class PulseWatchTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = pathlib.Path(self.tmp.name)
+        self.rundir = root / "run"
+        self.rundir.mkdir()
+        self.stale = root / "stale"
+        self.calls = root / "calls"
+        self.answer = root / "answer"
+        self.pactl = root / "pactl"
+        self.pactl.write_text(f"#!/bin/bash\n[ -e {self.answer} ]\n")
+        self.sv = root / "sv"
+        self.sv.write_text(f"#!/bin/bash\necho \"$@\" >> {self.calls}\n")
+        for fake in (self.pactl, self.sv):
+            fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_script(self, *args, **extra):
+        env = {
+            "PATH": os.environ["PATH"], "HOME": self.tmp.name,
+            "PULSE_WATCH_RUNDIR": str(self.rundir), "PULSE_WATCH_PACTL": str(self.pactl),
+            "PULSE_WATCH_SV": str(self.sv), "PULSE_WATCH_TIMEOUT": shutil.which("timeout"), "PULSE_WATCH_STALE_DIR": str(self.stale),
+            "PULSE_WATCH_INTERVAL": "0", "PULSE_WATCH_SETTLE": "0", **extra,
+        }
+        return subprocess.run(["bash", str(SCRIPT), *args], env=env, capture_output=True, text=True, timeout=30)
+
+    def restarts(self):
+        return self.calls.read_text().splitlines() if self.calls.exists() else []
+
+    def dead_pid(self):
+        process = subprocess.Popen(["true"])
+        process.wait()
+        return process.pid
+
+    def test_a_pid_file_with_no_answering_daemon_is_moved_aside_not_deleted(self):
+        (self.rundir / "pid").write_text(f"{self.dead_pid()}\n")
+        (self.rundir / "native").write_text("")
+        self.run_script("--clear-stale")
+        self.assertFalse((self.rundir / "pid").exists())
+        self.assertFalse((self.rundir / "native").exists())
+        kept = sorted(p.name for d in self.stale.iterdir() for p in d.iterdir())
+        self.assertEqual(kept, ["native", "pid"])
+
+    def test_a_pid_file_of_an_answering_daemon_is_left_alone(self):
+        self.answer.write_text("")
+        (self.rundir / "pid").write_text("16722\n")
+        self.run_script("--clear-stale")
+        self.assertTrue((self.rundir / "pid").exists())
+
+    def live_pulseaudio(self):
+        # a real process whose /proc/<pid>/comm reads "pulseaudio"
+        binary = pathlib.Path(self.tmp.name) / "pulseaudio"
+        shutil.copy(shutil.which("sleep"), binary)
+        return subprocess.Popen([str(binary), "30"])
+
+    def test_a_reused_pid_held_by_another_program_is_cleared(self):
+        other = subprocess.Popen(["sleep", "30"])
+        try:
+            (self.rundir / "pid").write_text(f"{other.pid}\n")
+            result = self.run_script("--clear-stale")
+            self.assertFalse((self.rundir / "pid").exists())
+            self.assertIn("not pulseaudio: clearing", result.stdout)
+        finally:
+            other.kill()
+            other.wait()
+
+    def test_a_restart_says_whether_the_daemon_came_back(self):
+        result = self.run_script(PULSE_WATCH_LOOPS="3")
+        self.assertIn("still not answering after restart", result.stdout)
+        self.answer.write_text("")
+        self.sv.write_text(f"#!/bin/bash\necho \"$@\" >> {self.calls}\n")
+        self.answer.unlink()
+        recover = pathlib.Path(self.tmp.name) / "sv-recover"
+        recover.write_text(f"#!/bin/bash\necho \"$@\" >> {self.calls}\ntouch {self.answer}\n")
+        recover.chmod(0o755)
+        result = self.run_script(PULSE_WATCH_LOOPS="3", PULSE_WATCH_SV=str(recover))
+        self.assertIn("answering again after restart", result.stdout)
+
+    def test_a_move_that_fails_is_logged_not_silent(self):
+        (self.rundir / "pid").write_text(f"{self.dead_pid()}\n")
+        self.stale.mkdir()
+        self.stale.chmod(0o500)  # the destination cannot be created
+        try:
+            result = self.run_script("--clear-stale")
+        finally:
+            self.stale.chmod(0o700)
+        if os.access(self.stale, os.W_OK) and os.geteuid() == 0:
+            self.skipTest("root ignores directory permissions")
+        self.assertIn("could not move", result.stdout + result.stderr)
+
+    def test_a_pid_file_naming_a_live_process_is_not_cleared(self):
+        live = self.live_pulseaudio()
+        try:
+            (self.rundir / "pid").write_text(f"{live.pid}\n")
+            (self.rundir / "native").write_text("")
+            result = self.run_script("--clear-stale")
+            self.assertEqual(result.returncode, 0)
+            self.assertTrue((self.rundir / "pid").exists())
+            self.assertTrue((self.rundir / "native").exists())
+            self.assertFalse(self.stale.exists())
+            self.assertIn("not clearing", result.stdout)
+        finally:
+            live.kill()
+            live.wait()
+
+    def test_the_default_tools_are_absolute_paths_under_prefix(self):
+        self.assertIn('PACTL="${PULSE_WATCH_PACTL:-$PREFIX/bin/pactl}"', SCRIPT.read_text())
+        self.assertIn('SV="${PULSE_WATCH_SV:-$PREFIX/bin/sv}"', SCRIPT.read_text())
+        self.assertIn('TIMEOUT_BIN="${PULSE_WATCH_TIMEOUT:-$PREFIX/bin/timeout}"', SCRIPT.read_text())
+
+    def test_nothing_to_clear_changes_nothing(self):
+        result = self.run_script("--clear-stale")
+        self.assertEqual(result.returncode, 0)
+        self.assertFalse(self.stale.exists())
+
+    def test_three_failed_checks_restart_the_daemon_once(self):
+        self.run_script(PULSE_WATCH_LOOPS="3")
+        self.assertEqual(self.restarts(), ["restart pulseaudio"])
+
+    def test_two_failed_checks_do_not_restart(self):
+        self.run_script(PULSE_WATCH_LOOPS="2")
+        self.assertEqual(self.restarts(), [])
+
+    def test_a_daemon_that_never_recovers_is_not_restarted_in_a_loop(self):
+        result = self.run_script(PULSE_WATCH_LOOPS="12")
+        self.assertEqual(self.restarts(), ["restart pulseaudio"])
+        self.assertIn("restart held", result.stdout)
+
+    def test_an_answering_daemon_is_never_restarted(self):
+        self.answer.write_text("")
+        self.run_script(PULSE_WATCH_LOOPS="10")
+        self.assertEqual(self.restarts(), [])
+
+    def test_help_and_unknown_flags_have_no_side_effect(self):
+        self.assertEqual(self.run_script("--help").returncode, 0)
+        self.assertEqual(self.run_script("--bogus").returncode, 2)
+        self.assertEqual(self.restarts(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
 #+END_SRC
 
 Termux:Boot (the =com.termux.boot= app, installed 2026-08-16) runs every script in =~/.termux/boot/= at device boot once Termux has been opened after install. This is the reboot-survival half of the defusal story: wake lock first, then supervision.
