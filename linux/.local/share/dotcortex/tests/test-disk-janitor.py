@@ -130,6 +130,13 @@ class DiskJanitorTests(unittest.TestCase):
                 self.assertIn("guix-store: 2 dead paths", out)
                 self.assertIn("flatpak-apps:", out)
                 self.assertIn("refused", out)
+                # the total must be the sum of the targets' "would free" figures (it printed 0 before)
+                import re
+                parts = [int(n) for n in re.findall(r"^target [a-z-]+: would free (\d+) bytes", out, re.M)]
+                total = re.search(r"^total: would free (\d+) bytes across (\d+) candidate", out, re.M)
+                self.assertIsNotNone(total, out)
+                self.assertEqual(int(total.group(1)), sum(parts), out)
+                self.assertGreater(int(total.group(2)), 0, out)
                 self.assertIn("total: would free", out)
                 self.assertIn("report only; nothing changed", out)
                 for path in self.all_fixture_paths(made):
