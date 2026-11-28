@@ -290,7 +290,10 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(report["loader_visible_records"], 6)
         self.assertEqual(report["text_chars_before"], post_chars + 10_000)
         self.assertEqual(report["text_chars_whole_file_before"], post_chars + 10_000 + pre_chars)
-        self.assertTrue(result.ok, result.reason)
+        # D1a: the preserved records are protected, so they may no longer be
+        # elided to meet the ceiling -- the pass refuses rather than stubbing them
+        self.assertEqual(result.reason, "ceiling-not-met")
+        self.assertEqual(report["loader_view_recheck"], "unchanged")
 
     def test_preserved_segment_is_counted_in_the_visible_view(self):
         rows, _ = boundary_rows(pre=4, post=3, pre_chars=100, post_chars=500)
@@ -355,6 +358,206 @@ class ContextTests(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertEqual(result.reason, "loader-view-error")
         self.assertIn("sidechain", result.report["loader_view_error"])
+
+    # -- D1a: protected records are never elided or dropped --------------------
+
+    def test_a_preserved_ledger_attachment_is_never_dropped(self):
+        """A ledger-type attachment that is a preserved UUID survives whole (D1a):
+        dropping it would leave the boundary metadata naming a missing UUID."""
+        rows, _ = boundary_rows(pre=3, post=3, pre_chars=100, post_chars=500)
+        ledger = {
+            "type": "attachment",
+            "uuid": str(uuid.uuid4()),
+            "parentUuid": rows[0]["uuid"],
+            "attachment": {"type": "instructions", "content": "L" * 5_000},
+        }
+        rows.insert(2, ledger)
+        boundary = boundary_of(rows)
+        anchor = rows[rows.index(boundary) + 1]["uuid"]
+        boundary["compactMetadata"] = {
+            "preservedMessages": {"anchorUuid": anchor, "uuids": [ledger["uuid"]], "allUuids": []}
+        }
+        result, written = self.run_compact(rows, ceiling_tokens=50_000)
+        report = result.report
+        self.assertEqual(report["attachment_records_dropped"], 0)
+        kept = [row for row in written if row.get("uuid") == ledger["uuid"]]
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["attachment"]["content"], "L" * 5_000)
+        self.assertEqual(report["loader_view_recheck"], "unchanged")
+        self.assertIn(result.reason, (None, "no-elision-needed"))
+
+    def test_a_preserved_segment_head_ledger_attachment_is_never_dropped(self):
+        """A ledger-type attachment that is the HEAD of a preservedSegment survives (D1a)."""
+        rows, _ = boundary_rows(pre=3, post=3, pre_chars=100, post_chars=500)
+        ledger = {
+            "type": "attachment",
+            "uuid": str(uuid.uuid4()),
+            "parentUuid": rows[0]["uuid"],
+            "attachment": {"type": "prompt_snapshot", "content": "L" * 5_000},
+        }
+        rows.insert(2, ledger)
+        child = record(
+            "user", "user",
+            [{"type": "tool_result", "tool_use_id": "t", "content": "T" * 400}],
+            ledger["uuid"],
+        )
+        rows.insert(3, child)
+        boundary = boundary_of(rows)
+        anchor = rows[rows.index(boundary) + 1]["uuid"]
+        boundary["compactMetadata"] = {
+            "preservedSegment": {
+                "headUuid": ledger["uuid"],
+                "tailUuid": child["uuid"],
+                "anchorUuid": anchor,
+            }
+        }
+        result, written = self.run_compact(rows, ceiling_tokens=50_000)
+        report = result.report
+        self.assertEqual(report["attachment_records_dropped"], 0)
+        kept = [row for row in written if row.get("uuid") == ledger["uuid"]]
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["attachment"]["content"], "L" * 5_000)
+        self.assertEqual(report["loader_view_recheck"], "unchanged")
+        self.assertIn(result.reason, (None, "no-elision-needed"))
+
+    def test_preserved_records_are_never_stubbed(self):
+        """A preserved record with a big elidable block keeps its text verbatim (D1a)."""
+        rows, _ = boundary_rows(pre=6, post=3, pre_chars=100, post_chars=500)
+        big = record(
+            "user", "user",
+            [{"type": "tool_result", "tool_use_id": "big", "content": "B" * 20_000}],
+            rows[0]["uuid"],
+        )
+        rows.insert(2, big)
+        boundary = boundary_of(rows)
+        anchor = rows[rows.index(boundary) + 1]["uuid"]
+        boundary["compactMetadata"] = {
+            "preservedMessages": {"anchorUuid": anchor, "uuids": [big["uuid"]], "allUuids": []}
+        }
+        result, written = self.run_compact(rows, ceiling_tokens=30_000)
+        report = result.report
+        kept = [row for row in written if row.get("uuid") == big["uuid"]]
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["message"]["content"][0]["content"], "B" * 20_000)
+        self.assertNotIn("[elided", json.dumps(kept[0]))
+        self.assertEqual(report["loader_view_recheck"], "unchanged")
+
+    # -- D1b: the output loader view is re-checked -----------------------------
+
+    def test_the_output_loader_view_is_rechecked_and_unchanged_on_a_pass(self):
+        rows, _ = boundary_rows(pre=4, post=4, pre_chars=100, post_chars=500)
+        result, _ = self.run_compact(rows, ceiling_tokens=30_000)
+        self.assertEqual(result.report["loader_view_recheck"], "unchanged")
+
+    def test_a_changed_output_loader_view_refuses_with_loader_view_changed(self):
+        """D1b refusal: if the written records resolve to a different boundary,
+        the install is refused with reason loader-view-changed."""
+        rows, _ = boundary_rows(pre=4, post=4, pre_chars=100, post_chars=500)
+        real = oc.loader_visible_positions
+        calls = {"n": 0}
+
+        def tampered(records, chain, excluded=None):
+            calls["n"] += 1
+            view = real(records, chain, excluded)
+            if calls["n"] == 2:  # the re-run on the OUTPUT records
+                return oc.LoaderView(
+                    view.chain,
+                    view.dependencies,
+                    view.protected,
+                    boundary_uuid="00000000-0000-4000-8000-000000000000",
+                )
+            return view
+
+        oc.loader_visible_positions = tampered
+        try:
+            result, written = self.run_compact(rows, ceiling_tokens=30_000)
+        finally:
+            oc.loader_visible_positions = real
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "loader-view-changed")
+        self.assertEqual(
+            result.report["loader_view_recheck"], "boundary-anchor-or-preserved-changed"
+        )
+        self.assertEqual(written, [])  # the output file was removed again
+
+    def test_an_unresolvable_output_loader_view_refuses_with_loader_view_changed(self):
+        """D1b refusal: a ChainError when re-running the view on the output."""
+        rows, _ = boundary_rows(pre=4, post=4, pre_chars=100, post_chars=500)
+        real = oc.loader_visible_positions
+        calls = {"n": 0}
+
+        def raising(records, chain, excluded=None):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise oc.ChainError("boom")
+            return real(records, chain, excluded)
+
+        oc.loader_visible_positions = raising
+        try:
+            result, _ = self.run_compact(rows, ceiling_tokens=30_000)
+        finally:
+            oc.loader_visible_positions = real
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "loader-view-changed")
+        self.assertEqual(result.report["loader_view_recheck"], "loader-view-unresolvable-after-write")
+        self.assertIn("boom", result.report["loader_view_error_after"])
+
+    # -- D1 nit: a boundary on a sidechain record is ignored, not fatal --------
+
+    def test_a_boundary_on_a_sidechain_record_is_ignored_not_fatal(self):
+        rows = chain_rows(length=8)  # 9 records: summary + 8 turns
+        main_tip = rows[-1]
+        side_root = record(
+            "user", "user", [{"type": "text", "text": "side root"}], rows[0]["uuid"],
+            isSidechain=True,
+        )
+        side_boundary = {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "uuid": str(uuid.uuid4()),
+            "parentUuid": side_root["uuid"],
+            "isSidechain": True,
+        }
+        rows.append(side_root)
+        rows.append(side_boundary)
+        tip = record(
+            "assistant", "assistant", [{"type": "text", "text": "main tip"}], main_tip["uuid"]
+        )
+        rows.append(tip)
+        result, _ = self.run_compact(rows, ceiling_tokens=30_000)
+        report = result.report
+        # the sidechain boundary is ignored (the old code failed the whole pass
+        # with loader-view-error); the whole foreground chain is visible
+        self.assertNotEqual(result.reason, "loader-view-error")
+        self.assertEqual(report["loader_visible_records"], 10)
+        self.assertEqual(report["loader_view_recheck"], "unchanged")
+
+    def test_a_foreground_boundary_still_wins_over_a_newer_sidechain_one(self):
+        rows, _ = boundary_rows(pre=4, post=4, pre_chars=100, post_chars=500)
+        main_tip = rows[-1]
+        side_root = record(
+            "user", "user", [{"type": "text", "text": "side"}], rows[0]["uuid"],
+            isSidechain=True,
+        )
+        side_boundary = {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "uuid": str(uuid.uuid4()),
+            "parentUuid": side_root["uuid"],
+            "isSidechain": True,
+        }
+        rows.append(side_root)
+        rows.append(side_boundary)
+        # a newer MAIN-chain tip after the side branch, so the walk starts on
+        # the foreground chain and the sidechain boundary is not on it
+        rows.append(record(
+            "assistant", "assistant", [{"type": "text", "text": "main tip"}], main_tip["uuid"]
+        ))
+        result, _ = self.run_compact(rows, ceiling_tokens=30_000)
+        report = result.report
+        self.assertNotEqual(result.reason, "loader-view-error")
+        # the FOREGROUND boundary was used: boundary + 4 post-boundary + the tip
+        self.assertEqual(report["loader_visible_records"], 6)
 
 
 if __name__ == "__main__":

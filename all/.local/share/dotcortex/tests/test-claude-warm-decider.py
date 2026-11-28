@@ -59,6 +59,11 @@ class FakeSupervisor:
         self.obj._write_state = lambda: None
         self.obj._debug = lambda *args, **kwargs: None
         self.obj.rearm = lambda *args, **kwargs: None
+        # These tests exercise the NATIVE/decider machinery, so they pin the
+        # mode explicitly: the production default is "deterministic" (round-2
+        # review made the getattr default fail closed).
+        self.obj.compact_mode = "native"
+        self.obj.state_root = None  # D3a merge target (unused for inline JSON)
 
 
 
@@ -117,7 +122,13 @@ class DeciderWarmTests(unittest.TestCase):
             obj.decider_mod_path = Path(directory)
             (obj.decider_mod_path / ".claude-plugin").mkdir()
             (obj.decider_mod_path / ".claude-plugin/plugin.json").write_text("{}")
-            expected = [*obj.argv, "--plugin-dir", directory, "--settings", '{"idleCompaction":false}']
+            expected = [
+                *obj.argv,
+                "--plugin-dir",
+                directory,
+                "--settings",
+                '{"autoCompactEnabled": false, "idleCompaction": false, "precomputeCompactionEnabled": false}',
+            ]
             self.assertEqual(obj._child_argv(), expected)
             obj.argv = expected
             self.assertEqual(obj._child_argv(), expected)

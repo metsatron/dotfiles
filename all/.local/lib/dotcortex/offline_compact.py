@@ -426,11 +426,19 @@ def main_chain(records: list[dict]) -> tuple[list[str], list[dict]]:
 
 @dataclass(frozen=True)
 class LoaderView:
-    """Resume order and additional protected native dependencies by source position."""
+    """Resume order and additional protected native dependencies by source position.
+
+    ``boundary_uuid`` / ``anchor_uuid`` / ``preserved_uuids`` carry the same
+    resolution at uuid level, so a caller can re-run this view on a REWRITTEN
+    copy of the records and prove the resume shape did not move (D1b).
+    """
 
     chain: tuple[int, ...]
     dependencies: frozenset[int]
     protected: frozenset[int]
+    boundary_uuid: str | None = None
+    anchor_uuid: str | None = None
+    preserved_uuids: frozenset[str] = frozenset()
 
     @property
     def positions(self) -> frozenset[int]:
@@ -541,20 +549,23 @@ def loader_visible_positions(
             raise ChainError("conversation has no linked resume tip")
         return LoaderView((), frozenset(), frozenset())
 
+    # The boundary is chosen only among records on the FOREGROUND chain: a
+    # compact_boundary written on a sidechain record is ignored, not fatal
+    # (the loader itself never resumes through a side branch).
     boundary = next(
-        (position for position in reversed(positions.values())
-         if records[position].get("type") == "system"
-         and records[position].get("subtype") == "compact_boundary"), None,
+        (positions[uuid] for uuid in reversed(chain)
+         if uuid in positions
+         and records[positions[uuid]].get("type") == "system"
+         and records[positions[uuid]].get("subtype") == "compact_boundary"), None,
     )
     auxiliary = []
     preserved = []
     anchor = None
     selection = list(reversed(chain))
+    boundary_id = None
     if boundary is not None:
         boundary_record = records[boundary]
         boundary_id = boundary_record["uuid"]
-        if boundary_id not in chain:
-            raise ChainError("latest compact boundary is outside the foreground chain")
         metadata = boundary_record.get("compactMetadata")
         if metadata is not None and not isinstance(metadata, dict):
             raise ChainError("compactMetadata is not an object")
@@ -584,7 +595,14 @@ def loader_visible_positions(
     if isinstance(anchor, str) and anchor in positions:
         protected.add(positions[anchor])
     dependencies = _context_dependencies(records, positions, active) | (protected - set(active))
-    return LoaderView(active, frozenset(dependencies), frozenset(protected) | dependencies)
+    return LoaderView(
+        active,
+        frozenset(dependencies),
+        frozenset(protected) | dependencies,
+        boundary_uuid=boundary_id,
+        anchor_uuid=anchor if isinstance(anchor, str) else None,
+        preserved_uuids=frozenset(preserved),
+    )
 
 
 def repair_orphan_chain(lines: list[str]) -> tuple[list[str], list[dict]]:
@@ -1968,6 +1986,9 @@ def compact(
     # Ledger attachments (see LEDGER_ATTACHMENT_TYPES) are archived whole and then
     # removed; the chain is closed over each one by pointing its children at its
     # parent.  The records list itself keeps its length so positions stay stable.
+    # PROTECTED records (preserved messages, their anchor, and their attached
+    # dependencies -- view.protected) are never dropped: the installed boundary
+    # metadata names them, and a missing preserved UUID is fatal on resume (D1a).
     ledger_positions: set[int] = set()
     dropped_parent: dict[str, object] = {}
     if drop_ledger_attachments:
@@ -1977,6 +1998,7 @@ def compact(
                 payload is not None
                 and payload.get("type") in LEDGER_ATTACHMENT_TYPES
                 and position not in excluded_positions
+                and position not in view.protected
                 and isinstance(record.get("uuid"), str)
                 and record.get("uuid")
             ):
@@ -2031,8 +2053,12 @@ def compact(
     candidates = elidable_candidates(
         records, keep_recent_records, stub_over_chars, include_prose=fold_prose
     )
+    # Elision candidates are the VISIBLE records minus every PROTECTED one:
+    # a preserved record, the anchor or a dependency may never be stubbed (D1a).
     candidates = [
-        candidate for candidate in candidates if candidate.position in visible
+        candidate
+        for candidate in candidates
+        if candidate.position in visible and candidate.position not in view.protected
     ]
     # The newest carried summary ("This session is being continued...") is the
     # one block that says what the work is. It stays verbatim: a pointer to it
@@ -2301,6 +2327,25 @@ def compact(
         report["chain_error"] = str(error)
         chain_after = []
 
+    # D1b: the resolver re-checks its OWN OUTPUT.  The loader view is re-run on
+    # the records as written; a ChainError, or a boundary / anchor / preserved
+    # uuid set that moved, refuses the install -- that is the only proof that
+    # what ships still resumes the way the input did.
+    loader_view_changed: str | None = None
+    try:
+        out_chain, _out_orphans = main_chain(kept_records)
+        out_view = loader_visible_positions(kept_records, out_chain, set())
+        if (
+            out_view.boundary_uuid != view.boundary_uuid
+            or out_view.anchor_uuid != view.anchor_uuid
+            or out_view.preserved_uuids != view.preserved_uuids
+        ):
+            loader_view_changed = "boundary-anchor-or-preserved-changed"
+    except ChainError as error:
+        report["loader_view_error_after"] = str(error)
+        loader_view_changed = "loader-view-unresolvable-after-write"
+    report["loader_view_recheck"] = loader_view_changed or "unchanged"
+
     # Every pointer is a promise about a line on disk: re-read it and check the
     # record it names.  A mismatch means the pointer lies, so nothing ships.
     verification_path = source
@@ -2383,7 +2428,14 @@ def compact(
 
     expected_chain_after = [uuid for uuid in chain_before if uuid not in dropped_parent]
     reason = None
-    if not report["identity_preserved"]:
+    if loader_view_changed:
+        # What was written no longer resolves to the same resume view: refuse.
+        reason = "loader-view-changed"
+        try:
+            out.unlink()
+        except OSError:
+            pass
+    elif not report["identity_preserved"]:
         reason = "identity-not-preserved"
     elif human_changed and (relocated_missing or not fold_prose):
         # A human word may leave the working copy only by becoming an indexed
