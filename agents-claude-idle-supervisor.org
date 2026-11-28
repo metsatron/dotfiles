@@ -758,6 +758,7 @@ def offline_compact_due(
     cache_idle_seconds: float | None,
     usage_limited: bool,
     current_tokens: int | None = None,
+    context_window_tokens: int | None = None,
 ) -> tuple[bool, str]:
     """Is the deterministic pass due?  Delegated to compaction_settings.py (D4b
     size trigger included); without the lib the cold-boundary rule alone runs."""
@@ -769,6 +770,7 @@ def offline_compact_due(
             cache_idle_seconds=cache_idle_seconds,
             usage_limited=usage_limited,
             current_tokens=current_tokens,
+            context_window_tokens=context_window_tokens,
         )
     if status == "active":
         return False, "seat-active"
@@ -3092,6 +3094,8 @@ class Supervisor:
             "channel_debug_log": str(self.debug_log_path) if self.watched_servers else None,
             "status": self.status,
             "current_input_context_tokens": self.current_tokens,
+            "context_window_tokens": getattr(self, "current_context_window_tokens", None),
+            "offline_size_trigger_fraction": 0.8,
             "current_model": self.current_model,
             "post_compact_baseline_tokens": self.post_compact_baseline_tokens,
             "post_compact_baseline_at": self.post_compact_baseline_at,
@@ -3380,6 +3384,9 @@ class Supervisor:
             "policy_sample_count": self.cache_policy.get("sample_count"),
             "policy_session_count": self.cache_policy.get("session_count"),
         }
+        size_settings = _compaction_settings_module()
+        if snapshot_error is None and size_settings is not None and size_settings.size_due(self):
+            return True
         if refreshed_deadline is not None and refreshed_deadline > now():
             self.timer_generation += 1
             self.timer_deadline = refreshed_deadline
@@ -4311,6 +4318,7 @@ class Supervisor:
 
     def _read_snapshot(self) -> tuple[dict | None, str | None]:
         """Read a session-bound snapshot valid for the governed Stop epoch."""
+        self.current_context_window_tokens = None
         try:
             with self.snapshot_path.open(encoding="utf-8") as stream:
                 payload = json.load(stream)
@@ -4325,9 +4333,10 @@ class Supervisor:
         tokens = payload.get("current_input_context_tokens")
         model = payload.get("model")
         timestamp = payload.get("update_timestamp")
-        if not isinstance(tokens, int) or tokens < 0:
+        if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 0:
             return None, "status-token-invalid"
-        if not isinstance(timestamp, (int, float)):
+        if (isinstance(timestamp, bool) or not isinstance(timestamp, (int, float))
+                or not (0 < timestamp <= now() + SNAPSHOT_STOP_SKEW_SECONDS)):
             return None, "status-timestamp-invalid"
         if model is not None and (
             not isinstance(model, str)
@@ -4342,6 +4351,9 @@ class Supervisor:
         ):
             return None, "status-snapshot-before-stop"
         self.current_tokens = tokens
+        capacity = payload.get("context_window_tokens")
+        self.current_context_window_tokens = (
+            capacity if isinstance(capacity, int) and not isinstance(capacity, bool) and capacity > 0 else None)
         self.current_model = model
         self.status_timestamp = float(timestamp)
         self.status_snapshot_epoch = self.completed_turn_epoch
@@ -4626,6 +4638,7 @@ class Supervisor:
             cache_idle_seconds=cache_idle,
             usage_limited=usage_limited,
             current_tokens=self.current_tokens,
+            context_window_tokens=getattr(self, "current_context_window_tokens", None),
         )
 
     def _infer_scope(self) -> str:
@@ -4742,6 +4755,9 @@ class Supervisor:
         if source is None:
             self._guard_offline("failed", reason="no-transcript")
             return "failed", "no-transcript"
+        settings_mod = _compaction_settings_module()
+        if settings_mod is None or not settings_mod.owner_input_quiet(self):
+            return "refused", "pending-input-or-pty"
         workdir = self._compaction_workdir()
         self._guard_offline(
             "start",
@@ -5057,10 +5073,14 @@ class Supervisor:
             purpose == "compact"
             and command == "/compact"
         ):
+            size_settings = _compaction_settings_module()
+            if size_settings is not None and size_settings.size_due(self):
+                self.offline_size_attempt_epoch = (self.session_id, getattr(self, "completed_turn_epoch", None))
             outcome, offline_reason = self._offline_compact_attempt()
             if outcome == "landed":
                 return True
             if outcome == "not-due":
+                self.offline_compact_stage = None
                 # Warm cache, idle seat, large session: nothing to do and nothing
                 # to alarm about.  This is correct behaviour (R-0032), logged as
                 # such so an operator never reads it as a skipped compaction.
@@ -5070,6 +5090,8 @@ class Supervisor:
                 self._write_state()
                 return False
             if outcome == "refused":
+                if self.offline_compact_stage == "trigger":
+                    self.offline_compact_stage = None
                 self.last_gate_rejection_reason = offline_reason
                 self.last_state_transition = f"offline-compact:refused:{offline_reason}"
                 self._guard_log("offline-compact:refused", reason=offline_reason)
@@ -6010,6 +6032,9 @@ class Supervisor:
                     self._release_after_failed_compaction("timeout")
                     self.rearm("compaction-timeout")
                     self._write_state()
+                size_settings = _compaction_settings_module()
+                if size_settings is not None:
+                    size_settings.schedule_size_compaction(self)
                 if self.timer_deadline is not None and now() >= self.timer_deadline:
                     generation = self.timer_generation
                     kind = self.timer_kind
@@ -12123,7 +12148,16 @@ class OfflineCompactModeTests(unittest.TestCase):
         # the floor is a floor: the trigger was never consulted
         self.assertEqual(obj.guard.find("offline-compact:trigger"), [])
 
-    # -- D4b: the operator's size trigger (no default; unset/0 = off) ---------
+    # -- Capacity trigger: actual window required; legacy absolute knobs ignored ---------
+
+    def test_warm_veto_does_not_permanently_latch_engine_running(self):
+        harness=self.harness(mode="deterministic",tokens=300000)
+        owner=harness.obj;owner.cache_idle_seconds=3300;owner.last_normal_stop=time.time()-10
+        self.assertFalse(owner.attempt())
+        self.assertIsNone(owner.offline_compact_stage)
+        owner.last_normal_stop=time.time()-4000
+        self.assertTrue(owner.attempt())
+        self.assertEqual(len(harness.installed_sessions()),1)
 
     def test_size_trigger_unset_leaves_a_warm_cache_not_due(self):
         saved = os.environ.pop("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS", None)
@@ -12166,6 +12200,7 @@ class OfflineCompactModeTests(unittest.TestCase):
                     idle_age=10,
                     cache_idle_seconds=3300,
                     usage_limited=False,
+                    context_window_tokens=625_000,
                     current_tokens=600_000,
                 ),
                 (True, "size-trigger"),
@@ -12177,6 +12212,7 @@ class OfflineCompactModeTests(unittest.TestCase):
                     idle_age=10,
                     cache_idle_seconds=3300,
                     usage_limited=False,
+                    context_window_tokens=625_000,
                     current_tokens=500_000,
                 ),
                 (True, "size-trigger"),
@@ -12188,6 +12224,7 @@ class OfflineCompactModeTests(unittest.TestCase):
                     idle_age=10,
                     cache_idle_seconds=3300,
                     usage_limited=False,
+                    context_window_tokens=625_000,
                     current_tokens=499_999,
                 ),
                 (False, "cache-warm"),
@@ -12199,6 +12236,7 @@ class OfflineCompactModeTests(unittest.TestCase):
                     idle_age=10,
                     cache_idle_seconds=3300,
                     usage_limited=False,
+                    context_window_tokens=625_000,
                     current_tokens=600_000,
                 ),
                 (False, "seat-active"),
@@ -12216,6 +12254,7 @@ class OfflineCompactModeTests(unittest.TestCase):
         try:
             harness = self.harness(mode="deterministic", tokens=900_000)
             obj = harness.obj
+            obj.current_context_window_tokens = 625_000
             obj.cache_idle_seconds = 3300  # warm
             obj.last_normal_stop = time.time() - 120
             self.assertTrue(obj.attempt(command="/compact", purpose="compact"))
@@ -12798,6 +12837,85 @@ class StopFailureOwnershipTests(unittest.TestCase):
              patch.object(warm, "monotonic", side_effect=lambda:next(ticks)):
             self.assertFalse(warm.Supervisor._stop_child_for_relaunch(owner))
         self.assertEqual((owner.pid, owner.master_fd, owner.child_tty), (42, 8, "pty"))
+
+
+class CapacityTriggerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "warm_capacity_trigger")
+        cls.mod = cls.warm._compaction_settings_module()
+
+    def owner(self):
+        import types
+        return types.SimpleNamespace(session_id=SESSION, enabled=True, dirty=True, status="idle",
+            last_normal_stop=time.time()-10, completed_turn_epoch=1, compacting=False,
+            recovery_pending=False, transcript_quiescence_deadline=None,
+            mailcortex_input_dirty=False, offline_compact_retry_count=0,
+            current_tokens=160000, current_context_window_tokens=200000,
+            screen_classifier=types.SimpleNamespace(prompt_input_state=lambda:"empty"),
+            _read_snapshot=lambda:({},None), timer_deadline=time.time()+3300,
+            timer_generation=1, timer_kind="compact", _guard_log=lambda *a,**k:None,
+            _write_state=lambda:None)
+
+    def test_exact_eighty_percent_for_each_reported_capacity(self):
+        for capacity,threshold in [(1000000,800000),(200000,160000)]:
+            self.assertEqual(self.mod.size_trigger_tokens(capacity), threshold)
+            for tokens,expected in [(threshold-1,False),(threshold,True),(threshold+1,True)]:
+                owner=self.owner();owner.current_context_window_tokens=capacity;owner.current_tokens=tokens
+                self.assertEqual(self.mod.size_due(owner),expected)
+        for capacity in [None,True,False,0,-1,200000.5,"200000"]:
+            self.assertEqual(self.mod.size_trigger_tokens(capacity),0)
+
+    def test_pressure_shortens_ttl_and_late_capacity_can_arm(self):
+        owner=self.owner();owner.current_context_window_tokens=None
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        owner.current_context_window_tokens=200000
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+        self.assertLess(owner.timer_deadline-time.time(),1)
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+
+    def test_pressure_preserves_active_draft_and_retry_guards(self):
+        for field,value in [("status","active"),("mailcortex_input_dirty",True),
+                            ("offline_compact_retry_count",1),("completed_turn_epoch",0),
+                            ("recovery_pending",True),("transcript_quiescence_deadline",time.time()+1)]:
+            owner=self.owner();setattr(owner,field,value);deadline=owner.timer_deadline
+            self.assertFalse(self.mod.schedule_size_compaction(owner),(field,value))
+            self.assertEqual(owner.timer_deadline,deadline)
+        owner=self.owner();owner.screen_classifier.prompt_input_state=lambda:"dirty"
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        owner=self.owner();owner._read_snapshot=lambda:(None,"status-session-mismatch")
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        owner=self.owner();owner.offline_size_attempt_epoch=(owner.session_id,owner.completed_turn_epoch)
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        owner.completed_turn_epoch += 1
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+        owner=self.owner();owner.offline_size_attempt_epoch=(owner.session_id,owner.completed_turn_epoch)
+        owner.session_id="new-session"
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+
+    def test_fresh_pressure_is_not_deferred_by_cache_refresh(self):
+        from unittest.mock import patch
+        owner=self.owner();owner.current_model="claude-test";owner.cache_profile="long"
+        owner.cache_policy={"mode":"old"};owner._idle_anchor=lambda:time.time()-10
+        with patch.object(self.warm,"measured_cache_window",return_value=(3300,3600,{"mode":"test"})):
+            self.assertTrue(self.warm.Supervisor._refresh_cache_policy_for_action(owner))
+        self.assertEqual(owner.timer_generation,1)
+
+    def test_stale_pressure_callback_cannot_start_a_pass(self):
+        owner=self.owner();owner.timer_generation=2
+        self.assertFalse(self.warm.Supervisor.attempt(owner,expected_generation=1))
+        self.assertEqual(owner.last_gate_rejection_reason,"stale-timer")
+
+    def test_missing_or_foreign_snapshot_clears_cached_capacity(self):
+        owner=self.owner();owner.channel="claude-test";owner.session_id=SESSION
+        with tempfile.TemporaryDirectory() as tmp:
+            owner.snapshot_path=Path(tmp)/"status.json"
+            self.assertIsNotNone(self.warm.Supervisor._read_snapshot(owner)[1])
+            self.assertIsNone(owner.current_context_window_tokens)
+            owner.current_context_window_tokens=1000000
+            owner.snapshot_path.write_text(json.dumps({"channel":owner.channel,"session_id":"foreign"}))
+            self.assertEqual(self.warm.Supervisor._read_snapshot(owner)[1],"status-session-mismatch")
+            self.assertIsNone(owner.current_context_window_tokens)
 
 
 if __name__ == "__main__":
@@ -13812,19 +13930,55 @@ def env_conflicts(argv: list[str], *, home=None, cwd=None) -> list[dict]:
     return conflicts
 
 
-def size_trigger_tokens() -> int:
-    """CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS, read per call.  NO default.
+def size_trigger_tokens(window_tokens: int | None = None) -> int:
+    """Verified operator Telegram 10690: 80% of the reported seat capacity.
 
-    Unset, empty, non-numeric or 0 means OFF; the operator chooses the number
-    and it is set nowhere in this code (D4b).
+    Unknown capacity stays unknown. A legacy absolute threshold cannot replace
+    the percentage policy, and no model-name guess supplies missing telemetry.
     """
-    raw = os.environ.get("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS", "").strip()
-    if not raw:
+    if isinstance(window_tokens, bool) or not isinstance(window_tokens, int) or window_tokens <= 0:
         return 0
-    try:
-        return int(raw)
-    except ValueError:
-        return 0
+    return (window_tokens * 4 + 4) // 5
+
+
+def size_due(owner) -> bool:
+    threshold = size_trigger_tokens(getattr(owner, "current_context_window_tokens", None))
+    tokens = getattr(owner, "current_tokens", None)
+    return bool(threshold and isinstance(tokens, int) and not isinstance(tokens, bool)
+                and tokens >= threshold)
+
+
+def schedule_size_compaction(owner):
+    """Shorten the existing timer at a genuine idle Stop; retain retry bounds."""
+    if not (getattr(owner, "enabled", False) and getattr(owner, "dirty", False)
+            and getattr(owner, "status", None) == "idle"
+            and getattr(owner, "last_normal_stop", None)
+            and getattr(owner, "completed_turn_epoch", 0) > 0
+            and getattr(owner, "offline_size_attempt_epoch", None) != (owner.session_id, owner.completed_turn_epoch)
+            and getattr(owner, "timer_kind", None) in (None, "compact")
+            and not getattr(owner, "compacting", False)
+            and not getattr(owner, "recovery_pending", False)
+            and not getattr(owner, "transcript_quiescence_deadline", None)
+            and not getattr(owner, "mailcortex_input_dirty", False)
+            and not getattr(owner, "offline_compact_retry_count", 0)):
+        return False
+    classifier = getattr(owner, "screen_classifier", None)
+    if classifier is None or classifier.prompt_input_state() != "empty":
+        return False
+    _, error = owner._read_snapshot()
+    if error or not size_due(owner):
+        return False
+    deadline = time.time() + 0.25
+    if owner.timer_deadline is not None and owner.timer_deadline <= deadline:
+        return False
+    owner.timer_generation += 1
+    owner.timer_deadline = deadline
+    owner.timer_kind = "compact"
+    owner._guard_log("offline-compact:size-armed", fraction=0.8,
+        window_tokens=owner.current_context_window_tokens,
+        trigger_tokens=size_trigger_tokens(owner.current_context_window_tokens))
+    owner._write_state()
+    return True
 
 
 def offline_compact_due(
@@ -13834,18 +13988,12 @@ def offline_compact_due(
     cache_idle_seconds: float | None,
     usage_limited: bool,
     current_tokens: int | None = None,
+    context_window_tokens: int | None = None,
 ) -> tuple[bool, str]:
-    """Is the deterministic pass due?  The cold boundary, plus the size trigger.
+    """Offline-only pressure at 80% reported capacity, plus cache/quota paths.
 
-    A large session is the NORMAL state and is paid for out of the provider
-    prompt cache, so size alone must never trigger a pass -- except the
-    operator-armed CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS (D4b: no default,
-    unset/0 = off): with native auto-compaction off, a busy seat on a warm
-    cache never reaches a cold boundary and would grow into the hard limit.
-    Due when (a) idle and the cache is at/past its compact-before boundary,
-    (b) usage-limited, or (c) the size trigger is set and current_tokens
-    reaches it -- even on a warm cache, reason "size-trigger".  A warm cache
-    on an active seat is CORRECT inaction, ``not-due``, never a failure.
+    Missing capacity suppresses only the pressure path. No absolute native or
+    offline window is substituted; cache-boundary and quota preservation remain.
     """
     if status == "active":
         return False, "seat-active"
@@ -13854,7 +14002,7 @@ def offline_compact_due(
     if idle_age is None or cache_idle_seconds is None:
         return True, "cache-unmeasured"
     if idle_age < cache_idle_seconds:
-        trigger = size_trigger_tokens()
+        trigger = size_trigger_tokens(context_window_tokens)
         if trigger > 0 and current_tokens is not None and current_tokens >= trigger:
             return True, "size-trigger"
         return False, "cache-warm"
@@ -13897,6 +14045,21 @@ def log_env_conflicts(owner, argv: list[str]) -> None:
             file=str(item.get("file", ""))[:200],
             key=str(item.get("key", "")),
         )
+
+
+def owner_input_quiet(owner):
+    """Check draft and pending input before synchronous paging work starts."""
+    try:
+        classifier = getattr(owner, "screen_classifier", None)
+        if (getattr(owner, "status", None) != "idle"
+                or getattr(owner, "mailcortex_input_dirty", False)
+                or classifier is None or classifier.prompt_input_state() != "empty"
+                or not owner._pty_still_owned()):
+            return False
+        selector = getattr(owner, "selector", None)
+        return selector is None or not selector.select(0)
+    except (OSError, ValueError):
+        return False
 
 
 def source_digest_matches(source, digest):

@@ -189,19 +189,55 @@ def env_conflicts(argv: list[str], *, home=None, cwd=None) -> list[dict]:
     return conflicts
 
 
-def size_trigger_tokens() -> int:
-    """CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS, read per call.  NO default.
+def size_trigger_tokens(window_tokens: int | None = None) -> int:
+    """Verified operator Telegram 10690: 80% of the reported seat capacity.
 
-    Unset, empty, non-numeric or 0 means OFF; the operator chooses the number
-    and it is set nowhere in this code (D4b).
+    Unknown capacity stays unknown. A legacy absolute threshold cannot replace
+    the percentage policy, and no model-name guess supplies missing telemetry.
     """
-    raw = os.environ.get("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS", "").strip()
-    if not raw:
+    if isinstance(window_tokens, bool) or not isinstance(window_tokens, int) or window_tokens <= 0:
         return 0
-    try:
-        return int(raw)
-    except ValueError:
-        return 0
+    return (window_tokens * 4 + 4) // 5
+
+
+def size_due(owner) -> bool:
+    threshold = size_trigger_tokens(getattr(owner, "current_context_window_tokens", None))
+    tokens = getattr(owner, "current_tokens", None)
+    return bool(threshold and isinstance(tokens, int) and not isinstance(tokens, bool)
+                and tokens >= threshold)
+
+
+def schedule_size_compaction(owner):
+    """Shorten the existing timer at a genuine idle Stop; retain retry bounds."""
+    if not (getattr(owner, "enabled", False) and getattr(owner, "dirty", False)
+            and getattr(owner, "status", None) == "idle"
+            and getattr(owner, "last_normal_stop", None)
+            and getattr(owner, "completed_turn_epoch", 0) > 0
+            and getattr(owner, "offline_size_attempt_epoch", None) != (owner.session_id, owner.completed_turn_epoch)
+            and getattr(owner, "timer_kind", None) in (None, "compact")
+            and not getattr(owner, "compacting", False)
+            and not getattr(owner, "recovery_pending", False)
+            and not getattr(owner, "transcript_quiescence_deadline", None)
+            and not getattr(owner, "mailcortex_input_dirty", False)
+            and not getattr(owner, "offline_compact_retry_count", 0)):
+        return False
+    classifier = getattr(owner, "screen_classifier", None)
+    if classifier is None or classifier.prompt_input_state() != "empty":
+        return False
+    _, error = owner._read_snapshot()
+    if error or not size_due(owner):
+        return False
+    deadline = time.time() + 0.25
+    if owner.timer_deadline is not None and owner.timer_deadline <= deadline:
+        return False
+    owner.timer_generation += 1
+    owner.timer_deadline = deadline
+    owner.timer_kind = "compact"
+    owner._guard_log("offline-compact:size-armed", fraction=0.8,
+        window_tokens=owner.current_context_window_tokens,
+        trigger_tokens=size_trigger_tokens(owner.current_context_window_tokens))
+    owner._write_state()
+    return True
 
 
 def offline_compact_due(
@@ -211,18 +247,12 @@ def offline_compact_due(
     cache_idle_seconds: float | None,
     usage_limited: bool,
     current_tokens: int | None = None,
+    context_window_tokens: int | None = None,
 ) -> tuple[bool, str]:
-    """Is the deterministic pass due?  The cold boundary, plus the size trigger.
+    """Offline-only pressure at 80% reported capacity, plus cache/quota paths.
 
-    A large session is the NORMAL state and is paid for out of the provider
-    prompt cache, so size alone must never trigger a pass -- except the
-    operator-armed CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS (D4b: no default,
-    unset/0 = off): with native auto-compaction off, a busy seat on a warm
-    cache never reaches a cold boundary and would grow into the hard limit.
-    Due when (a) idle and the cache is at/past its compact-before boundary,
-    (b) usage-limited, or (c) the size trigger is set and current_tokens
-    reaches it -- even on a warm cache, reason "size-trigger".  A warm cache
-    on an active seat is CORRECT inaction, ``not-due``, never a failure.
+    Missing capacity suppresses only the pressure path. No absolute native or
+    offline window is substituted; cache-boundary and quota preservation remain.
     """
     if status == "active":
         return False, "seat-active"
@@ -231,7 +261,7 @@ def offline_compact_due(
     if idle_age is None or cache_idle_seconds is None:
         return True, "cache-unmeasured"
     if idle_age < cache_idle_seconds:
-        trigger = size_trigger_tokens()
+        trigger = size_trigger_tokens(context_window_tokens)
         if trigger > 0 and current_tokens is not None and current_tokens >= trigger:
             return True, "size-trigger"
         return False, "cache-warm"
@@ -274,6 +304,21 @@ def log_env_conflicts(owner, argv: list[str]) -> None:
             file=str(item.get("file", ""))[:200],
             key=str(item.get("key", "")),
         )
+
+
+def owner_input_quiet(owner):
+    """Check draft and pending input before synchronous paging work starts."""
+    try:
+        classifier = getattr(owner, "screen_classifier", None)
+        if (getattr(owner, "status", None) != "idle"
+                or getattr(owner, "mailcortex_input_dirty", False)
+                or classifier is None or classifier.prompt_input_state() != "empty"
+                or not owner._pty_still_owned()):
+            return False
+        selector = getattr(owner, "selector", None)
+        return selector is None or not selector.select(0)
+    except (OSError, ValueError):
+        return False
 
 
 def source_digest_matches(source, digest):
