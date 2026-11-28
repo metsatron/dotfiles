@@ -70,8 +70,10 @@ test('switch to Work after typing is rejected by final send guard', async () => 
   assert.equal(h.effects.includes('Enter'), false);
 });
 
-for (const model of ['GPT-6', 'GPT-6.2']) {
-  test(`${model} on High in ordinary Chat passes read-only verification`, async () => {
+// Harness limit: querySelectorAll returns only the first (checked) picker row, so
+// multi-row checked states need a dedicated harness; this suite cannot express them.
+for (const model of ['GPT-6', 'GPT-6.2', 'GPT-6.2\nLeaving on January 14']) {
+  test(`${JSON.stringify(model)} on High in ordinary Chat passes read-only verification`, async () => {
     const h = harness({ model });
     const receipt = await h.controller.verifyResearchLane();
     assert.equal(receipt.ok, true);
