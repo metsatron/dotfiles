@@ -740,21 +740,19 @@ def offline_compact_due(
     idle_age: float | None,
     cache_idle_seconds: float | None,
     usage_limited: bool,
+    current_tokens: int | None = None,
 ) -> tuple[bool, str]:
-    """Is the deterministic pass due?  The cold boundary, not the transcript size.
-
-    A large session is the NORMAL state and is paid for out of the provider
-    prompt cache, so size alone must never trigger a pass.  It is due when
-
-      (a) the seat is idle and the measured cache window says the cache is at or
-          past its compact-before boundary, or
-      (b) the provider is usage-limited, so the paid path cannot run at all.
-
-    If the cache is warm and the seat is active, doing nothing is CORRECT
-    behaviour, not a skipped compaction -- the caller logs it as ``not-due`` and
-    never as a failure.  Without a measurement the armed timer is the only
-    evidence there is, and it has already fired: warmth is never invented.
-    """
+    """Is the deterministic pass due?  Delegated to compaction_settings.py (D4b
+    size trigger included); without the lib the cold-boundary rule alone runs."""
+    mod = _compaction_settings_module()
+    if mod is not None:
+        return mod.offline_compact_due(
+            status=status,
+            idle_age=idle_age,
+            cache_idle_seconds=cache_idle_seconds,
+            usage_limited=usage_limited,
+            current_tokens=current_tokens,
+        )
     if status == "active":
         return False, "seat-active"
     if usage_limited:
@@ -809,6 +807,8 @@ def argv_with_session(argv: list[str], session_id: str) -> list[str]:
 TRANSCRIPT_GATE_MAX_SECONDS = env_int("CLAUDE_IDLE_TRANSCRIPT_GATE_MAX_SECONDS", 60 * 60, 60)
 COMPACT_RETRY_SECONDS = env_int("CLAUDE_IDLE_COMPACT_RETRY_SECONDS", 5 * 60, 1)
 COMPACT_TIMEOUT_SECONDS = env_int("CLAUDE_IDLE_COMPACT_TIMEOUT_SECONDS", 15 * 60, 1)
+# D4a: a failed pass retries once after 60 s, then once after 600 s.
+OFFLINE_COMPACT_RETRY_DELAYS = (60.0, 600.0)
 PTY_CHECK_ATTEMPTS = 3
 PTY_CHECK_RETRY_SECONDS = 0.05
 # Gate refusals that cannot clear without a new Stop, a control command, or
@@ -909,6 +909,7 @@ def now() -> float:
 OPERATOR_ALERT_EVENTS = frozenset({
     "offline-compact:failed", "compaction-failed",
     "decider-compact-backoff", "channel-attach-failed",
+    "idle-compaction-settings-unreadable", "native-compaction-env-conflict",
 })
 
 
@@ -1900,23 +1901,24 @@ def _hold_module():
     return module
 
 
-def _offline_compact_module():
-    """Load offline_compact.py (sibling in the dotcortex lib path).
+def _offline_compact_module(name="offline_compact", filename="offline_compact.py"):
+    """Load a dotcortex lib module (offline_compact.py by default); None if absent.
 
-    Returns None when the module is absent: the deterministic mode then fails
-    closed (logged as offline-compact:failed) instead of guessing.
+    None when absent: the deterministic mode then fails closed (logged as
+    offline-compact:failed) instead of guessing.  Registered in sys.modules
+    BEFORE exec so dataclass() can resolve annotations.
     """
     import importlib.util as _util
     import sys as _sys
-    cached = _sys.modules.get("offline_compact")
+    cached = _sys.modules.get(name)
     if cached is not None:
         return cached
     override = os.environ.get("CLAUDE_WARM_OFFLINE_COMPACT_MODULE", "").strip()
-    candidates = [pathlib.Path(override)] if override else []
+    candidates = [pathlib.Path(override)] if override and name == "offline_compact" else []
     candidates.extend(
         (
-            pathlib.Path(__file__).resolve().parent.parent / "lib/dotcortex/offline_compact.py",
-            pathlib.Path.home() / ".local/lib/dotcortex/offline_compact.py",
+            pathlib.Path(__file__).resolve().parent.parent / "lib/dotcortex" / filename,
+            pathlib.Path.home() / ".local/lib/dotcortex" / filename,
         )
     )
     path = None
@@ -1926,16 +1928,20 @@ def _offline_compact_module():
             break
     if path is None:
         return None
-    spec = _util.spec_from_file_location("offline_compact", path)
+    spec = _util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:
         return None
     module = _util.module_from_spec(spec)
-    # Registered before exec: dataclass() resolves annotations through
-    # sys.modules[cls.__module__], so a module missing from sys.modules during
-    # execution fails at the first @dataclass.
-    _sys.modules["offline_compact"] = module
+    _sys.modules[name] = module
     spec.loader.exec_module(module)
     return module
+
+
+# D3a/D3c/D4a helpers live in compaction_settings.py because this source block
+# sits at org-babel's regexp limit.
+_compaction_settings_module = lambda: _offline_compact_module(
+    "dotcortex_compaction_settings", "compaction_settings.py"
+)
 
 
 def _hold_profile():
@@ -2986,9 +2992,12 @@ class Supervisor:
             scope=self._infer_scope(),
             harness_index_tokens=OFFLINE_COMPACT_HARNESS_INDEX_TOKENS,
             harness_override_tokens=OFFLINE_COMPACT_HARNESS_OVERRIDE,
-            trigger="cold-cache-or-usage-limited",
+            trigger="cold-cache-or-usage-limited-or-size-trigger",
             floor_tokens=MIN_TOKENS,
         )
+        _settings = _compaction_settings_module()  # D3c, once at start
+        if _settings is not None:
+            _settings.log_env_conflicts(self, self.argv)
         self._write_state()
 
     def _default_recovery_command(self) -> str | None:
@@ -3091,7 +3100,7 @@ class Supervisor:
             "last_gate_rejection_reason": self.last_gate_rejection_reason,
             "last_injection_result": self.last_injection_result,
             "last_state_transition": self.last_state_transition,
-            "compact_mode": getattr(self, "compact_mode", "native"),
+            "compact_mode": getattr(self, "compact_mode", "deterministic"),
             "preservation_request_id": self.preservation_request_id,
             "preservation_reservation_id": self.preservation_reservation_id,
             "preservation_state": self.preservation_state,
@@ -4053,10 +4062,10 @@ class Supervisor:
         # engine's back and overwrite the stubs-and-pointers index with a prose
         # summary, so it is removed from the child env when inherited.
         environment.pop("CLAUDE_CODE_AUTO_COMPACT_WINDOW", None)
+        child_argv = self._child_argv()  # before the fork: D3a may raise here
         pid, master_fd = pty.fork()
         if pid == 0:
             try:
-                child_argv = self._child_argv()
                 os.execvpe(self.executable, [self.executable, *child_argv], environment)
             except BaseException as error:
                 print(f"claude-warm: failed to exec Claude: {error}", file=sys.stderr)
@@ -4259,16 +4268,12 @@ class Supervisor:
             argument == "--debug" or argument.startswith("--debug-") for argument in argv
         ):
             argv.extend(["--debug-file", str(self.debug_log_path)])
-        if not any(
-            argument == "--settings" or argument.startswith("--settings=") for argument in argv
-        ):
-            # Claude's idle compaction is disabled on every supervised child;
-            # the offline engine is the only compaction (Mètsàtron's order).
-            argv.extend(["--settings", '{"idleCompaction":false}'])
-        else:
-            # A launcher that already carries --settings is left alone, loudly.
-            self._guard_log("idle-compaction-settings-present")
-        return argv
+        # D3a: merge the required compaction keys into any --settings (never
+        # skip it); an unreadable source raises and refuses the launch.
+        mod = _compaction_settings_module()
+        if mod is None:
+            raise RuntimeError("compaction_settings lib missing; refusing to launch")
+        return mod.apply_child_settings(self, argv)
 
     def _read_snapshot(self) -> tuple[dict | None, str | None]:
         """Read a session-bound snapshot valid for the governed Stop epoch."""
@@ -4582,6 +4587,7 @@ class Supervisor:
             idle_age=self._offline_idle_age(),
             cache_idle_seconds=cache_idle,
             usage_limited=usage_limited,
+            current_tokens=self.current_tokens,
         )
 
     def _infer_scope(self) -> str:
@@ -4973,7 +4979,7 @@ class Supervisor:
         if (
             purpose == "compact"
             and command == "/compact"
-            and getattr(self, "compact_mode", "native") == "deterministic"
+            and getattr(self, "compact_mode", "deterministic") == "deterministic"
         ):
             outcome, offline_reason = self._offline_compact_attempt()
             if outcome == "landed":
@@ -4998,12 +5004,13 @@ class Supervisor:
             # _offline_compact_attempt already logged offline-compact:failed via
             # _guard_offline, and that event is in OPERATOR_ALERT_EVENTS, which
             # _guard_log routes to operator_alert -- that is how the failure
-            # reaches the operator.  No /compact and no /compact
-            # decider-local-only may ever be injected from here, and no timer is
-            # re-armed after a failure (a deterministic failure would loop);
-            # the next turn's Stop re-arms naturally.
+            # reaches the operator; no /compact is ever injected from here.
+            # D4a: bounded retries (60 s, 600 s) via the same branch.
             self.last_gate_rejection_reason = offline_reason
             self.last_state_transition = f"offline-compact:failed:{offline_reason}"
+            _s = _compaction_settings_module()
+            if _s is not None:
+                _s.schedule_offline_retry(self, OFFLINE_COMPACT_RETRY_DELAYS)
             self._write_state()
             return False
         # Every governor caller, including the idle timer and preservation,
@@ -5278,6 +5285,7 @@ class Supervisor:
             self.last_lifecycle_activity = current
             self.last_local_input = None
             self.transcript_activity_at = None
+            self.offline_compact_retry_count = 0  # D4a: new Stop, fresh budget
             if self.preservation_state == "requested":
                 self._guard_log(
                     "preservation-safe-boundary",
@@ -6145,11 +6153,11 @@ def main(argv: list[str]) -> int:
         print("CLAUDE_IDLE_COMPACT_MODE=deterministic -- the only mode: a local, provider-")
         print("free pass over a transcript copy.  Any other value (including native) is")
         print("refused at startup and logged as offline-compact:native-refused.  Every child")
-        print("runs with DISABLE_AUTO_COMPACT=1, no CLAUDE_CODE_AUTO_COMPACT_WINDOW and")
-        print("--settings '{\"idleCompaction\":false}', so no native compaction can fire)")
-        print("  deterministic is due at the COLD CACHE BOUNDARY (idle + cache at/over its")
-        print("  compact-before window) or when the provider is usage-limited -- never")
-        print("  merely because the transcript is large; MIN_TOKENS is only a floor)")
+        print("runs with DISABLE_AUTO_COMPACT=1, no CLAUDE_CODE_AUTO_COMPACT_WINDOW and a")
+        print("merged --settings forcing the three compaction keys false; an unreadable")
+        print("--settings refuses the launch, a native-knob env block logs a conflict)")
+        print("  due at the COLD CACHE BOUNDARY or when usage-limited -- never merely because")
+        print("  the transcript is large; MIN_TOKENS is only a floor)")
         print("CLAUDE_IDLE_COMPACT_CEILING_TOKENS (total cold reload), CLAUDE_IDLE_COMPACT_CHARS_PER_TOKEN,")
         print("CLAUDE_IDLE_COMPACT_KEEP_RECENT_RECORDS, CLAUDE_IDLE_COMPACT_STUB_OVER_CHARS,")
         print("CLAUDE_IDLE_COMPACT_GROUP_POINTERS=1|0 (group elisions by task into one")
@@ -7321,6 +7329,11 @@ class FakeSupervisor:
         self.obj._write_state = lambda: None
         self.obj._debug = lambda *args, **kwargs: None
         self.obj.rearm = lambda *args, **kwargs: None
+        # These tests exercise the NATIVE/decider machinery, so they pin the
+        # mode explicitly: the production default is "deterministic" (round-2
+        # review made the getattr default fail closed).
+        self.obj.compact_mode = "native"
+        self.obj.state_root = None  # D3a merge target (unused for inline JSON)
 
 
 
@@ -7379,7 +7392,13 @@ class DeciderWarmTests(unittest.TestCase):
             obj.decider_mod_path = Path(directory)
             (obj.decider_mod_path / ".claude-plugin").mkdir()
             (obj.decider_mod_path / ".claude-plugin/plugin.json").write_text("{}")
-            expected = [*obj.argv, "--plugin-dir", directory, "--settings", '{"idleCompaction":false}']
+            expected = [
+                *obj.argv,
+                "--plugin-dir",
+                directory,
+                "--settings",
+                '{"autoCompactEnabled": false, "idleCompaction": false, "precomputeCompactionEnabled": false}',
+            ]
             self.assertEqual(obj._child_argv(), expected)
             obj.argv = expected
             self.assertEqual(obj._child_argv(), expected)
@@ -7839,11 +7858,19 @@ def main_chain(records: list[dict]) -> tuple[list[str], list[dict]]:
 
 @dataclass(frozen=True)
 class LoaderView:
-    """Resume order and additional protected native dependencies by source position."""
+    """Resume order and additional protected native dependencies by source position.
+
+    ``boundary_uuid`` / ``anchor_uuid`` / ``preserved_uuids`` carry the same
+    resolution at uuid level, so a caller can re-run this view on a REWRITTEN
+    copy of the records and prove the resume shape did not move (D1b).
+    """
 
     chain: tuple[int, ...]
     dependencies: frozenset[int]
     protected: frozenset[int]
+    boundary_uuid: str | None = None
+    anchor_uuid: str | None = None
+    preserved_uuids: frozenset[str] = frozenset()
 
     @property
     def positions(self) -> frozenset[int]:
@@ -7954,20 +7981,23 @@ def loader_visible_positions(
             raise ChainError("conversation has no linked resume tip")
         return LoaderView((), frozenset(), frozenset())
 
+    # The boundary is chosen only among records on the FOREGROUND chain: a
+    # compact_boundary written on a sidechain record is ignored, not fatal
+    # (the loader itself never resumes through a side branch).
     boundary = next(
-        (position for position in reversed(positions.values())
-         if records[position].get("type") == "system"
-         and records[position].get("subtype") == "compact_boundary"), None,
+        (positions[uuid] for uuid in reversed(chain)
+         if uuid in positions
+         and records[positions[uuid]].get("type") == "system"
+         and records[positions[uuid]].get("subtype") == "compact_boundary"), None,
     )
     auxiliary = []
     preserved = []
     anchor = None
     selection = list(reversed(chain))
+    boundary_id = None
     if boundary is not None:
         boundary_record = records[boundary]
         boundary_id = boundary_record["uuid"]
-        if boundary_id not in chain:
-            raise ChainError("latest compact boundary is outside the foreground chain")
         metadata = boundary_record.get("compactMetadata")
         if metadata is not None and not isinstance(metadata, dict):
             raise ChainError("compactMetadata is not an object")
@@ -7997,7 +8027,14 @@ def loader_visible_positions(
     if isinstance(anchor, str) and anchor in positions:
         protected.add(positions[anchor])
     dependencies = _context_dependencies(records, positions, active) | (protected - set(active))
-    return LoaderView(active, frozenset(dependencies), frozenset(protected) | dependencies)
+    return LoaderView(
+        active,
+        frozenset(dependencies),
+        frozenset(protected) | dependencies,
+        boundary_uuid=boundary_id,
+        anchor_uuid=anchor if isinstance(anchor, str) else None,
+        preserved_uuids=frozenset(preserved),
+    )
 
 
 def repair_orphan_chain(lines: list[str]) -> tuple[list[str], list[dict]]:
@@ -9381,6 +9418,9 @@ def compact(
     # Ledger attachments (see LEDGER_ATTACHMENT_TYPES) are archived whole and then
     # removed; the chain is closed over each one by pointing its children at its
     # parent.  The records list itself keeps its length so positions stay stable.
+    # PROTECTED records (preserved messages, their anchor, and their attached
+    # dependencies -- view.protected) are never dropped: the installed boundary
+    # metadata names them, and a missing preserved UUID is fatal on resume (D1a).
     ledger_positions: set[int] = set()
     dropped_parent: dict[str, object] = {}
     if drop_ledger_attachments:
@@ -9390,6 +9430,7 @@ def compact(
                 payload is not None
                 and payload.get("type") in LEDGER_ATTACHMENT_TYPES
                 and position not in excluded_positions
+                and position not in view.protected
                 and isinstance(record.get("uuid"), str)
                 and record.get("uuid")
             ):
@@ -9444,8 +9485,12 @@ def compact(
     candidates = elidable_candidates(
         records, keep_recent_records, stub_over_chars, include_prose=fold_prose
     )
+    # Elision candidates are the VISIBLE records minus every PROTECTED one:
+    # a preserved record, the anchor or a dependency may never be stubbed (D1a).
     candidates = [
-        candidate for candidate in candidates if candidate.position in visible
+        candidate
+        for candidate in candidates
+        if candidate.position in visible and candidate.position not in view.protected
     ]
     # The newest carried summary ("This session is being continued...") is the
     # one block that says what the work is. It stays verbatim: a pointer to it
@@ -9714,6 +9759,25 @@ def compact(
         report["chain_error"] = str(error)
         chain_after = []
 
+    # D1b: the resolver re-checks its OWN OUTPUT.  The loader view is re-run on
+    # the records as written; a ChainError, or a boundary / anchor / preserved
+    # uuid set that moved, refuses the install -- that is the only proof that
+    # what ships still resumes the way the input did.
+    loader_view_changed: str | None = None
+    try:
+        out_chain, _out_orphans = main_chain(kept_records)
+        out_view = loader_visible_positions(kept_records, out_chain, set())
+        if (
+            out_view.boundary_uuid != view.boundary_uuid
+            or out_view.anchor_uuid != view.anchor_uuid
+            or out_view.preserved_uuids != view.preserved_uuids
+        ):
+            loader_view_changed = "boundary-anchor-or-preserved-changed"
+    except ChainError as error:
+        report["loader_view_error_after"] = str(error)
+        loader_view_changed = "loader-view-unresolvable-after-write"
+    report["loader_view_recheck"] = loader_view_changed or "unchanged"
+
     # Every pointer is a promise about a line on disk: re-read it and check the
     # record it names.  A mismatch means the pointer lies, so nothing ships.
     verification_path = source
@@ -9796,7 +9860,14 @@ def compact(
 
     expected_chain_after = [uuid for uuid in chain_before if uuid not in dropped_parent]
     reason = None
-    if not report["identity_preserved"]:
+    if loader_view_changed:
+        # What was written no longer resolves to the same resume view: refuse.
+        reason = "loader-view-changed"
+        try:
+            out.unlink()
+        except OSError:
+            pass
+    elif not report["identity_preserved"]:
         reason = "identity-not-preserved"
     elif human_changed and (relocated_missing or not fold_prose):
         # A human word may leave the working copy only by becoming an indexed
@@ -10194,7 +10265,10 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(report["loader_visible_records"], 6)
         self.assertEqual(report["text_chars_before"], post_chars + 10_000)
         self.assertEqual(report["text_chars_whole_file_before"], post_chars + 10_000 + pre_chars)
-        self.assertTrue(result.ok, result.reason)
+        # D1a: the preserved records are protected, so they may no longer be
+        # elided to meet the ceiling -- the pass refuses rather than stubbing them
+        self.assertEqual(result.reason, "ceiling-not-met")
+        self.assertEqual(report["loader_view_recheck"], "unchanged")
 
     def test_preserved_segment_is_counted_in_the_visible_view(self):
         rows, _ = boundary_rows(pre=4, post=3, pre_chars=100, post_chars=500)
@@ -10259,6 +10333,206 @@ class ContextTests(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertEqual(result.reason, "loader-view-error")
         self.assertIn("sidechain", result.report["loader_view_error"])
+
+    # -- D1a: protected records are never elided or dropped --------------------
+
+    def test_a_preserved_ledger_attachment_is_never_dropped(self):
+        """A ledger-type attachment that is a preserved UUID survives whole (D1a):
+        dropping it would leave the boundary metadata naming a missing UUID."""
+        rows, _ = boundary_rows(pre=3, post=3, pre_chars=100, post_chars=500)
+        ledger = {
+            "type": "attachment",
+            "uuid": str(uuid.uuid4()),
+            "parentUuid": rows[0]["uuid"],
+            "attachment": {"type": "instructions", "content": "L" * 5_000},
+        }
+        rows.insert(2, ledger)
+        boundary = boundary_of(rows)
+        anchor = rows[rows.index(boundary) + 1]["uuid"]
+        boundary["compactMetadata"] = {
+            "preservedMessages": {"anchorUuid": anchor, "uuids": [ledger["uuid"]], "allUuids": []}
+        }
+        result, written = self.run_compact(rows, ceiling_tokens=50_000)
+        report = result.report
+        self.assertEqual(report["attachment_records_dropped"], 0)
+        kept = [row for row in written if row.get("uuid") == ledger["uuid"]]
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["attachment"]["content"], "L" * 5_000)
+        self.assertEqual(report["loader_view_recheck"], "unchanged")
+        self.assertIn(result.reason, (None, "no-elision-needed"))
+
+    def test_a_preserved_segment_head_ledger_attachment_is_never_dropped(self):
+        """A ledger-type attachment that is the HEAD of a preservedSegment survives (D1a)."""
+        rows, _ = boundary_rows(pre=3, post=3, pre_chars=100, post_chars=500)
+        ledger = {
+            "type": "attachment",
+            "uuid": str(uuid.uuid4()),
+            "parentUuid": rows[0]["uuid"],
+            "attachment": {"type": "prompt_snapshot", "content": "L" * 5_000},
+        }
+        rows.insert(2, ledger)
+        child = record(
+            "user", "user",
+            [{"type": "tool_result", "tool_use_id": "t", "content": "T" * 400}],
+            ledger["uuid"],
+        )
+        rows.insert(3, child)
+        boundary = boundary_of(rows)
+        anchor = rows[rows.index(boundary) + 1]["uuid"]
+        boundary["compactMetadata"] = {
+            "preservedSegment": {
+                "headUuid": ledger["uuid"],
+                "tailUuid": child["uuid"],
+                "anchorUuid": anchor,
+            }
+        }
+        result, written = self.run_compact(rows, ceiling_tokens=50_000)
+        report = result.report
+        self.assertEqual(report["attachment_records_dropped"], 0)
+        kept = [row for row in written if row.get("uuid") == ledger["uuid"]]
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["attachment"]["content"], "L" * 5_000)
+        self.assertEqual(report["loader_view_recheck"], "unchanged")
+        self.assertIn(result.reason, (None, "no-elision-needed"))
+
+    def test_preserved_records_are_never_stubbed(self):
+        """A preserved record with a big elidable block keeps its text verbatim (D1a)."""
+        rows, _ = boundary_rows(pre=6, post=3, pre_chars=100, post_chars=500)
+        big = record(
+            "user", "user",
+            [{"type": "tool_result", "tool_use_id": "big", "content": "B" * 20_000}],
+            rows[0]["uuid"],
+        )
+        rows.insert(2, big)
+        boundary = boundary_of(rows)
+        anchor = rows[rows.index(boundary) + 1]["uuid"]
+        boundary["compactMetadata"] = {
+            "preservedMessages": {"anchorUuid": anchor, "uuids": [big["uuid"]], "allUuids": []}
+        }
+        result, written = self.run_compact(rows, ceiling_tokens=30_000)
+        report = result.report
+        kept = [row for row in written if row.get("uuid") == big["uuid"]]
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["message"]["content"][0]["content"], "B" * 20_000)
+        self.assertNotIn("[elided", json.dumps(kept[0]))
+        self.assertEqual(report["loader_view_recheck"], "unchanged")
+
+    # -- D1b: the output loader view is re-checked -----------------------------
+
+    def test_the_output_loader_view_is_rechecked_and_unchanged_on_a_pass(self):
+        rows, _ = boundary_rows(pre=4, post=4, pre_chars=100, post_chars=500)
+        result, _ = self.run_compact(rows, ceiling_tokens=30_000)
+        self.assertEqual(result.report["loader_view_recheck"], "unchanged")
+
+    def test_a_changed_output_loader_view_refuses_with_loader_view_changed(self):
+        """D1b refusal: if the written records resolve to a different boundary,
+        the install is refused with reason loader-view-changed."""
+        rows, _ = boundary_rows(pre=4, post=4, pre_chars=100, post_chars=500)
+        real = oc.loader_visible_positions
+        calls = {"n": 0}
+
+        def tampered(records, chain, excluded=None):
+            calls["n"] += 1
+            view = real(records, chain, excluded)
+            if calls["n"] == 2:  # the re-run on the OUTPUT records
+                return oc.LoaderView(
+                    view.chain,
+                    view.dependencies,
+                    view.protected,
+                    boundary_uuid="00000000-0000-4000-8000-000000000000",
+                )
+            return view
+
+        oc.loader_visible_positions = tampered
+        try:
+            result, written = self.run_compact(rows, ceiling_tokens=30_000)
+        finally:
+            oc.loader_visible_positions = real
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "loader-view-changed")
+        self.assertEqual(
+            result.report["loader_view_recheck"], "boundary-anchor-or-preserved-changed"
+        )
+        self.assertEqual(written, [])  # the output file was removed again
+
+    def test_an_unresolvable_output_loader_view_refuses_with_loader_view_changed(self):
+        """D1b refusal: a ChainError when re-running the view on the output."""
+        rows, _ = boundary_rows(pre=4, post=4, pre_chars=100, post_chars=500)
+        real = oc.loader_visible_positions
+        calls = {"n": 0}
+
+        def raising(records, chain, excluded=None):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise oc.ChainError("boom")
+            return real(records, chain, excluded)
+
+        oc.loader_visible_positions = raising
+        try:
+            result, _ = self.run_compact(rows, ceiling_tokens=30_000)
+        finally:
+            oc.loader_visible_positions = real
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "loader-view-changed")
+        self.assertEqual(result.report["loader_view_recheck"], "loader-view-unresolvable-after-write")
+        self.assertIn("boom", result.report["loader_view_error_after"])
+
+    # -- D1 nit: a boundary on a sidechain record is ignored, not fatal --------
+
+    def test_a_boundary_on_a_sidechain_record_is_ignored_not_fatal(self):
+        rows = chain_rows(length=8)  # 9 records: summary + 8 turns
+        main_tip = rows[-1]
+        side_root = record(
+            "user", "user", [{"type": "text", "text": "side root"}], rows[0]["uuid"],
+            isSidechain=True,
+        )
+        side_boundary = {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "uuid": str(uuid.uuid4()),
+            "parentUuid": side_root["uuid"],
+            "isSidechain": True,
+        }
+        rows.append(side_root)
+        rows.append(side_boundary)
+        tip = record(
+            "assistant", "assistant", [{"type": "text", "text": "main tip"}], main_tip["uuid"]
+        )
+        rows.append(tip)
+        result, _ = self.run_compact(rows, ceiling_tokens=30_000)
+        report = result.report
+        # the sidechain boundary is ignored (the old code failed the whole pass
+        # with loader-view-error); the whole foreground chain is visible
+        self.assertNotEqual(result.reason, "loader-view-error")
+        self.assertEqual(report["loader_visible_records"], 10)
+        self.assertEqual(report["loader_view_recheck"], "unchanged")
+
+    def test_a_foreground_boundary_still_wins_over_a_newer_sidechain_one(self):
+        rows, _ = boundary_rows(pre=4, post=4, pre_chars=100, post_chars=500)
+        main_tip = rows[-1]
+        side_root = record(
+            "user", "user", [{"type": "text", "text": "side"}], rows[0]["uuid"],
+            isSidechain=True,
+        )
+        side_boundary = {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "uuid": str(uuid.uuid4()),
+            "parentUuid": side_root["uuid"],
+            "isSidechain": True,
+        }
+        rows.append(side_root)
+        rows.append(side_boundary)
+        # a newer MAIN-chain tip after the side branch, so the walk starts on
+        # the foreground chain and the sidechain boundary is not on it
+        rows.append(record(
+            "assistant", "assistant", [{"type": "text", "text": "main tip"}], main_tip["uuid"]
+        ))
+        result, _ = self.run_compact(rows, ceiling_tokens=30_000)
+        report = result.report
+        self.assertNotEqual(result.reason, "loader-view-error")
+        # the FOREGROUND boundary was used: boundary + 4 post-boundary + the tip
+        self.assertEqual(report["loader_visible_records"], 6)
 
 
 if __name__ == "__main__":
@@ -10426,6 +10700,10 @@ class Harness:
         obj.recovery_pending = False
         obj.recovery_callable = None
         obj.recovery_command = None
+        obj.recovery_ignore_next_stop = False
+        obj.recovery_awaiting = False
+        obj.recovery_command_inflight = False
+        obj.recovery_expected_stop = False
         obj.preservation_state = None
         obj.preservation_request_id = None
         obj.cache_ttl_seconds = 3600
@@ -10444,6 +10722,8 @@ class Harness:
         }
         obj.watched_servers = ()
         obj.development_channel_opt_ins = ()
+        obj.accepted_development_channels = ()
+        obj.development_channel_acceptance_closed_reason = None
         obj.timer_generation = 0
         obj.timer_deadline = None
         obj.timer_kind = None
@@ -10460,6 +10740,11 @@ class Harness:
         obj.offline_compact_chars_per_token = 4.0
         obj.offline_compact_stage = None
         obj.session_override = None
+        obj.state_root = self.state_dir  # D3a: merged child settings land here
+        obj.rearm_count = 0
+        obj.offline_compact_retry_count = 0  # D4a
+        obj.lifecycle_health = "wired"
+        obj.completed_turn_epoch = 0
         obj.argv = ["claude", "--resume", SESSION]
         obj.decider_mod_path = tmp / "no-mod"
         obj.pid = os.getpid()  # a live pid, so child_alive() passes without forking
@@ -10580,13 +10865,19 @@ class OfflineCompactModeTests(unittest.TestCase):
             self.module.compact = real_compact
 
         # the deterministic failure is the end of the road: no /compact, no
-        # /compact decider-local-only, no waiting, no native fallback, no re-arm
+        # /compact decider-local-only, no waiting, no native fallback
         self.assertEqual(read_written(harness.read_fd), b"")
         self.assertEqual(harness.installed_sessions(), [])
         self.assertEqual(obj.session_id, SESSION)
         self.assertEqual(harness.stops, 0)
         self.assertEqual(obj.launches, [])
-        self.assertIsNone(obj.timer_deadline)
+        # D4a: the failure arms exactly ONE bounded retry (60 s), deterministic only
+        self.assertIsNotNone(obj.timer_deadline)
+        self.assertEqual(obj.timer_kind, "compact")
+        self.assertEqual(obj.offline_compact_retry_count, 1)
+        self.assertLessEqual(obj.timer_deadline - time.time(), 60.0 + 5)
+        rearmed = [f for e, f in obj.guard.events if e == "rearmed"]
+        self.assertTrue(rearmed and rearmed[-1]["reason"] == "offline-compact-retry:1")
         failures = obj.guard.find("offline-compact:failed")
         self.assertTrue(failures)
         self.assertEqual(failures[-1]["reason"], "compactor-error:RuntimeError")
@@ -10602,19 +10893,89 @@ class OfflineCompactModeTests(unittest.TestCase):
         self.assertIn("offline-compact:failed", self.warm.OPERATOR_ALERT_EVENTS)
 
     def test_child_argv_disables_idle_compaction_via_settings(self):
+        """No --settings flag: the three required keys are added inline (D3a)."""
         harness = self.harness(mode="deterministic")
         argv = harness.obj._child_argv()
         self.assertIn("--settings", argv)
-        self.assertEqual(argv[argv.index("--settings") + 1], '{"idleCompaction":false}')
+        payload = json.loads(argv[argv.index("--settings") + 1])
+        self.assertEqual(
+            payload,
+            {
+                "idleCompaction": False,
+                "autoCompactEnabled": False,
+                "precomputeCompactionEnabled": False,
+            },
+        )
+        self.assertEqual(argv.count("--settings"), 1)
 
-    def test_child_argv_leaves_an_existing_settings_flag_alone_and_logs_it(self):
+    def test_child_argv_merges_inline_json_settings_keeping_existing_keys(self):
+        """D3a: an inline --settings JSON is parsed, the three keys override, the
+        rest (e.g. hooks) is kept, and the flag is re-serialised in place."""
         harness = self.harness(mode="deterministic")
         obj = harness.obj
-        obj.argv = ["claude", "--settings", '{"other":true}', "--resume", SESSION]
+        obj.argv = [
+            "claude",
+            "--settings",
+            '{"hooks": {"Stop": [{"x": 1}]}, "idleCompaction": true}',
+            "--resume",
+            SESSION,
+        ]
         argv = obj._child_argv()
         self.assertEqual(argv.count("--settings"), 1)
-        self.assertEqual(argv[argv.index("--settings") + 1], '{"other":true}')
-        self.assertIn("idle-compaction-settings-present", obj.guard.names())
+        payload = json.loads(argv[argv.index("--settings") + 1])
+        self.assertEqual(payload["hooks"], {"Stop": [{"x": 1}]})
+        self.assertEqual(payload["idleCompaction"], False)
+        self.assertEqual(payload["autoCompactEnabled"], False)
+        self.assertEqual(payload["precomputeCompactionEnabled"], False)
+        self.assertNotIn("idle-compaction-settings-present", obj.guard.names())
+
+    def test_child_argv_merges_settings_file_into_a_0600_copy_and_keeps_source(self):
+        """D3a: a --settings FILE (root-owned/read-only) is never written; the
+        merged JSON goes to a 0600 file under the state dir, named per channel."""
+        harness = self.harness(mode="deterministic")
+        obj = harness.obj
+        source = self.tmp / "template.json"
+        source.write_text(json.dumps({"hooks": {"Stop": []}, "env": {"X": "1"}}), encoding="utf-8")
+        os.chmod(source, 0o444)  # read-only, as a root-owned template would be
+        before = source.read_bytes()
+        obj.argv = ["claude", "--settings=" + str(source), "--resume", SESSION]
+        argv = obj._child_argv()
+        flags = [a for a in argv if a == "--settings" or a.startswith("--settings=")]
+        self.assertEqual(len(flags), 1)
+        self.assertTrue(flags[0].startswith("--settings="))
+        merged_path = Path(flags[0][len("--settings="):])
+        # the source file is untouched
+        self.assertEqual(source.read_bytes(), before)
+        self.assertEqual(os.stat(source).st_mode & 0o777, 0o444)
+        # the merged copy is 0600, under the state root, named per channel
+        self.assertEqual(merged_path.parent, obj.state_root)
+        self.assertIn(obj.channel, merged_path.name)
+        self.assertEqual(os.stat(merged_path).st_mode & 0o777, 0o600)
+        payload = json.loads(merged_path.read_text(encoding="utf-8"))
+        self.assertEqual(payload["hooks"], {"Stop": []})
+        self.assertEqual(payload["env"], {"X": "1"})
+        self.assertEqual(payload["idleCompaction"], False)
+        self.assertEqual(payload["autoCompactEnabled"], False)
+        self.assertEqual(payload["precomputeCompactionEnabled"], False)
+
+    def test_child_argv_refuses_an_unreadable_settings_file(self):
+        """D3a: an unreadable/unparseable --settings source refuses the launch
+        (raises) and alarms via idle-compaction-settings-unreadable."""
+        harness = self.harness(mode="deterministic")
+        obj = harness.obj
+        missing = self.tmp / "no-such-settings.json"
+        obj.argv = ["claude", "--settings", str(missing), "--resume", SESSION]
+        with self.assertRaises(Exception):
+            obj._child_argv()
+        events = obj.guard.find("idle-compaction-settings-unreadable")
+        self.assertTrue(events, obj.guard.events)
+        self.assertIn(str(missing), events[-1]["file"])
+        self.assertIn("idle-compaction-settings-unreadable", self.warm.OPERATOR_ALERT_EVENTS)
+        # an inline value that is not JSON also refuses
+        obj.argv = ["claude", "--settings", "{not json", "--resume", SESSION]
+        with self.assertRaises(Exception):
+            obj._child_argv()
+        self.assertEqual(len(obj.guard.find("idle-compaction-settings-unreadable")), 2)
 
     # -- 2. deterministic installs a compacted copy, never writes /compact -
 
@@ -11071,7 +11432,10 @@ class OfflineCompactModeTests(unittest.TestCase):
         self.assertEqual(environment.get("DISABLE_AUTO_COMPACT"), "1")
         self.assertNotIn("CLAUDE_CODE_AUTO_COMPACT_WINDOW", environment)
         self.assertIn("--settings", argv)
-        self.assertEqual(argv[argv.index("--settings") + 1], '{"idleCompaction":false}')
+        self.assertEqual(
+            argv[argv.index("--settings") + 1],
+            '{"autoCompactEnabled": false, "idleCompaction": false, "precomputeCompactionEnabled": false}',
+        )
 
     # -- argv rewriting ---------------------------------------------------
 
@@ -11295,6 +11659,300 @@ class OfflineCompactModeTests(unittest.TestCase):
         self.assertEqual(refused[-1]["reason"], "below-token-threshold")
         # the floor is a floor: the trigger was never consulted
         self.assertEqual(obj.guard.find("offline-compact:trigger"), [])
+
+    # -- D4b: the operator's size trigger (no default; unset/0 = off) ---------
+
+    def test_size_trigger_unset_leaves_a_warm_cache_not_due(self):
+        saved = os.environ.pop("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS", None)
+        try:
+            due = self.warm.offline_compact_due
+            self.assertEqual(
+                due(
+                    status="idle",
+                    idle_age=10,
+                    cache_idle_seconds=3300,
+                    usage_limited=False,
+                    current_tokens=900_000,
+                ),
+                (False, "cache-warm"),
+            )
+            os.environ["CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS"] = "0"
+            self.assertEqual(
+                due(
+                    status="idle",
+                    idle_age=10,
+                    cache_idle_seconds=3300,
+                    usage_limited=False,
+                    current_tokens=900_000,
+                ),
+                (False, "cache-warm"),
+            )
+        finally:
+            os.environ.pop("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS", None)
+            if saved is not None:
+                os.environ["CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS"] = saved
+
+    def test_size_trigger_exceeded_makes_a_warm_cache_due_with_size_trigger_reason(self):
+        saved = os.environ.get("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS")
+        os.environ["CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS"] = "500000"
+        try:
+            due = self.warm.offline_compact_due
+            self.assertEqual(
+                due(
+                    status="idle",
+                    idle_age=10,
+                    cache_idle_seconds=3300,
+                    usage_limited=False,
+                    current_tokens=600_000,
+                ),
+                (True, "size-trigger"),
+            )
+            # at or above: exactly at the trigger is due
+            self.assertEqual(
+                due(
+                    status="idle",
+                    idle_age=10,
+                    cache_idle_seconds=3300,
+                    usage_limited=False,
+                    current_tokens=500_000,
+                ),
+                (True, "size-trigger"),
+            )
+            # below the trigger: warm cache stays not-due
+            self.assertEqual(
+                due(
+                    status="idle",
+                    idle_age=10,
+                    cache_idle_seconds=3300,
+                    usage_limited=False,
+                    current_tokens=499_999,
+                ),
+                (False, "cache-warm"),
+            )
+            # an active seat is never size-triggered
+            self.assertEqual(
+                due(
+                    status="active",
+                    idle_age=10,
+                    cache_idle_seconds=3300,
+                    usage_limited=False,
+                    current_tokens=600_000,
+                ),
+                (False, "seat-active"),
+            )
+        finally:
+            os.environ.pop("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS", None)
+            if saved is not None:
+                os.environ["CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS"] = saved
+
+    def test_size_trigger_runs_the_pass_at_the_next_idle_stop_on_a_warm_cache(self):
+        """D4b end-to-end: warm cache + 900k tokens + trigger 500k -> the
+        deterministic pass is due with reason size-trigger and lands."""
+        saved = os.environ.get("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS")
+        os.environ["CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS"] = "500000"
+        try:
+            harness = self.harness(mode="deterministic", tokens=900_000)
+            obj = harness.obj
+            obj.cache_idle_seconds = 3300  # warm
+            obj.last_normal_stop = time.time() - 120
+            self.assertTrue(obj.attempt(command="/compact", purpose="compact"))
+            trigger = obj.guard.find("offline-compact:trigger")[-1]
+            self.assertTrue(trigger["due"])
+            self.assertEqual(trigger["trigger"], "size-trigger")
+            self.assertEqual(len(harness.installed_sessions()), 1)
+            self.assertEqual(read_written(harness.read_fd), b"")
+        finally:
+            os.environ.pop("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS", None)
+            if saved is not None:
+                os.environ["CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS"] = saved
+
+    def test_size_trigger_off_keeps_the_warm_cache_not_due(self):
+        """D4b: unset trigger -> the same warm 900k seat stays not-due."""
+        saved = os.environ.pop("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS", None)
+        try:
+            harness = self.harness(mode="deterministic", tokens=900_000)
+            obj = harness.obj
+            obj.cache_idle_seconds = 3300
+            obj.last_normal_stop = time.time() - 120
+            self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+            trigger = obj.guard.find("offline-compact:trigger")[-1]
+            self.assertFalse(trigger["due"])
+            self.assertEqual(trigger["trigger"], "cache-warm")
+            self.assertEqual(harness.installed_sessions(), [])
+        finally:
+            if saved is not None:
+                os.environ["CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS"] = saved
+
+    # -- D4a: bounded retries of a failed deterministic pass -------------------
+
+    def _failing_harness(self, **kwargs):
+        """A harness whose deterministic pass always fails (compactor error)."""
+        harness = self.harness(mode="deterministic", **kwargs)
+        real_compact = self.module.compact
+
+        def boom(*args, **kw):
+            raise RuntimeError("compactor exploded")
+
+        self.module.compact = boom
+        self.addCleanup(setattr, self.module, "compact", real_compact)
+        return harness
+
+    def test_a_failed_pass_schedules_at_most_two_bounded_retries(self):
+        harness = self._failing_harness()
+        obj = harness.obj
+        # first failure: retry 1 armed after 60 s
+        self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+        self.assertEqual(obj.offline_compact_retry_count, 1)
+        self.assertEqual(obj.timer_kind, "compact")
+        first_deadline = obj.timer_deadline
+        self.assertIsNotNone(first_deadline)
+        self.assertLessEqual(first_deadline - time.time(), 60.0 + 5)
+        self.assertGreater(first_deadline - time.time(), 30.0)
+        # the run loop consumes the timer and fires it: attempt() again, and the
+        # retry still goes through the deterministic pass only
+        obj.timer_deadline = None
+        self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+        self.assertEqual(obj.offline_compact_retry_count, 2)
+        second_deadline = obj.timer_deadline
+        self.assertIsNotNone(second_deadline)
+        self.assertEqual(obj.timer_kind, "compact")
+        self.assertLessEqual(second_deadline - time.time(), 600.0 + 5)
+        self.assertGreater(second_deadline - time.time(), 300.0)
+        # third failure: NO further retry (never more than 2 per Stop)
+        obj.timer_deadline = None
+        self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+        self.assertIsNone(obj.timer_deadline)
+        self.assertEqual(obj.offline_compact_retry_count, 2)
+        # every failure still logged offline-compact:failed (the alarm)
+        failures = obj.guard.find("offline-compact:failed")
+        self.assertEqual(len(failures), 3)
+        self.assertIn("offline-compact:failed", self.warm.OPERATOR_ALERT_EVENTS)
+        # and nothing was ever injected into the PTY
+        self.assertEqual(read_written(harness.read_fd), b"")
+        retries = [
+            f["reason"] for e, f in obj.guard.events
+            if e == "rearmed" and str(f.get("reason", "")).startswith("offline-compact-retry")
+        ]
+        self.assertEqual(retries, ["offline-compact-retry:1", "offline-compact-retry:2"])
+
+    def test_a_new_stop_resets_the_retry_count(self):
+        harness = self._failing_harness()
+        obj = harness.obj
+        self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+        obj.timer_deadline = None
+        self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+        obj.timer_deadline = None
+        self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+        self.assertIsNone(obj.timer_deadline)
+        self.assertEqual(obj.offline_compact_retry_count, 2)  # ceiling reached
+        # a new normal Stop resets the budget
+        reply = obj._handle_event(
+            {
+                "kind": "event",
+                "channel": obj.channel,
+                "event": "stop",
+                "session_id": obj.session_id,
+                "stop_hook_active": False,
+            }
+        )
+        self.assertTrue(reply.get("ok"))
+        self.assertEqual(obj.offline_compact_retry_count, 0)
+        # the next failure arms a fresh first retry again (cache made cold)
+        obj.transcript_quiescence_deadline = None
+        obj.last_normal_stop = time.time() - 300
+        obj.last_lifecycle_activity = time.time() - 300
+        self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+        self.assertEqual(obj.offline_compact_retry_count, 1)
+        self.assertIsNotNone(obj.timer_deadline)
+        self.assertEqual(obj.timer_kind, "compact")
+
+    # -- D3c: settings env blocks that re-enable a native knob ---------------
+
+    def test_native_compaction_env_conflicts_are_named_by_file_and_key_only(self):
+        mod = self.warm._compaction_settings_module()
+        self.assertIsNotNone(mod)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            cwd = root / "cwd"
+            (home / ".claude").mkdir(parents=True)
+            (cwd / ".claude").mkdir(parents=True)
+            (home / ".claude" / "settings.json").write_text(
+                json.dumps({"env": {"DISABLE_AUTO_COMPACT": "0", "OTHER": "x"}})
+            )
+            (cwd / ".claude" / "settings.local.json").write_text(
+                json.dumps({"env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "300000"}})
+            )
+            settings_file = root / "seat.json"
+            settings_file.write_text(
+                json.dumps({"env": {"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "50", "KEEP": "1"}})
+            )
+            saved_home = os.environ.get(mod.HOME_OVERRIDE_ENV)
+            saved_cwd = os.environ.get(mod.CWD_OVERRIDE_ENV)
+            os.environ[mod.HOME_OVERRIDE_ENV] = str(home)
+            os.environ[mod.CWD_OVERRIDE_ENV] = str(cwd)
+            try:
+                conflicts = mod.env_conflicts(
+                    ["claude", "--settings", str(settings_file), "--resume", SESSION]
+                )
+            finally:
+                for var, saved in ((mod.HOME_OVERRIDE_ENV, saved_home), (mod.CWD_OVERRIDE_ENV, saved_cwd)):
+                    if saved is None:
+                        os.environ.pop(var, None)
+                    else:
+                        os.environ[var] = saved
+            by_key = {c["key"]: c["file"] for c in conflicts}
+            self.assertEqual(
+                set(by_key),
+                {
+                    "DISABLE_AUTO_COMPACT",
+                    "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+                    "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
+                },
+            )
+            self.assertIn("settings.json", by_key["DISABLE_AUTO_COMPACT"])
+            self.assertIn("settings.local.json", by_key["CLAUDE_CODE_AUTO_COMPACT_WINDOW"])
+            self.assertEqual(by_key["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"], str(settings_file))
+            # values are never reported -- only file and key
+            for item in conflicts:
+                self.assertEqual(set(item), {"file", "key"})
+
+    def test_a_compliant_env_block_raises_no_conflict_and_the_supervisor_logs_it(self):
+        mod = self.warm._compaction_settings_module()
+        self.assertIn("native-compaction-env-conflict", self.warm.OPERATOR_ALERT_EVENTS)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            cwd = root / "cwd"
+            (home / ".claude").mkdir(parents=True)
+            (cwd / ".claude").mkdir(parents=True)
+            (home / ".claude" / "settings.json").write_text(
+                json.dumps({"env": {"DISABLE_AUTO_COMPACT": "1", "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "1"}})
+            )
+            (cwd / ".claude" / "settings.json").write_text(json.dumps({"env": {"UNRELATED": "yes"}}))
+            saved = (os.environ.get(mod.HOME_OVERRIDE_ENV), os.environ.get(mod.CWD_OVERRIDE_ENV))
+            os.environ[mod.HOME_OVERRIDE_ENV] = str(home)
+            os.environ[mod.CWD_OVERRIDE_ENV] = str(cwd)
+            try:
+                self.assertEqual(mod.env_conflicts(["claude", "--resume", SESSION]), [])
+                # and through the supervisor hook the event is logged per conflict
+                harness = self.harness(mode="deterministic")
+                obj = harness.obj
+                (home / ".claude" / "settings.local.json").write_text(
+                    json.dumps({"env": {"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "80"}})
+                )
+                mod.log_env_conflicts(obj, obj.argv)
+                events = obj.guard.find("native-compaction-env-conflict")
+                self.assertEqual(len(events), 1)
+                self.assertEqual(events[0]["key"], "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE")
+                self.assertIn("settings.local.json", events[0]["file"])
+                self.assertNotIn("80", json.dumps(events[0]))
+            finally:
+                for var, value in zip((mod.HOME_OVERRIDE_ENV, mod.CWD_OVERRIDE_ENV), saved):
+                    if value is None:
+                        os.environ.pop(var, None)
+                    else:
+                        os.environ[var] = value
 
     # -- 10. R-0032: an elided block becomes a LINE-NUMBER POINTER ------------
 
@@ -12471,6 +13129,346 @@ def alert(owner: object, event: str, fields: dict) -> None:
         append(ledger, {"timestamp": stamp, "seat": label, "event": event, "delivery": "no-route"})
         return
     threading.Thread(target=send, args=(target, text, ledger, label, event), daemon=True).start()
+#+END_SRC
+
+* Compaction child-settings merge and native-env scan
+
+Round-2 review (D3a/D3c): the claude-warm source block sits at org-babel's regexp
+size limit, so the --settings merge and the settings-env scan live in this lib
+module, loaded the same way operator_alert.py is loaded.  Every supervised
+child must carry idleCompaction/autoCompactEnabled/precomputeCompactionEnabled
+false (all three verified in Claude Code 2.1.332), and no settings file's env
+block may re-enable a native compaction knob.
+
+#+BEGIN_SRC python :tangle all/.local/lib/dotcortex/compaction_settings.py :comments no :tangle-mode (identity #o644)
+"""Child --settings merge and native-compaction env scan for claude-warm.
+
+D3a: a launcher that already passes --settings must not silently keep native
+idle compaction on, so the required keys are MERGED into whatever --settings
+the argv carries.  D3c: a settings file's env block is applied by Claude after
+launch, so any of the native-compaction env keys set to something other than
+"1" in a settings file is a conflict and is reported by file and key only.
+"""
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import time
+
+# Verified in Claude Code 2.1.332: idleCompaction "Set to false to stop Claude
+# Code from compacting ... while the session is idle", autoCompactEnabled is
+# read by the auto-compact check, precomputeCompactionEnabled defaults true.
+REQUIRED_CHILD_SETTINGS = {
+    "idleCompaction": False,
+    "autoCompactEnabled": False,
+    "precomputeCompactionEnabled": False,
+}
+
+# A settings env block that sets any of these to anything other than "1" would
+# re-enable a native compaction path over the offline engine (D3c).
+ENV_CONFLICT_KEYS = (
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+    "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
+    "DISABLE_AUTO_COMPACT",
+)
+
+# Env overrides of HOME/cwd so a test never reads a real ~/.claude or cwd.
+HOME_OVERRIDE_ENV = "CLAUDE_WARM_HOME_OVERRIDE"
+CWD_OVERRIDE_ENV = "CLAUDE_WARM_CWD_OVERRIDE"
+
+
+class SettingsUnreadable(Exception):
+    """A --settings source that cannot be read or parsed; the launch refuses."""
+
+    def __init__(self, path: str, detail: str):
+        super().__init__(f"{path}: {detail}")
+        self.path = path
+        self.detail = detail
+
+
+def find_settings_flag(argv: list[str]) -> tuple[int | None, str | None]:
+    """Return (index, value) of the first --settings VALUE / --settings=VALUE."""
+    for index, token in enumerate(argv):
+        if token == "--settings":
+            return index, argv[index + 1] if index + 1 < len(argv) else ""
+        if token.startswith("--settings="):
+            return index, token[len("--settings="):]
+    return None, None
+
+
+def _parse_inline(value: str) -> dict:
+    try:
+        data = json.loads(value)
+    except ValueError as error:
+        raise SettingsUnreadable("--settings inline", f"invalid-json:{type(error).__name__}") from None
+    if not isinstance(data, dict):
+        raise SettingsUnreadable("--settings inline", "not an object")
+    return data
+
+
+def _read_json_file(path: pathlib.Path) -> dict:
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise SettingsUnreadable(str(path), f"unreadable:{type(error).__name__}") from None
+    try:
+        data = json.loads(raw)
+    except ValueError as error:
+        raise SettingsUnreadable(str(path), f"invalid-json:{type(error).__name__}") from None
+    if not isinstance(data, dict):
+        raise SettingsUnreadable(str(path), "not an object")
+    return data
+
+
+def merge_settings_argv(argv: list[str], *, state_dir, channel: str) -> list[str]:
+    """Force the required compaction keys into the argv's --settings.
+
+    No --settings: append ``--settings <json of the three keys>``.  Inline JSON
+    (value starts with "{"): parse, set the three keys (overriding), re-serialise
+    in place.  A file path: read and parse it -- it may be root-owned and
+    read-only, so it is NEVER written -- set the three keys, write the merged
+    JSON to a 0600 file under the supervisor's state dir named per channel, and
+    substitute that path.  An unreadable source raises SettingsUnreadable and
+    the caller refuses to launch.
+    """
+    argv = list(argv)
+    index, value = find_settings_flag(argv)
+    if index is None:
+        argv.extend(["--settings", json.dumps(REQUIRED_CHILD_SETTINGS, sort_keys=True)])
+        return argv
+    assert value is not None
+    if value.startswith("{"):
+        data = _parse_inline(value)
+        data.update(REQUIRED_CHILD_SETTINGS)
+        replacement = json.dumps(data, sort_keys=True)
+    else:
+        source = pathlib.Path(value).expanduser()
+        data = _read_json_file(source)
+        data.update(REQUIRED_CHILD_SETTINGS)
+        state_dir = pathlib.Path(state_dir)
+        state_dir.mkdir(parents=True, exist_ok=True)
+        merged = state_dir / f"{channel}.child-settings.json"
+        payload = json.dumps(data, sort_keys=True, indent=1) + "\n"
+        fd = os.open(str(merged), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(payload)
+        os.chmod(merged, 0o600)
+        replacement = str(merged)
+    if argv[index] == "--settings":
+        argv[index + 1] = replacement
+    else:
+        argv[index] = "--settings=" + replacement
+    return argv
+
+
+def _override_home() -> pathlib.Path:
+    raw = os.environ.get(HOME_OVERRIDE_ENV, "").strip()
+    return pathlib.Path(raw).expanduser() if raw else pathlib.Path.home()
+
+
+def _override_cwd() -> pathlib.Path:
+    raw = os.environ.get(CWD_OVERRIDE_ENV, "").strip()
+    return pathlib.Path(raw).expanduser() if raw else pathlib.Path.cwd()
+
+
+def settings_sources(argv: list[str], *, home=None, cwd=None) -> list[tuple[str, object]]:
+    """The (label, parsed-or-None) settings sources Claude would apply.
+
+    ~/.claude/settings.json, ~/.claude/settings.local.json,
+    <cwd>/.claude/settings.json, <cwd>/.claude/settings.local.json, and the
+    argv's own --settings source (inline JSON or file).  HOME/cwd can be
+    overridden for tests via CLAUDE_WARM_HOME_OVERRIDE / CLAUDE_WARM_CWD_OVERRIDE.
+    Unreadable sources are returned as None and skipped by the scan.
+    """
+    home = pathlib.Path(home) if home is not None else _override_home()
+    cwd = pathlib.Path(cwd) if cwd is not None else _override_cwd()
+    sources: list[tuple[str, object]] = []
+    for base in (home / ".claude", cwd / ".claude"):
+        for name in ("settings.json", "settings.local.json"):
+            path = base / name
+            label = str(path)
+            try:
+                sources.append((label, _read_json_file(path)))
+            except SettingsUnreadable:
+                sources.append((label, None))
+    index, value = find_settings_flag(list(argv))
+    if index is not None and value:
+        if value.startswith("{"):
+            try:
+                sources.append(("--settings inline", _parse_inline(value)))
+            except SettingsUnreadable:
+                sources.append(("--settings inline", None))
+        else:
+            path = pathlib.Path(value).expanduser()
+            try:
+                sources.append((str(path), _read_json_file(path)))
+            except SettingsUnreadable:
+                sources.append((str(path), None))
+    return sources
+
+
+def env_conflicts(argv: list[str], *, home=None, cwd=None) -> list[dict]:
+    """Settings env blocks that re-enable a native compaction knob (D3c).
+
+    Returns [{"file": ..., "key": ...}] for every source whose env block sets
+    one of ENV_CONFLICT_KEYS to anything other than "1".  Values are never
+    returned or logged -- only the file and the key.
+    """
+    conflicts: list[dict] = []
+    for label, data in settings_sources(argv, home=home, cwd=cwd):
+        if not isinstance(data, dict):
+            continue
+        env = data.get("env")
+        if not isinstance(env, dict):
+            continue
+        for key in ENV_CONFLICT_KEYS:
+            if key in env and str(env[key]) != "1":
+                conflicts.append({"file": label, "key": key})
+    return conflicts
+
+
+def size_trigger_tokens() -> int:
+    """CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS, read per call.  NO default.
+
+    Unset, empty, non-numeric or 0 means OFF; the operator chooses the number
+    and it is set nowhere in this code (D4b).
+    """
+    raw = os.environ.get("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS", "").strip()
+    if not raw:
+        return 0
+    try:
+        return int(raw)
+    except ValueError:
+        return 0
+
+
+def offline_compact_due(
+    *,
+    status: str,
+    idle_age: float | None,
+    cache_idle_seconds: float | None,
+    usage_limited: bool,
+    current_tokens: int | None = None,
+) -> tuple[bool, str]:
+    """Is the deterministic pass due?  The cold boundary, plus the size trigger.
+
+    A large session is the NORMAL state and is paid for out of the provider
+    prompt cache, so size alone must never trigger a pass -- except the
+    operator-armed CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS (D4b: no default,
+    unset/0 = off): with native auto-compaction off, a busy seat on a warm
+    cache never reaches a cold boundary and would grow into the hard limit.
+    Due when (a) idle and the cache is at/past its compact-before boundary,
+    (b) usage-limited, or (c) the size trigger is set and current_tokens
+    reaches it -- even on a warm cache, reason "size-trigger".  A warm cache
+    on an active seat is CORRECT inaction, ``not-due``, never a failure.
+    """
+    if status == "active":
+        return False, "seat-active"
+    if usage_limited:
+        return True, "usage-limited"
+    if idle_age is None or cache_idle_seconds is None:
+        return True, "cache-unmeasured"
+    if idle_age < cache_idle_seconds:
+        trigger = size_trigger_tokens()
+        if trigger > 0 and current_tokens is not None and current_tokens >= trigger:
+            return True, "size-trigger"
+        return False, "cache-warm"
+    return True, "cache-cold"
+
+
+def apply_child_settings(owner, argv: list[str]) -> list[str]:
+    """D3a: merge the required keys into the argv's --settings, logging on owner.
+
+    Raises SettingsUnreadable -- after logging ``idle-compaction-settings-
+    unreadable`` on the owner, which is in claude-warm's OPERATOR_ALERT_EVENTS
+    -- when a --settings source cannot be read or parsed; the caller then
+    refuses to launch.
+    """
+    try:
+        return merge_settings_argv(argv, state_dir=owner.state_root, channel=owner.channel)
+    except SettingsUnreadable as error:
+        owner._guard_log(
+            "idle-compaction-settings-unreadable",
+            file=str(error.path)[:200],
+            detail=str(error.detail)[:120],
+        )
+        raise
+
+
+def log_env_conflicts(owner, argv: list[str]) -> None:
+    """D3c: log one ``native-compaction-env-conflict`` per conflicting key.
+
+    Names the file and the key only -- never the value of any key.  Called once
+    at supervisor start with the supervisor as owner.
+    """
+    try:
+        conflicts = env_conflicts(argv)
+    except Exception as error:
+        owner._debug(f"native-compaction-env-scan-failed error={type(error).__name__}")
+        return
+    for item in conflicts:
+        owner._guard_log(
+            "native-compaction-env-conflict",
+            file=str(item.get("file", ""))[:200],
+            key=str(item.get("key", "")),
+        )
+
+
+def _child_alive(pid) -> bool:
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def schedule_offline_retry(owner, delays) -> bool:
+    """D4a: arm the next bounded retry of a FAILED deterministic pass.
+
+    Re-arm once after delays[0] (60 s), then once after delays[1] (600 s), then
+    stop: the count is never above len(delays) until a new Stop resets
+    owner.offline_compact_retry_count.  The armed one-shot compact timer fires
+    through the supervisor's attempt(purpose="compact"), i.e. the deterministic
+    pass only.  Every failure has already logged offline-compact:failed before
+    this runs.  Returns True when a retry was armed.
+    """
+    count = int(getattr(owner, "offline_compact_retry_count", 0))
+    if count >= len(delays):
+        return False
+    pid = getattr(owner, "pid", None)
+    if not (
+        getattr(owner, "enabled", False)
+        and getattr(owner, "dirty", False)
+        and getattr(owner, "status", "") in {"idle", "active"}
+        and not getattr(owner, "compacting", False)
+        and pid
+        and _child_alive(pid)
+        and getattr(owner, "timer_deadline", None) is None
+        and not getattr(owner, "recovery_pending", False)
+    ):
+        return False
+    delay = float(delays[count])
+    owner.offline_compact_retry_count = count + 1
+    reason = f"offline-compact-retry:{count + 1}"
+    owner.timer_generation = int(getattr(owner, "timer_generation", 0)) + 1
+    owner.timer_deadline = time.time() + delay
+    owner.timer_kind = "compact"
+    owner.rearm_count = int(getattr(owner, "rearm_count", 0)) + 1
+    owner.last_rearm_reason = reason
+    owner.last_state_transition = f"rearmed:{reason}"
+    owner._debug(f"rearmed channel={reason} delay={int(delay)}")
+    owner._guard_log(
+        "rearmed",
+        kind="compact",
+        reason=reason,
+        delay=int(delay),
+        retry=count + 1,
+        max_retries=len(delays),
+        rearm_count=owner.rearm_count,
+    )
+    owner._write_state()
+    return True
 #+END_SRC
 
 * Operator alarm tests

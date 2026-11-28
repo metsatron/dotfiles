@@ -158,6 +158,10 @@ class Harness:
         obj.recovery_pending = False
         obj.recovery_callable = None
         obj.recovery_command = None
+        obj.recovery_ignore_next_stop = False
+        obj.recovery_awaiting = False
+        obj.recovery_command_inflight = False
+        obj.recovery_expected_stop = False
         obj.preservation_state = None
         obj.preservation_request_id = None
         obj.cache_ttl_seconds = 3600
@@ -176,6 +180,8 @@ class Harness:
         }
         obj.watched_servers = ()
         obj.development_channel_opt_ins = ()
+        obj.accepted_development_channels = ()
+        obj.development_channel_acceptance_closed_reason = None
         obj.timer_generation = 0
         obj.timer_deadline = None
         obj.timer_kind = None
@@ -192,6 +198,11 @@ class Harness:
         obj.offline_compact_chars_per_token = 4.0
         obj.offline_compact_stage = None
         obj.session_override = None
+        obj.state_root = self.state_dir  # D3a: merged child settings land here
+        obj.rearm_count = 0
+        obj.offline_compact_retry_count = 0  # D4a
+        obj.lifecycle_health = "wired"
+        obj.completed_turn_epoch = 0
         obj.argv = ["claude", "--resume", SESSION]
         obj.decider_mod_path = tmp / "no-mod"
         obj.pid = os.getpid()  # a live pid, so child_alive() passes without forking
@@ -312,13 +323,19 @@ class OfflineCompactModeTests(unittest.TestCase):
             self.module.compact = real_compact
 
         # the deterministic failure is the end of the road: no /compact, no
-        # /compact decider-local-only, no waiting, no native fallback, no re-arm
+        # /compact decider-local-only, no waiting, no native fallback
         self.assertEqual(read_written(harness.read_fd), b"")
         self.assertEqual(harness.installed_sessions(), [])
         self.assertEqual(obj.session_id, SESSION)
         self.assertEqual(harness.stops, 0)
         self.assertEqual(obj.launches, [])
-        self.assertIsNone(obj.timer_deadline)
+        # D4a: the failure arms exactly ONE bounded retry (60 s), deterministic only
+        self.assertIsNotNone(obj.timer_deadline)
+        self.assertEqual(obj.timer_kind, "compact")
+        self.assertEqual(obj.offline_compact_retry_count, 1)
+        self.assertLessEqual(obj.timer_deadline - time.time(), 60.0 + 5)
+        rearmed = [f for e, f in obj.guard.events if e == "rearmed"]
+        self.assertTrue(rearmed and rearmed[-1]["reason"] == "offline-compact-retry:1")
         failures = obj.guard.find("offline-compact:failed")
         self.assertTrue(failures)
         self.assertEqual(failures[-1]["reason"], "compactor-error:RuntimeError")
@@ -334,19 +351,89 @@ class OfflineCompactModeTests(unittest.TestCase):
         self.assertIn("offline-compact:failed", self.warm.OPERATOR_ALERT_EVENTS)
 
     def test_child_argv_disables_idle_compaction_via_settings(self):
+        """No --settings flag: the three required keys are added inline (D3a)."""
         harness = self.harness(mode="deterministic")
         argv = harness.obj._child_argv()
         self.assertIn("--settings", argv)
-        self.assertEqual(argv[argv.index("--settings") + 1], '{"idleCompaction":false}')
+        payload = json.loads(argv[argv.index("--settings") + 1])
+        self.assertEqual(
+            payload,
+            {
+                "idleCompaction": False,
+                "autoCompactEnabled": False,
+                "precomputeCompactionEnabled": False,
+            },
+        )
+        self.assertEqual(argv.count("--settings"), 1)
 
-    def test_child_argv_leaves_an_existing_settings_flag_alone_and_logs_it(self):
+    def test_child_argv_merges_inline_json_settings_keeping_existing_keys(self):
+        """D3a: an inline --settings JSON is parsed, the three keys override, the
+        rest (e.g. hooks) is kept, and the flag is re-serialised in place."""
         harness = self.harness(mode="deterministic")
         obj = harness.obj
-        obj.argv = ["claude", "--settings", '{"other":true}', "--resume", SESSION]
+        obj.argv = [
+            "claude",
+            "--settings",
+            '{"hooks": {"Stop": [{"x": 1}]}, "idleCompaction": true}',
+            "--resume",
+            SESSION,
+        ]
         argv = obj._child_argv()
         self.assertEqual(argv.count("--settings"), 1)
-        self.assertEqual(argv[argv.index("--settings") + 1], '{"other":true}')
-        self.assertIn("idle-compaction-settings-present", obj.guard.names())
+        payload = json.loads(argv[argv.index("--settings") + 1])
+        self.assertEqual(payload["hooks"], {"Stop": [{"x": 1}]})
+        self.assertEqual(payload["idleCompaction"], False)
+        self.assertEqual(payload["autoCompactEnabled"], False)
+        self.assertEqual(payload["precomputeCompactionEnabled"], False)
+        self.assertNotIn("idle-compaction-settings-present", obj.guard.names())
+
+    def test_child_argv_merges_settings_file_into_a_0600_copy_and_keeps_source(self):
+        """D3a: a --settings FILE (root-owned/read-only) is never written; the
+        merged JSON goes to a 0600 file under the state dir, named per channel."""
+        harness = self.harness(mode="deterministic")
+        obj = harness.obj
+        source = self.tmp / "template.json"
+        source.write_text(json.dumps({"hooks": {"Stop": []}, "env": {"X": "1"}}), encoding="utf-8")
+        os.chmod(source, 0o444)  # read-only, as a root-owned template would be
+        before = source.read_bytes()
+        obj.argv = ["claude", "--settings=" + str(source), "--resume", SESSION]
+        argv = obj._child_argv()
+        flags = [a for a in argv if a == "--settings" or a.startswith("--settings=")]
+        self.assertEqual(len(flags), 1)
+        self.assertTrue(flags[0].startswith("--settings="))
+        merged_path = Path(flags[0][len("--settings="):])
+        # the source file is untouched
+        self.assertEqual(source.read_bytes(), before)
+        self.assertEqual(os.stat(source).st_mode & 0o777, 0o444)
+        # the merged copy is 0600, under the state root, named per channel
+        self.assertEqual(merged_path.parent, obj.state_root)
+        self.assertIn(obj.channel, merged_path.name)
+        self.assertEqual(os.stat(merged_path).st_mode & 0o777, 0o600)
+        payload = json.loads(merged_path.read_text(encoding="utf-8"))
+        self.assertEqual(payload["hooks"], {"Stop": []})
+        self.assertEqual(payload["env"], {"X": "1"})
+        self.assertEqual(payload["idleCompaction"], False)
+        self.assertEqual(payload["autoCompactEnabled"], False)
+        self.assertEqual(payload["precomputeCompactionEnabled"], False)
+
+    def test_child_argv_refuses_an_unreadable_settings_file(self):
+        """D3a: an unreadable/unparseable --settings source refuses the launch
+        (raises) and alarms via idle-compaction-settings-unreadable."""
+        harness = self.harness(mode="deterministic")
+        obj = harness.obj
+        missing = self.tmp / "no-such-settings.json"
+        obj.argv = ["claude", "--settings", str(missing), "--resume", SESSION]
+        with self.assertRaises(Exception):
+            obj._child_argv()
+        events = obj.guard.find("idle-compaction-settings-unreadable")
+        self.assertTrue(events, obj.guard.events)
+        self.assertIn(str(missing), events[-1]["file"])
+        self.assertIn("idle-compaction-settings-unreadable", self.warm.OPERATOR_ALERT_EVENTS)
+        # an inline value that is not JSON also refuses
+        obj.argv = ["claude", "--settings", "{not json", "--resume", SESSION]
+        with self.assertRaises(Exception):
+            obj._child_argv()
+        self.assertEqual(len(obj.guard.find("idle-compaction-settings-unreadable")), 2)
 
     # -- 2. deterministic installs a compacted copy, never writes /compact -
 
@@ -803,7 +890,10 @@ class OfflineCompactModeTests(unittest.TestCase):
         self.assertEqual(environment.get("DISABLE_AUTO_COMPACT"), "1")
         self.assertNotIn("CLAUDE_CODE_AUTO_COMPACT_WINDOW", environment)
         self.assertIn("--settings", argv)
-        self.assertEqual(argv[argv.index("--settings") + 1], '{"idleCompaction":false}')
+        self.assertEqual(
+            argv[argv.index("--settings") + 1],
+            '{"autoCompactEnabled": false, "idleCompaction": false, "precomputeCompactionEnabled": false}',
+        )
 
     # -- argv rewriting ---------------------------------------------------
 
@@ -1027,6 +1117,300 @@ class OfflineCompactModeTests(unittest.TestCase):
         self.assertEqual(refused[-1]["reason"], "below-token-threshold")
         # the floor is a floor: the trigger was never consulted
         self.assertEqual(obj.guard.find("offline-compact:trigger"), [])
+
+    # -- D4b: the operator's size trigger (no default; unset/0 = off) ---------
+
+    def test_size_trigger_unset_leaves_a_warm_cache_not_due(self):
+        saved = os.environ.pop("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS", None)
+        try:
+            due = self.warm.offline_compact_due
+            self.assertEqual(
+                due(
+                    status="idle",
+                    idle_age=10,
+                    cache_idle_seconds=3300,
+                    usage_limited=False,
+                    current_tokens=900_000,
+                ),
+                (False, "cache-warm"),
+            )
+            os.environ["CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS"] = "0"
+            self.assertEqual(
+                due(
+                    status="idle",
+                    idle_age=10,
+                    cache_idle_seconds=3300,
+                    usage_limited=False,
+                    current_tokens=900_000,
+                ),
+                (False, "cache-warm"),
+            )
+        finally:
+            os.environ.pop("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS", None)
+            if saved is not None:
+                os.environ["CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS"] = saved
+
+    def test_size_trigger_exceeded_makes_a_warm_cache_due_with_size_trigger_reason(self):
+        saved = os.environ.get("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS")
+        os.environ["CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS"] = "500000"
+        try:
+            due = self.warm.offline_compact_due
+            self.assertEqual(
+                due(
+                    status="idle",
+                    idle_age=10,
+                    cache_idle_seconds=3300,
+                    usage_limited=False,
+                    current_tokens=600_000,
+                ),
+                (True, "size-trigger"),
+            )
+            # at or above: exactly at the trigger is due
+            self.assertEqual(
+                due(
+                    status="idle",
+                    idle_age=10,
+                    cache_idle_seconds=3300,
+                    usage_limited=False,
+                    current_tokens=500_000,
+                ),
+                (True, "size-trigger"),
+            )
+            # below the trigger: warm cache stays not-due
+            self.assertEqual(
+                due(
+                    status="idle",
+                    idle_age=10,
+                    cache_idle_seconds=3300,
+                    usage_limited=False,
+                    current_tokens=499_999,
+                ),
+                (False, "cache-warm"),
+            )
+            # an active seat is never size-triggered
+            self.assertEqual(
+                due(
+                    status="active",
+                    idle_age=10,
+                    cache_idle_seconds=3300,
+                    usage_limited=False,
+                    current_tokens=600_000,
+                ),
+                (False, "seat-active"),
+            )
+        finally:
+            os.environ.pop("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS", None)
+            if saved is not None:
+                os.environ["CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS"] = saved
+
+    def test_size_trigger_runs_the_pass_at_the_next_idle_stop_on_a_warm_cache(self):
+        """D4b end-to-end: warm cache + 900k tokens + trigger 500k -> the
+        deterministic pass is due with reason size-trigger and lands."""
+        saved = os.environ.get("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS")
+        os.environ["CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS"] = "500000"
+        try:
+            harness = self.harness(mode="deterministic", tokens=900_000)
+            obj = harness.obj
+            obj.cache_idle_seconds = 3300  # warm
+            obj.last_normal_stop = time.time() - 120
+            self.assertTrue(obj.attempt(command="/compact", purpose="compact"))
+            trigger = obj.guard.find("offline-compact:trigger")[-1]
+            self.assertTrue(trigger["due"])
+            self.assertEqual(trigger["trigger"], "size-trigger")
+            self.assertEqual(len(harness.installed_sessions()), 1)
+            self.assertEqual(read_written(harness.read_fd), b"")
+        finally:
+            os.environ.pop("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS", None)
+            if saved is not None:
+                os.environ["CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS"] = saved
+
+    def test_size_trigger_off_keeps_the_warm_cache_not_due(self):
+        """D4b: unset trigger -> the same warm 900k seat stays not-due."""
+        saved = os.environ.pop("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS", None)
+        try:
+            harness = self.harness(mode="deterministic", tokens=900_000)
+            obj = harness.obj
+            obj.cache_idle_seconds = 3300
+            obj.last_normal_stop = time.time() - 120
+            self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+            trigger = obj.guard.find("offline-compact:trigger")[-1]
+            self.assertFalse(trigger["due"])
+            self.assertEqual(trigger["trigger"], "cache-warm")
+            self.assertEqual(harness.installed_sessions(), [])
+        finally:
+            if saved is not None:
+                os.environ["CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS"] = saved
+
+    # -- D4a: bounded retries of a failed deterministic pass -------------------
+
+    def _failing_harness(self, **kwargs):
+        """A harness whose deterministic pass always fails (compactor error)."""
+        harness = self.harness(mode="deterministic", **kwargs)
+        real_compact = self.module.compact
+
+        def boom(*args, **kw):
+            raise RuntimeError("compactor exploded")
+
+        self.module.compact = boom
+        self.addCleanup(setattr, self.module, "compact", real_compact)
+        return harness
+
+    def test_a_failed_pass_schedules_at_most_two_bounded_retries(self):
+        harness = self._failing_harness()
+        obj = harness.obj
+        # first failure: retry 1 armed after 60 s
+        self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+        self.assertEqual(obj.offline_compact_retry_count, 1)
+        self.assertEqual(obj.timer_kind, "compact")
+        first_deadline = obj.timer_deadline
+        self.assertIsNotNone(first_deadline)
+        self.assertLessEqual(first_deadline - time.time(), 60.0 + 5)
+        self.assertGreater(first_deadline - time.time(), 30.0)
+        # the run loop consumes the timer and fires it: attempt() again, and the
+        # retry still goes through the deterministic pass only
+        obj.timer_deadline = None
+        self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+        self.assertEqual(obj.offline_compact_retry_count, 2)
+        second_deadline = obj.timer_deadline
+        self.assertIsNotNone(second_deadline)
+        self.assertEqual(obj.timer_kind, "compact")
+        self.assertLessEqual(second_deadline - time.time(), 600.0 + 5)
+        self.assertGreater(second_deadline - time.time(), 300.0)
+        # third failure: NO further retry (never more than 2 per Stop)
+        obj.timer_deadline = None
+        self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+        self.assertIsNone(obj.timer_deadline)
+        self.assertEqual(obj.offline_compact_retry_count, 2)
+        # every failure still logged offline-compact:failed (the alarm)
+        failures = obj.guard.find("offline-compact:failed")
+        self.assertEqual(len(failures), 3)
+        self.assertIn("offline-compact:failed", self.warm.OPERATOR_ALERT_EVENTS)
+        # and nothing was ever injected into the PTY
+        self.assertEqual(read_written(harness.read_fd), b"")
+        retries = [
+            f["reason"] for e, f in obj.guard.events
+            if e == "rearmed" and str(f.get("reason", "")).startswith("offline-compact-retry")
+        ]
+        self.assertEqual(retries, ["offline-compact-retry:1", "offline-compact-retry:2"])
+
+    def test_a_new_stop_resets_the_retry_count(self):
+        harness = self._failing_harness()
+        obj = harness.obj
+        self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+        obj.timer_deadline = None
+        self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+        obj.timer_deadline = None
+        self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+        self.assertIsNone(obj.timer_deadline)
+        self.assertEqual(obj.offline_compact_retry_count, 2)  # ceiling reached
+        # a new normal Stop resets the budget
+        reply = obj._handle_event(
+            {
+                "kind": "event",
+                "channel": obj.channel,
+                "event": "stop",
+                "session_id": obj.session_id,
+                "stop_hook_active": False,
+            }
+        )
+        self.assertTrue(reply.get("ok"))
+        self.assertEqual(obj.offline_compact_retry_count, 0)
+        # the next failure arms a fresh first retry again (cache made cold)
+        obj.transcript_quiescence_deadline = None
+        obj.last_normal_stop = time.time() - 300
+        obj.last_lifecycle_activity = time.time() - 300
+        self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+        self.assertEqual(obj.offline_compact_retry_count, 1)
+        self.assertIsNotNone(obj.timer_deadline)
+        self.assertEqual(obj.timer_kind, "compact")
+
+    # -- D3c: settings env blocks that re-enable a native knob ---------------
+
+    def test_native_compaction_env_conflicts_are_named_by_file_and_key_only(self):
+        mod = self.warm._compaction_settings_module()
+        self.assertIsNotNone(mod)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            cwd = root / "cwd"
+            (home / ".claude").mkdir(parents=True)
+            (cwd / ".claude").mkdir(parents=True)
+            (home / ".claude" / "settings.json").write_text(
+                json.dumps({"env": {"DISABLE_AUTO_COMPACT": "0", "OTHER": "x"}})
+            )
+            (cwd / ".claude" / "settings.local.json").write_text(
+                json.dumps({"env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "300000"}})
+            )
+            settings_file = root / "seat.json"
+            settings_file.write_text(
+                json.dumps({"env": {"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "50", "KEEP": "1"}})
+            )
+            saved_home = os.environ.get(mod.HOME_OVERRIDE_ENV)
+            saved_cwd = os.environ.get(mod.CWD_OVERRIDE_ENV)
+            os.environ[mod.HOME_OVERRIDE_ENV] = str(home)
+            os.environ[mod.CWD_OVERRIDE_ENV] = str(cwd)
+            try:
+                conflicts = mod.env_conflicts(
+                    ["claude", "--settings", str(settings_file), "--resume", SESSION]
+                )
+            finally:
+                for var, saved in ((mod.HOME_OVERRIDE_ENV, saved_home), (mod.CWD_OVERRIDE_ENV, saved_cwd)):
+                    if saved is None:
+                        os.environ.pop(var, None)
+                    else:
+                        os.environ[var] = saved
+            by_key = {c["key"]: c["file"] for c in conflicts}
+            self.assertEqual(
+                set(by_key),
+                {
+                    "DISABLE_AUTO_COMPACT",
+                    "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+                    "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
+                },
+            )
+            self.assertIn("settings.json", by_key["DISABLE_AUTO_COMPACT"])
+            self.assertIn("settings.local.json", by_key["CLAUDE_CODE_AUTO_COMPACT_WINDOW"])
+            self.assertEqual(by_key["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"], str(settings_file))
+            # values are never reported -- only file and key
+            for item in conflicts:
+                self.assertEqual(set(item), {"file", "key"})
+
+    def test_a_compliant_env_block_raises_no_conflict_and_the_supervisor_logs_it(self):
+        mod = self.warm._compaction_settings_module()
+        self.assertIn("native-compaction-env-conflict", self.warm.OPERATOR_ALERT_EVENTS)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            cwd = root / "cwd"
+            (home / ".claude").mkdir(parents=True)
+            (cwd / ".claude").mkdir(parents=True)
+            (home / ".claude" / "settings.json").write_text(
+                json.dumps({"env": {"DISABLE_AUTO_COMPACT": "1", "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "1"}})
+            )
+            (cwd / ".claude" / "settings.json").write_text(json.dumps({"env": {"UNRELATED": "yes"}}))
+            saved = (os.environ.get(mod.HOME_OVERRIDE_ENV), os.environ.get(mod.CWD_OVERRIDE_ENV))
+            os.environ[mod.HOME_OVERRIDE_ENV] = str(home)
+            os.environ[mod.CWD_OVERRIDE_ENV] = str(cwd)
+            try:
+                self.assertEqual(mod.env_conflicts(["claude", "--resume", SESSION]), [])
+                # and through the supervisor hook the event is logged per conflict
+                harness = self.harness(mode="deterministic")
+                obj = harness.obj
+                (home / ".claude" / "settings.local.json").write_text(
+                    json.dumps({"env": {"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "80"}})
+                )
+                mod.log_env_conflicts(obj, obj.argv)
+                events = obj.guard.find("native-compaction-env-conflict")
+                self.assertEqual(len(events), 1)
+                self.assertEqual(events[0]["key"], "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE")
+                self.assertIn("settings.local.json", events[0]["file"])
+                self.assertNotIn("80", json.dumps(events[0]))
+            finally:
+                for var, value in zip((mod.HOME_OVERRIDE_ENV, mod.CWD_OVERRIDE_ENV), saved):
+                    if value is None:
+                        os.environ.pop(var, None)
+                    else:
+                        os.environ[var] = value
 
     # -- 10. R-0032: an elided block becomes a LINE-NUMBER POINTER ------------
 
