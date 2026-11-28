@@ -9,7 +9,6 @@ import time
 import urllib.parse
 import urllib.request
 
-REPEAT_SECONDS = 10 * 60
 TIMEOUT_SECONDS = 10
 
 
@@ -73,16 +72,29 @@ def send(target: tuple[str, str], text: str, ledger: pathlib.Path, label: str, e
 
 
 def alert(owner: object, event: str, fields: dict) -> None:
-    """Ledger one alarm and, unless it repeats within REPEAT_SECONDS, send it."""
+    """Ledger one alarm; within one Stop, one alarm per reason is sent.
+
+    Round 5 (D4a nit): alarms are deduped by reason WITHIN ONE STOP.  The
+    sent-map is keyed by (Stop epoch, event|reason) and pruned to the current
+    epoch, so a failure that repeats on every attempt alarms once per Stop,
+    and the next Stop can alarm again.
+    """
     label = os.environ.get("CLAUDE_WARM_HERDR_AGENT", "") or "unnamed seat"
     reason = str(fields.get("reason", "") or "")
     key = f"{event}|{reason}"
+    epoch = getattr(owner, "completed_turn_epoch", 0)
     sent = getattr(owner, "operator_alert_sent", None)
     if not isinstance(sent, dict):
         sent = {}
-        setattr(owner, "operator_alert_sent", sent)
+    sent = {
+        name: stamp
+        for name, stamp in sent.items()
+        if isinstance(name, tuple) and len(name) == 2 and name[0] == epoch
+    }
+    setattr(owner, "operator_alert_sent", sent)
+    sent_key = (epoch, key)
     stamp = time.time()
-    repeat = key in sent and stamp - sent[key] < REPEAT_SECONDS
+    repeat = sent_key in sent
     channel = str(getattr(owner, "channel", "") or "unknown")
     channel = channel if len(channel) <= 12 else channel[:8] + "…"
     session = getattr(owner, "session_id", None) or "unknown"
@@ -107,7 +119,7 @@ def alert(owner: object, event: str, fields: dict) -> None:
     })
     if repeat:
         return
-    sent[key] = stamp
+    sent[sent_key] = stamp
     target = route()
     if target is None:
         append(ledger, {"timestamp": stamp, "seat": label, "event": event, "delivery": "no-route"})
