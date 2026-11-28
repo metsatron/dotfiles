@@ -63,6 +63,23 @@ def chain_rows(older_summary=False, newest_summary=True, length=12):
     return rows
 
 
+def human_prose_rows(turns=6, human_chars=3000):
+    """User records carry ONE big text block (his words); assistant records
+    carry only a short reply (below stub_over_chars, never folded), so the
+    only blocks that relocate are human ones."""
+    rows = []
+    parent = None
+    for index in range(turns):
+        role = "user" if index % 2 == 0 else "assistant"
+        if role == "user":
+            content = [{"type": "text", "text": "operator words %d: " % index + "h" * human_chars}]
+        else:
+            content = [{"type": "text", "text": "reply %d" % index}]
+        rows.append(record(role, role, content, parent))
+        parent = rows[-1]["uuid"]
+    return rows
+
+
 def boundary_rows(pre=6, post=6, pre_chars=60_000, post_chars=2_000, metadata=None):
     """A native compact_boundary transcript: big pre-boundary tool output, a small post-boundary tail.
 
@@ -216,9 +233,77 @@ class ContextTests(unittest.TestCase):
         self.assertGreaterEqual(report["elided_blocks"], 1)
         self.assertEqual(report["pointer_mismatch_count"], 0)
         self.assertEqual(report["human_relocation_missing"], [])
+        self.assertEqual(report["human_relocation_mismatch"], [])
         folded = [row for row in written if isinstance(row["message"]["content"], str) and "elided" in row["message"]["content"]]
         self.assertTrue(folded)
         self.assertNotIn(big, json.dumps(written))
+
+    def test_relocated_human_words_are_proven_byte_exact(self):
+        """Operator ruling Telegram 10666: relocation-only is accepted, and the
+        report proves it -- changed words == relocated blocks, nothing missing,
+        nothing off by a single byte."""
+        rows = human_prose_rows()
+        result, written = self.run_compact(
+            rows, ceiling_tokens=1000, harness={"harness_tokens": 0}
+        )
+        report = result.report
+        self.assertTrue(result.ok, result.reason)
+        self.assertGreater(report["human_blocks_relocated"], 0)
+        self.assertEqual(report["human_words_changed"], report["human_blocks_relocated"])
+        self.assertEqual(report["human_relocation_missing"], [])
+        self.assertEqual(report["human_relocation_mismatch"], [])
+        # the stub replaced his words in the working copy
+        self.assertNotIn("operator words 0", json.dumps(written))
+
+    def test_relocated_block_missing_from_the_index_refuses(self):
+        rows = human_prose_rows()
+        real_body = oc.ElisionIndex.body
+        missing = set()
+
+        def body_gone(self_index, key):
+            text = real_body(self_index, key)
+            if isinstance(text, str) and "operator words" in text:
+                missing.add(key)
+                return None
+            return text
+
+        oc.ElisionIndex.body = body_gone
+        try:
+            result, _written = self.run_compact(
+                rows, ceiling_tokens=1000, harness={"harness_tokens": 0}
+            )
+        finally:
+            oc.ElisionIndex.body = real_body
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "human-words-changed")
+        self.assertTrue(missing)
+        self.assertEqual(set(result.report["human_relocation_missing"]), missing)
+
+    def test_index_body_one_byte_off_refuses(self):
+        rows = human_prose_rows()
+        real_body = oc.ElisionIndex.body
+        lied = {}
+
+        def body_lies(self_index, key):
+            text = real_body(self_index, key)
+            if isinstance(text, str) and "operator words" in text:
+                if key not in lied:
+                    lied[key] = text
+                return text[:-1] + ("X" if text[-1] != "X" else "Y")
+            return text
+
+        oc.ElisionIndex.body = body_lies
+        try:
+            result, _written = self.run_compact(
+                rows, ceiling_tokens=1000, harness={"harness_tokens": 0}
+            )
+        finally:
+            oc.ElisionIndex.body = real_body
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "human-words-changed")
+        self.assertTrue(lied)
+        self.assertEqual(result.report["human_relocation_missing"], [])
+        self.assertEqual(set(result.report["human_relocation_mismatch"]), set(lied))
 
     def test_newest_summary_stays_verbatim_and_older_one_folds(self):
         rows = chain_rows(older_summary=True, newest_summary=True)
