@@ -22,8 +22,10 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.request
 import uuid
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[5]
 WARM = ROOT / "all/.local/bin/claude-warm"
@@ -258,7 +260,42 @@ class Harness:
         os.close(self.write_fd)
 
 
-class OfflineCompactModeTests(unittest.TestCase):
+class AlarmLeakGuard(unittest.TestCase):
+    """Round 6 (test-alarm leak): this suite runs claude-warm, whose alarm
+    events page the operator through TELEGRAM_STATE_DIR /
+    CLAUDE_IDLE_ALERT_STATE_DIR / CLAUDE_WARM_HERDR_AGENT inherited from the
+    environment.  Every test clears them, ledgers locally into a temp file,
+    and records any outward HTTP request; a cleanup asserts at the end that
+    operator_alert sent nothing outward."""
+
+    def setUp(self):
+        super().setUp()
+        self._alarm_env = mock.patch.dict(os.environ, {})
+        self._alarm_env.start()
+        self.addCleanup(self._alarm_env.stop)
+        for var in ("TELEGRAM_STATE_DIR", "CLAUDE_IDLE_ALERT_STATE_DIR", "CLAUDE_WARM_HERDR_AGENT"):
+            os.environ.pop(var, None)
+        self._alarm_ledger = tempfile.TemporaryDirectory()
+        self.addCleanup(self._alarm_ledger.cleanup)
+        os.environ["CLAUDE_IDLE_ALERT_LEDGER"] = str(
+            Path(self._alarm_ledger.name) / "operator-alerts.jsonl")
+        self.outward_requests = []
+        self._real_urlopen = urllib.request.urlopen
+
+        def _record_outward(request, timeout=None):
+            self.outward_requests.append(getattr(request, "full_url", str(request)))
+            raise OSError("test guard: outward alarm send refused")
+
+        urllib.request.urlopen = _record_outward
+        self.addCleanup(setattr, urllib.request, "urlopen", self._real_urlopen)
+        self.addCleanup(self._assert_nothing_paged_outward)
+
+    def _assert_nothing_paged_outward(self):
+        self.assertEqual(self.outward_requests, [],
+                         "operator_alert sent a request outward during a test")
+
+
+class OfflineCompactModeTests(AlarmLeakGuard):
     @classmethod
     def setUpClass(cls):
         cls.warm = load_module(WARM, "claude_warm_offline_compact")
@@ -2230,7 +2267,7 @@ class FakeSelector:
         return []
 
 
-class StopFailureOwnershipTests(unittest.TestCase):
+class StopFailureOwnershipTests(AlarmLeakGuard):
     def test_failed_stop_keeps_pid_and_pty(self):
         from unittest.mock import patch
         import types
@@ -2247,7 +2284,7 @@ class StopFailureOwnershipTests(unittest.TestCase):
         self.assertEqual((owner.pid, owner.master_fd, owner.child_tty), (42, 8, "pty"))
 
 
-class CapacityTriggerTests(unittest.TestCase):
+class CapacityTriggerTests(AlarmLeakGuard):
     @classmethod
     def setUpClass(cls):
         cls.warm = load_module(WARM, "warm_capacity_trigger")
@@ -2420,6 +2457,58 @@ class CapacityTriggerTests(unittest.TestCase):
         owner.timer_kind = None
         self.assertTrue(self.mod.schedule_size_compaction(owner))
         self.assertEqual(len(reads), 2)
+
+    def test_a_cached_snapshot_read_is_never_a_cached_decision(self):
+        """Round 6 (R5-1, BLOCKING): the snapshot READ is cached per Stop epoch,
+        never the 80% decision.  A tick below 80% of the window returns False
+        even when the read is already cached for this epoch, and a second tick
+        in the same epoch returns False too; the due case still arms.  A read
+        that failed in this epoch is cached as failed and never counts as
+        valid."""
+        owner = self.owner()
+        owner.current_tokens = 100_000  # 50% of the 200k window: NOT due
+        owner.timer_deadline = None
+        owner.timer_kind = None
+        reads = []
+
+        def snap():
+            reads.append(1)
+            owner.status_snapshot_epoch = owner.completed_turn_epoch
+            return ({}, None)
+
+        owner._read_snapshot = snap
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        self.assertEqual(len(reads), 1)
+        self.assertIsNone(owner.timer_deadline)
+        self.assertIsNone(owner.timer_kind)
+        # second tick in the SAME epoch: the read is cached, but the decision is
+        # re-evaluated on the stored tokens -- still False, no arm
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        self.assertEqual(len(reads), 1, "the read is cached; the decision is not")
+        self.assertIsNone(owner.timer_deadline)
+        self.assertIsNone(owner.timer_kind)
+        # the existing due case still arms (exactly 80%)
+        owner.current_tokens = 160_000
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+        self.assertEqual(owner.timer_kind, "compact")
+        # a failed read is cached per epoch too: it never arms and is not
+        # retried within the same epoch
+        failing = self.owner()
+        failing.current_tokens = 160_000  # would be due if the read were valid
+        failing.timer_deadline = None
+        failing.timer_kind = None
+        attempts = []
+
+        def bad_snap():
+            attempts.append(1)
+            return (None, "status-session-mismatch")
+
+        failing._read_snapshot = bad_snap
+        self.assertFalse(self.mod.schedule_size_compaction(failing))
+        self.assertIsNone(failing.timer_kind)
+        self.assertFalse(self.mod.schedule_size_compaction(failing))
+        self.assertEqual(len(attempts), 1, "a failed read is cached per epoch too")
+        self.assertIsNone(failing.timer_kind)
 
     def test_draft_or_queued_input_between_arm_and_fire_skips_the_pass(self):
         # Review finding (b) + boundary: the timer armed on an empty prompt,

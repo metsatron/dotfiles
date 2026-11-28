@@ -6,6 +6,8 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+import urllib.request
+from unittest import mock
 
 def load(path, name):
     loader = SourceFileLoader(name, str(path))
@@ -71,7 +73,42 @@ class FakeSupervisor:
 
 
 
-class DeciderWarmTests(unittest.TestCase):
+class AlarmLeakGuard(unittest.TestCase):
+    """Round 6 (test-alarm leak): this suite runs claude-warm, whose alarm
+    events page the operator through TELEGRAM_STATE_DIR /
+    CLAUDE_IDLE_ALERT_STATE_DIR / CLAUDE_WARM_HERDR_AGENT inherited from the
+    environment.  Every test clears them, ledgers locally into a temp file,
+    and records any outward HTTP request; a cleanup asserts at the end that
+    operator_alert sent nothing outward."""
+
+    def setUp(self):
+        super().setUp()
+        self._alarm_env = mock.patch.dict(os.environ, {})
+        self._alarm_env.start()
+        self.addCleanup(self._alarm_env.stop)
+        for var in ("TELEGRAM_STATE_DIR", "CLAUDE_IDLE_ALERT_STATE_DIR", "CLAUDE_WARM_HERDR_AGENT"):
+            os.environ.pop(var, None)
+        self._alarm_ledger = tempfile.TemporaryDirectory()
+        self.addCleanup(self._alarm_ledger.cleanup)
+        os.environ["CLAUDE_IDLE_ALERT_LEDGER"] = str(
+            Path(self._alarm_ledger.name) / "operator-alerts.jsonl")
+        self.outward_requests = []
+        self._real_urlopen = urllib.request.urlopen
+
+        def _record_outward(request, timeout=None):
+            self.outward_requests.append(getattr(request, "full_url", str(request)))
+            raise OSError("test guard: outward alarm send refused")
+
+        urllib.request.urlopen = _record_outward
+        self.addCleanup(setattr, urllib.request, "urlopen", self._real_urlopen)
+        self.addCleanup(self._assert_nothing_paged_outward)
+
+    def _assert_nothing_paged_outward(self):
+        self.assertEqual(self.outward_requests, [],
+                         "operator_alert sent a request outward during a test")
+
+
+class DeciderWarmTests(AlarmLeakGuard):
     @classmethod
     def setUpClass(cls):
         cls.module = load(Path(__file__).parents[3] / "bin/claude-warm", "decider_warm_test")

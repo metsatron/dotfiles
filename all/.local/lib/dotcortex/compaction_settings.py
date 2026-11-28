@@ -274,13 +274,25 @@ def schedule_size_compaction(owner):
     classifier = getattr(owner, "screen_classifier", None)
     if classifier is None or classifier.prompt_input_state() != "empty":
         return False
-    # Round 5 nit: the idle loop runs this every tick, so the snapshot read is
+    # Round 5 nit: the idle loop runs this every tick, so the snapshot READ is
     # cached per Stop epoch -- a read already valid for this epoch is reused
-    # instead of rewriting supervisor state on every tick.
-    if getattr(owner, "status_snapshot_epoch", None) != getattr(owner, "completed_turn_epoch", 0):
+    # instead of rewriting supervisor state on every tick.  Round 6 (R5-1,
+    # BLOCKING): the read is cached, never the DECISION -- on a cache hit
+    # size_due is still evaluated on the stored current_tokens and window, so
+    # a seat below 80% never arms.  A read that FAILED in this epoch is cached
+    # as failed too (status_snapshot_error_epoch), so a failed read never
+    # counts as a valid one.
+    epoch = getattr(owner, "completed_turn_epoch", 0)
+    if getattr(owner, "status_snapshot_error_epoch", None) == epoch:
+        return False
+    if getattr(owner, "status_snapshot_epoch", None) != epoch:
         _, error = owner._read_snapshot()
-        if error or not size_due(owner):
+        if error:
+            owner.status_snapshot_error_epoch = epoch
             return False
+        owner.status_snapshot_error_epoch = None
+    if not size_due(owner):
+        return False
     deadline = time.time() + 0.25
     if owner.timer_deadline is not None and owner.timer_deadline <= deadline:
         return False

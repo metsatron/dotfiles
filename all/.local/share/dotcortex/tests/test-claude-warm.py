@@ -27,6 +27,7 @@ import termios
 import threading
 import time
 import unittest
+import urllib.request
 from unittest import mock
 
 
@@ -565,11 +566,40 @@ class Session:
 
 class ClaudeWarmTests(unittest.TestCase):
     def setUp(self):
+        # Round 6 (test-alarm leak): this suite runs claude-warm, whose alarm
+        # events page the operator through TELEGRAM_STATE_DIR /
+        # CLAUDE_IDLE_ALERT_STATE_DIR / CLAUDE_WARM_HERDR_AGENT inherited from
+        # the environment.  Clear them for every test, ledger locally into a
+        # temp file, and record any outward HTTP request; the cleanup asserts
+        # at the end that operator_alert sent nothing outward.
+        self._alarm_env = mock.patch.dict(os.environ, {})
+        self._alarm_env.start()
+        self.addCleanup(self._alarm_env.stop)
+        for var in ("TELEGRAM_STATE_DIR", "CLAUDE_IDLE_ALERT_STATE_DIR", "CLAUDE_WARM_HERDR_AGENT"):
+            os.environ.pop(var, None)
+        self._alarm_ledger = tempfile.TemporaryDirectory()
+        self.addCleanup(self._alarm_ledger.cleanup)
+        os.environ["CLAUDE_IDLE_ALERT_LEDGER"] = str(
+            pathlib.Path(self._alarm_ledger.name) / "operator-alerts.jsonl")
+        self.outward_requests = []
+        self._real_urlopen = urllib.request.urlopen
+
+        def _record_outward(request, timeout=None):
+            self.outward_requests.append(getattr(request, "full_url", str(request)))
+            raise OSError("test guard: outward alarm send refused")
+
+        urllib.request.urlopen = _record_outward
+        self.addCleanup(setattr, urllib.request, "urlopen", self._real_urlopen)
+        self.addCleanup(self._assert_nothing_paged_outward)
         self.sessions = []
         loader = importlib.machinery.SourceFileLoader("claude_warm_test_module", str(WARM))
         spec = importlib.util.spec_from_loader(loader.name, loader)
         self.module = importlib.util.module_from_spec(spec)
         loader.exec_module(self.module)
+
+    def _assert_nothing_paged_outward(self):
+        self.assertEqual(self.outward_requests, [],
+                         "operator_alert sent a request outward during a test")
 
     def tearDown(self):
         for session in reversed(self.sessions):
