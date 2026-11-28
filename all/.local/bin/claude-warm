@@ -367,17 +367,6 @@ def process_command_line(pid: int) -> str:
     return raw.replace(b"\0", b" ").decode("utf-8", "replace")
 
 
-def expected_completion_transcript_entry(entry: dict) -> bool:
-    """Ignore Claude's normal Stop bookkeeping when tailing the transcript."""
-    return (
-        (
-            entry.get("type") == "system"
-            and entry.get("subtype") in EXPECTED_COMPLETION_SYSTEM_SUBTYPES
-        )
-        or entry.get("type") in EXPECTED_COMPLETION_TRANSCRIPT_TYPES
-    )
-
-
 def transcript_entry_classification(entry: object) -> str:
     """Classify one JSONL record without retaining or exposing its contents."""
     if not isinstance(entry, dict):
@@ -495,7 +484,12 @@ MIN_TOKENS = env_int("CLAUDE_IDLE_COMPACT_MIN_TOKENS", 70000)
 # The pass runs on a COPY of the transcript, indexes every block it elides
 # BEFORE eliding it, and never installs a session above the ceiling.  70_000 is
 # the operator's hard post-compaction ceiling, not a target to approach.
-OFFLINE_COMPACT_MODES = frozenset({"native", "deterministic"})
+# The deterministic offline engine is the ONLY compaction mode on every seat
+# (Mètsàtron's order, 28 Nov 2026): Claude's native auto-compaction, idle
+# compaction, per-seat token window and the local decider /compact all write a
+# prose summary over the engine's stubs-and-pointers index, so a configured
+# "native" -- or any unrecognised value -- is refused, never selected.
+OFFLINE_COMPACT_MODES = frozenset({"deterministic"})
 # Compactor verdicts that mean "nothing to do", not "the pass broke": they must
 # never be answered with a paid /compact on a session that is already small.
 OFFLINE_COMPACT_REFUSALS = frozenset({"no-elision-needed"})
@@ -521,12 +515,12 @@ OFFLINE_COMPACT_GROUP_MIN_SAVING_CHARS = env_int(
     "CLAUDE_IDLE_COMPACT_GROUP_MIN_SAVING_CHARS", 400, 0
 )
 OFFLINE_COMPACT_PROJECT = os.environ.get("CLAUDE_IDLE_COMPACT_PROJECT", "")
-# Older PROSE (a human turn, an assistant turn, a tool call's arguments) may leave
-# the working copy too -- as a pointer into the retained transcript, with the text
-# byte-exact in the index.  Off by default: eliding tool output was always safe,
-# moving a human word out of the working set is a decision, so it is opt-in per
-# seat until the numbers are accepted.
-OFFLINE_COMPACT_FOLD_PROSE = env_int("CLAUDE_IDLE_COMPACT_FOLD_PROSE", 0, 0)
+# Older PROSE may leave the working copy too -- as a pointer into the retained
+# transcript, byte-exact in the index.  ON by default per the operator's ruling
+# (Telegram 10666: "Yes, that's what I already asked for, multiple times");
+# CLAUDE_IDLE_COMPACT_FOLD_PROSE=0 still turns it off.  The install gate accepts
+# a moved word only as a proven byte-exact relocation, never an edit.
+OFFLINE_COMPACT_FOLD_PROSE = env_int("CLAUDE_IDLE_COMPACT_FOLD_PROSE", 1, 0)
 OFFLINE_COMPACT_STOP_GRACE_SECONDS = env_float(
     "CLAUDE_IDLE_COMPACT_STOP_GRACE_SECONDS", 5.0, 0.1
 )
@@ -554,21 +548,19 @@ def offline_compact_due(
     idle_age: float | None,
     cache_idle_seconds: float | None,
     usage_limited: bool,
+    current_tokens: int | None = None,
 ) -> tuple[bool, str]:
-    """Is the deterministic pass due?  The cold boundary, not the transcript size.
-
-    A large session is the NORMAL state and is paid for out of the provider
-    prompt cache, so size alone must never trigger a pass.  It is due when
-
-      (a) the seat is idle and the measured cache window says the cache is at or
-          past its compact-before boundary, or
-      (b) the provider is usage-limited, so the paid path cannot run at all.
-
-    If the cache is warm and the seat is active, doing nothing is CORRECT
-    behaviour, not a skipped compaction -- the caller logs it as ``not-due`` and
-    never as a failure.  Without a measurement the armed timer is the only
-    evidence there is, and it has already fired: warmth is never invented.
-    """
+    """Is the deterministic pass due?  Delegated to compaction_settings.py (D4b
+    size trigger included); without the lib the cold-boundary rule alone runs."""
+    mod = _compaction_settings_module()
+    if mod is not None:
+        return mod.offline_compact_due(
+            status=status,
+            idle_age=idle_age,
+            cache_idle_seconds=cache_idle_seconds,
+            usage_limited=usage_limited,
+            current_tokens=current_tokens,
+        )
     if status == "active":
         return False, "seat-active"
     if usage_limited:
@@ -581,9 +573,15 @@ def offline_compact_due(
 
 
 def compaction_mode() -> str:
-    """Return the compaction mode; an unrecognised value keeps today's native path."""
-    value = os.environ.get("CLAUDE_IDLE_COMPACT_MODE", "native").strip().lower()
-    return value if value in OFFLINE_COMPACT_MODES else "native"
+    """Return the compaction mode; only the deterministic offline engine is allowed.
+
+    The default is "deterministic" and every unrecognised value -- including
+    "native" -- is refused back to it: nothing may fall back to Claude's own
+    compaction, which would overwrite the engine's stubs-and-pointers index
+    with a prose summary.
+    """
+    value = os.environ.get("CLAUDE_IDLE_COMPACT_MODE", "deterministic").strip().lower()
+    return value if value in OFFLINE_COMPACT_MODES else "deterministic"
 
 
 def argv_with_session(argv: list[str], session_id: str) -> list[str]:
@@ -617,6 +615,8 @@ def argv_with_session(argv: list[str], session_id: str) -> list[str]:
 TRANSCRIPT_GATE_MAX_SECONDS = env_int("CLAUDE_IDLE_TRANSCRIPT_GATE_MAX_SECONDS", 60 * 60, 60)
 COMPACT_RETRY_SECONDS = env_int("CLAUDE_IDLE_COMPACT_RETRY_SECONDS", 5 * 60, 1)
 COMPACT_TIMEOUT_SECONDS = env_int("CLAUDE_IDLE_COMPACT_TIMEOUT_SECONDS", 15 * 60, 1)
+# D4a: a failed pass retries once after 60 s, then once after 600 s.
+OFFLINE_COMPACT_RETRY_DELAYS = (60.0, 600.0)
 PTY_CHECK_ATTEMPTS = 3
 PTY_CHECK_RETRY_SECONDS = 0.05
 # Gate refusals that cannot clear without a new Stop, a control command, or
@@ -709,6 +709,31 @@ def short_id(value: object) -> str:
 def now() -> float:
     """Return wall-clock seconds used for cache-deadline comparisons."""
     return time.time()
+
+
+# Mètsàtron's order of 28 Nov 2026: a compaction that did not happen alarms the
+# operator.  The sender lives in lib/dotcortex/operator_alert.py, because this
+# source block sits at the size where org-babel's block regexp overflows.
+OPERATOR_ALERT_EVENTS = frozenset({
+    "offline-compact:failed", "compaction-failed",
+    "decider-compact-backoff", "channel-attach-failed",
+    "idle-compaction-settings-unreadable", "native-compaction-env-conflict",
+})
+
+
+def operator_alert(owner: object, event: str, fields: dict) -> None:
+    """Hand one alarm to lib/dotcortex/operator_alert.py; never raises."""
+    try:
+        import importlib.util
+        path = pathlib.Path(__file__).resolve().parent.parent / "lib/dotcortex/operator_alert.py"
+        if not path.is_file():
+            path = pathlib.Path.home() / ".local/lib/dotcortex/operator_alert.py"
+        spec = importlib.util.spec_from_file_location("dotcortex_operator_alert", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.alert(owner, event, fields)
+    except Exception as error:
+        owner._debug(f"operator-alert-failed event={event} error={type(error).__name__}")
 
 
 def monotonic() -> float:
@@ -829,6 +854,7 @@ class HerdrReporter:
             base["agent_session_id"] = safe_session_id
         return base
 
+# Source continuation; this column-zero comment preserves Python indentation.
     def _metadata(self) -> dict[str, object]:
         """Return display identity and bounded supervisor/child PID metadata."""
         tokens = {
@@ -1683,24 +1709,25 @@ def _hold_module():
     _sys.modules["approval_hold_pty"] = module
     return module
 
+# Source continuation; this column-zero comment preserves Python indentation.
+def _offline_compact_module(name="offline_compact", filename="offline_compact.py"):
+    """Load a dotcortex lib module (offline_compact.py by default); None if absent.
 
-def _offline_compact_module():
-    """Load offline_compact.py (sibling in the dotcortex lib path).
-
-    Returns None when the module is absent: the deterministic mode then fails
-    closed (logged as offline-compact:failed) instead of guessing.
+    None when absent: the deterministic mode then fails closed (logged as
+    offline-compact:failed) instead of guessing.  Registered in sys.modules
+    BEFORE exec so dataclass() can resolve annotations.
     """
     import importlib.util as _util
     import sys as _sys
-    cached = _sys.modules.get("offline_compact")
+    cached = _sys.modules.get(name)
     if cached is not None:
         return cached
     override = os.environ.get("CLAUDE_WARM_OFFLINE_COMPACT_MODULE", "").strip()
-    candidates = [pathlib.Path(override)] if override else []
+    candidates = [pathlib.Path(override)] if override and name == "offline_compact" else []
     candidates.extend(
         (
-            pathlib.Path(__file__).resolve().parent.parent / "lib/dotcortex/offline_compact.py",
-            pathlib.Path.home() / ".local/lib/dotcortex/offline_compact.py",
+            pathlib.Path(__file__).resolve().parent.parent / "lib/dotcortex" / filename,
+            pathlib.Path.home() / ".local/lib/dotcortex" / filename,
         )
     )
     path = None
@@ -1710,16 +1737,20 @@ def _offline_compact_module():
             break
     if path is None:
         return None
-    spec = _util.spec_from_file_location("offline_compact", path)
+    spec = _util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:
         return None
     module = _util.module_from_spec(spec)
-    # Registered before exec: dataclass() resolves annotations through
-    # sys.modules[cls.__module__], so a module missing from sys.modules during
-    # execution fails at the first @dataclass.
-    _sys.modules["offline_compact"] = module
+    _sys.modules[name] = module
     spec.loader.exec_module(module)
     return module
+
+
+# D3a/D3c/D4a helpers live in compaction_settings.py because this source block
+# sits at org-babel's regexp limit.
+_compaction_settings_module = lambda: _offline_compact_module(
+    "dotcortex_compaction_settings", "compaction_settings.py"
+)
 
 
 def _hold_profile():
@@ -2569,7 +2600,7 @@ class PreservationFederationClient:
             self._failure("bridge-thread-start-failed")
             owner._write_state()
 
-
+# Source continuation; this column-zero comment preserves Python indentation.
 class Supervisor:
     """Own one Claude PTY, lifecycle socket, state file, and idle timer."""
 
@@ -2730,7 +2761,7 @@ class Supervisor:
         # CLAUDE_IDLE_COMPACT_STATE_DIR are overridable so a test never reads
         # or writes a real ~/.claude session.
         self.compact_mode = compaction_mode()
-        configured_mode = os.environ.get("CLAUDE_IDLE_COMPACT_MODE", "native").strip().lower()
+        configured_mode = os.environ.get("CLAUDE_IDLE_COMPACT_MODE", "deterministic").strip().lower()
         self.compact_projects_dir = pathlib.Path(
             os.environ.get("CLAUDE_PROJECTS_DIR")
             or (pathlib.Path.home() / ".claude/projects")
@@ -2755,6 +2786,11 @@ class Supervisor:
         self.lifecycle_deadline = monotonic() + LIFECYCLE_WAIT_SECONDS
         self.lifecycle_alarm_path = self.state_root / f"{self.channel}.LIFECYCLE-HOOKS-MISSING"
         self._guard_log("supervisor-started")
+        if configured_mode not in OFFLINE_COMPACT_MODES:
+            # Refused once at startup, with the configured value: a native (or
+            # any unrecognised) mode would hand compaction back to Claude,
+            # whose prose summary overwrites the engine's pointer index.
+            self._guard_log("offline-compact:native-refused", configured=configured_mode[:40])
         self._guard_log(
             "offline-compact:mode",
             mode=self.compact_mode,
@@ -2765,9 +2801,12 @@ class Supervisor:
             scope=self._infer_scope(),
             harness_index_tokens=OFFLINE_COMPACT_HARNESS_INDEX_TOKENS,
             harness_override_tokens=OFFLINE_COMPACT_HARNESS_OVERRIDE,
-            trigger="cold-cache-or-usage-limited",
+            trigger="cold-cache-or-usage-limited-or-size-trigger",
             floor_tokens=MIN_TOKENS,
         )
+        _settings = _compaction_settings_module()  # D3c, once at start
+        if _settings is not None:
+            _settings.log_env_conflicts(self, self.argv)
         self._write_state()
 
     def _default_recovery_command(self) -> str | None:
@@ -2870,7 +2909,7 @@ class Supervisor:
             "last_gate_rejection_reason": self.last_gate_rejection_reason,
             "last_injection_result": self.last_injection_result,
             "last_state_transition": self.last_state_transition,
-            "compact_mode": getattr(self, "compact_mode", "native"),
+            "compact_mode": getattr(self, "compact_mode", "deterministic"),
             "preservation_request_id": self.preservation_request_id,
             "preservation_reservation_id": self.preservation_reservation_id,
             "preservation_state": self.preservation_state,
@@ -2886,6 +2925,10 @@ class Supervisor:
 
     def _guard_log(self, event: str, **fields: object) -> None:
         """Append one safe, durable channel-guard observation."""
+        if event in OPERATOR_ALERT_EVENTS:
+            # Before the watched-server early return: an alarm reaches the
+            # operator whether or not this seat carries a channel.
+            operator_alert(self, event, fields)
         if (not self.watched_servers and not self.development_channel_opt_ins
                 and not event.startswith("pty-hold-")
                 and not event.startswith("offline-compact:")):
@@ -3418,6 +3461,7 @@ class Supervisor:
             return False
         return parent == self.transcript_project_dir
 
+# Source continuation; this column-zero comment preserves Python indentation.
     def _set_transcript(self, value: object) -> None:
         """Bind and watch a validated Claude transcript path."""
         if not isinstance(value, str) or not value or len(value) > 4096:
@@ -3817,12 +3861,22 @@ class Supervisor:
                 "CLAUDE_IDLE_RUNTIME_DIR": str(self.session_dir),
                 "CLAUDE_IDLE_SUPERVISOR_PID": str(os.getpid()),
                 "CLAUDE_IDLE_WATCHED_SERVERS": ",".join(self.watched_servers),
+                # Claude's own auto-compaction is off on every supervised child:
+                # the offline deterministic engine is the only compaction (verified
+                # in Claude Code 2.1.332: DISABLE_AUTO_COMPACT=1 disables
+                # auto-compact, manual /compact stays available).
+                "DISABLE_AUTO_COMPACT": "1",
+                "DISABLE_COMPACT": "1",
             }
         )
+        # A per-seat native token window would let Claude compact behind the
+        # engine's back and overwrite the stubs-and-pointers index with a prose
+        # summary, so it is removed from the child env when inherited.
+        environment.pop("CLAUDE_CODE_AUTO_COMPACT_WINDOW", None)
+        child_argv = self._child_argv()  # before the fork: D3a may raise here
         pid, master_fd = pty.fork()
         if pid == 0:
             try:
-                child_argv = self._child_argv()
                 os.execvpe(self.executable, [self.executable, *child_argv], environment)
             except BaseException as error:
                 print(f"claude-warm: failed to exec Claude: {error}", file=sys.stderr)
@@ -4025,7 +4079,12 @@ class Supervisor:
             argument == "--debug" or argument.startswith("--debug-") for argument in argv
         ):
             argv.extend(["--debug-file", str(self.debug_log_path)])
-        return argv
+        # D3a: merge the required compaction keys into any --settings (never
+        # skip it); an unreadable source raises and refuses the launch.
+        mod = _compaction_settings_module()
+        if mod is None:
+            raise RuntimeError("compaction_settings lib missing; refusing to launch")
+        return mod.apply_child_settings(self, argv)
 
     def _read_snapshot(self) -> tuple[dict | None, str | None]:
         """Read a session-bound snapshot valid for the governed Stop epoch."""
@@ -4255,6 +4314,7 @@ class Supervisor:
         ):
             self._schedule_next_recovery()
 
+# Source continuation; this column-zero comment preserves Python indentation.
     def _recovery_confirmation(self, expected_generation: int) -> None:
         """Retry or fail when the expected attachment delta did not arrive."""
         if expected_generation != self.timer_generation or not self.recovery_pending:
@@ -4339,6 +4399,7 @@ class Supervisor:
             idle_age=self._offline_idle_age(),
             cache_idle_seconds=cache_idle,
             usage_limited=usage_limited,
+            current_tokens=self.current_tokens,
         )
 
     def _infer_scope(self) -> str:
@@ -4352,7 +4413,7 @@ class Supervisor:
             return "unknown"
         for scope, directory in (("helmcortex", "HelmCortex"), ("dotcortex", "DotCortex")):
             try:
-                cwd.relative_to(home / directory)
+                cwd.relative_to((home / directory).resolve())
                 return scope
             except ValueError:
                 continue
@@ -4404,8 +4465,9 @@ class Supervisor:
         "failed"}: ``refused`` is an ordinary gate veto that changed nothing,
         ``not-due`` means the cold-boundary rule says there is nothing to do (a
         warm cache and a live seat: correct behaviour, never a failure), and
-        ``failed`` is a loud local failure the caller may answer with the native
-        path when the provider is not usage-limited.
+        ``failed`` is a loud local failure with NO fallback: the deterministic
+        pass is the only compaction on every seat, so the caller returns False
+        and lets the next Stop re-arm.
 
         This method owns no wall-clock timer.  It is reachable only through
         ``attempt(purpose="compact")`` -- the same funnel the Stop-driven idle
@@ -4462,12 +4524,14 @@ class Supervisor:
             workdir=str(workdir),
         )
         copy_path = workdir / "source.jsonl"
+        source_epoch = (self.session_id, self.pid, self.timer_generation, self._idle_anchor())
         try:
             shutil.copyfile(source, copy_path)
             os.chmod(copy_path, 0o600)
         except OSError as error:
             self._guard_offline("failed", reason="copy-failed", errno=error.errno)
             return "failed", "copy-failed"
+        source_digest = hashlib.sha256(copy_path.read_bytes()).digest()
         self._guard_offline("copy", bytes=copy_path.stat().st_size)
         try:
             ranker = module.DeciderRanker.from_env()
@@ -4493,6 +4557,7 @@ class Supervisor:
                 fold_prose=bool(OFFLINE_COMPACT_FOLD_PROSE),
                 group_min_saving_chars=OFFLINE_COMPACT_GROUP_MIN_SAVING_CHARS,
                 project=OFFLINE_COMPACT_PROJECT or (source.parent.name if source.parent else ""),
+                drop_ledger_attachments=True,
             )
         except Exception as error:  # a compactor bug must never take the seat down
             self._guard_offline("failed", reason=f"compactor-error:{type(error).__name__}")
@@ -4528,7 +4593,10 @@ class Supervisor:
                 # ceiling.
                 return "refused", refusal
             return "failed", refusal
-        if report.get("human_words_changed") not in (0, None):
+        # Operator ruling (Telegram 10666): a moved human word is accepted only
+        # as a byte-exact relocation, never an edit (gate in compaction_settings.py).
+        settings_mod = _compaction_settings_module()
+        if settings_mod is None or not settings_mod.human_relocation_accepted(report):
             self._guard_offline(
                 "failed", reason="human-words-changed", changed=report.get("human_words_changed")
             )
@@ -4554,6 +4622,10 @@ class Supervisor:
                 ceiling_tokens=self.offline_compact_ceiling,
             )
             return "failed", "ceiling-not-met"
+        if not _compaction_settings_module().source_still_current(
+                self, source, source_digest, source_epoch):
+            self._guard_offline("failed", reason="source-or-input-changed")
+            return "failed", "source-or-input-changed"
         project_dir = self.transcript_project_dir or source.parent
         new_session = str(uuid.uuid4())
         try:
@@ -4579,7 +4651,9 @@ class Supervisor:
                 pass
             self._guard_offline("failed", reason="chain-check-error", detail=type(error).__name__)
             return "failed", "chain-check-error"
-        if len(chain_installed) != len(chain_source) or chain_installed != chain_source:
+        dropped = set(report.get("dropped_ledger_uuids") or [])
+        expected_chain = [item for item in chain_source if item not in dropped]
+        if chain_installed != expected_chain:
             try:
                 installed.unlink()
             except OSError:
@@ -4598,6 +4672,10 @@ class Supervisor:
             from_session=short_id(previous_session or ""),
             to_session=new_session,
         )
+        if not _compaction_settings_module().source_still_current(
+                self, source, source_digest, source_epoch):
+            self._guard_offline("failed", reason="source-or-input-changed-before-stop")
+            return "failed", "source-or-input-changed-before-stop"
         if not self._stop_child_for_relaunch():
             try:
                 installed.unlink()
@@ -4605,6 +4683,19 @@ class Supervisor:
                 pass
             self._guard_offline("failed", reason="child-stop-failed")
             return "failed", "child-stop-failed"
+        if not _compaction_settings_module().source_digest_matches(source, source_digest):
+            self.session_id = previous_session
+            self.session_override = previous_session
+            self.transcript_path = source
+            self.transcript_project_dir = source.parent
+            try:
+                self.launch()
+            except Exception as restore_error:
+                self._guard_offline("failed", reason="restore-failed",
+                                    detail=type(restore_error).__name__)
+                return "failed", "restore-failed"
+            self._guard_offline("failed", reason="source-changed-at-stop")
+            return "failed", "source-changed-at-stop"
         self.session_id = new_session
         self.session_override = new_session
         self.transcript_path = installed
@@ -4706,6 +4797,9 @@ class Supervisor:
         except (ChildProcessError, OSError):
             pass
         alive = child_alive(pid)
+        if alive:
+            self._guard_offline("child-stop-failed", pid=pid, alive=True)
+            return False
         self._detach_master_fd()
         self.pid = None
         self.child_status = None
@@ -4721,12 +4815,21 @@ class Supervisor:
         purpose: str = "compact",
     ) -> bool:
         """Run the final gate and inject one validated command through the PTY."""
+        if expected_generation is not None and expected_generation != self.timer_generation:
+            self.last_gate_rejection_reason = "stale-timer"
+            self._guard_log("gate-refused", purpose=purpose, reason="stale-timer")
+            return False
+        if (purpose == "compact" and expected_generation is not None
+                and not self._refresh_cache_policy_for_action()):
+            return False
         # Deterministic mode replaces THIS injection, not the trigger: the same
         # Stop-driven funnel calls in, and no /compact ever reaches the PTY.
+        # compaction_mode() only ever returns "deterministic" (a configured
+        # "native" is refused at startup), so this branch is always taken for a
+        # compaction purpose and always returns below.
         if (
             purpose == "compact"
             and command == "/compact"
-            and getattr(self, "compact_mode", "native") == "deterministic"
         ):
             outcome, offline_reason = self._offline_compact_attempt()
             if outcome == "landed":
@@ -4746,21 +4849,24 @@ class Supervisor:
                 self._guard_log("offline-compact:refused", reason=offline_reason)
                 self._write_state()
                 return False
-            if self.usage_limit_until and now() < self.usage_limit_until:
-                # The native path is refused by the provider right now: spending
-                # the attempt on it would only burn the retry budget.
-                self.last_state_transition = "offline-compact:waiting"
-                self._guard_log(
-                    "offline-compact:waiting",
-                    reason=offline_reason,
-                    until=int(self.usage_limit_until),
-                )
-                self._write_state()
-                return False
-            self._guard_log("offline-compact:native-fallback", reason=offline_reason)
+            # outcome == "failed": the deterministic pass is the ONLY compaction
+            # path on every seat, so there is nothing to fall back to.
+            # _offline_compact_attempt already logged offline-compact:failed via
+            # _guard_offline, and that event is in OPERATOR_ALERT_EVENTS, which
+            # _guard_log routes to operator_alert -- that is how the failure
+            # reaches the operator; no /compact is ever injected from here.
+            # D4a: bounded retries (60 s, 600 s) via the same branch.
+            self.last_gate_rejection_reason = offline_reason
+            self.last_state_transition = f"offline-compact:failed:{offline_reason}"
+            _s = _compaction_settings_module()
+            if _s is not None:
+                _s.schedule_offline_retry(self, OFFLINE_COMPACT_RETRY_DELAYS)
             self._write_state()
+            return False
         # Every governor caller, including the idle timer and preservation,
         # takes this same local path once the native mod confirms its load.
+        # (Unreachable in production: the deterministic branch above returns for
+        # every outcome, because compaction_mode() never yields anything else.)
         if purpose == "compact" and command == "/compact" and self._decider_summary_ready():
             command, purpose = "/compact decider-local-only", "decider-compact"
         if expected_generation is not None and expected_generation != self.timer_generation:
@@ -5029,6 +5135,7 @@ class Supervisor:
             self.last_lifecycle_activity = current
             self.last_local_input = None
             self.transcript_activity_at = None
+            self.offline_compact_retry_count = 0  # D4a: new Stop, fresh budget
             if self.preservation_state == "requested":
                 self._guard_log(
                     "preservation-safe-boundary",
@@ -5136,6 +5243,7 @@ class Supervisor:
         self._write_state()
         return {"ok": True}
 
+# Source continuation; this column-zero comment preserves Python indentation.
     def _preservation_path(self) -> pathlib.Path | None:
         """Return a private, session-stable ledger path without exposing the ID."""
         if not self.session_id:
@@ -5893,18 +6001,21 @@ def main(argv: list[str]) -> int:
         print("CLAUDE_WARM_HERDR_AGENT, CLAUDE_WARM_HERDR_HEARTBEAT_SECONDS,")
         print("CLAUDE_WARM_HERDR_REGISTRATION_TTL_MS")
         print("CLAUDE_WARM_PRESERVATION_* (all bindings are required; unset is inert)")
-        print("CLAUDE_IDLE_COMPACT_MODE=native|deterministic (deterministic runs a local,")
-        print("provider-free pass over a transcript copy instead of injecting /compact)")
-        print("  deterministic is due at the COLD CACHE BOUNDARY (idle + cache at/over its")
-        print("  compact-before window) or when the provider is usage-limited -- never")
-        print("  merely because the transcript is large; MIN_TOKENS is only a floor)")
+        print("CLAUDE_IDLE_COMPACT_MODE=deterministic -- the only mode: a local, provider-")
+        print("free pass over a transcript copy.  Any other value (including native) is")
+        print("refused at startup and logged as offline-compact:native-refused.  Every child")
+        print("runs with DISABLE_AUTO_COMPACT=1, no CLAUDE_CODE_AUTO_COMPACT_WINDOW and a")
+        print("merged --settings forcing the three compaction keys false; an unreadable")
+        print("--settings refuses the launch, a native-knob env block logs a conflict)")
+        print("  due at the COLD CACHE BOUNDARY or when usage-limited -- never merely because")
+        print("  the transcript is large; MIN_TOKENS is only a floor)")
         print("CLAUDE_IDLE_COMPACT_CEILING_TOKENS (total cold reload), CLAUDE_IDLE_COMPACT_CHARS_PER_TOKEN,")
         print("CLAUDE_IDLE_COMPACT_KEEP_RECENT_RECORDS, CLAUDE_IDLE_COMPACT_STUB_OVER_CHARS,")
         print("CLAUDE_IDLE_COMPACT_GROUP_POINTERS=1|0 (group elisions by task into one")
         print("  summarised stub that points at a group in the index; only when it saves),")
         print("CLAUDE_IDLE_COMPACT_GROUP_MIN_SAVING_CHARS, CLAUDE_IDLE_COMPACT_PROJECT,")
-        print("CLAUDE_IDLE_COMPACT_FOLD_PROSE=1|0 (older prose and tool arguments leave the")
-        print("  working copy as indexed pointers; the recent tail stays verbatim),")
+        print("CLAUDE_IDLE_COMPACT_FOLD_PROSE=1|0 (default 1, operator ruling Telegram 10666:")
+        print("  older prose may leave the working copy as byte-exact indexed pointers),")
         print("CLAUDE_PROJECTS_DIR, CLAUDE_IDLE_COMPACT_STATE_DIR, CLAUDE_WARM_OFFLINE_COMPACT_MODULE")
         print("CLAUDE_IDLE_COMPACT_AGENT_FAMILY=claude|codex, CLAUDE_IDLE_COMPACT_SCOPE=helmcortex|dotcortex,")
         print("CLAUDE_IDLE_COMPACT_HARNESS_TOKENS (override), CLAUDE_IDLE_COMPACT_HARNESS_INDEX_TOKENS")

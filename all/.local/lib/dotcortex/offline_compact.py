@@ -424,6 +424,187 @@ def main_chain(records: list[dict]) -> tuple[list[str], list[dict]]:
     )
 
 
+@dataclass(frozen=True)
+class LoaderView:
+    """Resume order and additional protected native dependencies by source position.
+
+    ``boundary_uuid`` / ``anchor_uuid`` / ``preserved_uuids`` carry the same
+    resolution at uuid level, so a caller can re-run this view on a REWRITTEN
+    copy of the records and prove the resume shape did not move (D1b).
+    """
+
+    chain: tuple[int, ...]
+    dependencies: frozenset[int]
+    protected: frozenset[int]
+    boundary_uuid: str | None = None
+    anchor_uuid: str | None = None
+    preserved_uuids: frozenset[str] = frozenset()
+
+    @property
+    def positions(self) -> frozenset[int]:
+        return frozenset(self.chain) | self.dependencies
+
+
+def _compact_preservation(
+    metadata: dict, records: list[dict], positions: dict[str, int],
+) -> tuple[str | None, list[str], list[str]]:
+    listed = metadata.get("preservedMessages")
+    if listed is not None:
+        if not isinstance(listed, dict):
+            raise ChainError("preservedMessages is not an object")
+        primary = listed.get("uuids")
+        auxiliary = listed.get("allUuids", [])
+        if not isinstance(primary, list) or not isinstance(auxiliary, list):
+            raise ChainError("preservedMessages UUID fields are not lists")
+        if any(not isinstance(uuid, str) or not uuid for uuid in primary + auxiliary):
+            raise ChainError("preservedMessages has an invalid UUID")
+        return listed.get("anchorUuid"), primary, auxiliary
+
+    segment = metadata.get("preservedSegment")
+    if segment is None:
+        return None, [], []
+    if not isinstance(segment, dict):
+        raise ChainError("preservedSegment is not an object")
+    head, tail = segment.get("headUuid"), segment.get("tailUuid")
+    if not isinstance(head, str) or not isinstance(tail, str) or not head or not tail:
+        raise ChainError("preservedSegment has invalid endpoints")
+    reverse = []
+    seen = set()
+    cursor = tail
+    while isinstance(cursor, str) and cursor in positions and cursor not in seen:
+        seen.add(cursor)
+        reverse.append(cursor)
+        if cursor == head:
+            return segment.get("anchorUuid"), list(reversed(reverse)), []
+        cursor = records[positions[cursor]].get("parentUuid")
+    raise ChainError("preservedSegment tail does not reach its head")
+
+
+def _context_dependencies(
+    records: list[dict], positions: dict[str, int], chain: tuple[int, ...],
+) -> frozenset[int]:
+    """Conservatively count attached metadata and split tool response records."""
+    def blocks(record, kind, field):
+        message = record.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        return {
+            block[field] for block in content
+            if isinstance(block, dict) and block.get("type") == kind
+            and isinstance(block.get(field), str)
+        } if isinstance(content, list) else set()
+
+    def response(record):
+        message = record.get("message")
+        if record.get("type") != "assistant" or not isinstance(message, dict):
+            return None
+        identity = message.get("id")
+        if isinstance(identity, str) and identity:
+            return (identity, record.get("agentId"), bool(record.get("isSidechain")))
+        return None
+
+    children: dict[str, list[int]] = {}
+    responses: dict[tuple, list[int]] = {}
+    tool_results: dict[str, list[int]] = {}
+    for position in positions.values():
+        record = records[position]
+        parent = record.get("parentUuid")
+        if isinstance(parent, str) and record.get("type") in {"attachment", "system"}:
+            children.setdefault(parent, []).append(position)
+        response_id = response(record)
+        if response_id is not None:
+            responses.setdefault(response_id, []).append(position)
+        for tool_id in blocks(record, "tool_result", "tool_use_id"):
+            tool_results.setdefault(tool_id, []).append(position)
+
+    seen = set(chain)
+    queue = list(chain)
+    while queue:
+        record = records[queue.pop()]
+        related = list(children.get(record.get("uuid"), ()))
+        related.extend(responses.get(response(record), ()))
+        for tool_id in blocks(record, "tool_use", "id"):
+            related.extend(tool_results.get(tool_id, ()))
+        for item in related:
+            if item not in seen and not records[item].get("isSidechain"):
+                seen.add(item)
+                queue.append(item)
+    return frozenset(seen.difference(chain))
+
+
+def loader_visible_positions(
+    records: list[dict], chain: list[str], excluded: set[int] | None = None,
+) -> LoaderView:
+    """Resolve the newest boundary and preserved tail without rewriting records.
+
+    Native file resume prefers preservedMessages.uuids over the legacy segment.
+    Auxiliary event IDs may be absent. Count and protect those still present.
+    """
+    skipped = excluded or set()
+    positions = {
+        record["uuid"]: position for position, record in enumerate(records)
+        if position not in skipped and isinstance(record.get("uuid"), str) and record["uuid"]
+    }
+    if not chain:
+        if any(all_text(record) or attachment_chars(record) for record in records):
+            raise ChainError("conversation has no linked resume tip")
+        return LoaderView((), frozenset(), frozenset())
+
+    # The boundary is chosen only among records on the FOREGROUND chain: a
+    # compact_boundary written on a sidechain record is ignored, not fatal
+    # (the loader itself never resumes through a side branch).
+    boundary = next(
+        (positions[uuid] for uuid in chain
+         if uuid in positions
+         and records[positions[uuid]].get("type") == "system"
+         and records[positions[uuid]].get("subtype") == "compact_boundary"), None,
+    )
+    auxiliary = []
+    preserved = []
+    anchor = None
+    selection = list(reversed(chain))
+    boundary_id = None
+    if boundary is not None:
+        boundary_record = records[boundary]
+        boundary_id = boundary_record["uuid"]
+        metadata = boundary_record.get("compactMetadata")
+        if metadata is not None and not isinstance(metadata, dict):
+            raise ChainError("compactMetadata is not an object")
+        anchor, preserved, auxiliary = _compact_preservation(metadata or {}, records, positions)
+        selection = selection[selection.index(boundary_id):]
+        if (preserved or auxiliary) and (not isinstance(anchor, str) or anchor not in selection):
+            raise ChainError("preserved messages have no foreground anchor")
+        if len(preserved) != len(set(preserved)) or any(uuid not in positions for uuid in preserved):
+            raise ChainError("preserved UUID is missing or repeated")
+        if anchor in preserved or boundary_id in preserved:
+            raise ChainError("preserved messages include their anchor or boundary")
+        kept = set(preserved)
+        selection = [uuid for uuid in selection if uuid not in kept]
+        if preserved:
+            insertion = selection.index(anchor) + 1
+            selection[insertion:insertion] = preserved
+        retained = kept | set(auxiliary)
+        positions = {
+            uuid: position for uuid, position in positions.items()
+            if position >= boundary or uuid in retained
+        }
+
+    active = tuple(positions[uuid] for uuid in selection)
+    if any(records[position].get("isSidechain") for position in active):
+        raise ChainError("resume tip or preserved messages cross a sidechain")
+    protected = {positions[uuid] for uuid in preserved + auxiliary if uuid in positions}
+    if isinstance(anchor, str) and anchor in positions:
+        protected.add(positions[anchor])
+    dependencies = _context_dependencies(records, positions, active) | (protected - set(active))
+    return LoaderView(
+        active,
+        frozenset(dependencies),
+        frozenset(protected) | dependencies,
+        boundary_uuid=boundary_id,
+        anchor_uuid=anchor if isinstance(anchor, str) else None,
+        preserved_uuids=frozenset(preserved),
+    )
+
+
 def repair_orphan_chain(lines: list[str]) -> tuple[list[str], list[dict]]:
     """Reconnect a trailing orphan fragment to the real tip by rewriting ONE parentUuid.
 
@@ -582,7 +763,8 @@ class ElisionIndex:
 
     def __init__(self, directory: Path):
         self.directory = Path(directory)
-        self.directory.mkdir(parents=True, exist_ok=True)
+        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(self.directory, 0o700)
         self.index_path = self.directory / "elided-index.jsonl"
         self.database_path = self.directory / "elided.sqlite3"
         self.connection = sqlite3.connect(str(self.database_path))
@@ -1790,9 +1972,24 @@ def compact(
     report["orphans_excluded"] = orphans
     report["orphan_count"] = len(orphans)
 
+    # What a resume actually LOADS: loader_visible_positions resolves the newest
+    # compact_boundary, the preserved tail and the attached dependencies into a
+    # set of source positions.  Records outside that view (pre-boundary history,
+    # inactive side branches) are not counted below and eliding them saves
+    # nothing -- a pointer into a record the resume never reads is a pointer to
+    # nothing.  A view that cannot be resolved fails the pass loudly.
+    try:
+        view = loader_visible_positions(records, chain_before, excluded_positions)
+    except ChainError as error:
+        report["loader_view_error"] = str(error)
+        return CompactResult(False, "loader-view-error", report)
+
     # Ledger attachments (see LEDGER_ATTACHMENT_TYPES) are archived whole and then
     # removed; the chain is closed over each one by pointing its children at its
     # parent.  The records list itself keeps its length so positions stay stable.
+    # PROTECTED records (preserved messages, their anchor, and their attached
+    # dependencies -- view.protected) are never dropped: the installed boundary
+    # metadata names them, and a missing preserved UUID is fatal on resume (D1a).
     ledger_positions: set[int] = set()
     dropped_parent: dict[str, object] = {}
     if drop_ledger_attachments:
@@ -1802,11 +1999,14 @@ def compact(
                 payload is not None
                 and payload.get("type") in LEDGER_ATTACHMENT_TYPES
                 and position not in excluded_positions
+                and position not in view.protected
                 and isinstance(record.get("uuid"), str)
                 and record.get("uuid")
             ):
                 ledger_positions.add(position)
                 dropped_parent[record["uuid"]] = record.get("parentUuid")
+
+    visible = view.positions - excluded_positions - ledger_positions
 
     def resolve_parent(parent):
         seen = set()
@@ -1820,7 +2020,16 @@ def compact(
         for position, record in enumerate(records)
         if position not in ledger_positions
     ]
-    human_before = [human_text(record) for record in records]
+    def operator_blocks(record):
+        message = record.get("message")
+        if not isinstance(message, dict) or message.get("role") != "user":
+            return []
+        content = message.get("content")
+        if isinstance(content, str):
+            return [content]
+        return [part.get("text", "") for part in (content if isinstance(content, list) else [])
+                if isinstance(part, dict) and part.get("type") == "text"]
+    human_before = [operator_blocks(record) for record in records]
     non_context_chars = sum(
         len(json.dumps(record.get("message"))) if isinstance(record.get("message"), dict) else 0
         for record in records
@@ -1828,10 +2037,15 @@ def compact(
     )
     report["non_context_chars_excluded"] = non_context_chars
     report["non_context_records_excluded"] = sum(1 for record in records if not is_context_record(record))
+    chars_whole_file_before = sum(
+        all_text(record) + attachment_chars(record) for record in records
+    )
+    # The conversation budget counts ONLY the visible records: what Claude does
+    # not load on resume is neither counted nor elided.
     chars_before = sum(
         all_text(record) + attachment_chars(record)
         for position, record in enumerate(records)
-        if position not in excluded_positions
+        if position in visible
     )
     tokens_before = estimate_tokens(chars_before, chars_per_token)
     report.update(
@@ -1840,6 +2054,8 @@ def compact(
             "chain_length": len(chain_before),
             "source_bytes": source.stat().st_size,
             "text_chars_before": chars_before,
+            "text_chars_whole_file_before": chars_whole_file_before,
+            "loader_visible_records": len(visible),
             "est_tokens_before": tokens_before,
         }
     )
@@ -1847,6 +2063,13 @@ def compact(
     candidates = elidable_candidates(
         records, keep_recent_records, stub_over_chars, include_prose=fold_prose
     )
+    # Elision candidates are the VISIBLE records minus every PROTECTED one:
+    # a preserved record, the anchor or a dependency may never be stubbed (D1a).
+    candidates = [
+        candidate
+        for candidate in candidates
+        if candidate.position in visible and candidate.position not in view.protected
+    ]
     # The newest carried summary ("This session is being continued...") is the
     # one block that says what the work is. It stays verbatim: a pointer to it
     # would leave a resuming model with the last hour and not the week. Older
@@ -1934,6 +2157,7 @@ def compact(
     elided = 0
     rewritten_positions: set[int] = set()
     attachment_keys: list[str] = []
+    attachment_originals: dict[str, str] = {}
     attachment_dropped_chars = 0
     pointers: list[dict] = []
     relocated_human: list[dict] = []
@@ -1952,6 +2176,7 @@ def compact(
                     attachment_key = "r{}-att".format(position)
                     index.add(attachment_key, json.dumps(record["attachment"]), line_number)
                     attachment_keys.append(attachment_key)
+                    attachment_originals[attachment_key] = json.dumps(record["attachment"])
                     attachment_dropped_chars += attachment_chars(record)
                     continue
                 if dropped_parent:
@@ -1978,7 +2203,12 @@ def compact(
                         folded_prose += 1
                         if message.get("role") == "user":
                             relocated_human.append(
-                                {"key": candidate.key, "chars": len(text), "kind": "text"}
+                                {
+                                    "key": candidate.key,
+                                    "chars": len(text),
+                                    "kind": "text",
+                                    "text": text,
+                                }
                             )
                         claimed_line = pointer_line(stub)
                         pointers.append(
@@ -2030,7 +2260,12 @@ def compact(
                         # user record is tool output, not something he typed.
                         if kind == "text" and isinstance(message, dict) and message.get("role") == "user":
                             relocated_human.append(
-                                {"key": candidate.key, "chars": len(text), "kind": kind}
+                                {
+                                    "key": candidate.key,
+                                    "chars": len(text),
+                                    "kind": kind,
+                                    "text": text,
+                                }
                             )
                         # The line the TEXT names, not the line we meant to name:
                         # verification must judge what the agent will actually
@@ -2056,7 +2291,17 @@ def compact(
         relocated_missing = [
             item["key"] for item in relocated_human if index.body(item["key"]) is None
         ]
-        attachment_index_missing = [key for key in attachment_keys if index.body(key) is None]
+        # Operator ruling (Telegram 10666): the original text is kept in memory
+        # (item["text"]) so the relocation can be PROVEN byte-exact -- any index
+        # body that differs from the text that left the working copy is listed
+        # here, and nothing ships while this list is non-empty.
+        relocated_mismatch = [
+            item["key"]
+            for item in relocated_human
+            if index.body(item["key"]) != item["text"]
+        ]
+        attachment_index_missing = [key for key in attachment_keys
+                                    if index.body(key) != attachment_originals[key]]
     except (OSError, sqlite3.Error) as error:
         try:
             out.unlink()
@@ -2079,13 +2324,23 @@ def compact(
         for position, record in enumerate(records)
         if position not in excluded_positions and position not in ledger_positions
     ]
-    chars_after = sum(all_text(record) + attachment_chars(record) for record in kept_records)
+    chars_after = sum(
+        all_text(record) + attachment_chars(record)
+        for position, record in enumerate(records)
+        if position in visible
+    )
+    chars_whole_file_after = sum(
+        all_text(record) + attachment_chars(record) for record in kept_records
+    )
+    os.chmod(out, 0o600)
     tokens_after = estimate_tokens(chars_after, chars_per_token)
     identities_after = identity_snapshot(
         [record for position, record in enumerate(records) if position not in ledger_positions]
     )
     human_changed = sum(
-        1 for before, record in zip(human_before, records) if before != human_text(record)
+        sum(a != b for a, b in zip(before, operator_blocks(record)))
+        + abs(len(before) - len(operator_blocks(record)))
+        for before, record in zip(human_before, records)
     )
     # Every elision stub and group description must sit in a record the model
     # reads: a stub in a logging record is a pointer to nothing.  Only a record
@@ -2106,6 +2361,25 @@ def compact(
     except ChainError as error:
         report["chain_error"] = str(error)
         chain_after = []
+
+    # D1b: the resolver re-checks its OWN OUTPUT.  The loader view is re-run on
+    # the records as written; a ChainError, or a boundary / anchor / preserved
+    # uuid set that moved, refuses the install -- that is the only proof that
+    # what ships still resumes the way the input did.
+    loader_view_changed: str | None = None
+    try:
+        out_chain, _out_orphans = main_chain(kept_records)
+        out_view = loader_visible_positions(kept_records, out_chain, set())
+        if (
+            out_view.boundary_uuid != view.boundary_uuid
+            or out_view.anchor_uuid != view.anchor_uuid
+            or out_view.preserved_uuids != view.preserved_uuids
+        ):
+            loader_view_changed = "boundary-anchor-or-preserved-changed"
+    except ChainError as error:
+        report["loader_view_error_after"] = str(error)
+        loader_view_changed = "loader-view-unresolvable-after-write"
+    report["loader_view_recheck"] = loader_view_changed or "unchanged"
 
     # Every pointer is a promise about a line on disk: re-read it and check the
     # record it names.  A mismatch means the pointer lies, so nothing ships.
@@ -2134,6 +2408,7 @@ def compact(
             "elided_blocks": elided,
             "kept_verbatim": len(candidates) - elided,
             "text_chars_after": chars_after,
+            "text_chars_whole_file_after": chars_whole_file_after,
             "est_tokens_after": tokens_after,
             "total_reload_tokens": total_reload_tokens,
             "size_after_bytes": out.stat().st_size,
@@ -2141,6 +2416,7 @@ def compact(
             "ceiling_headroom_tokens": int(ceiling_tokens) - total_reload_tokens,
             "chain_length_after": len(chain_after),
             "attachment_records_dropped": len(ledger_positions),
+            "dropped_ledger_uuids": sorted(dropped_parent),
             "attachment_chars_dropped": attachment_dropped_chars,
             "attachment_index_missing": attachment_index_missing[:10],
             "human_words_changed": human_changed,
@@ -2156,6 +2432,7 @@ def compact(
             "prose_blocks_folded": folded_prose,
             "human_blocks_relocated": len(relocated_human),
             "human_relocation_missing": relocated_missing[:10],
+            "human_relocation_mismatch": relocated_mismatch[:10],
             "pointer_groups": len(groups),
             "pointer_group_blocks": sum(len(group.get("members") or []) for group in groups),
             "pointer_group_stub_chars": sum(len(str(group.get("stub", ""))) for group in groups),
@@ -2184,15 +2461,24 @@ def compact(
     archive_dir.mkdir(parents=True, exist_ok=True)
     report_path = archive_dir / "compaction-report.json"
     report_path.write_text(json.dumps(report, indent=1) + "\n", encoding="utf-8")
+    os.chmod(report_path, 0o600)
     report["report_path"] = str(report_path)
 
     expected_chain_after = [uuid for uuid in chain_before if uuid not in dropped_parent]
     reason = None
-    if not report["identity_preserved"]:
+    if loader_view_changed:
+        # What was written no longer resolves to the same resume view: refuse.
+        reason = "loader-view-changed"
+        try:
+            out.unlink()
+        except OSError:
+            pass
+    elif not report["identity_preserved"]:
         reason = "identity-not-preserved"
-    elif human_changed and (relocated_missing or not fold_prose):
+    elif human_changed and (relocated_missing or relocated_mismatch or not fold_prose):
         # A human word may leave the working copy only by becoming an indexed
-        # pointer: if the text is not byte-exact in the index, nothing ships.
+        # pointer whose text is BYTE-EXACT in the index: a missing body, or a
+        # body that differs by a single byte, means nothing ships.
         reason = "human-words-changed"
         try:
             out.unlink()
