@@ -577,6 +577,8 @@ class ClaudeWarmTests(unittest.TestCase):
         self.addCleanup(self._alarm_env.stop)
         for var in ("TELEGRAM_STATE_DIR", "CLAUDE_IDLE_ALERT_STATE_DIR", "CLAUDE_WARM_HERDR_AGENT"):
             os.environ.pop(var, None)
+        # Spawned claude-warm children inherit this, so operator_alert refuses to page from them too.
+        os.environ["CLAUDE_WARM_TEST"] = "1"
         self._alarm_ledger = tempfile.TemporaryDirectory()
         self.addCleanup(self._alarm_ledger.cleanup)
         os.environ["CLAUDE_IDLE_ALERT_LEDGER"] = str(
