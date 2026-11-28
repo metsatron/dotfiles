@@ -548,17 +548,6 @@ def process_command_line(pid: int) -> str:
     return raw.replace(b"\0", b" ").decode("utf-8", "replace")
 
 
-def expected_completion_transcript_entry(entry: dict) -> bool:
-    """Ignore Claude's normal Stop bookkeeping when tailing the transcript."""
-    return (
-        (
-            entry.get("type") == "system"
-            and entry.get("subtype") in EXPECTED_COMPLETION_SYSTEM_SUBTYPES
-        )
-        or entry.get("type") in EXPECTED_COMPLETION_TRANSCRIPT_TYPES
-    )
-
-
 def transcript_entry_classification(entry: object) -> str:
     """Classify one JSONL record without retaining or exposing its contents."""
     if not isinstance(entry, dict):
@@ -707,12 +696,12 @@ OFFLINE_COMPACT_GROUP_MIN_SAVING_CHARS = env_int(
     "CLAUDE_IDLE_COMPACT_GROUP_MIN_SAVING_CHARS", 400, 0
 )
 OFFLINE_COMPACT_PROJECT = os.environ.get("CLAUDE_IDLE_COMPACT_PROJECT", "")
-# Older PROSE (a human turn, an assistant turn, a tool call's arguments) may leave
-# the working copy too -- as a pointer into the retained transcript, with the text
-# byte-exact in the index.  Off by default: eliding tool output was always safe,
-# moving a human word out of the working set is a decision, so it is opt-in per
-# seat until the numbers are accepted.
-OFFLINE_COMPACT_FOLD_PROSE = env_int("CLAUDE_IDLE_COMPACT_FOLD_PROSE", 0, 0)
+# Older PROSE may leave the working copy too -- as a pointer into the retained
+# transcript, byte-exact in the index.  ON by default per the operator's ruling
+# (Telegram 10666: "Yes, that's what I already asked for, multiple times");
+# CLAUDE_IDLE_COMPACT_FOLD_PROSE=0 still turns it off.  The install gate accepts
+# a moved word only as a proven byte-exact relocation, never an edit.
+OFFLINE_COMPACT_FOLD_PROSE = env_int("CLAUDE_IDLE_COMPACT_FOLD_PROSE", 1, 0)
 OFFLINE_COMPACT_STOP_GRACE_SECONDS = env_float(
     "CLAUDE_IDLE_COMPACT_STOP_GRACE_SECONDS", 5.0, 0.1
 )
@@ -4778,7 +4767,10 @@ class Supervisor:
                 # ceiling.
                 return "refused", refusal
             return "failed", refusal
-        if report.get("human_words_changed") not in (0, None):
+        # Operator ruling (Telegram 10666): a moved human word is accepted only
+        # as a byte-exact relocation, never an edit (gate in compaction_settings.py).
+        settings_mod = _compaction_settings_module()
+        if settings_mod is None or not settings_mod.human_relocation_accepted(report):
             self._guard_offline(
                 "failed", reason="human-words-changed", changed=report.get("human_words_changed")
             )
@@ -6163,8 +6155,8 @@ def main(argv: list[str]) -> int:
         print("CLAUDE_IDLE_COMPACT_GROUP_POINTERS=1|0 (group elisions by task into one")
         print("  summarised stub that points at a group in the index; only when it saves),")
         print("CLAUDE_IDLE_COMPACT_GROUP_MIN_SAVING_CHARS, CLAUDE_IDLE_COMPACT_PROJECT,")
-        print("CLAUDE_IDLE_COMPACT_FOLD_PROSE=1|0 (older prose and tool arguments leave the")
-        print("  working copy as indexed pointers; the recent tail stays verbatim),")
+        print("CLAUDE_IDLE_COMPACT_FOLD_PROSE=1|0 (default 1, operator ruling Telegram 10666:")
+        print("  older prose may leave the working copy as byte-exact indexed pointers),")
         print("CLAUDE_PROJECTS_DIR, CLAUDE_IDLE_COMPACT_STATE_DIR, CLAUDE_WARM_OFFLINE_COMPACT_MODULE")
         print("CLAUDE_IDLE_COMPACT_AGENT_FAMILY=claude|codex, CLAUDE_IDLE_COMPACT_SCOPE=helmcortex|dotcortex,")
         print("CLAUDE_IDLE_COMPACT_HARNESS_TOKENS (override), CLAUDE_IDLE_COMPACT_HARNESS_INDEX_TOKENS")
@@ -9623,7 +9615,12 @@ def compact(
                         folded_prose += 1
                         if message.get("role") == "user":
                             relocated_human.append(
-                                {"key": candidate.key, "chars": len(text), "kind": "text"}
+                                {
+                                    "key": candidate.key,
+                                    "chars": len(text),
+                                    "kind": "text",
+                                    "text": text,
+                                }
                             )
                         claimed_line = pointer_line(stub)
                         pointers.append(
@@ -9675,7 +9672,12 @@ def compact(
                         # user record is tool output, not something he typed.
                         if kind == "text" and isinstance(message, dict) and message.get("role") == "user":
                             relocated_human.append(
-                                {"key": candidate.key, "chars": len(text), "kind": kind}
+                                {
+                                    "key": candidate.key,
+                                    "chars": len(text),
+                                    "kind": kind,
+                                    "text": text,
+                                }
                             )
                         # The line the TEXT names, not the line we meant to name:
                         # verification must judge what the agent will actually
@@ -9700,6 +9702,15 @@ def compact(
         group_mismatches = verify_groups(index, groups) if groups else []
         relocated_missing = [
             item["key"] for item in relocated_human if index.body(item["key"]) is None
+        ]
+        # Operator ruling (Telegram 10666): the original text is kept in memory
+        # (item["text"]) so the relocation can be PROVEN byte-exact -- any index
+        # body that differs from the text that left the working copy is listed
+        # here, and nothing ships while this list is non-empty.
+        relocated_mismatch = [
+            item["key"]
+            for item in relocated_human
+            if index.body(item["key"]) != item["text"]
         ]
         attachment_index_missing = [key for key in attachment_keys if index.body(key) is None]
     except (OSError, sqlite3.Error) as error:
@@ -9828,6 +9839,7 @@ def compact(
             "prose_blocks_folded": folded_prose,
             "human_blocks_relocated": len(relocated_human),
             "human_relocation_missing": relocated_missing[:10],
+            "human_relocation_mismatch": relocated_mismatch[:10],
             "pointer_groups": len(groups),
             "pointer_group_blocks": sum(len(group.get("members") or []) for group in groups),
             "pointer_group_stub_chars": sum(len(str(group.get("stub", ""))) for group in groups),
@@ -9869,9 +9881,10 @@ def compact(
             pass
     elif not report["identity_preserved"]:
         reason = "identity-not-preserved"
-    elif human_changed and (relocated_missing or not fold_prose):
+    elif human_changed and (relocated_missing or relocated_mismatch or not fold_prose):
         # A human word may leave the working copy only by becoming an indexed
-        # pointer: if the text is not byte-exact in the index, nothing ships.
+        # pointer whose text is BYTE-EXACT in the index: a missing body, or a
+        # body that differs by a single byte, means nothing ships.
         reason = "human-words-changed"
         try:
             out.unlink()
@@ -10038,6 +10051,23 @@ def chain_rows(older_summary=False, newest_summary=True, length=12):
     return rows
 
 
+def human_prose_rows(turns=6, human_chars=3000):
+    """User records carry ONE big text block (his words); assistant records
+    carry only a short reply (below stub_over_chars, never folded), so the
+    only blocks that relocate are human ones."""
+    rows = []
+    parent = None
+    for index in range(turns):
+        role = "user" if index % 2 == 0 else "assistant"
+        if role == "user":
+            content = [{"type": "text", "text": "operator words %d: " % index + "h" * human_chars}]
+        else:
+            content = [{"type": "text", "text": "reply %d" % index}]
+        rows.append(record(role, role, content, parent))
+        parent = rows[-1]["uuid"]
+    return rows
+
+
 def boundary_rows(pre=6, post=6, pre_chars=60_000, post_chars=2_000, metadata=None):
     """A native compact_boundary transcript: big pre-boundary tool output, a small post-boundary tail.
 
@@ -10191,9 +10221,77 @@ class ContextTests(unittest.TestCase):
         self.assertGreaterEqual(report["elided_blocks"], 1)
         self.assertEqual(report["pointer_mismatch_count"], 0)
         self.assertEqual(report["human_relocation_missing"], [])
+        self.assertEqual(report["human_relocation_mismatch"], [])
         folded = [row for row in written if isinstance(row["message"]["content"], str) and "elided" in row["message"]["content"]]
         self.assertTrue(folded)
         self.assertNotIn(big, json.dumps(written))
+
+    def test_relocated_human_words_are_proven_byte_exact(self):
+        """Operator ruling Telegram 10666: relocation-only is accepted, and the
+        report proves it -- changed words == relocated blocks, nothing missing,
+        nothing off by a single byte."""
+        rows = human_prose_rows()
+        result, written = self.run_compact(
+            rows, ceiling_tokens=1000, harness={"harness_tokens": 0}
+        )
+        report = result.report
+        self.assertTrue(result.ok, result.reason)
+        self.assertGreater(report["human_blocks_relocated"], 0)
+        self.assertEqual(report["human_words_changed"], report["human_blocks_relocated"])
+        self.assertEqual(report["human_relocation_missing"], [])
+        self.assertEqual(report["human_relocation_mismatch"], [])
+        # the stub replaced his words in the working copy
+        self.assertNotIn("operator words 0", json.dumps(written))
+
+    def test_relocated_block_missing_from_the_index_refuses(self):
+        rows = human_prose_rows()
+        real_body = oc.ElisionIndex.body
+        missing = set()
+
+        def body_gone(self_index, key):
+            text = real_body(self_index, key)
+            if isinstance(text, str) and "operator words" in text:
+                missing.add(key)
+                return None
+            return text
+
+        oc.ElisionIndex.body = body_gone
+        try:
+            result, _written = self.run_compact(
+                rows, ceiling_tokens=1000, harness={"harness_tokens": 0}
+            )
+        finally:
+            oc.ElisionIndex.body = real_body
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "human-words-changed")
+        self.assertTrue(missing)
+        self.assertEqual(set(result.report["human_relocation_missing"]), missing)
+
+    def test_index_body_one_byte_off_refuses(self):
+        rows = human_prose_rows()
+        real_body = oc.ElisionIndex.body
+        lied = {}
+
+        def body_lies(self_index, key):
+            text = real_body(self_index, key)
+            if isinstance(text, str) and "operator words" in text:
+                if key not in lied:
+                    lied[key] = text
+                return text[:-1] + ("X" if text[-1] != "X" else "Y")
+            return text
+
+        oc.ElisionIndex.body = body_lies
+        try:
+            result, _written = self.run_compact(
+                rows, ceiling_tokens=1000, harness={"harness_tokens": 0}
+            )
+        finally:
+            oc.ElisionIndex.body = real_body
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "human-words-changed")
+        self.assertTrue(lied)
+        self.assertEqual(result.report["human_relocation_missing"], [])
+        self.assertEqual(set(result.report["human_relocation_mismatch"]), set(lied))
 
     def test_newest_summary_stays_verbatim_and_older_one_folds(self):
         rows = chain_rows(older_summary=True, newest_summary=True)
@@ -11073,6 +11171,222 @@ class OfflineCompactModeTests(unittest.TestCase):
         failures = obj.guard.find("offline-compact:failed")
         self.assertTrue(failures)
         self.assertEqual(failures[-1]["reason"], "human-words-changed")
+
+    # -- 3a. operator ruling Telegram 10666: a human word may RELOCATE ------
+
+    def test_fold_prose_defaults_to_1_and_env_zero_turns_it_off(self):
+        saved = os.environ.pop("CLAUDE_IDLE_COMPACT_FOLD_PROSE", None)
+        try:
+            fresh = load_module(WARM, "claude_warm_fold_prose_default")
+            self.assertEqual(fresh.OFFLINE_COMPACT_FOLD_PROSE, 1)
+            os.environ["CLAUDE_IDLE_COMPACT_FOLD_PROSE"] = "0"
+            off = load_module(WARM, "claude_warm_fold_prose_env_off")
+            self.assertEqual(off.OFFLINE_COMPACT_FOLD_PROSE, 0)
+            os.environ["CLAUDE_IDLE_COMPACT_FOLD_PROSE"] = "1"
+            on = load_module(WARM, "claude_warm_fold_prose_env_on")
+            self.assertEqual(on.OFFLINE_COMPACT_FOLD_PROSE, 1)
+        finally:
+            if saved is None:
+                os.environ.pop("CLAUDE_IDLE_COMPACT_FOLD_PROSE", None)
+            else:
+                os.environ["CLAUDE_IDLE_COMPACT_FOLD_PROSE"] = saved
+
+    def write_human_prose_transcript(self, harness, *, human_chars=150_000, tool_chars=40_000, big=6, tail=40):
+        """His words sit in user records as ONE big text block next to tool
+        output; assistant records carry tool output only, so the only blocks
+        that relocate are human ones (human_words_changed == relocated)."""
+        rows = []
+        previous = None
+        for index in range(big + tail):
+            uid = str(uuid.uuid4())
+            role = "user" if index % 2 == 0 else "assistant"
+            row = {
+                "type": role,
+                "uuid": uid,
+                "parentUuid": previous,
+                "sessionId": SESSION,
+                "timestamp": "2026-11-28T09:%02d:%02dZ" % (index // 60, index % 60),
+            }
+            if index < big:
+                blocks = [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_%d" % index,
+                        "content": "out %d " % index + "x" * tool_chars,
+                    }
+                ]
+                if role == "user":
+                    blocks.append(
+                        {"type": "text", "text": "operator words %d: " % index + "y" * human_chars}
+                    )
+            else:
+                blocks = [{"type": "text", "text": "closing note %d" % index}]
+            row["message"] = {"role": role, "content": blocks}
+            rows.append(row)
+            previous = uid
+        harness.transcript.write_text(
+            "\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8"
+        )
+        harness.rows = rows
+        return rows
+
+    def relocation_report(self, obj):
+        return json.loads(
+            next(
+                iter(Path(obj.offline_compact_root).glob("*/*/archive/compaction-report.json"))
+            ).read_text()
+        )
+
+    def test_relocation_only_passes_the_install_gate(self):
+        harness = self.harness(mode="deterministic", usage_limit_until=time.time() + 600)
+        obj = harness.obj
+        self.write_human_prose_transcript(harness)
+        saved_fold = self.warm.OFFLINE_COMPACT_FOLD_PROSE
+        self.warm.OFFLINE_COMPACT_FOLD_PROSE = 1
+        try:
+            self.assertTrue(obj.attempt(command="/compact", purpose="compact"))
+        finally:
+            self.warm.OFFLINE_COMPACT_FOLD_PROSE = saved_fold
+        self.assertEqual(read_written(harness.read_fd), b"")
+        installed = harness.installed_sessions()
+        self.assertEqual(len(installed), 1, installed)
+        report = self.relocation_report(obj)
+        self.assertTrue(report["fold_prose"])
+        self.assertGreater(report["human_blocks_relocated"], 0)
+        self.assertEqual(report["human_words_changed"], report["human_blocks_relocated"])
+        self.assertEqual(report["human_relocation_missing"], [])
+        self.assertEqual(report["human_relocation_mismatch"], [])
+        self.assertIn("offline-compact:installed", obj.guard.names())
+
+    def test_relocated_block_missing_from_index_fails_the_gate(self):
+        harness = self.harness(mode="deterministic", usage_limit_until=time.time() + 600)
+        obj = harness.obj
+        self.write_human_prose_transcript(harness)
+        saved_fold = self.warm.OFFLINE_COMPACT_FOLD_PROSE
+        self.warm.OFFLINE_COMPACT_FOLD_PROSE = 1
+        real_body = self.module.ElisionIndex.body
+        missing = set()
+
+        def body_gone(self_index, key):
+            text = real_body(self_index, key)
+            if isinstance(text, str) and "operator words" in text:
+                missing.add(key)
+                return None
+            return text
+
+        self.module.ElisionIndex.body = body_gone
+        try:
+            self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+        finally:
+            self.module.ElisionIndex.body = real_body
+            self.warm.OFFLINE_COMPACT_FOLD_PROSE = saved_fold
+        self.assertEqual(read_written(harness.read_fd), b"")
+        self.assertEqual(harness.installed_sessions(), [])
+        self.assertEqual(obj.session_id, SESSION)
+        failures = obj.guard.find("offline-compact:failed")
+        self.assertTrue(failures)
+        self.assertEqual(failures[-1]["reason"], "human-words-changed")
+        report = self.relocation_report(obj)
+        self.assertTrue(missing)
+        self.assertEqual(set(report["human_relocation_missing"]), missing)
+
+    def test_index_body_one_byte_off_fails_the_gate(self):
+        harness = self.harness(mode="deterministic", usage_limit_until=time.time() + 600)
+        obj = harness.obj
+        self.write_human_prose_transcript(harness)
+        saved_fold = self.warm.OFFLINE_COMPACT_FOLD_PROSE
+        self.warm.OFFLINE_COMPACT_FOLD_PROSE = 1
+        real_body = self.module.ElisionIndex.body
+        lied = {}
+
+        def body_lies(self_index, key):
+            text = real_body(self_index, key)
+            if isinstance(text, str) and "operator words" in text:
+                if key not in lied:
+                    lied[key] = text
+                return text[:-1] + ("X" if text[-1] != "X" else "Y")
+            return text
+
+        self.module.ElisionIndex.body = body_lies
+        try:
+            self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+        finally:
+            self.module.ElisionIndex.body = real_body
+            self.warm.OFFLINE_COMPACT_FOLD_PROSE = saved_fold
+        self.assertEqual(read_written(harness.read_fd), b"")
+        self.assertEqual(harness.installed_sessions(), [])
+        failures = obj.guard.find("offline-compact:failed")
+        self.assertTrue(failures)
+        self.assertEqual(failures[-1]["reason"], "human-words-changed")
+        report = self.relocation_report(obj)
+        self.assertTrue(lied)
+        self.assertEqual(report["human_relocation_missing"], [])
+        self.assertEqual(set(report["human_relocation_mismatch"]), set(lied))
+
+    def test_human_word_edited_in_place_fails_the_gate(self):
+        """An edit (not a relocation) shows up as changed words BEYOND the
+        relocated count: the engine itself passes, the INSTALL GATE refuses."""
+        harness = self.harness(mode="deterministic", usage_limit_until=time.time() + 600)
+        obj = harness.obj
+        self.write_human_prose_transcript(harness)
+        saved_fold = self.warm.OFFLINE_COMPACT_FOLD_PROSE
+        self.warm.OFFLINE_COMPACT_FOLD_PROSE = 1
+        real_compact = self.module.compact
+
+        def edited(source, out, archive, **kwargs):
+            result = real_compact(source, out, archive, **kwargs)
+            result.report["human_words_changed"] = result.report["human_blocks_relocated"] + 1
+            return result
+
+        self.module.compact = edited
+        try:
+            self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+        finally:
+            self.module.compact = real_compact
+            self.warm.OFFLINE_COMPACT_FOLD_PROSE = saved_fold
+        self.assertEqual(read_written(harness.read_fd), b"")
+        self.assertEqual(harness.installed_sessions(), [])
+        self.assertEqual(obj.session_id, SESSION)
+        failures = obj.guard.find("offline-compact:failed")
+        self.assertTrue(failures)
+        self.assertEqual(failures[-1]["reason"], "human-words-changed")
+
+    def test_human_relocation_gate_logic(self):
+        mod = self.warm._compaction_settings_module()
+        self.assertIsNotNone(mod)
+        accept = mod.human_relocation_accepted
+        empty = {"human_relocation_missing": [], "human_relocation_mismatch": []}
+        self.assertTrue(accept({}))  # no keys at all: nothing changed
+        self.assertTrue(accept({"human_words_changed": 0, "human_blocks_relocated": 0, **empty}))
+        self.assertTrue(accept({"human_words_changed": 3, "human_blocks_relocated": 3, **empty}))
+        # edited in place, not relocated
+        self.assertFalse(accept({"human_words_changed": 1, "human_blocks_relocated": 0, **empty}))
+        self.assertFalse(accept({"human_words_changed": 2, "human_blocks_relocated": 1, **empty}))
+        # relocated but missing from the index
+        self.assertFalse(
+            accept(
+                {
+                    "human_words_changed": 1,
+                    "human_blocks_relocated": 1,
+                    "human_relocation_missing": ["r0-1"],
+                    "human_relocation_mismatch": [],
+                }
+            )
+        )
+        # relocated, present, but one byte off
+        self.assertFalse(
+            accept(
+                {
+                    "human_words_changed": 1,
+                    "human_blocks_relocated": 1,
+                    "human_relocation_missing": [],
+                    "human_relocation_mismatch": ["r0-1"],
+                }
+            )
+        )
+        # a missing lib / garbled report fails closed
+        self.assertFalse(accept(None))
+        self.assertFalse(accept("human-words-changed"))
 
     # -- 4. a shorter post-compaction chain refuses the swap --------------
 
@@ -13413,6 +13727,29 @@ def log_env_conflicts(owner, argv: list[str]) -> None:
             file=str(item.get("file", ""))[:200],
             key=str(item.get("key", "")),
         )
+
+
+def human_relocation_accepted(report) -> bool:
+    """Operator ruling (Telegram 10666, 2026-11-28): a changed human word is
+    accepted ONLY when it was relocated into the index, never edited.
+
+    True iff ALL of: ``human_words_changed == human_blocks_relocated`` (every
+    changed word is a relocation, not an edit), ``human_relocation_missing`` is
+    empty (every relocated block is present in the index) and
+    ``human_relocation_mismatch`` is empty (every relocated block's index body
+    is byte-identical to the original text).  A report without the keys counts
+    as "nothing changed"; anything that is not a dict is never accepted, so a
+    missing or garbled report fails closed.
+    """
+    if not isinstance(report, dict):
+        return False
+    changed = report.get("human_words_changed") or 0
+    relocated = report.get("human_blocks_relocated") or 0
+    if changed != relocated:
+        return False
+    return not report.get("human_relocation_missing") and not report.get(
+        "human_relocation_mismatch"
+    )
 
 
 def _child_alive(pid) -> bool:

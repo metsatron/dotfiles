@@ -532,6 +532,222 @@ class OfflineCompactModeTests(unittest.TestCase):
         self.assertTrue(failures)
         self.assertEqual(failures[-1]["reason"], "human-words-changed")
 
+    # -- 3a. operator ruling Telegram 10666: a human word may RELOCATE ------
+
+    def test_fold_prose_defaults_to_1_and_env_zero_turns_it_off(self):
+        saved = os.environ.pop("CLAUDE_IDLE_COMPACT_FOLD_PROSE", None)
+        try:
+            fresh = load_module(WARM, "claude_warm_fold_prose_default")
+            self.assertEqual(fresh.OFFLINE_COMPACT_FOLD_PROSE, 1)
+            os.environ["CLAUDE_IDLE_COMPACT_FOLD_PROSE"] = "0"
+            off = load_module(WARM, "claude_warm_fold_prose_env_off")
+            self.assertEqual(off.OFFLINE_COMPACT_FOLD_PROSE, 0)
+            os.environ["CLAUDE_IDLE_COMPACT_FOLD_PROSE"] = "1"
+            on = load_module(WARM, "claude_warm_fold_prose_env_on")
+            self.assertEqual(on.OFFLINE_COMPACT_FOLD_PROSE, 1)
+        finally:
+            if saved is None:
+                os.environ.pop("CLAUDE_IDLE_COMPACT_FOLD_PROSE", None)
+            else:
+                os.environ["CLAUDE_IDLE_COMPACT_FOLD_PROSE"] = saved
+
+    def write_human_prose_transcript(self, harness, *, human_chars=150_000, tool_chars=40_000, big=6, tail=40):
+        """His words sit in user records as ONE big text block next to tool
+        output; assistant records carry tool output only, so the only blocks
+        that relocate are human ones (human_words_changed == relocated)."""
+        rows = []
+        previous = None
+        for index in range(big + tail):
+            uid = str(uuid.uuid4())
+            role = "user" if index % 2 == 0 else "assistant"
+            row = {
+                "type": role,
+                "uuid": uid,
+                "parentUuid": previous,
+                "sessionId": SESSION,
+                "timestamp": "2026-11-28T09:%02d:%02dZ" % (index // 60, index % 60),
+            }
+            if index < big:
+                blocks = [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_%d" % index,
+                        "content": "out %d " % index + "x" * tool_chars,
+                    }
+                ]
+                if role == "user":
+                    blocks.append(
+                        {"type": "text", "text": "operator words %d: " % index + "y" * human_chars}
+                    )
+            else:
+                blocks = [{"type": "text", "text": "closing note %d" % index}]
+            row["message"] = {"role": role, "content": blocks}
+            rows.append(row)
+            previous = uid
+        harness.transcript.write_text(
+            "\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8"
+        )
+        harness.rows = rows
+        return rows
+
+    def relocation_report(self, obj):
+        return json.loads(
+            next(
+                iter(Path(obj.offline_compact_root).glob("*/*/archive/compaction-report.json"))
+            ).read_text()
+        )
+
+    def test_relocation_only_passes_the_install_gate(self):
+        harness = self.harness(mode="deterministic", usage_limit_until=time.time() + 600)
+        obj = harness.obj
+        self.write_human_prose_transcript(harness)
+        saved_fold = self.warm.OFFLINE_COMPACT_FOLD_PROSE
+        self.warm.OFFLINE_COMPACT_FOLD_PROSE = 1
+        try:
+            self.assertTrue(obj.attempt(command="/compact", purpose="compact"))
+        finally:
+            self.warm.OFFLINE_COMPACT_FOLD_PROSE = saved_fold
+        self.assertEqual(read_written(harness.read_fd), b"")
+        installed = harness.installed_sessions()
+        self.assertEqual(len(installed), 1, installed)
+        report = self.relocation_report(obj)
+        self.assertTrue(report["fold_prose"])
+        self.assertGreater(report["human_blocks_relocated"], 0)
+        self.assertEqual(report["human_words_changed"], report["human_blocks_relocated"])
+        self.assertEqual(report["human_relocation_missing"], [])
+        self.assertEqual(report["human_relocation_mismatch"], [])
+        self.assertIn("offline-compact:installed", obj.guard.names())
+
+    def test_relocated_block_missing_from_index_fails_the_gate(self):
+        harness = self.harness(mode="deterministic", usage_limit_until=time.time() + 600)
+        obj = harness.obj
+        self.write_human_prose_transcript(harness)
+        saved_fold = self.warm.OFFLINE_COMPACT_FOLD_PROSE
+        self.warm.OFFLINE_COMPACT_FOLD_PROSE = 1
+        real_body = self.module.ElisionIndex.body
+        missing = set()
+
+        def body_gone(self_index, key):
+            text = real_body(self_index, key)
+            if isinstance(text, str) and "operator words" in text:
+                missing.add(key)
+                return None
+            return text
+
+        self.module.ElisionIndex.body = body_gone
+        try:
+            self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+        finally:
+            self.module.ElisionIndex.body = real_body
+            self.warm.OFFLINE_COMPACT_FOLD_PROSE = saved_fold
+        self.assertEqual(read_written(harness.read_fd), b"")
+        self.assertEqual(harness.installed_sessions(), [])
+        self.assertEqual(obj.session_id, SESSION)
+        failures = obj.guard.find("offline-compact:failed")
+        self.assertTrue(failures)
+        self.assertEqual(failures[-1]["reason"], "human-words-changed")
+        report = self.relocation_report(obj)
+        self.assertTrue(missing)
+        self.assertEqual(set(report["human_relocation_missing"]), missing)
+
+    def test_index_body_one_byte_off_fails_the_gate(self):
+        harness = self.harness(mode="deterministic", usage_limit_until=time.time() + 600)
+        obj = harness.obj
+        self.write_human_prose_transcript(harness)
+        saved_fold = self.warm.OFFLINE_COMPACT_FOLD_PROSE
+        self.warm.OFFLINE_COMPACT_FOLD_PROSE = 1
+        real_body = self.module.ElisionIndex.body
+        lied = {}
+
+        def body_lies(self_index, key):
+            text = real_body(self_index, key)
+            if isinstance(text, str) and "operator words" in text:
+                if key not in lied:
+                    lied[key] = text
+                return text[:-1] + ("X" if text[-1] != "X" else "Y")
+            return text
+
+        self.module.ElisionIndex.body = body_lies
+        try:
+            self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+        finally:
+            self.module.ElisionIndex.body = real_body
+            self.warm.OFFLINE_COMPACT_FOLD_PROSE = saved_fold
+        self.assertEqual(read_written(harness.read_fd), b"")
+        self.assertEqual(harness.installed_sessions(), [])
+        failures = obj.guard.find("offline-compact:failed")
+        self.assertTrue(failures)
+        self.assertEqual(failures[-1]["reason"], "human-words-changed")
+        report = self.relocation_report(obj)
+        self.assertTrue(lied)
+        self.assertEqual(report["human_relocation_missing"], [])
+        self.assertEqual(set(report["human_relocation_mismatch"]), set(lied))
+
+    def test_human_word_edited_in_place_fails_the_gate(self):
+        """An edit (not a relocation) shows up as changed words BEYOND the
+        relocated count: the engine itself passes, the INSTALL GATE refuses."""
+        harness = self.harness(mode="deterministic", usage_limit_until=time.time() + 600)
+        obj = harness.obj
+        self.write_human_prose_transcript(harness)
+        saved_fold = self.warm.OFFLINE_COMPACT_FOLD_PROSE
+        self.warm.OFFLINE_COMPACT_FOLD_PROSE = 1
+        real_compact = self.module.compact
+
+        def edited(source, out, archive, **kwargs):
+            result = real_compact(source, out, archive, **kwargs)
+            result.report["human_words_changed"] = result.report["human_blocks_relocated"] + 1
+            return result
+
+        self.module.compact = edited
+        try:
+            self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+        finally:
+            self.module.compact = real_compact
+            self.warm.OFFLINE_COMPACT_FOLD_PROSE = saved_fold
+        self.assertEqual(read_written(harness.read_fd), b"")
+        self.assertEqual(harness.installed_sessions(), [])
+        self.assertEqual(obj.session_id, SESSION)
+        failures = obj.guard.find("offline-compact:failed")
+        self.assertTrue(failures)
+        self.assertEqual(failures[-1]["reason"], "human-words-changed")
+
+    def test_human_relocation_gate_logic(self):
+        mod = self.warm._compaction_settings_module()
+        self.assertIsNotNone(mod)
+        accept = mod.human_relocation_accepted
+        empty = {"human_relocation_missing": [], "human_relocation_mismatch": []}
+        self.assertTrue(accept({}))  # no keys at all: nothing changed
+        self.assertTrue(accept({"human_words_changed": 0, "human_blocks_relocated": 0, **empty}))
+        self.assertTrue(accept({"human_words_changed": 3, "human_blocks_relocated": 3, **empty}))
+        # edited in place, not relocated
+        self.assertFalse(accept({"human_words_changed": 1, "human_blocks_relocated": 0, **empty}))
+        self.assertFalse(accept({"human_words_changed": 2, "human_blocks_relocated": 1, **empty}))
+        # relocated but missing from the index
+        self.assertFalse(
+            accept(
+                {
+                    "human_words_changed": 1,
+                    "human_blocks_relocated": 1,
+                    "human_relocation_missing": ["r0-1"],
+                    "human_relocation_mismatch": [],
+                }
+            )
+        )
+        # relocated, present, but one byte off
+        self.assertFalse(
+            accept(
+                {
+                    "human_words_changed": 1,
+                    "human_blocks_relocated": 1,
+                    "human_relocation_missing": [],
+                    "human_relocation_mismatch": ["r0-1"],
+                }
+            )
+        )
+        # a missing lib / garbled report fails closed
+        self.assertFalse(accept(None))
+        self.assertFalse(accept("human-words-changed"))
+
     # -- 4. a shorter post-compaction chain refuses the swap --------------
 
     def test_deterministic_shorter_chain_refuses(self):

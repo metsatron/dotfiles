@@ -2191,7 +2191,12 @@ def compact(
                         folded_prose += 1
                         if message.get("role") == "user":
                             relocated_human.append(
-                                {"key": candidate.key, "chars": len(text), "kind": "text"}
+                                {
+                                    "key": candidate.key,
+                                    "chars": len(text),
+                                    "kind": "text",
+                                    "text": text,
+                                }
                             )
                         claimed_line = pointer_line(stub)
                         pointers.append(
@@ -2243,7 +2248,12 @@ def compact(
                         # user record is tool output, not something he typed.
                         if kind == "text" and isinstance(message, dict) and message.get("role") == "user":
                             relocated_human.append(
-                                {"key": candidate.key, "chars": len(text), "kind": kind}
+                                {
+                                    "key": candidate.key,
+                                    "chars": len(text),
+                                    "kind": kind,
+                                    "text": text,
+                                }
                             )
                         # The line the TEXT names, not the line we meant to name:
                         # verification must judge what the agent will actually
@@ -2268,6 +2278,15 @@ def compact(
         group_mismatches = verify_groups(index, groups) if groups else []
         relocated_missing = [
             item["key"] for item in relocated_human if index.body(item["key"]) is None
+        ]
+        # Operator ruling (Telegram 10666): the original text is kept in memory
+        # (item["text"]) so the relocation can be PROVEN byte-exact -- any index
+        # body that differs from the text that left the working copy is listed
+        # here, and nothing ships while this list is non-empty.
+        relocated_mismatch = [
+            item["key"]
+            for item in relocated_human
+            if index.body(item["key"]) != item["text"]
         ]
         attachment_index_missing = [key for key in attachment_keys if index.body(key) is None]
     except (OSError, sqlite3.Error) as error:
@@ -2396,6 +2415,7 @@ def compact(
             "prose_blocks_folded": folded_prose,
             "human_blocks_relocated": len(relocated_human),
             "human_relocation_missing": relocated_missing[:10],
+            "human_relocation_mismatch": relocated_mismatch[:10],
             "pointer_groups": len(groups),
             "pointer_group_blocks": sum(len(group.get("members") or []) for group in groups),
             "pointer_group_stub_chars": sum(len(str(group.get("stub", ""))) for group in groups),
@@ -2437,9 +2457,10 @@ def compact(
             pass
     elif not report["identity_preserved"]:
         reason = "identity-not-preserved"
-    elif human_changed and (relocated_missing or not fold_prose):
+    elif human_changed and (relocated_missing or relocated_mismatch or not fold_prose):
         # A human word may leave the working copy only by becoming an indexed
-        # pointer: if the text is not byte-exact in the index, nothing ships.
+        # pointer whose text is BYTE-EXACT in the index: a missing body, or a
+        # body that differs by a single byte, means nothing ships.
         reason = "human-words-changed"
         try:
             out.unlink()

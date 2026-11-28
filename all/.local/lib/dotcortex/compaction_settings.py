@@ -272,6 +272,29 @@ def log_env_conflicts(owner, argv: list[str]) -> None:
         )
 
 
+def human_relocation_accepted(report) -> bool:
+    """Operator ruling (Telegram 10666, 2026-11-28): a changed human word is
+    accepted ONLY when it was relocated into the index, never edited.
+
+    True iff ALL of: ``human_words_changed == human_blocks_relocated`` (every
+    changed word is a relocation, not an edit), ``human_relocation_missing`` is
+    empty (every relocated block is present in the index) and
+    ``human_relocation_mismatch`` is empty (every relocated block's index body
+    is byte-identical to the original text).  A report without the keys counts
+    as "nothing changed"; anything that is not a dict is never accepted, so a
+    missing or garbled report fails closed.
+    """
+    if not isinstance(report, dict):
+        return False
+    changed = report.get("human_words_changed") or 0
+    relocated = report.get("human_blocks_relocated") or 0
+    if changed != relocated:
+        return False
+    return not report.get("human_relocation_missing") and not report.get(
+        "human_relocation_mismatch"
+    )
+
+
 def _child_alive(pid) -> bool:
     try:
         os.kill(pid, 0)
