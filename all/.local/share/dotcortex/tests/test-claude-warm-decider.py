@@ -50,6 +50,9 @@ class FakeSupervisor:
         self.obj.compaction_requested_at = None
         self.obj.compaction_ignore_next_stop = False
         self.obj.mailcortex_input_dirty = False
+        # Seeded in __init__ in production; this fixture bypasses __init__, so
+        # seed it the same way the other __init__-owned attributes are seeded.
+        self.obj.offline_compact_stage = None
         self.obj._pty_still_owned = lambda: True
         self.obj._injection_idle_boundary = lambda purpose: self.obj.last_normal_stop
         self.obj._idle_window_open = lambda: False

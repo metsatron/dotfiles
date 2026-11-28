@@ -7426,6 +7426,9 @@ class FakeSupervisor:
         self.obj.compaction_requested_at = None
         self.obj.compaction_ignore_next_stop = False
         self.obj.mailcortex_input_dirty = False
+        # Seeded in __init__ in production; this fixture bypasses __init__, so
+        # seed it the same way the other __init__-owned attributes are seeded.
+        self.obj.offline_compact_stage = None
         self.obj._pty_still_owned = lambda: True
         self.obj._injection_idle_boundary = lambda purpose: self.obj.last_normal_stop
         self.obj._idle_window_open = lambda: False
@@ -12853,6 +12856,7 @@ class CapacityTriggerTests(unittest.TestCase):
             mailcortex_input_dirty=False, offline_compact_retry_count=0,
             current_tokens=160000, current_context_window_tokens=200000,
             screen_classifier=types.SimpleNamespace(prompt_input_state=lambda:"empty"),
+            _pty_still_owned=lambda:True,
             _read_snapshot=lambda:({},None), timer_deadline=time.time()+3300,
             timer_generation=1, timer_kind="compact", _guard_log=lambda *a,**k:None,
             _write_state=lambda:None)
@@ -12916,6 +12920,77 @@ class CapacityTriggerTests(unittest.TestCase):
             owner.snapshot_path.write_text(json.dumps({"channel":owner.channel,"session_id":"foreign"}))
             self.assertEqual(self.warm.Supervisor._read_snapshot(owner)[1],"status-session-mismatch")
             self.assertIsNone(owner.current_context_window_tokens)
+            # Review finding (c): a bool, NaN, +/-inf, negative or non-numeric
+            # update_timestamp is invalid telemetry; the cached capacity is
+            # cleared with it so the pressure trigger cannot fire on it.
+            def snap(**over):
+                payload={"channel":owner.channel,"session_id":owner.session_id,
+                         "current_input_context_tokens":160000,
+                         "context_window_tokens":200000,
+                         "update_timestamp":time.time()}
+                payload.update(over)
+                owner.snapshot_path.write_text(json.dumps(payload))
+                return self.warm.Supervisor._read_snapshot(owner)
+            for bad in (True,False,0,-1,"now",None,float("nan"),float("inf"),float("-inf"),1e999):
+                payload,error=snap(update_timestamp=bad)
+                self.assertEqual(error,"status-timestamp-invalid",bad)
+                self.assertIsNone(payload,bad)
+                self.assertIsNone(owner.current_context_window_tokens,bad)
+                self.assertFalse(self.mod.size_due(owner),bad)
+            # ...and an unusable capacity value is dropped the same way.
+            for bad_capacity in (None,True,False,0,-1,200000.5,"200000"):
+                payload,error=snap(context_window_tokens=bad_capacity)
+                self.assertIsNone(error,bad_capacity)
+                self.assertIsNone(owner.current_context_window_tokens,bad_capacity)
+                self.assertFalse(self.mod.size_due(owner),bad_capacity)
+            # A fresh, valid snapshot still reports capacity and arms the trigger.
+            payload,error=snap()
+            self.assertIsNone(error)
+            self.assertEqual(owner.current_context_window_tokens,200000)
+            self.assertTrue(self.mod.size_due(owner))
+
+    def test_once_per_stop_marker_is_keyed_by_session_id_and_epoch(self):
+        # Review finding (a): the once-per-Stop marker carries BOTH the session
+        # id and the turn epoch, so a new session that reuses an epoch number
+        # never inherits an old Stop's marker.
+        owner=self.owner();owner.offline_size_attempt_epoch=(owner.session_id,owner.completed_turn_epoch)
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        owner.session_id="new-session"  # same epoch number, different session
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+        owner=self.owner();owner.offline_size_attempt_epoch=("other-session",owner.completed_turn_epoch+1)
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+
+    def test_draft_or_queued_input_between_arm_and_fire_skips_the_pass(self):
+        # Review finding (b) + boundary: the timer armed on an empty prompt,
+        # then a draft or queued operator input appeared before the fire.  The
+        # fire must recheck both BEFORE the synchronous pass starts and skip.
+        import types
+        patches=[
+            {"screen_classifier":types.SimpleNamespace(prompt_input_state=lambda:"dirty")},
+            {"mailcortex_input_dirty":True},
+            {"selector":types.SimpleNamespace(select=lambda timeout:[("master",)])},
+        ]
+        for patch in patches:
+            owner=self.owner()
+            owner.offline_compact_stage=None
+            owner.pid=os.getpid()
+            owner.usage_limit_until=None
+            owner.cache_idle_seconds=3300
+            owner.transcript_gate_active=lambda:False
+            owner._offline_compact_trigger=lambda:(True,"size-trigger")
+            owner._offline_idle_age=lambda:10.0
+            events=[]
+            owner._guard_offline=lambda event,**kw:events.append(event)
+            with tempfile.TemporaryDirectory() as tmp:
+                source=Path(tmp)/"transcript.jsonl";source.write_text("{}\n")
+                owner._offline_transcript_path=lambda:source
+                # Arm first on an empty prompt, THEN the draft/queued input
+                # appears between arm and fire.
+                self.assertTrue(self.mod.schedule_size_compaction(owner),patch)
+                for key,value in patch.items(): setattr(owner,key,value)
+                outcome,reason=self.warm.Supervisor._offline_compact_attempt(owner)
+            self.assertEqual((outcome,reason),("refused","pending-input-or-pty"),patch)
+            self.assertNotIn("start",events,patch)
 
 
 if __name__ == "__main__":
