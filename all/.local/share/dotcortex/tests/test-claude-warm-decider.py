@@ -62,7 +62,8 @@ class FakeSupervisor:
         # These tests exercise the NATIVE/decider machinery, so they pin the
         # mode explicitly: the production default is "deterministic" (round-2
         # review made the getattr default fail closed).
-        self.obj.compact_mode = "native"
+        self.obj.compact_mode = "native"  # even legacy state must use offline-only
+        self.obj._offline_compact_attempt = lambda: ("refused", "test-local-veto")
         self.obj.state_root = None  # D3a merge target (unused for inline JSON)
 
 
@@ -77,18 +78,19 @@ class DeciderWarmTests(unittest.TestCase):
         obj._decider_summary_ready = lambda: True
         return obj
 
-    def test_usage_exhausted_timer_path_injects_one_native_local_compact(self):
+    def test_legacy_native_state_cannot_inject_hosted_compact(self):
         obj = self.make()
         read_fd, write_fd = os.pipe()
+        os.set_blocking(read_fd, False)
         obj.master_fd = write_fd
         try:
-            self.assertTrue(obj.attempt(command="/compact", purpose="compact"))
-            self.assertEqual(os.read(read_fd, 128), b"/compact decider-local-only\r")
-            self.assertTrue(obj.compacting)
-            self.assertEqual(obj._gate_reason("decider-compact"), "already-compacting")
+            self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+            with self.assertRaises(BlockingIOError):
+                os.read(read_fd, 128)
+            self.assertFalse(obj.compacting)
+            self.assertEqual(obj.last_gate_rejection_reason, "test-local-veto")
         finally:
-            os.close(read_fd)
-            os.close(write_fd)
+            os.close(read_fd); os.close(write_fd)
 
     def test_missing_native_load_receipt_preserves_usage_hold(self):
         obj = self.make()
@@ -127,7 +129,7 @@ class DeciderWarmTests(unittest.TestCase):
                 "--plugin-dir",
                 directory,
                 "--settings",
-                '{"autoCompactEnabled": false, "idleCompaction": false, "precomputeCompactionEnabled": false}',
+                '{"autoCompactEnabled": false, "env": {"DISABLE_AUTO_COMPACT": "1", "DISABLE_COMPACT": "1"}, "idleCompaction": false, "precomputeCompactionEnabled": false}',
             ]
             self.assertEqual(obj._child_argv(), expected)
             obj.argv = expected
@@ -139,9 +141,11 @@ class DeciderWarmTests(unittest.TestCase):
         obj.usage_limit_until = None
         read_fd, write_fd = os.pipe()
         obj.master_fd = write_fd
+        os.set_blocking(read_fd, False)
         try:
-            self.assertTrue(obj.attempt(command="/compact", purpose="compact"))
-            self.assertEqual(os.read(read_fd, 128), b"/compact\r")
+            self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+            with self.assertRaises(BlockingIOError):
+                os.read(read_fd, 128)
         finally:
             os.close(read_fd)
             os.close(write_fd)

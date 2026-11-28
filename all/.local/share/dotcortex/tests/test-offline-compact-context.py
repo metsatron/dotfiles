@@ -645,5 +645,41 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(report["loader_visible_records"], 6)
 
 
+class FleetAcceptanceRegressionTests(unittest.TestCase):
+    def test_latest_of_two_native_boundaries_wins(self):
+        rows, first = boundary_rows(pre=2, post=2)
+        second = {"type": "system", "subtype": "compact_boundary",
+                  "uuid": str(uuid.uuid4()), "parentUuid": rows[-1]["uuid"],
+                  "compactMetadata": {}}
+        tail = record("user", "user", "LATEST OPERATOR INTENT", second["uuid"])
+        rows += [second, tail]
+        view = oc.loader_visible_positions(rows, oc.parent_chain(rows))
+        self.assertEqual(view.boundary_uuid, second["uuid"])
+        self.assertEqual(view.positions, frozenset({len(rows)-2, len(rows)-1}))
+
+    def test_source_compare_and_swap_rejects_growth_epoch_and_pending_input(self):
+        import hashlib
+        import types
+        path = Path(__file__).resolve().parents[5] / "all/.local/lib/dotcortex/compaction_settings.py"
+        spec = importlib.util.spec_from_file_location("cas_settings", path)
+        mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "source.jsonl"; src.write_bytes(b"original")
+            epoch = ("session", 10, 2, 100)
+            owner = types.SimpleNamespace(session_id="session", pid=10,
+                timer_generation=2, _idle_anchor=lambda:100, status="idle",
+                _pty_still_owned=lambda:True,
+                screen_classifier=types.SimpleNamespace(prompt_input_state=lambda:"empty"))
+            digest = hashlib.sha256(src.read_bytes()).digest()
+            self.assertTrue(mod.source_still_current(owner, src, digest, epoch))
+            src.write_bytes(b"original plus new operator input")
+            self.assertFalse(mod.source_still_current(owner, src, digest, epoch))
+            src.write_bytes(b"original"); owner.timer_generation=3
+            self.assertFalse(mod.source_still_current(owner, src, digest, epoch))
+            owner.timer_generation=2
+            owner.selector=types.SimpleNamespace(select=lambda timeout:["pending input"])
+            self.assertFalse(mod.source_still_current(owner, src, digest, epoch))
+
+
 if __name__ == "__main__":
     unittest.main()

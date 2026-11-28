@@ -90,19 +90,23 @@ def merge_settings_argv(argv: list[str], *, state_dir, channel: str) -> list[str
     the caller refuses to launch.
     """
     argv = list(argv)
+    required = dict(REQUIRED_CHILD_SETTINGS)
+    required["env"] = {"DISABLE_AUTO_COMPACT": "1", "DISABLE_COMPACT": "1"}
     index, value = find_settings_flag(argv)
     if index is None:
-        argv.extend(["--settings", json.dumps(REQUIRED_CHILD_SETTINGS, sort_keys=True)])
+        argv.extend(["--settings", json.dumps(required, sort_keys=True)])
         return argv
     assert value is not None
     if value.startswith("{"):
         data = _parse_inline(value)
         data.update(REQUIRED_CHILD_SETTINGS)
+        data["env"] = {**(data.get("env") or {}), **required["env"]}
         replacement = json.dumps(data, sort_keys=True)
     else:
         source = pathlib.Path(value).expanduser()
         data = _read_json_file(source)
         data.update(REQUIRED_CHILD_SETTINGS)
+        data["env"] = {**(data.get("env") or {}), **required["env"]}
         state_dir = pathlib.Path(state_dir)
         state_dir.mkdir(parents=True, exist_ok=True)
         merged = state_dir / f"{channel}.child-settings.json"
@@ -270,6 +274,34 @@ def log_env_conflicts(owner, argv: list[str]) -> None:
             file=str(item.get("file", ""))[:200],
             key=str(item.get("key", "")),
         )
+
+
+def source_digest_matches(source, digest):
+    import hashlib
+    try:
+        return hashlib.sha256(source.read_bytes()).digest() == digest
+    except OSError:
+        return False
+
+
+def source_still_current(owner, source, digest, epoch):
+    """Compare-and-swap gate after a local pass; pending inputs veto adoption."""
+    import hashlib
+    try:
+        if epoch != (owner.session_id, owner.pid, owner.timer_generation, owner._idle_anchor()):
+            return False
+        if (owner.status == "active" or getattr(owner, "mailcortex_input_dirty", False)
+                or hashlib.sha256(source.read_bytes()).digest() != digest):
+            return False
+        classifier = getattr(owner, "screen_classifier", None)
+        if classifier is None or classifier.prompt_input_state() != "empty":
+            return False
+        if not owner._pty_still_owned():
+            return False
+        selector = getattr(owner, "selector", None)
+        return selector is None or not selector.select(0)
+    except (OSError, ValueError):
+        return False
 
 
 def human_relocation_accepted(report) -> bool:

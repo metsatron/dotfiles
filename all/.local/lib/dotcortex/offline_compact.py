@@ -553,7 +553,7 @@ def loader_visible_positions(
     # compact_boundary written on a sidechain record is ignored, not fatal
     # (the loader itself never resumes through a side branch).
     boundary = next(
-        (positions[uuid] for uuid in reversed(chain)
+        (positions[uuid] for uuid in chain
          if uuid in positions
          and records[positions[uuid]].get("type") == "system"
          and records[positions[uuid]].get("subtype") == "compact_boundary"), None,
@@ -763,7 +763,8 @@ class ElisionIndex:
 
     def __init__(self, directory: Path):
         self.directory = Path(directory)
-        self.directory.mkdir(parents=True, exist_ok=True)
+        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(self.directory, 0o700)
         self.index_path = self.directory / "elided-index.jsonl"
         self.database_path = self.directory / "elided.sqlite3"
         self.connection = sqlite3.connect(str(self.database_path))
@@ -2019,7 +2020,16 @@ def compact(
         for position, record in enumerate(records)
         if position not in ledger_positions
     ]
-    human_before = [human_text(record) for record in records]
+    def operator_blocks(record):
+        message = record.get("message")
+        if not isinstance(message, dict) or message.get("role") != "user":
+            return []
+        content = message.get("content")
+        if isinstance(content, str):
+            return [content]
+        return [part.get("text", "") for part in (content if isinstance(content, list) else [])
+                if isinstance(part, dict) and part.get("type") == "text"]
+    human_before = [operator_blocks(record) for record in records]
     non_context_chars = sum(
         len(json.dumps(record.get("message"))) if isinstance(record.get("message"), dict) else 0
         for record in records
@@ -2147,6 +2157,7 @@ def compact(
     elided = 0
     rewritten_positions: set[int] = set()
     attachment_keys: list[str] = []
+    attachment_originals: dict[str, str] = {}
     attachment_dropped_chars = 0
     pointers: list[dict] = []
     relocated_human: list[dict] = []
@@ -2165,6 +2176,7 @@ def compact(
                     attachment_key = "r{}-att".format(position)
                     index.add(attachment_key, json.dumps(record["attachment"]), line_number)
                     attachment_keys.append(attachment_key)
+                    attachment_originals[attachment_key] = json.dumps(record["attachment"])
                     attachment_dropped_chars += attachment_chars(record)
                     continue
                 if dropped_parent:
@@ -2288,7 +2300,8 @@ def compact(
             for item in relocated_human
             if index.body(item["key"]) != item["text"]
         ]
-        attachment_index_missing = [key for key in attachment_keys if index.body(key) is None]
+        attachment_index_missing = [key for key in attachment_keys
+                                    if index.body(key) != attachment_originals[key]]
     except (OSError, sqlite3.Error) as error:
         try:
             out.unlink()
@@ -2319,12 +2332,15 @@ def compact(
     chars_whole_file_after = sum(
         all_text(record) + attachment_chars(record) for record in kept_records
     )
+    os.chmod(out, 0o600)
     tokens_after = estimate_tokens(chars_after, chars_per_token)
     identities_after = identity_snapshot(
         [record for position, record in enumerate(records) if position not in ledger_positions]
     )
     human_changed = sum(
-        1 for before, record in zip(human_before, records) if before != human_text(record)
+        sum(a != b for a, b in zip(before, operator_blocks(record)))
+        + abs(len(before) - len(operator_blocks(record)))
+        for before, record in zip(human_before, records)
     )
     # Every elision stub and group description must sit in a record the model
     # reads: a stub in a logging record is a pointer to nothing.  Only a record
@@ -2400,6 +2416,7 @@ def compact(
             "ceiling_headroom_tokens": int(ceiling_tokens) - total_reload_tokens,
             "chain_length_after": len(chain_after),
             "attachment_records_dropped": len(ledger_positions),
+            "dropped_ledger_uuids": sorted(dropped_parent),
             "attachment_chars_dropped": attachment_dropped_chars,
             "attachment_index_missing": attachment_index_missing[:10],
             "human_words_changed": human_changed,
@@ -2444,6 +2461,7 @@ def compact(
     archive_dir.mkdir(parents=True, exist_ok=True)
     report_path = archive_dir / "compaction-report.json"
     report_path.write_text(json.dumps(report, indent=1) + "\n", encoding="utf-8")
+    os.chmod(report_path, 0o600)
     report["report_path"] = str(report_path)
 
     expected_chain_after = [uuid for uuid in chain_before if uuid not in dropped_parent]

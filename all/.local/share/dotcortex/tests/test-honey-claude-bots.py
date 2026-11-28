@@ -429,6 +429,13 @@ class SparseTests(unittest.TestCase):
                     ok = self.covered(ref)
                 self.assertTrue(ok, f"{path.relative_to(ROOT)} names {ref}, which SPARSE does not carry")
 
+    def test_shared_offline_compaction_runtime_and_retrieval_are_carried(self):
+        for relative in ("all/.local/lib/dotcortex/offline_compact.py",
+                         "all/.local/lib/dotcortex/compaction_settings.py",
+                         "all/.local/lib/dotcortex/operator_alert.py",
+                         "all/.local/bin/claude-compact-index"):
+            self.assertTrue(self.covered(relative), relative)
+
     def test_launcher_fleet_bin_is_the_sparse_bin(self):
         text = (SHARE / "lib/launch.bash").read_text()
         rel = re.search(r'repo_bin="\$\(cd -- "\$LIB_DIR/([./]+bin)"', text).group(1)

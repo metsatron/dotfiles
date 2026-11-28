@@ -211,6 +211,7 @@ class Harness:
         obj.child_tty_device = None
         obj.mailcortex_input_dirty = False
         obj._pty_still_owned = lambda: True
+        obj.screen_classifier = type("EmptyPrompt", (), {"prompt_input_state": lambda _: "empty"})()
         obj._injection_idle_boundary = lambda purpose: 0
         obj._idle_window_open = lambda: False
         obj._read_snapshot = lambda: ({}, None)
@@ -362,6 +363,7 @@ class OfflineCompactModeTests(unittest.TestCase):
                 "idleCompaction": False,
                 "autoCompactEnabled": False,
                 "precomputeCompactionEnabled": False,
+                "env": {"DISABLE_AUTO_COMPACT": "1", "DISABLE_COMPACT": "1"},
             },
         )
         self.assertEqual(argv.count("--settings"), 1)
@@ -411,7 +413,7 @@ class OfflineCompactModeTests(unittest.TestCase):
         self.assertEqual(os.stat(merged_path).st_mode & 0o777, 0o600)
         payload = json.loads(merged_path.read_text(encoding="utf-8"))
         self.assertEqual(payload["hooks"], {"Stop": []})
-        self.assertEqual(payload["env"], {"X": "1"})
+        self.assertEqual(payload["env"], {"X": "1", "DISABLE_AUTO_COMPACT": "1", "DISABLE_COMPACT": "1"})
         self.assertEqual(payload["idleCompaction"], False)
         self.assertEqual(payload["autoCompactEnabled"], False)
         self.assertEqual(payload["precomputeCompactionEnabled"], False)
@@ -1108,7 +1110,7 @@ class OfflineCompactModeTests(unittest.TestCase):
         self.assertIn("--settings", argv)
         self.assertEqual(
             argv[argv.index("--settings") + 1],
-            '{"autoCompactEnabled": false, "idleCompaction": false, "precomputeCompactionEnabled": false}',
+            '{"autoCompactEnabled": false, "env": {"DISABLE_AUTO_COMPACT": "1", "DISABLE_COMPACT": "1"}, "idleCompaction": false, "precomputeCompactionEnabled": false}',
         )
 
     # -- argv rewriting ---------------------------------------------------
@@ -1992,6 +1994,23 @@ class FakeSelector:
 
     def select(self, timeout=None):
         return []
+
+
+class StopFailureOwnershipTests(unittest.TestCase):
+    def test_failed_stop_keeps_pid_and_pty(self):
+        from unittest.mock import patch
+        import types
+        import itertools
+        warm = load_module(WARM, "warm_stop_ownership_test")
+        owner = types.SimpleNamespace(pid=42, master_fd=8, child_status=None,
+            child_tty="pty", child_tty_device=1, _guard_offline=lambda *a, **k:None,
+            _detach_master_fd=lambda:self.fail("failed stop detached a live PTY"))
+        ticks = itertools.count(0, 100)
+        with patch.object(warm, "child_alive", return_value=True), \
+             patch.object(warm.os, "killpg"), patch.object(warm.os, "waitpid", return_value=(0,0)), \
+             patch.object(warm, "monotonic", side_effect=lambda:next(ticks)):
+            self.assertFalse(warm.Supervisor._stop_child_for_relaunch(owner))
+        self.assertEqual((owner.pid, owner.master_fd, owner.child_tty), (42, 8, "pty"))
 
 
 if __name__ == "__main__":
