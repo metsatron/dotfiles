@@ -2916,6 +2916,7 @@ class Supervisor:
         self.status_timestamp: float | None = None
         self.completed_turn_epoch = 0
         self.status_snapshot_epoch: int | None = None
+        self.status_snapshot_error_epoch: int | None = None  # R5-1: failed-read cache
         self.last_normal_stop: float | None = None
         self.last_local_input: float | None = None
         self.last_local_input_classification: str | None = None
@@ -5316,6 +5317,7 @@ class Supervisor:
                 self._record_last_session("session-bound")
                 self.completed_turn_epoch = 0
                 self.status_snapshot_epoch = None
+                self.status_snapshot_error_epoch = None
                 self.transcript_quiescence_at = None
                 self.transcript_quiescence_deadline = None
                 self.transcript_gate_blocked = False
@@ -5389,6 +5391,7 @@ class Supervisor:
             self.dirty = True
             self.completed_turn_epoch += 1
             self.status_snapshot_epoch = None
+            self.status_snapshot_error_epoch = None
             self.last_normal_stop = current
             self.last_lifecycle_activity = current
             self.last_local_input = None
@@ -5443,6 +5446,7 @@ class Supervisor:
             self._load_latest_compaction_baseline(require_recent=True)
             self.status_timestamp = None
             self.status_snapshot_epoch = None
+            self.status_snapshot_error_epoch = None
             self.transcript_quiescence_deadline = None
             self.transcript_quiescence_at = current
             self.transcript_gate_blocked = False
@@ -7393,6 +7397,8 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+import urllib.request
+from unittest import mock
 
 def load(path, name):
     loader = SourceFileLoader(name, str(path))
@@ -7458,7 +7464,42 @@ class FakeSupervisor:
 
 
 
-class DeciderWarmTests(unittest.TestCase):
+class AlarmLeakGuard(unittest.TestCase):
+    """Round 6 (test-alarm leak): this suite runs claude-warm, whose alarm
+    events page the operator through TELEGRAM_STATE_DIR /
+    CLAUDE_IDLE_ALERT_STATE_DIR / CLAUDE_WARM_HERDR_AGENT inherited from the
+    environment.  Every test clears them, ledgers locally into a temp file,
+    and records any outward HTTP request; a cleanup asserts at the end that
+    operator_alert sent nothing outward."""
+
+    def setUp(self):
+        super().setUp()
+        self._alarm_env = mock.patch.dict(os.environ, {})
+        self._alarm_env.start()
+        self.addCleanup(self._alarm_env.stop)
+        for var in ("TELEGRAM_STATE_DIR", "CLAUDE_IDLE_ALERT_STATE_DIR", "CLAUDE_WARM_HERDR_AGENT"):
+            os.environ.pop(var, None)
+        self._alarm_ledger = tempfile.TemporaryDirectory()
+        self.addCleanup(self._alarm_ledger.cleanup)
+        os.environ["CLAUDE_IDLE_ALERT_LEDGER"] = str(
+            Path(self._alarm_ledger.name) / "operator-alerts.jsonl")
+        self.outward_requests = []
+        self._real_urlopen = urllib.request.urlopen
+
+        def _record_outward(request, timeout=None):
+            self.outward_requests.append(getattr(request, "full_url", str(request)))
+            raise OSError("test guard: outward alarm send refused")
+
+        urllib.request.urlopen = _record_outward
+        self.addCleanup(setattr, urllib.request, "urlopen", self._real_urlopen)
+        self.addCleanup(self._assert_nothing_paged_outward)
+
+    def _assert_nothing_paged_outward(self):
+        self.assertEqual(self.outward_requests, [],
+                         "operator_alert sent a request outward during a test")
+
+
+class DeciderWarmTests(AlarmLeakGuard):
     @classmethod
     def setUpClass(cls):
         cls.module = load(Path(__file__).parents[3] / "bin/claude-warm", "decider_warm_test")
@@ -10253,6 +10294,26 @@ def human_prose_rows(turns=6, human_chars=3000):
     return rows
 
 
+def human_prose_rows_leading_image(turns=6, human_chars=3000):
+    """Round 6 nit: same as human_prose_rows, but every user record carries a
+    NON-TEXT part (an image) BEFORE its text block, so the text sits at
+    content-list index 1 while a text-only block counter would say 0.  The
+    changed-key set (content-list index) and the relocated hkey (the write
+    loop's block index) must still name the SAME key."""
+    image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "a" * 64}}
+    rows = []
+    parent = None
+    for index in range(turns):
+        role = "user" if index % 2 == 0 else "assistant"
+        if role == "user":
+            content = [image, {"type": "text", "text": "operator words %d: " % index + "h" * human_chars}]
+        else:
+            content = [{"type": "text", "text": "reply %d" % index}]
+        rows.append(record(role, role, content, parent))
+        parent = rows[-1]["uuid"]
+    return rows
+
+
 def boundary_rows(pre=6, post=6, pre_chars=60_000, post_chars=2_000, metadata=None):
     """A native compact_boundary transcript: big pre-boundary tool output, a small post-boundary tail.
 
@@ -10432,6 +10493,32 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(report["human_relocation_missing"], [])
         self.assertEqual(report["human_relocation_mismatch"], [])
         # the stub replaced his words in the working copy
+        self.assertNotIn("operator words 0", json.dumps(written))
+
+    def test_relocated_key_set_matches_when_a_non_text_part_precedes_the_text(self):
+        """Round 6 nit (Bunta): the changed keys use the content-list index
+        (operator_blocks_indexed) while the relocated hkey uses the write
+        loop's block index.  With an image before the text in a user record
+        those two numbering schemes differ (text-only 0 vs content-list 1),
+        and the gate must still match EXACTLY -- every relocated key is a
+        changed key, keyed at the content-list index."""
+        rows = human_prose_rows_leading_image()
+        result, written = self.run_compact(
+            rows, ceiling_tokens=1000, harness={"harness_tokens": 0}
+        )
+        report = result.report
+        self.assertTrue(result.ok, result.reason)
+        self.assertGreater(report["human_blocks_relocated"], 0)
+        changed = set(report["human_words_changed_keys"])
+        relocated = set(report["human_blocks_relocated_keys"])
+        self.assertGreater(len(relocated), 0)
+        self.assertEqual(changed, relocated)
+        # the text block sits AFTER the image: content-list index 1, so every
+        # key must end in ":1" (a text-only index 0 would mismatch and refuse)
+        self.assertTrue(relocated, "no relocated keys reported")
+        self.assertTrue(all(key.endswith(":1") for key in relocated), sorted(relocated))
+        self.assertEqual(report["human_relocation_missing"], [])
+        self.assertEqual(report["human_relocation_mismatch"], [])
         self.assertNotIn("operator words 0", json.dumps(written))
 
     def test_relocated_block_missing_from_the_index_refuses(self):
@@ -10889,8 +10976,10 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.request
 import uuid
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[5]
 WARM = ROOT / "all/.local/bin/claude-warm"
@@ -11125,7 +11214,42 @@ class Harness:
         os.close(self.write_fd)
 
 
-class OfflineCompactModeTests(unittest.TestCase):
+class AlarmLeakGuard(unittest.TestCase):
+    """Round 6 (test-alarm leak): this suite runs claude-warm, whose alarm
+    events page the operator through TELEGRAM_STATE_DIR /
+    CLAUDE_IDLE_ALERT_STATE_DIR / CLAUDE_WARM_HERDR_AGENT inherited from the
+    environment.  Every test clears them, ledgers locally into a temp file,
+    and records any outward HTTP request; a cleanup asserts at the end that
+    operator_alert sent nothing outward."""
+
+    def setUp(self):
+        super().setUp()
+        self._alarm_env = mock.patch.dict(os.environ, {})
+        self._alarm_env.start()
+        self.addCleanup(self._alarm_env.stop)
+        for var in ("TELEGRAM_STATE_DIR", "CLAUDE_IDLE_ALERT_STATE_DIR", "CLAUDE_WARM_HERDR_AGENT"):
+            os.environ.pop(var, None)
+        self._alarm_ledger = tempfile.TemporaryDirectory()
+        self.addCleanup(self._alarm_ledger.cleanup)
+        os.environ["CLAUDE_IDLE_ALERT_LEDGER"] = str(
+            Path(self._alarm_ledger.name) / "operator-alerts.jsonl")
+        self.outward_requests = []
+        self._real_urlopen = urllib.request.urlopen
+
+        def _record_outward(request, timeout=None):
+            self.outward_requests.append(getattr(request, "full_url", str(request)))
+            raise OSError("test guard: outward alarm send refused")
+
+        urllib.request.urlopen = _record_outward
+        self.addCleanup(setattr, urllib.request, "urlopen", self._real_urlopen)
+        self.addCleanup(self._assert_nothing_paged_outward)
+
+    def _assert_nothing_paged_outward(self):
+        self.assertEqual(self.outward_requests, [],
+                         "operator_alert sent a request outward during a test")
+
+
+class OfflineCompactModeTests(AlarmLeakGuard):
     @classmethod
     def setUpClass(cls):
         cls.warm = load_module(WARM, "claude_warm_offline_compact")
@@ -13097,7 +13221,7 @@ class FakeSelector:
         return []
 
 
-class StopFailureOwnershipTests(unittest.TestCase):
+class StopFailureOwnershipTests(AlarmLeakGuard):
     def test_failed_stop_keeps_pid_and_pty(self):
         from unittest.mock import patch
         import types
@@ -13114,7 +13238,7 @@ class StopFailureOwnershipTests(unittest.TestCase):
         self.assertEqual((owner.pid, owner.master_fd, owner.child_tty), (42, 8, "pty"))
 
 
-class CapacityTriggerTests(unittest.TestCase):
+class CapacityTriggerTests(AlarmLeakGuard):
     @classmethod
     def setUpClass(cls):
         cls.warm = load_module(WARM, "warm_capacity_trigger")
@@ -13287,6 +13411,58 @@ class CapacityTriggerTests(unittest.TestCase):
         owner.timer_kind = None
         self.assertTrue(self.mod.schedule_size_compaction(owner))
         self.assertEqual(len(reads), 2)
+
+    def test_a_cached_snapshot_read_is_never_a_cached_decision(self):
+        """Round 6 (R5-1, BLOCKING): the snapshot READ is cached per Stop epoch,
+        never the 80% decision.  A tick below 80% of the window returns False
+        even when the read is already cached for this epoch, and a second tick
+        in the same epoch returns False too; the due case still arms.  A read
+        that failed in this epoch is cached as failed and never counts as
+        valid."""
+        owner = self.owner()
+        owner.current_tokens = 100_000  # 50% of the 200k window: NOT due
+        owner.timer_deadline = None
+        owner.timer_kind = None
+        reads = []
+
+        def snap():
+            reads.append(1)
+            owner.status_snapshot_epoch = owner.completed_turn_epoch
+            return ({}, None)
+
+        owner._read_snapshot = snap
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        self.assertEqual(len(reads), 1)
+        self.assertIsNone(owner.timer_deadline)
+        self.assertIsNone(owner.timer_kind)
+        # second tick in the SAME epoch: the read is cached, but the decision is
+        # re-evaluated on the stored tokens -- still False, no arm
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        self.assertEqual(len(reads), 1, "the read is cached; the decision is not")
+        self.assertIsNone(owner.timer_deadline)
+        self.assertIsNone(owner.timer_kind)
+        # the existing due case still arms (exactly 80%)
+        owner.current_tokens = 160_000
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+        self.assertEqual(owner.timer_kind, "compact")
+        # a failed read is cached per epoch too: it never arms and is not
+        # retried within the same epoch
+        failing = self.owner()
+        failing.current_tokens = 160_000  # would be due if the read were valid
+        failing.timer_deadline = None
+        failing.timer_kind = None
+        attempts = []
+
+        def bad_snap():
+            attempts.append(1)
+            return (None, "status-session-mismatch")
+
+        failing._read_snapshot = bad_snap
+        self.assertFalse(self.mod.schedule_size_compaction(failing))
+        self.assertIsNone(failing.timer_kind)
+        self.assertFalse(self.mod.schedule_size_compaction(failing))
+        self.assertEqual(len(attempts), 1, "a failed read is cached per epoch too")
+        self.assertIsNone(failing.timer_kind)
 
     def test_draft_or_queued_input_between_arm_and_fire_skips_the_pass(self):
         # Review finding (b) + boundary: the timer armed on an empty prompt,
@@ -14028,6 +14204,24 @@ import urllib.request
 
 TIMEOUT_SECONDS = 10
 
+# Round 6 (test-alarm leak): fixture alarms from the test suites must never
+# reach the operator's real Telegram.  When CLAUDE_WARM_TEST=1 is set, or the
+# session id is one of the known test-fixture ids the suites use, alert()
+# refuses to page: the alarm is ledgered locally only, no route is resolved
+# and no request is made.  The suites that DO test the paging path use a
+# session id outside this set and fake urlopen, so they stay testable.
+TEST_MODE_ENV = "CLAUDE_WARM_TEST"
+TEST_FIXTURE_SESSIONS = frozenset({
+    "fixture-session",
+    "observer-fixture-session",
+    "replacement-session",
+    "different-owner-session",
+    "one-shot-session",
+    "new-session",
+    "123e4567-e89b-42d3-a456-426614174000",
+    "123e4567-e89b-12d3-a456-426614174000",
+})
+
 
 def ledger_path() -> pathlib.Path:
     return pathlib.Path(os.environ.get(
@@ -14094,7 +14288,17 @@ def alert(owner: object, event: str, fields: dict) -> None:
     Round 5 (D4a nit): alarms are deduped by reason WITHIN ONE STOP.  The
     sent-map is keyed by (Stop epoch, event|reason) and pruned to the current
     epoch, so a failure that repeats on every attempt alarms once per Stop,
-    and the next Stop can alarm again.
+    and the next Stop can alarm again.  There is no time window: dedupe is
+    exactly one alarm per (Stop epoch, event|reason), so a seat that stays
+    idle in one long Stop epoch with a recurring launch-time failure
+    (channel-attach-failed, a settings-env conflict) alarms only ONCE for
+    that whole epoch.
+
+    Round 6 (test-alarm leak): with CLAUDE_WARM_TEST=1 set, or for a known
+    test-fixture session id (TEST_FIXTURE_SESSIONS), the alarm refuses to
+    page -- it is ledgered locally only ("test-suppressed"), no route is
+    resolved and no request is made, so a test run can never reach the
+    operator's real Telegram.
     """
     label = os.environ.get("CLAUDE_WARM_HERDR_AGENT", "") or "unnamed seat"
     reason = str(fields.get("reason", "") or "")
@@ -14137,6 +14341,14 @@ def alert(owner: object, event: str, fields: dict) -> None:
     if repeat:
         return
     sent[sent_key] = stamp
+    # Round 6 (test-alarm leak): refuse to page from a test run -- log locally
+    # only, resolve no route, make no request.
+    if os.environ.get(TEST_MODE_ENV, "").strip() == "1" or session in TEST_FIXTURE_SESSIONS:
+        append(ledger, {
+            "timestamp": stamp, "seat": label, "channel": channel, "session": session,
+            "event": event, "delivery": "test-suppressed",
+        })
+        return
     target = route()
     if target is None:
         append(ledger, {"timestamp": stamp, "seat": label, "event": event, "delivery": "no-route"})
@@ -14430,13 +14642,25 @@ def schedule_size_compaction(owner):
     classifier = getattr(owner, "screen_classifier", None)
     if classifier is None or classifier.prompt_input_state() != "empty":
         return False
-    # Round 5 nit: the idle loop runs this every tick, so the snapshot read is
+    # Round 5 nit: the idle loop runs this every tick, so the snapshot READ is
     # cached per Stop epoch -- a read already valid for this epoch is reused
-    # instead of rewriting supervisor state on every tick.
-    if getattr(owner, "status_snapshot_epoch", None) != getattr(owner, "completed_turn_epoch", 0):
+    # instead of rewriting supervisor state on every tick.  Round 6 (R5-1,
+    # BLOCKING): the read is cached, never the DECISION -- on a cache hit
+    # size_due is still evaluated on the stored current_tokens and window, so
+    # a seat below 80% never arms.  A read that FAILED in this epoch is cached
+    # as failed too (status_snapshot_error_epoch), so a failed read never
+    # counts as a valid one.
+    epoch = getattr(owner, "completed_turn_epoch", 0)
+    if getattr(owner, "status_snapshot_error_epoch", None) == epoch:
+        return False
+    if getattr(owner, "status_snapshot_epoch", None) != epoch:
         _, error = owner._read_snapshot()
-        if error or not size_due(owner):
+        if error:
+            owner.status_snapshot_error_epoch = epoch
             return False
+        owner.status_snapshot_error_epoch = None
+    if not size_due(owner):
+        return False
     deadline = time.time() + 0.25
     if owner.timer_deadline is not None and owner.timer_deadline <= deadline:
         return False
@@ -14747,10 +14971,15 @@ class OperatorAlertTests(unittest.TestCase):
         (self.channel_dir / ".env").write_text("TELEGRAM_BOT_TOKEN=123:abc\n")
         (self.channel_dir / "access.json").write_text(json.dumps({"allowFrom": ["42"]}))
         self.saved_env = dict(os.environ)
+        # Round 6 (test-alarm leak): never inherit a real Telegram state dir or
+        # agent label from the environment -- clear the alarm env first, then
+        # install this suite's own FAKE route (token 123:abc, urlopen faked).
+        for var in ("TELEGRAM_STATE_DIR", "CLAUDE_IDLE_ALERT_STATE_DIR",
+                    "CLAUDE_WARM_HERDR_AGENT", "CLAUDE_WARM_TEST"):
+            os.environ.pop(var, None)
         os.environ["CLAUDE_IDLE_ALERT_LEDGER"] = str(self.ledger)
         os.environ["TELEGRAM_STATE_DIR"] = str(self.channel_dir)
         os.environ["CLAUDE_WARM_HERDR_AGENT"] = "Fable"
-        os.environ.pop("CLAUDE_IDLE_ALERT_STATE_DIR", None)
         self.requests = []
         self.sent = threading.Event()
         import urllib.request
@@ -14764,6 +14993,9 @@ class OperatorAlertTests(unittest.TestCase):
         urllib.request.urlopen = fake_urlopen
         obj = warm.Supervisor.__new__(warm.Supervisor)
         obj.channel = "claude-test-channel-0001"
+        # Deliberately NOT one of operator_alert.TEST_FIXTURE_SESSIONS: this
+        # suite exercises the real paging path (with urlopen faked), so its
+        # session id must stay pageable.
         obj.session_id = "11111111-2222-4333-8444-555555555555"
         obj.watched_servers = set()
         obj.development_channel_opt_ins = set()
@@ -14775,6 +15007,11 @@ class OperatorAlertTests(unittest.TestCase):
     def tearDown(self):
         import urllib.request
         urllib.request.urlopen = self.real_urlopen
+        # Round 6: nothing may have gone outward -- every request this suite
+        # made went through the faked urlopen to the fixture token, never to a
+        # real bot endpoint.
+        for url, _body, _timeout in self.requests:
+            self.assertIn("/bot123:abc/sendMessage", url)
         os.environ.clear()
         os.environ.update(self.saved_env)
         self.tmp.cleanup()
@@ -14891,6 +15128,51 @@ class OperatorAlertTests(unittest.TestCase):
                 return
             threading.Event().wait(0.05)
         self.fail(f"failure not ledgered: {outcomes}")
+
+    def test_claude_warm_test_env_refuses_to_page(self):
+        """Round 6 (test-alarm leak): with CLAUDE_WARM_TEST=1 the alarm is
+        ledgered locally only -- no route is resolved, no request is made, so
+        a test run can never page the operator's real Telegram."""
+        os.environ["CLAUDE_WARM_TEST"] = "1"
+        try:
+            self.obj.operator_alert_sent = {}
+            self.obj._guard_log("compaction-failed", reason="timeout")
+            self.assertFalse(self.sent.wait(0.5), "a request was made despite CLAUDE_WARM_TEST=1")
+            self.assertEqual(self.requests, [])
+            deliveries = [row.get("delivery") for row in self.ledger_rows()]
+            self.assertIn("test-suppressed", deliveries)
+            self.assertNotIn("no-route", deliveries)
+        finally:
+            os.environ.pop("CLAUDE_WARM_TEST", None)
+
+    def test_a_known_fixture_session_id_refuses_to_page(self):
+        """Round 6 (test-alarm leak): a known test-fixture session id refuses
+        to page even without CLAUDE_WARM_TEST -- the suites that run
+        claude-warm use exactly these ids."""
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "dotcortex_operator_alert_probe",
+            ROOT / "all/.local/lib/dotcortex/operator_alert.py",
+        )
+        alert_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(alert_mod)
+        self.assertIn("fixture-session", alert_mod.TEST_FIXTURE_SESSIONS)
+        for fixture_id in sorted(alert_mod.TEST_FIXTURE_SESSIONS):
+            with self.subTest(fixture_id=fixture_id):
+                self.requests.clear()
+                self.sent.clear()
+                self.obj.session_id = fixture_id
+                self.obj.operator_alert_sent = {}
+                self.obj._guard_log("compaction-failed", reason="timeout")
+                self.assertFalse(self.sent.wait(0.5))
+                self.assertEqual(self.requests, [])
+                self.assertIn("test-suppressed",
+                              [row.get("delivery") for row in self.ledger_rows()])
+        # a production-shaped session id is NOT refused
+        self.obj.session_id = "11111111-2222-4333-8444-555555555555"
+        self.obj.operator_alert_sent = {}
+        self.obj._guard_log("compaction-failed", reason="timeout")
+        self.wait_delivered()
 
 
 if __name__ == "__main__":
