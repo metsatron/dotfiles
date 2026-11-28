@@ -758,6 +758,7 @@ def offline_compact_due(
     cache_idle_seconds: float | None,
     usage_limited: bool,
     current_tokens: int | None = None,
+    context_window_tokens: int | None = None,
 ) -> tuple[bool, str]:
     """Is the deterministic pass due?  Delegated to compaction_settings.py (D4b
     size trigger included); without the lib the cold-boundary rule alone runs."""
@@ -769,6 +770,7 @@ def offline_compact_due(
             cache_idle_seconds=cache_idle_seconds,
             usage_limited=usage_limited,
             current_tokens=current_tokens,
+            context_window_tokens=context_window_tokens,
         )
     if status == "active":
         return False, "seat-active"
@@ -926,7 +928,8 @@ def now() -> float:
 OPERATOR_ALERT_EVENTS = frozenset({
     "offline-compact:failed", "compaction-failed",
     "decider-compact-backoff", "channel-attach-failed",
-    "idle-compaction-settings-unreadable", "native-compaction-env-conflict",
+    "idle-compaction-settings-unreadable", "idle-compaction-settings-missing",
+    "native-compaction-env-conflict",
 })
 
 
@@ -2913,6 +2916,7 @@ class Supervisor:
         self.status_timestamp: float | None = None
         self.completed_turn_epoch = 0
         self.status_snapshot_epoch: int | None = None
+        self.status_snapshot_error_epoch: int | None = None  # R5-1: failed-read cache
         self.last_normal_stop: float | None = None
         self.last_local_input: float | None = None
         self.last_local_input_classification: str | None = None
@@ -3092,6 +3096,8 @@ class Supervisor:
             "channel_debug_log": str(self.debug_log_path) if self.watched_servers else None,
             "status": self.status,
             "current_input_context_tokens": self.current_tokens,
+            "context_window_tokens": getattr(self, "current_context_window_tokens", None),
+            "offline_size_trigger_fraction": 0.8,
             "current_model": self.current_model,
             "post_compact_baseline_tokens": self.post_compact_baseline_tokens,
             "post_compact_baseline_at": self.post_compact_baseline_at,
@@ -3380,6 +3386,9 @@ class Supervisor:
             "policy_sample_count": self.cache_policy.get("sample_count"),
             "policy_session_count": self.cache_policy.get("session_count"),
         }
+        size_settings = _compaction_settings_module()
+        if snapshot_error is None and size_settings is not None and size_settings.size_due(self):
+            return True
         if refreshed_deadline is not None and refreshed_deadline > now():
             self.timer_generation += 1
             self.timer_deadline = refreshed_deadline
@@ -4302,8 +4311,9 @@ class Supervisor:
             argument == "--debug" or argument.startswith("--debug-") for argument in argv
         ):
             argv.extend(["--debug-file", str(self.debug_log_path)])
-        # D3a: merge the required compaction keys into any --settings (never
-        # skip it); an unreadable source raises and refuses the launch.
+        # D3a: verify the --settings (never skip it): inline JSON is merged in
+        # place, a FILE is only read and verified -- never copied -- and an
+        # unreadable or non-compliant source raises and refuses the launch.
         mod = _compaction_settings_module()
         if mod is None:
             raise RuntimeError("compaction_settings lib missing; refusing to launch")
@@ -4311,6 +4321,7 @@ class Supervisor:
 
     def _read_snapshot(self) -> tuple[dict | None, str | None]:
         """Read a session-bound snapshot valid for the governed Stop epoch."""
+        self.current_context_window_tokens = None
         try:
             with self.snapshot_path.open(encoding="utf-8") as stream:
                 payload = json.load(stream)
@@ -4325,9 +4336,10 @@ class Supervisor:
         tokens = payload.get("current_input_context_tokens")
         model = payload.get("model")
         timestamp = payload.get("update_timestamp")
-        if not isinstance(tokens, int) or tokens < 0:
+        if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 0:
             return None, "status-token-invalid"
-        if not isinstance(timestamp, (int, float)):
+        if (isinstance(timestamp, bool) or not isinstance(timestamp, (int, float))
+                or not (0 < timestamp <= now() + SNAPSHOT_STOP_SKEW_SECONDS)):
             return None, "status-timestamp-invalid"
         if model is not None and (
             not isinstance(model, str)
@@ -4342,6 +4354,9 @@ class Supervisor:
         ):
             return None, "status-snapshot-before-stop"
         self.current_tokens = tokens
+        capacity = payload.get("context_window_tokens")
+        self.current_context_window_tokens = (
+            capacity if isinstance(capacity, int) and not isinstance(capacity, bool) and capacity > 0 else None)
         self.current_model = model
         self.status_timestamp = float(timestamp)
         self.status_snapshot_epoch = self.completed_turn_epoch
@@ -4626,6 +4641,7 @@ class Supervisor:
             cache_idle_seconds=cache_idle,
             usage_limited=usage_limited,
             current_tokens=self.current_tokens,
+            context_window_tokens=getattr(self, "current_context_window_tokens", None),
         )
 
     def _infer_scope(self) -> str:
@@ -4742,6 +4758,9 @@ class Supervisor:
         if source is None:
             self._guard_offline("failed", reason="no-transcript")
             return "failed", "no-transcript"
+        settings_mod = _compaction_settings_module()
+        if settings_mod is None or not settings_mod.owner_input_quiet(self):
+            return "refused", "pending-input-or-pty"
         workdir = self._compaction_workdir()
         self._guard_offline(
             "start",
@@ -4910,6 +4929,14 @@ class Supervisor:
             self._guard_offline("failed", reason="child-stop-failed")
             return "failed", "child-stop-failed"
         if not _compaction_settings_module().source_digest_matches(source, source_digest):
+            # Round 5 (item 3 defect): the restore path must unlink the
+            # installed new-session JSONL before relaunching the old session,
+            # like every other post-install failure path -- a stray JSONL would
+            # be pickable by --continue or the resume picker.
+            try:
+                installed.unlink()
+            except OSError:
+                pass
             self.session_id = previous_session
             self.session_override = previous_session
             self.transcript_path = source
@@ -5057,10 +5084,14 @@ class Supervisor:
             purpose == "compact"
             and command == "/compact"
         ):
+            size_settings = _compaction_settings_module()
+            if size_settings is not None and size_settings.size_due(self):
+                self.offline_size_attempt_epoch = (self.session_id, getattr(self, "completed_turn_epoch", None))
             outcome, offline_reason = self._offline_compact_attempt()
             if outcome == "landed":
                 return True
             if outcome == "not-due":
+                self.offline_compact_stage = None
                 # Warm cache, idle seat, large session: nothing to do and nothing
                 # to alarm about.  This is correct behaviour (R-0032), logged as
                 # such so an operator never reads it as a skipped compaction.
@@ -5070,6 +5101,8 @@ class Supervisor:
                 self._write_state()
                 return False
             if outcome == "refused":
+                if self.offline_compact_stage == "trigger":
+                    self.offline_compact_stage = None
                 self.last_gate_rejection_reason = offline_reason
                 self.last_state_transition = f"offline-compact:refused:{offline_reason}"
                 self._guard_log("offline-compact:refused", reason=offline_reason)
@@ -5284,6 +5317,7 @@ class Supervisor:
                 self._record_last_session("session-bound")
                 self.completed_turn_epoch = 0
                 self.status_snapshot_epoch = None
+                self.status_snapshot_error_epoch = None
                 self.transcript_quiescence_at = None
                 self.transcript_quiescence_deadline = None
                 self.transcript_gate_blocked = False
@@ -5357,6 +5391,7 @@ class Supervisor:
             self.dirty = True
             self.completed_turn_epoch += 1
             self.status_snapshot_epoch = None
+            self.status_snapshot_error_epoch = None
             self.last_normal_stop = current
             self.last_lifecycle_activity = current
             self.last_local_input = None
@@ -5411,6 +5446,7 @@ class Supervisor:
             self._load_latest_compaction_baseline(require_recent=True)
             self.status_timestamp = None
             self.status_snapshot_epoch = None
+            self.status_snapshot_error_epoch = None
             self.transcript_quiescence_deadline = None
             self.transcript_quiescence_at = current
             self.transcript_gate_blocked = False
@@ -6010,6 +6046,9 @@ class Supervisor:
                     self._release_after_failed_compaction("timeout")
                     self.rearm("compaction-timeout")
                     self._write_state()
+                size_settings = _compaction_settings_module()
+                if size_settings is not None:
+                    size_settings.schedule_size_compaction(self)
                 if self.timer_deadline is not None and now() >= self.timer_deadline:
                     generation = self.timer_generation
                     kind = self.timer_kind
@@ -6234,8 +6273,9 @@ def main(argv: list[str]) -> int:
         print("free pass over a transcript copy.  Any other value (including native) is")
         print("refused at startup and logged as offline-compact:native-refused.  Every child")
         print("runs with DISABLE_AUTO_COMPACT=1, no CLAUDE_CODE_AUTO_COMPACT_WINDOW and a")
-        print("merged --settings forcing the three compaction keys false; an unreadable")
-        print("--settings refuses the launch, a native-knob env block logs a conflict)")
+        print("--settings carrying the three compaction keys false (inline JSON is merged,")
+        print("a FILE is only read and verified, never copied); an unreadable or")
+        print("non-compliant --settings refuses the launch, a native-knob env block logs a conflict)")
         print("  due at the COLD CACHE BOUNDARY or when usage-limited -- never merely because")
         print("  the transcript is large; MIN_TOKENS is only a floor)")
         print("CLAUDE_IDLE_COMPACT_CEILING_TOKENS (total cold reload), CLAUDE_IDLE_COMPACT_CHARS_PER_TOKEN,")
@@ -7357,6 +7397,8 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+import urllib.request
+from unittest import mock
 
 def load(path, name):
     loader = SourceFileLoader(name, str(path))
@@ -7401,6 +7443,9 @@ class FakeSupervisor:
         self.obj.compaction_requested_at = None
         self.obj.compaction_ignore_next_stop = False
         self.obj.mailcortex_input_dirty = False
+        # Seeded in __init__ in production; this fixture bypasses __init__, so
+        # seed it the same way the other __init__-owned attributes are seeded.
+        self.obj.offline_compact_stage = None
         self.obj._pty_still_owned = lambda: True
         self.obj._injection_idle_boundary = lambda purpose: self.obj.last_normal_stop
         self.obj._idle_window_open = lambda: False
@@ -7419,7 +7464,44 @@ class FakeSupervisor:
 
 
 
-class DeciderWarmTests(unittest.TestCase):
+class AlarmLeakGuard(unittest.TestCase):
+    """Round 6 (test-alarm leak): this suite runs claude-warm, whose alarm
+    events page the operator through TELEGRAM_STATE_DIR /
+    CLAUDE_IDLE_ALERT_STATE_DIR / CLAUDE_WARM_HERDR_AGENT inherited from the
+    environment.  Every test clears them, ledgers locally into a temp file,
+    and records any outward HTTP request; a cleanup asserts at the end that
+    operator_alert sent nothing outward."""
+
+    def setUp(self):
+        super().setUp()
+        self._alarm_env = mock.patch.dict(os.environ, {})
+        self._alarm_env.start()
+        self.addCleanup(self._alarm_env.stop)
+        for var in ("TELEGRAM_STATE_DIR", "CLAUDE_IDLE_ALERT_STATE_DIR", "CLAUDE_WARM_HERDR_AGENT"):
+            os.environ.pop(var, None)
+        # Spawned claude-warm children inherit this, so operator_alert refuses to page from them too.
+        os.environ["CLAUDE_WARM_TEST"] = "1"
+        self._alarm_ledger = tempfile.TemporaryDirectory()
+        self.addCleanup(self._alarm_ledger.cleanup)
+        os.environ["CLAUDE_IDLE_ALERT_LEDGER"] = str(
+            Path(self._alarm_ledger.name) / "operator-alerts.jsonl")
+        self.outward_requests = []
+        self._real_urlopen = urllib.request.urlopen
+
+        def _record_outward(request, timeout=None):
+            self.outward_requests.append(getattr(request, "full_url", str(request)))
+            raise OSError("test guard: outward alarm send refused")
+
+        urllib.request.urlopen = _record_outward
+        self.addCleanup(setattr, urllib.request, "urlopen", self._real_urlopen)
+        self.addCleanup(self._assert_nothing_paged_outward)
+
+    def _assert_nothing_paged_outward(self):
+        self.assertEqual(self.outward_requests, [],
+                         "operator_alert sent a request outward during a test")
+
+
+class DeciderWarmTests(AlarmLeakGuard):
     @classmethod
     def setUpClass(cls):
         cls.module = load(Path(__file__).parents[3] / "bin/claude-warm", "decider_warm_test")
@@ -9546,7 +9628,26 @@ def compact(
             return [content]
         return [part.get("text", "") for part in (content if isinstance(content, list) else [])
                 if isinstance(part, dict) and part.get("type") == "text"]
+    def operator_blocks_indexed(record):
+        """(content-list block index, text) per human text block.
+
+        Round 5 (item 2): the relocation gate needs STABLE keys, so blocks are
+        indexed by their position in the content list (-1 for whole-string
+        content, matching the candidate key "r<pos>-s") -- not by the compacted
+        text-only index operator_blocks() returns.
+        """
+        message = record.get("message")
+        if not isinstance(message, dict) or message.get("role") != "user":
+            return []
+        content = message.get("content")
+        if isinstance(content, str):
+            return [(-1, content)]
+        if isinstance(content, list):
+            return [(index, part.get("text", "")) for index, part in enumerate(content)
+                    if isinstance(part, dict) and part.get("type") == "text"]
+        return []
     human_before = [operator_blocks(record) for record in records]
+    human_before_indexed = [operator_blocks_indexed(record) for record in records]
     non_context_chars = sum(
         len(json.dumps(record.get("message"))) if isinstance(record.get("message"), dict) else 0
         for record in records
@@ -9722,6 +9823,7 @@ def compact(
                             relocated_human.append(
                                 {
                                     "key": candidate.key,
+                                    "hkey": "{}:-1".format(record.get("uuid")),
                                     "chars": len(text),
                                     "kind": "text",
                                     "text": text,
@@ -9779,6 +9881,7 @@ def compact(
                             relocated_human.append(
                                 {
                                     "key": candidate.key,
+                                    "hkey": "{}:{}".format(record.get("uuid"), block_index),
                                     "chars": len(text),
                                     "kind": kind,
                                     "text": text,
@@ -9859,6 +9962,18 @@ def compact(
         + abs(len(before) - len(operator_blocks(record)))
         for before, record in zip(human_before, records)
     )
+    # Round 5 (item 2): the exact SET of changed human blocks as stable keys
+    # (record uuid plus content-list block index), so the install gate can prove
+    # the changed blocks are exactly the relocated ones -- not just equal in
+    # count.
+    human_changed_keys = []
+    for before, record in zip(human_before_indexed, records):
+        before_map = dict(before)
+        after_map = dict(operator_blocks_indexed(record))
+        uuid = record.get("uuid") if isinstance(record, dict) else None
+        for block_index in set(before_map) | set(after_map):
+            if before_map.get(block_index) != after_map.get(block_index):
+                human_changed_keys.append("{}:{}".format(uuid, block_index))
     # Every elision stub and group description must sit in a record the model
     # reads: a stub in a logging record is a pointer to nothing.  Only a record
     # THIS pass rewrote can hold such a stub.  A logging record that merely
@@ -9937,6 +10052,8 @@ def compact(
             "attachment_chars_dropped": attachment_dropped_chars,
             "attachment_index_missing": attachment_index_missing[:10],
             "human_words_changed": human_changed,
+            "human_words_changed_keys": sorted(set(human_changed_keys)),
+            "human_blocks_relocated_keys": sorted({item["hkey"] for item in relocated_human}),
             "identity_preserved": identities_before == identities_after,
             "pointer_stubs": elided,
             "pointers_verified": pointers_verified,
@@ -10179,6 +10296,26 @@ def human_prose_rows(turns=6, human_chars=3000):
     return rows
 
 
+def human_prose_rows_leading_image(turns=6, human_chars=3000):
+    """Round 6 nit: same as human_prose_rows, but every user record carries a
+    NON-TEXT part (an image) BEFORE its text block, so the text sits at
+    content-list index 1 while a text-only block counter would say 0.  The
+    changed-key set (content-list index) and the relocated hkey (the write
+    loop's block index) must still name the SAME key."""
+    image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "a" * 64}}
+    rows = []
+    parent = None
+    for index in range(turns):
+        role = "user" if index % 2 == 0 else "assistant"
+        if role == "user":
+            content = [image, {"type": "text", "text": "operator words %d: " % index + "h" * human_chars}]
+        else:
+            content = [{"type": "text", "text": "reply %d" % index}]
+        rows.append(record(role, role, content, parent))
+        parent = rows[-1]["uuid"]
+    return rows
+
+
 def boundary_rows(pre=6, post=6, pre_chars=60_000, post_chars=2_000, metadata=None):
     """A native compact_boundary transcript: big pre-boundary tool output, a small post-boundary tail.
 
@@ -10349,9 +10486,41 @@ class ContextTests(unittest.TestCase):
         self.assertTrue(result.ok, result.reason)
         self.assertGreater(report["human_blocks_relocated"], 0)
         self.assertEqual(report["human_words_changed"], report["human_blocks_relocated"])
+        # round 5: the changed and relocated blocks are reported as stable keys
+        # (record uuid plus block index) and the two sets are EQUAL
+        self.assertGreater(len(report["human_blocks_relocated_keys"]), 0)
+        self.assertEqual(
+            set(report["human_words_changed_keys"]), set(report["human_blocks_relocated_keys"])
+        )
         self.assertEqual(report["human_relocation_missing"], [])
         self.assertEqual(report["human_relocation_mismatch"], [])
         # the stub replaced his words in the working copy
+        self.assertNotIn("operator words 0", json.dumps(written))
+
+    def test_relocated_key_set_matches_when_a_non_text_part_precedes_the_text(self):
+        """Round 6 nit (Bunta): the changed keys use the content-list index
+        (operator_blocks_indexed) while the relocated hkey uses the write
+        loop's block index.  With an image before the text in a user record
+        those two numbering schemes differ (text-only 0 vs content-list 1),
+        and the gate must still match EXACTLY -- every relocated key is a
+        changed key, keyed at the content-list index."""
+        rows = human_prose_rows_leading_image()
+        result, written = self.run_compact(
+            rows, ceiling_tokens=1000, harness={"harness_tokens": 0}
+        )
+        report = result.report
+        self.assertTrue(result.ok, result.reason)
+        self.assertGreater(report["human_blocks_relocated"], 0)
+        changed = set(report["human_words_changed_keys"])
+        relocated = set(report["human_blocks_relocated_keys"])
+        self.assertGreater(len(relocated), 0)
+        self.assertEqual(changed, relocated)
+        # the text block sits AFTER the image: content-list index 1, so every
+        # key must end in ":1" (a text-only index 0 would mismatch and refuse)
+        self.assertTrue(relocated, "no relocated keys reported")
+        self.assertTrue(all(key.endswith(":1") for key in relocated), sorted(relocated))
+        self.assertEqual(report["human_relocation_missing"], [])
+        self.assertEqual(report["human_relocation_mismatch"], [])
         self.assertNotIn("operator words 0", json.dumps(written))
 
     def test_relocated_block_missing_from_the_index_refuses(self):
@@ -10809,8 +10978,10 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.request
 import uuid
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[5]
 WARM = ROOT / "all/.local/bin/claude-warm"
@@ -10985,7 +11156,7 @@ class Harness:
         obj.offline_compact_chars_per_token = 4.0
         obj.offline_compact_stage = None
         obj.session_override = None
-        obj.state_root = self.state_dir  # D3a: merged child settings land here
+        obj.state_root = self.state_dir  # D3a: a --settings FILE is verified, never copied here
         obj.rearm_count = 0
         obj.offline_compact_retry_count = 0  # D4a
         obj.lifecycle_health = "wired"
@@ -11045,7 +11216,44 @@ class Harness:
         os.close(self.write_fd)
 
 
-class OfflineCompactModeTests(unittest.TestCase):
+class AlarmLeakGuard(unittest.TestCase):
+    """Round 6 (test-alarm leak): this suite runs claude-warm, whose alarm
+    events page the operator through TELEGRAM_STATE_DIR /
+    CLAUDE_IDLE_ALERT_STATE_DIR / CLAUDE_WARM_HERDR_AGENT inherited from the
+    environment.  Every test clears them, ledgers locally into a temp file,
+    and records any outward HTTP request; a cleanup asserts at the end that
+    operator_alert sent nothing outward."""
+
+    def setUp(self):
+        super().setUp()
+        self._alarm_env = mock.patch.dict(os.environ, {})
+        self._alarm_env.start()
+        self.addCleanup(self._alarm_env.stop)
+        for var in ("TELEGRAM_STATE_DIR", "CLAUDE_IDLE_ALERT_STATE_DIR", "CLAUDE_WARM_HERDR_AGENT"):
+            os.environ.pop(var, None)
+        # Spawned claude-warm children inherit this, so operator_alert refuses to page from them too.
+        os.environ["CLAUDE_WARM_TEST"] = "1"
+        self._alarm_ledger = tempfile.TemporaryDirectory()
+        self.addCleanup(self._alarm_ledger.cleanup)
+        os.environ["CLAUDE_IDLE_ALERT_LEDGER"] = str(
+            Path(self._alarm_ledger.name) / "operator-alerts.jsonl")
+        self.outward_requests = []
+        self._real_urlopen = urllib.request.urlopen
+
+        def _record_outward(request, timeout=None):
+            self.outward_requests.append(getattr(request, "full_url", str(request)))
+            raise OSError("test guard: outward alarm send refused")
+
+        urllib.request.urlopen = _record_outward
+        self.addCleanup(setattr, urllib.request, "urlopen", self._real_urlopen)
+        self.addCleanup(self._assert_nothing_paged_outward)
+
+    def _assert_nothing_paged_outward(self):
+        self.assertEqual(self.outward_requests, [],
+                         "operator_alert sent a request outward during a test")
+
+
+class OfflineCompactModeTests(AlarmLeakGuard):
     @classmethod
     def setUpClass(cls):
         cls.warm = load_module(WARM, "claude_warm_offline_compact")
@@ -11176,34 +11384,112 @@ class OfflineCompactModeTests(unittest.TestCase):
         self.assertEqual(payload["precomputeCompactionEnabled"], False)
         self.assertNotIn("idle-compaction-settings-present", obj.guard.names())
 
-    def test_child_argv_merges_settings_file_into_a_0600_copy_and_keeps_source(self):
-        """D3a: a --settings FILE (root-owned/read-only) is never written; the
-        merged JSON goes to a 0600 file under the state dir, named per channel."""
+    def test_child_argv_verifies_a_settings_file_and_never_copies_it(self):
+        """D3a round 5 (blocking): a --settings FILE is only READ and VERIFIED --
+        never written, never copied into a seat-writable merged file.  The argv
+        keeps the original path and the source stays byte-identical; the three
+        keys must be false in the file itself."""
         harness = self.harness(mode="deterministic")
         obj = harness.obj
         source = self.tmp / "template.json"
-        source.write_text(json.dumps({"hooks": {"Stop": []}, "env": {"X": "1"}}), encoding="utf-8")
+        source.write_text(
+            json.dumps(
+                {
+                    "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "claude-hook-stop"}]}]},
+                    "env": {"X": "1"},
+                    "idleCompaction": False,
+                    "autoCompactEnabled": False,
+                    "precomputeCompactionEnabled": False,
+                }
+            ),
+            encoding="utf-8",
+        )
         os.chmod(source, 0o444)  # read-only, as a root-owned template would be
         before = source.read_bytes()
         obj.argv = ["claude", "--settings=" + str(source), "--resume", SESSION]
         argv = obj._child_argv()
         flags = [a for a in argv if a == "--settings" or a.startswith("--settings=")]
-        self.assertEqual(len(flags), 1)
-        self.assertTrue(flags[0].startswith("--settings="))
-        merged_path = Path(flags[0][len("--settings="):])
-        # the source file is untouched
+        # exactly one flag, still pointing at the SOURCE: no merged copy anywhere
+        self.assertEqual(flags, ["--settings=" + str(source)])
         self.assertEqual(source.read_bytes(), before)
         self.assertEqual(os.stat(source).st_mode & 0o777, 0o444)
-        # the merged copy is 0600, under the state root, named per channel
-        self.assertEqual(merged_path.parent, obj.state_root)
-        self.assertIn(obj.channel, merged_path.name)
-        self.assertEqual(os.stat(merged_path).st_mode & 0o777, 0o600)
-        payload = json.loads(merged_path.read_text(encoding="utf-8"))
-        self.assertEqual(payload["hooks"], {"Stop": []})
-        self.assertEqual(payload["env"], {"X": "1", "DISABLE_AUTO_COMPACT": "1", "DISABLE_COMPACT": "1"})
-        self.assertEqual(payload["idleCompaction"], False)
-        self.assertEqual(payload["autoCompactEnabled"], False)
-        self.assertEqual(payload["precomputeCompactionEnabled"], False)
+        self.assertEqual(list(self.tmp.glob("**/*child-settings*")), [])
+        self.assertNotIn("idle-compaction-settings-missing", obj.guard.names())
+        self.assertNotIn("idle-compaction-settings-unreadable", obj.guard.names())
+        # the separate-argument form behaves the same
+        obj.argv = ["claude", "--settings", str(source), "--resume", SESSION]
+        argv = obj._child_argv()
+        self.assertEqual(argv[argv.index("--settings") + 1], str(source))
+        self.assertEqual(list(self.tmp.glob("**/*child-settings*")), [])
+
+    def test_child_argv_refuses_a_settings_file_missing_the_required_keys(self):
+        """D3a round 5 (blocking): a --settings FILE without any of the three
+        keys set to false refuses the launch and raises the
+        idle-compaction-settings-missing alarm naming the missing keys; no
+        merged copy is written anywhere."""
+        harness = self.harness(mode="deterministic")
+        obj = harness.obj
+        source = self.tmp / "hooks-template.json"
+        source.write_text(
+            json.dumps(
+                {
+                    "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "claude-hook-stop"}]}]},
+                    "idleCompaction": True,
+                }
+            ),
+            encoding="utf-8",
+        )
+        obj.argv = ["claude", "--settings", str(source), "--resume", SESSION]
+        with self.assertRaises(Exception):
+            obj._child_argv()
+        events = obj.guard.find("idle-compaction-settings-missing")
+        self.assertEqual(len(events), 1, obj.guard.events)
+        # idleCompaction is present but true (not false), the other two absent:
+        # all three are named as missing
+        self.assertEqual(
+            set(events[0]["missing"]),
+            {"idleCompaction", "autoCompactEnabled", "precomputeCompactionEnabled"},
+        )
+        self.assertIn(str(source), events[0]["file"])
+        self.assertIn("idle-compaction-settings-missing", self.warm.OPERATOR_ALERT_EVENTS)
+        self.assertEqual(list(self.tmp.glob("**/*child-settings*")), [])
+        # a key that is present but not exactly false (0, "false", null, 1) also refuses
+        for bad in (0, "false", None, 1):
+            source.write_text(
+                json.dumps(
+                    {"idleCompaction": bad, "autoCompactEnabled": False, "precomputeCompactionEnabled": False}
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(Exception):
+                obj._child_argv()
+        self.assertEqual(len(obj.guard.find("idle-compaction-settings-missing")), 5)
+        self.assertEqual(list(self.tmp.glob("**/*child-settings*")), [])
+
+    def test_child_argv_refuses_a_settings_with_a_non_dict_env(self):
+        """Round 5 nit: a non-dict "env" value raises SettingsUnreadable, so the
+        idle-compaction-settings-unreadable alarm fires, not a bare TypeError --
+        for inline JSON and for a FILE alike."""
+        harness = self.harness(mode="deterministic")
+        obj = harness.obj
+        obj.argv = ["claude", "--settings", '{"env": [1, 2]}', "--resume", SESSION]
+        with self.assertRaises(Exception) as raised:
+            obj._child_argv()
+        self.assertIn("SettingsUnreadable", type(raised.exception).__name__)
+        source = self.tmp / "env-list.json"
+        source.write_text(
+            '{"env": "x", "idleCompaction": false, "autoCompactEnabled": false, "precomputeCompactionEnabled": false}',
+            encoding="utf-8",
+        )
+        obj.argv = ["claude", "--settings", str(source), "--resume", SESSION]
+        with self.assertRaises(Exception) as raised:
+            obj._child_argv()
+        self.assertIn("SettingsUnreadable", type(raised.exception).__name__)
+        events = obj.guard.find("idle-compaction-settings-unreadable")
+        self.assertEqual(len(events), 2, obj.guard.events)
+        self.assertEqual(events[-1]["detail"], "env-not-an-object")
+        self.assertIn(str(source), events[-1]["file"])
+        self.assertEqual(list(self.tmp.glob("**/*child-settings*")), [])
 
     def test_child_argv_refuses_an_unreadable_settings_file(self):
         """D3a: an unreadable/unparseable --settings source refuses the launch
@@ -11304,6 +11590,11 @@ class OfflineCompactModeTests(unittest.TestCase):
         def dishonest(source, out, archive, **kwargs):
             result = real_compact(source, out, archive, **kwargs)
             result.report["human_words_changed"] = 1
+            # round 5: the gate reads the KEY SETS, so the dishonest report adds
+            # a changed key that was never relocated
+            result.report["human_words_changed_keys"] = (
+                result.report.get("human_words_changed_keys", []) + ["dishonest-uuid:0"]
+            )
             return result
 
         self.module.compact = dishonest
@@ -11403,6 +11694,14 @@ class OfflineCompactModeTests(unittest.TestCase):
         self.assertTrue(report["fold_prose"])
         self.assertGreater(report["human_blocks_relocated"], 0)
         self.assertEqual(report["human_words_changed"], report["human_blocks_relocated"])
+        # round 5: the compactor reports the changed and relocated blocks as
+        # stable keys (record uuid plus block index) and the sets are EQUAL
+        self.assertGreater(len(report["human_blocks_relocated_keys"]), 0)
+        self.assertEqual(
+            set(report["human_words_changed_keys"]), set(report["human_blocks_relocated_keys"])
+        )
+        for key in report["human_words_changed_keys"]:
+            self.assertRegex(key, r"^[0-9a-f-]{36}:-?\d+$")
         self.assertEqual(report["human_relocation_missing"], [])
         self.assertEqual(report["human_relocation_mismatch"], [])
         self.assertIn("offline-compact:installed", obj.guard.names())
@@ -11485,6 +11784,11 @@ class OfflineCompactModeTests(unittest.TestCase):
         def edited(source, out, archive, **kwargs):
             result = real_compact(source, out, archive, **kwargs)
             result.report["human_words_changed"] = result.report["human_blocks_relocated"] + 1
+            # round 5: the in-place edit shows up as a changed key that is NOT in
+            # the relocated set (equal counts, different sets -> refuse)
+            result.report["human_words_changed_keys"] = (
+                result.report["human_blocks_relocated_keys"] + ["edited-uuid:0"]
+            )
             return result
 
         self.module.compact = edited
@@ -11505,18 +11809,60 @@ class OfflineCompactModeTests(unittest.TestCase):
         self.assertIsNotNone(mod)
         accept = mod.human_relocation_accepted
         empty = {"human_relocation_missing": [], "human_relocation_mismatch": []}
-        self.assertTrue(accept({}))  # no keys at all: nothing changed
-        self.assertTrue(accept({"human_words_changed": 0, "human_blocks_relocated": 0, **empty}))
-        self.assertTrue(accept({"human_words_changed": 3, "human_blocks_relocated": 3, **empty}))
+        # round 5: the gate is a PROOF over the key sets, not a count
+        self.assertTrue(accept({"human_words_changed_keys": [], "human_blocks_relocated_keys": [], **empty}))
+        self.assertTrue(
+            accept(
+                {
+                    "human_words_changed_keys": ["u1:0", "u2:3"],
+                    "human_blocks_relocated_keys": ["u2:3", "u1:0"],
+                    **empty,
+                }
+            )
+        )
+        # a report without the key sets fails closed (counts alone are no proof)
+        self.assertFalse(accept({}))
+        self.assertFalse(accept({"human_words_changed": 0, "human_blocks_relocated": 0, **empty}))
+        self.assertFalse(accept({"human_words_changed": 3, "human_blocks_relocated": 3, **empty}))
         # edited in place, not relocated
-        self.assertFalse(accept({"human_words_changed": 1, "human_blocks_relocated": 0, **empty}))
-        self.assertFalse(accept({"human_words_changed": 2, "human_blocks_relocated": 1, **empty}))
+        self.assertFalse(
+            accept(
+                {
+                    "human_words_changed_keys": ["u1:0"],
+                    "human_blocks_relocated_keys": [],
+                    **empty,
+                }
+            )
+        )
+        self.assertFalse(
+            accept(
+                {
+                    "human_words_changed_keys": ["u1:0", "u2:1"],
+                    "human_blocks_relocated_keys": ["u2:1"],
+                    **empty,
+                }
+            )
+        )
+        # round 5 regression: an in-place edit of one block combined with a
+        # relocation of another, with EQUAL counts -- the sets differ, so it
+        # must refuse even though human_words_changed == human_blocks_relocated
+        self.assertFalse(
+            accept(
+                {
+                    "human_words_changed_keys": ["u1:0", "u2:0"],
+                    "human_blocks_relocated_keys": ["u2:0", "u3:0"],
+                    "human_words_changed": 2,
+                    "human_blocks_relocated": 2,
+                    **empty,
+                }
+            )
+        )
         # relocated but missing from the index
         self.assertFalse(
             accept(
                 {
-                    "human_words_changed": 1,
-                    "human_blocks_relocated": 1,
+                    "human_words_changed_keys": ["u1:0"],
+                    "human_blocks_relocated_keys": ["u1:0"],
                     "human_relocation_missing": ["r0-1"],
                     "human_relocation_mismatch": [],
                 }
@@ -11526,8 +11872,8 @@ class OfflineCompactModeTests(unittest.TestCase):
         self.assertFalse(
             accept(
                 {
-                    "human_words_changed": 1,
-                    "human_blocks_relocated": 1,
+                    "human_words_changed_keys": ["u1:0"],
+                    "human_blocks_relocated_keys": ["u1:0"],
                     "human_relocation_missing": [],
                     "human_relocation_mismatch": ["r0-1"],
                 }
@@ -11566,6 +11912,30 @@ class OfflineCompactModeTests(unittest.TestCase):
         failures = obj.guard.find("offline-compact:failed")
         self.assertTrue(failures)
         self.assertEqual(failures[-1]["reason"], "chain-mismatch")
+
+    def test_source_changed_at_stop_relaunch_removes_the_installed_jsonl(self):
+        """Round 5 (item 3 defect): when the source changes while the child is
+        stopping, the restore path relaunches the OLD session and must unlink the
+        installed new-session JSONL, like every other post-install failure path
+        -- no stray JSONL may remain for --continue or the resume picker."""
+        harness = self.harness(mode="deterministic", usage_limit_until=time.time() + 600)
+        obj = harness.obj
+        mod = self.warm._compaction_settings_module()
+        real = mod.source_digest_matches
+        mod.source_digest_matches = lambda source, digest: False  # the source "changed" at the stop
+        try:
+            self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+        finally:
+            mod.source_digest_matches = real
+        failures = obj.guard.find("offline-compact:failed")
+        self.assertTrue(failures)
+        self.assertEqual(failures[-1]["reason"], "source-changed-at-stop")
+        self.assertEqual(obj.session_id, SESSION)  # the old session is restored ...
+        self.assertEqual(len(obj.launches), 1)  # ... and relaunched
+        self.assertEqual(
+            harness.installed_sessions(), [], "no stray new-session JSONL may remain"
+        )
+        self.assertEqual(read_written(harness.read_fd), b"")
 
     # -- 5. usage-limited: no /compact is attempted at all ----------------
 
@@ -12123,7 +12493,16 @@ class OfflineCompactModeTests(unittest.TestCase):
         # the floor is a floor: the trigger was never consulted
         self.assertEqual(obj.guard.find("offline-compact:trigger"), [])
 
-    # -- D4b: the operator's size trigger (no default; unset/0 = off) ---------
+    # -- Capacity trigger: actual window required; legacy absolute knobs ignored ---------
+
+    def test_warm_veto_does_not_permanently_latch_engine_running(self):
+        harness=self.harness(mode="deterministic",tokens=300000)
+        owner=harness.obj;owner.cache_idle_seconds=3300;owner.last_normal_stop=time.time()-10
+        self.assertFalse(owner.attempt())
+        self.assertIsNone(owner.offline_compact_stage)
+        owner.last_normal_stop=time.time()-4000
+        self.assertTrue(owner.attempt())
+        self.assertEqual(len(harness.installed_sessions()),1)
 
     def test_size_trigger_unset_leaves_a_warm_cache_not_due(self):
         saved = os.environ.pop("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS", None)
@@ -12166,6 +12545,7 @@ class OfflineCompactModeTests(unittest.TestCase):
                     idle_age=10,
                     cache_idle_seconds=3300,
                     usage_limited=False,
+                    context_window_tokens=625_000,
                     current_tokens=600_000,
                 ),
                 (True, "size-trigger"),
@@ -12177,6 +12557,7 @@ class OfflineCompactModeTests(unittest.TestCase):
                     idle_age=10,
                     cache_idle_seconds=3300,
                     usage_limited=False,
+                    context_window_tokens=625_000,
                     current_tokens=500_000,
                 ),
                 (True, "size-trigger"),
@@ -12188,6 +12569,7 @@ class OfflineCompactModeTests(unittest.TestCase):
                     idle_age=10,
                     cache_idle_seconds=3300,
                     usage_limited=False,
+                    context_window_tokens=625_000,
                     current_tokens=499_999,
                 ),
                 (False, "cache-warm"),
@@ -12199,6 +12581,7 @@ class OfflineCompactModeTests(unittest.TestCase):
                     idle_age=10,
                     cache_idle_seconds=3300,
                     usage_limited=False,
+                    context_window_tokens=625_000,
                     current_tokens=600_000,
                 ),
                 (False, "seat-active"),
@@ -12216,6 +12599,7 @@ class OfflineCompactModeTests(unittest.TestCase):
         try:
             harness = self.harness(mode="deterministic", tokens=900_000)
             obj = harness.obj
+            obj.current_context_window_tokens = 625_000
             obj.cache_idle_seconds = 3300  # warm
             obj.last_normal_stop = time.time() - 120
             self.assertTrue(obj.attempt(command="/compact", purpose="compact"))
@@ -12340,6 +12724,9 @@ class OfflineCompactModeTests(unittest.TestCase):
             cwd = root / "cwd"
             (home / ".claude").mkdir(parents=True)
             (cwd / ".claude").mkdir(parents=True)
+            # pin the managed-settings path so the test never reads the host's
+            saved_managed = os.environ.get(mod.MANAGED_SETTINGS_ENV)
+            os.environ[mod.MANAGED_SETTINGS_ENV] = str(root / "no-managed-settings.json")
             (home / ".claude" / "settings.json").write_text(
                 json.dumps({"env": {"DISABLE_AUTO_COMPACT": "0", "OTHER": "x"}})
             )
@@ -12359,7 +12746,8 @@ class OfflineCompactModeTests(unittest.TestCase):
                     ["claude", "--settings", str(settings_file), "--resume", SESSION]
                 )
             finally:
-                for var, saved in ((mod.HOME_OVERRIDE_ENV, saved_home), (mod.CWD_OVERRIDE_ENV, saved_cwd)):
+                for var, saved in ((mod.HOME_OVERRIDE_ENV, saved_home), (mod.CWD_OVERRIDE_ENV, saved_cwd),
+                                   (mod.MANAGED_SETTINGS_ENV, saved_managed)):
                     if saved is None:
                         os.environ.pop(var, None)
                     else:
@@ -12389,6 +12777,9 @@ class OfflineCompactModeTests(unittest.TestCase):
             cwd = root / "cwd"
             (home / ".claude").mkdir(parents=True)
             (cwd / ".claude").mkdir(parents=True)
+            # pin the managed-settings path so the test never reads the host's
+            saved_managed = os.environ.get(mod.MANAGED_SETTINGS_ENV)
+            os.environ[mod.MANAGED_SETTINGS_ENV] = str(root / "no-managed-settings.json")
             (home / ".claude" / "settings.json").write_text(
                 json.dumps({"env": {"DISABLE_AUTO_COMPACT": "1", "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "1"}})
             )
@@ -12411,7 +12802,58 @@ class OfflineCompactModeTests(unittest.TestCase):
                 self.assertIn("settings.local.json", events[0]["file"])
                 self.assertNotIn("80", json.dumps(events[0]))
             finally:
-                for var, value in zip((mod.HOME_OVERRIDE_ENV, mod.CWD_OVERRIDE_ENV), saved):
+                for var, value in zip(
+                    (mod.HOME_OVERRIDE_ENV, mod.CWD_OVERRIDE_ENV, mod.MANAGED_SETTINGS_ENV),
+                    (*saved, saved_managed),
+                ):
+                    if value is None:
+                        os.environ.pop(var, None)
+                    else:
+                        os.environ[var] = value
+
+    def test_managed_settings_file_is_scanned_and_the_path_is_overridable(self):
+        """D3c round 5 nit: /etc/claude-code/managed-settings.json (the highest
+        precedence) is scanned for env conflicts too, and the path is
+        overridable for tests (env var and keyword)."""
+        mod = self.warm._compaction_settings_module()
+        self.assertEqual(str(mod.DEFAULT_MANAGED_SETTINGS), "/etc/claude-code/managed-settings.json")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            cwd = root / "cwd"
+            (home / ".claude").mkdir(parents=True)
+            (cwd / ".claude").mkdir(parents=True)
+            managed = root / "managed-settings.json"
+            managed.write_text(json.dumps({"env": {"DISABLE_AUTO_COMPACT": "0"}}), encoding="utf-8")
+            saved = (
+                os.environ.get(mod.HOME_OVERRIDE_ENV),
+                os.environ.get(mod.CWD_OVERRIDE_ENV),
+                os.environ.get(mod.MANAGED_SETTINGS_ENV),
+            )
+            os.environ[mod.HOME_OVERRIDE_ENV] = str(home)
+            os.environ[mod.CWD_OVERRIDE_ENV] = str(cwd)
+            os.environ[mod.MANAGED_SETTINGS_ENV] = str(managed)
+            try:
+                conflicts = mod.env_conflicts(["claude", "--resume", SESSION])
+                self.assertEqual(
+                    conflicts, [{"file": str(managed), "key": "DISABLE_AUTO_COMPACT"}]
+                )
+                # the managed= keyword overrides the environment
+                other = root / "other-managed.json"
+                other.write_text(
+                    json.dumps({"env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "300000"}}), encoding="utf-8"
+                )
+                conflicts = mod.env_conflicts(["claude", "--resume", SESSION], managed=other)
+                self.assertEqual(
+                    conflicts, [{"file": str(other), "key": "CLAUDE_CODE_AUTO_COMPACT_WINDOW"}]
+                )
+                # settings_sources lists the managed file first
+                labels = [label for label, _data in mod.settings_sources(["claude", "--resume", SESSION])]
+                self.assertEqual(labels[0], str(managed))
+            finally:
+                for var, value in zip(
+                    (mod.HOME_OVERRIDE_ENV, mod.CWD_OVERRIDE_ENV, mod.MANAGED_SETTINGS_ENV), saved
+                ):
                     if value is None:
                         os.environ.pop(var, None)
                     else:
@@ -12783,7 +13225,7 @@ class FakeSelector:
         return []
 
 
-class StopFailureOwnershipTests(unittest.TestCase):
+class StopFailureOwnershipTests(AlarmLeakGuard):
     def test_failed_stop_keeps_pid_and_pty(self):
         from unittest.mock import patch
         import types
@@ -12798,6 +13240,265 @@ class StopFailureOwnershipTests(unittest.TestCase):
              patch.object(warm, "monotonic", side_effect=lambda:next(ticks)):
             self.assertFalse(warm.Supervisor._stop_child_for_relaunch(owner))
         self.assertEqual((owner.pid, owner.master_fd, owner.child_tty), (42, 8, "pty"))
+
+
+class CapacityTriggerTests(AlarmLeakGuard):
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "warm_capacity_trigger")
+        cls.mod = cls.warm._compaction_settings_module()
+
+    def owner(self):
+        import types
+        return types.SimpleNamespace(session_id=SESSION, enabled=True, dirty=True, status="idle",
+            last_normal_stop=time.time()-10, completed_turn_epoch=1, compacting=False,
+            recovery_pending=False, transcript_quiescence_deadline=None,
+            mailcortex_input_dirty=False, offline_compact_retry_count=0,
+            current_tokens=160000, current_context_window_tokens=200000,
+            screen_classifier=types.SimpleNamespace(prompt_input_state=lambda:"empty"),
+            _pty_still_owned=lambda:True,
+            _read_snapshot=lambda:({},None), timer_deadline=time.time()+3300,
+            timer_generation=1, timer_kind="compact", _guard_log=lambda *a,**k:None,
+            _write_state=lambda:None)
+
+    def test_exact_eighty_percent_for_each_reported_capacity(self):
+        for capacity,threshold in [(1000000,800000),(200000,160000)]:
+            self.assertEqual(self.mod.size_trigger_tokens(capacity), threshold)
+            for tokens,expected in [(threshold-1,False),(threshold,True),(threshold+1,True)]:
+                owner=self.owner();owner.current_context_window_tokens=capacity;owner.current_tokens=tokens
+                self.assertEqual(self.mod.size_due(owner),expected)
+        for capacity in [None,True,False,0,-1,200000.5,"200000"]:
+            self.assertEqual(self.mod.size_trigger_tokens(capacity),0)
+
+    def test_pressure_shortens_ttl_and_late_capacity_can_arm(self):
+        owner=self.owner();owner.current_context_window_tokens=None
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        owner.current_context_window_tokens=200000
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+        self.assertLess(owner.timer_deadline-time.time(),1)
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+
+    def test_pressure_preserves_active_draft_and_retry_guards(self):
+        for field,value in [("status","active"),("mailcortex_input_dirty",True),
+                            ("offline_compact_retry_count",1),("completed_turn_epoch",0),
+                            ("recovery_pending",True),("transcript_quiescence_deadline",time.time()+1)]:
+            owner=self.owner();setattr(owner,field,value);deadline=owner.timer_deadline
+            self.assertFalse(self.mod.schedule_size_compaction(owner),(field,value))
+            self.assertEqual(owner.timer_deadline,deadline)
+        owner=self.owner();owner.screen_classifier.prompt_input_state=lambda:"dirty"
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        owner=self.owner();owner._read_snapshot=lambda:(None,"status-session-mismatch")
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        owner=self.owner();owner.offline_size_attempt_epoch=(owner.session_id,owner.completed_turn_epoch)
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        owner.completed_turn_epoch += 1
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+        owner=self.owner();owner.offline_size_attempt_epoch=(owner.session_id,owner.completed_turn_epoch)
+        owner.session_id="new-session"
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+
+    def test_fresh_pressure_is_not_deferred_by_cache_refresh(self):
+        from unittest.mock import patch
+        owner=self.owner();owner.current_model="claude-test";owner.cache_profile="long"
+        owner.cache_policy={"mode":"old"};owner._idle_anchor=lambda:time.time()-10
+        with patch.object(self.warm,"measured_cache_window",return_value=(3300,3600,{"mode":"test"})):
+            self.assertTrue(self.warm.Supervisor._refresh_cache_policy_for_action(owner))
+        self.assertEqual(owner.timer_generation,1)
+
+    def test_stale_pressure_callback_cannot_start_a_pass(self):
+        owner=self.owner();owner.timer_generation=2
+        self.assertFalse(self.warm.Supervisor.attempt(owner,expected_generation=1))
+        self.assertEqual(owner.last_gate_rejection_reason,"stale-timer")
+
+    def test_missing_or_foreign_snapshot_clears_cached_capacity(self):
+        owner=self.owner();owner.channel="claude-test";owner.session_id=SESSION
+        with tempfile.TemporaryDirectory() as tmp:
+            owner.snapshot_path=Path(tmp)/"status.json"
+            self.assertIsNotNone(self.warm.Supervisor._read_snapshot(owner)[1])
+            self.assertIsNone(owner.current_context_window_tokens)
+            owner.current_context_window_tokens=1000000
+            owner.snapshot_path.write_text(json.dumps({"channel":owner.channel,"session_id":"foreign"}))
+            self.assertEqual(self.warm.Supervisor._read_snapshot(owner)[1],"status-session-mismatch")
+            self.assertIsNone(owner.current_context_window_tokens)
+            # Review finding (c): a bool, NaN, +/-inf, negative or non-numeric
+            # update_timestamp is invalid telemetry; the cached capacity is
+            # cleared with it so the pressure trigger cannot fire on it.
+            def snap(**over):
+                payload={"channel":owner.channel,"session_id":owner.session_id,
+                         "current_input_context_tokens":160000,
+                         "context_window_tokens":200000,
+                         "update_timestamp":time.time()}
+                payload.update(over)
+                owner.snapshot_path.write_text(json.dumps(payload))
+                return self.warm.Supervisor._read_snapshot(owner)
+            for bad in (True,False,0,-1,"now",None,float("nan"),float("inf"),float("-inf"),1e999):
+                payload,error=snap(update_timestamp=bad)
+                self.assertEqual(error,"status-timestamp-invalid",bad)
+                self.assertIsNone(payload,bad)
+                self.assertIsNone(owner.current_context_window_tokens,bad)
+                self.assertFalse(self.mod.size_due(owner),bad)
+            # ...and an unusable capacity value is dropped the same way.
+            for bad_capacity in (None,True,False,0,-1,200000.5,"200000"):
+                payload,error=snap(context_window_tokens=bad_capacity)
+                self.assertIsNone(error,bad_capacity)
+                self.assertIsNone(owner.current_context_window_tokens,bad_capacity)
+                self.assertFalse(self.mod.size_due(owner),bad_capacity)
+            # A fresh, valid snapshot still reports capacity and arms the trigger.
+            payload,error=snap()
+            self.assertIsNone(error)
+            self.assertEqual(owner.current_context_window_tokens,200000)
+            self.assertTrue(self.mod.size_due(owner))
+
+    def test_once_per_stop_marker_is_keyed_by_session_id_and_epoch(self):
+        # Review finding (a): the once-per-Stop marker carries BOTH the session
+        # id and the turn epoch, so a new session that reuses an epoch number
+        # never inherits an old Stop's marker.
+        owner=self.owner();owner.offline_size_attempt_epoch=(owner.session_id,owner.completed_turn_epoch)
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        owner.session_id="new-session"  # same epoch number, different session
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+        owner=self.owner();owner.offline_size_attempt_epoch=("other-session",owner.completed_turn_epoch+1)
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+
+    def test_owner_input_quiet_logs_which_condition_vetoed(self):
+        """Round 5 (item 3 watch): a veto names the condition that fired -- draft,
+        queued input, or PTY readable via select -- in the guard event's fields,
+        so a spurious veto (a repainting TUI) can be told from a real one."""
+        import types
+        cases = [
+            ({"screen_classifier": types.SimpleNamespace(prompt_input_state=lambda: "dirty")}, "draft"),
+            ({"mailcortex_input_dirty": True}, "queued-input"),
+            ({"selector": types.SimpleNamespace(select=lambda timeout: [("master",)])}, "pty-readable"),
+            ({"status": "active"}, "status-not-idle"),
+        ]
+        for patch, condition in cases:
+            owner = self.owner()
+            events = []
+            owner._guard_log = lambda event, **fields: events.append((event, fields))
+            for key, value in patch.items():
+                setattr(owner, key, value)
+            self.assertFalse(self.mod.owner_input_quiet(owner), patch)
+            self.assertIn(("owner-input-not-quiet", {"condition": condition}), events, patch)
+            # clearing the condition makes the seat quiet again
+            for key in patch:
+                if key == "screen_classifier":
+                    owner.screen_classifier = types.SimpleNamespace(prompt_input_state=lambda: "empty")
+                elif key == "selector":
+                    owner.selector = None
+                else:
+                    setattr(owner, key, {"status": "idle", "mailcortex_input_dirty": False}[key])
+            self.assertTrue(self.mod.owner_input_quiet(owner), patch)
+
+    def test_the_snapshot_read_is_cached_per_stop_epoch(self):
+        """Round 5 (item 4 nit): the idle loop runs schedule_size_compaction every
+        tick; the _read_snapshot result is cached per Stop epoch, so the state is
+        not rewritten on every tick."""
+        owner = self.owner()
+        reads = []
+
+        def snap():
+            reads.append(1)
+            owner.status_snapshot_epoch = owner.completed_turn_epoch
+            return ({}, None)
+
+        owner._read_snapshot = snap
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+        self.assertEqual(len(reads), 1)
+        owner.timer_deadline = None  # the fire consumed the timer
+        owner.timer_kind = None
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+        self.assertEqual(len(reads), 1, "the second tick must reuse the cached snapshot")
+        # a NEW Stop epoch re-reads exactly once
+        owner.completed_turn_epoch += 1
+        owner.status_snapshot_epoch = None
+        owner.timer_deadline = None
+        owner.timer_kind = None
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+        self.assertEqual(len(reads), 2)
+
+    def test_a_cached_snapshot_read_is_never_a_cached_decision(self):
+        """Round 6 (R5-1, BLOCKING): the snapshot READ is cached per Stop epoch,
+        never the 80% decision.  A tick below 80% of the window returns False
+        even when the read is already cached for this epoch, and a second tick
+        in the same epoch returns False too; the due case still arms.  A read
+        that failed in this epoch is cached as failed and never counts as
+        valid."""
+        owner = self.owner()
+        owner.current_tokens = 100_000  # 50% of the 200k window: NOT due
+        owner.timer_deadline = None
+        owner.timer_kind = None
+        reads = []
+
+        def snap():
+            reads.append(1)
+            owner.status_snapshot_epoch = owner.completed_turn_epoch
+            return ({}, None)
+
+        owner._read_snapshot = snap
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        self.assertEqual(len(reads), 1)
+        self.assertIsNone(owner.timer_deadline)
+        self.assertIsNone(owner.timer_kind)
+        # second tick in the SAME epoch: the read is cached, but the decision is
+        # re-evaluated on the stored tokens -- still False, no arm
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        self.assertEqual(len(reads), 1, "the read is cached; the decision is not")
+        self.assertIsNone(owner.timer_deadline)
+        self.assertIsNone(owner.timer_kind)
+        # the existing due case still arms (exactly 80%)
+        owner.current_tokens = 160_000
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+        self.assertEqual(owner.timer_kind, "compact")
+        # a failed read is cached per epoch too: it never arms and is not
+        # retried within the same epoch
+        failing = self.owner()
+        failing.current_tokens = 160_000  # would be due if the read were valid
+        failing.timer_deadline = None
+        failing.timer_kind = None
+        attempts = []
+
+        def bad_snap():
+            attempts.append(1)
+            return (None, "status-session-mismatch")
+
+        failing._read_snapshot = bad_snap
+        self.assertFalse(self.mod.schedule_size_compaction(failing))
+        self.assertIsNone(failing.timer_kind)
+        self.assertFalse(self.mod.schedule_size_compaction(failing))
+        self.assertEqual(len(attempts), 1, "a failed read is cached per epoch too")
+        self.assertIsNone(failing.timer_kind)
+
+    def test_draft_or_queued_input_between_arm_and_fire_skips_the_pass(self):
+        # Review finding (b) + boundary: the timer armed on an empty prompt,
+        # then a draft or queued operator input appeared before the fire.  The
+        # fire must recheck both BEFORE the synchronous pass starts and skip.
+        import types
+        patches=[
+            {"screen_classifier":types.SimpleNamespace(prompt_input_state=lambda:"dirty")},
+            {"mailcortex_input_dirty":True},
+            {"selector":types.SimpleNamespace(select=lambda timeout:[("master",)])},
+        ]
+        for patch in patches:
+            owner=self.owner()
+            owner.offline_compact_stage=None
+            owner.pid=os.getpid()
+            owner.usage_limit_until=None
+            owner.cache_idle_seconds=3300
+            owner.transcript_gate_active=lambda:False
+            owner._offline_compact_trigger=lambda:(True,"size-trigger")
+            owner._offline_idle_age=lambda:10.0
+            events=[]
+            owner._guard_offline=lambda event,**kw:events.append(event)
+            with tempfile.TemporaryDirectory() as tmp:
+                source=Path(tmp)/"transcript.jsonl";source.write_text("{}\n")
+                owner._offline_transcript_path=lambda:source
+                # Arm first on an empty prompt, THEN the draft/queued input
+                # appears between arm and fire.
+                self.assertTrue(self.mod.schedule_size_compaction(owner),patch)
+                for key,value in patch.items(): setattr(owner,key,value)
+                outcome,reason=self.warm.Supervisor._offline_compact_attempt(owner)
+            self.assertEqual((outcome,reason),("refused","pending-input-or-pty"),patch)
+            self.assertNotIn("start",events,patch)
 
 
 if __name__ == "__main__":
@@ -13505,8 +14206,25 @@ import time
 import urllib.parse
 import urllib.request
 
-REPEAT_SECONDS = 10 * 60
 TIMEOUT_SECONDS = 10
+
+# Round 6 (test-alarm leak): fixture alarms from the test suites must never
+# reach the operator's real Telegram.  When CLAUDE_WARM_TEST=1 is set, or the
+# session id is one of the known test-fixture ids the suites use, alert()
+# refuses to page: the alarm is ledgered locally only, no route is resolved
+# and no request is made.  The suites that DO test the paging path use a
+# session id outside this set and fake urlopen, so they stay testable.
+TEST_MODE_ENV = "CLAUDE_WARM_TEST"
+TEST_FIXTURE_SESSIONS = frozenset({
+    "fixture-session",
+    "observer-fixture-session",
+    "replacement-session",
+    "different-owner-session",
+    "one-shot-session",
+    "new-session",
+    "123e4567-e89b-42d3-a456-426614174000",
+    "123e4567-e89b-12d3-a456-426614174000",
+})
 
 
 def ledger_path() -> pathlib.Path:
@@ -13569,16 +14287,39 @@ def send(target: tuple[str, str], text: str, ledger: pathlib.Path, label: str, e
 
 
 def alert(owner: object, event: str, fields: dict) -> None:
-    """Ledger one alarm and, unless it repeats within REPEAT_SECONDS, send it."""
+    """Ledger one alarm; within one Stop, one alarm per reason is sent.
+
+    Round 5 (D4a nit): alarms are deduped by reason WITHIN ONE STOP.  The
+    sent-map is keyed by (Stop epoch, event|reason) and pruned to the current
+    epoch, so a failure that repeats on every attempt alarms once per Stop,
+    and the next Stop can alarm again.  There is no time window: dedupe is
+    exactly one alarm per (Stop epoch, event|reason), so a seat that stays
+    idle in one long Stop epoch with a recurring launch-time failure
+    (channel-attach-failed, a settings-env conflict) alarms only ONCE for
+    that whole epoch.
+
+    Round 6 (test-alarm leak): with CLAUDE_WARM_TEST=1 set, or for a known
+    test-fixture session id (TEST_FIXTURE_SESSIONS), the alarm refuses to
+    page -- it is ledgered locally only ("test-suppressed"), no route is
+    resolved and no request is made, so a test run can never reach the
+    operator's real Telegram.
+    """
     label = os.environ.get("CLAUDE_WARM_HERDR_AGENT", "") or "unnamed seat"
     reason = str(fields.get("reason", "") or "")
     key = f"{event}|{reason}"
+    epoch = getattr(owner, "completed_turn_epoch", 0)
     sent = getattr(owner, "operator_alert_sent", None)
     if not isinstance(sent, dict):
         sent = {}
-        setattr(owner, "operator_alert_sent", sent)
+    sent = {
+        name: stamp
+        for name, stamp in sent.items()
+        if isinstance(name, tuple) and len(name) == 2 and name[0] == epoch
+    }
+    setattr(owner, "operator_alert_sent", sent)
+    sent_key = (epoch, key)
     stamp = time.time()
-    repeat = key in sent and stamp - sent[key] < REPEAT_SECONDS
+    repeat = sent_key in sent
     channel = str(getattr(owner, "channel", "") or "unknown")
     channel = channel if len(channel) <= 12 else channel[:8] + "…"
     session = getattr(owner, "session_id", None) or "unknown"
@@ -13603,7 +14344,15 @@ def alert(owner: object, event: str, fields: dict) -> None:
     })
     if repeat:
         return
-    sent[key] = stamp
+    sent[sent_key] = stamp
+    # Round 6 (test-alarm leak): refuse to page from a test run -- log locally
+    # only, resolve no route, make no request.
+    if os.environ.get(TEST_MODE_ENV, "").strip() == "1" or session in TEST_FIXTURE_SESSIONS:
+        append(ledger, {
+            "timestamp": stamp, "seat": label, "channel": channel, "session": session,
+            "event": event, "delivery": "test-suppressed",
+        })
+        return
     target = route()
     if target is None:
         append(ledger, {"timestamp": stamp, "seat": label, "event": event, "delivery": "no-route"})
@@ -13621,13 +14370,18 @@ false (all three verified in Claude Code 2.1.332), and no settings file's env
 block may re-enable a native compaction knob.
 
 #+BEGIN_SRC python :tangle all/.local/lib/dotcortex/compaction_settings.py :comments no :tangle-mode (identity #o644)
-"""Child --settings merge and native-compaction env scan for claude-warm.
+"""Child --settings verification and native-compaction env scan for claude-warm.
 
-D3a: a launcher that already passes --settings must not silently keep native
-idle compaction on, so the required keys are MERGED into whatever --settings
-the argv carries.  D3c: a settings file's env block is applied by Claude after
-launch, so any of the native-compaction env keys set to something other than
-"1" in a settings file is a conflict and is reported by file and key only.
+D3a (round 5, Bunta's review): a launcher that passes a --settings FILE is only
+READ and VERIFIED -- on Honey that file is the root-owned hooks template, so a
+merged copy in a seat-writable directory would let a seat drop its own Stop
+guard.  The three required keys must be present and false in the file itself,
+else the launch refuses with idle-compaction-settings-missing; the file is
+never written and never copied.  Inline --settings JSON keeps the merge-in-place
+behaviour.  D3c: a settings file's env block is applied by Claude after launch,
+so any of the native-compaction env keys set to something other than "1" in a
+settings file is a conflict and is reported by file and key only; managed
+settings (/etc/claude-code/managed-settings.json) are scanned too.
 """
 from __future__ import annotations
 
@@ -13657,6 +14411,18 @@ ENV_CONFLICT_KEYS = (
 HOME_OVERRIDE_ENV = "CLAUDE_WARM_HOME_OVERRIDE"
 CWD_OVERRIDE_ENV = "CLAUDE_WARM_CWD_OVERRIDE"
 
+# Managed settings (/etc/claude-code/managed-settings.json) take the highest
+# precedence in Claude Code, so the env-conflict scan covers them too (D3c nit,
+# round 5).  The path is overridable for tests via CLAUDE_WARM_MANAGED_SETTINGS
+# or the managed= keyword.
+MANAGED_SETTINGS_ENV = "CLAUDE_WARM_MANAGED_SETTINGS"
+DEFAULT_MANAGED_SETTINGS = pathlib.Path("/etc/claude-code/managed-settings.json")
+
+
+def managed_settings_path() -> pathlib.Path:
+    raw = os.environ.get(MANAGED_SETTINGS_ENV, "").strip()
+    return pathlib.Path(raw).expanduser() if raw else DEFAULT_MANAGED_SETTINGS
+
 
 class SettingsUnreadable(Exception):
     """A --settings source that cannot be read or parsed; the launch refuses."""
@@ -13665,6 +14431,34 @@ class SettingsUnreadable(Exception):
         super().__init__(f"{path}: {detail}")
         self.path = path
         self.detail = detail
+
+
+class SettingsKeysMissing(Exception):
+    """A --settings FILE lacks a required key set to false; the launch refuses."""
+
+    def __init__(self, path: str, missing: list[str]):
+        super().__init__(f"{path}: missing {','.join(missing)}")
+        self.path = path
+        self.missing = list(missing)
+
+
+def missing_required_keys(data: dict) -> list[str]:
+    """The required idle-compaction keys that are absent or not exactly false."""
+    return [
+        key
+        for key, expected in REQUIRED_CHILD_SETTINGS.items()
+        if key not in data or data[key] is not expected
+    ]
+
+
+def _env_block(data: dict, label: str) -> dict:
+    """Return the env block (or {}); a non-dict env is unreadable, not a TypeError."""
+    env = data.get("env")
+    if env is None:
+        return {}
+    if not isinstance(env, dict):
+        raise SettingsUnreadable(label, "env-not-an-object")
+    return env
 
 
 def find_settings_flag(argv: list[str]) -> tuple[int | None, str | None]:
@@ -13701,16 +14495,18 @@ def _read_json_file(path: pathlib.Path) -> dict:
     return data
 
 
-def merge_settings_argv(argv: list[str], *, state_dir, channel: str) -> list[str]:
+def merge_settings_argv(argv: list[str]) -> list[str]:
     """Force the required compaction keys into the argv's --settings.
 
     No --settings: append ``--settings <json of the three keys>``.  Inline JSON
     (value starts with "{"): parse, set the three keys (overriding), re-serialise
-    in place.  A file path: read and parse it -- it may be root-owned and
-    read-only, so it is NEVER written -- set the three keys, write the merged
-    JSON to a 0600 file under the supervisor's state dir named per channel, and
-    substitute that path.  An unreadable source raises SettingsUnreadable and
-    the caller refuses to launch.
+    in place -- today's merge-in-place behaviour.  A file path: the file is only
+    READ and VERIFIED -- it may be the root-owned hooks template, so it is NEVER
+    written and NEVER copied into a seat-writable merged file (round 5, D3a):
+    if any required key is missing or not false, SettingsKeysMissing refuses the
+    launch and the argv keeps the original path.  An unreadable source (or a
+    non-dict env block) raises SettingsUnreadable and the caller refuses to
+    launch.
     """
     argv = list(argv)
     required = dict(REQUIRED_CHILD_SETTINGS)
@@ -13723,22 +14519,17 @@ def merge_settings_argv(argv: list[str], *, state_dir, channel: str) -> list[str
     if value.startswith("{"):
         data = _parse_inline(value)
         data.update(REQUIRED_CHILD_SETTINGS)
-        data["env"] = {**(data.get("env") or {}), **required["env"]}
+        data["env"] = {**_env_block(data, "--settings inline"), **required["env"]}
         replacement = json.dumps(data, sort_keys=True)
     else:
         source = pathlib.Path(value).expanduser()
         data = _read_json_file(source)
-        data.update(REQUIRED_CHILD_SETTINGS)
-        data["env"] = {**(data.get("env") or {}), **required["env"]}
-        state_dir = pathlib.Path(state_dir)
-        state_dir.mkdir(parents=True, exist_ok=True)
-        merged = state_dir / f"{channel}.child-settings.json"
-        payload = json.dumps(data, sort_keys=True, indent=1) + "\n"
-        fd = os.open(str(merged), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(payload)
-        os.chmod(merged, 0o600)
-        replacement = str(merged)
+        # A non-dict env is unreadable here too, not a bare TypeError.
+        _env_block(data, str(source))
+        missing = missing_required_keys(data)
+        if missing:
+            raise SettingsKeysMissing(str(source), missing)
+        replacement = value  # verified in place; never copied or rewritten
     if argv[index] == "--settings":
         argv[index + 1] = replacement
     else:
@@ -13756,18 +14547,25 @@ def _override_cwd() -> pathlib.Path:
     return pathlib.Path(raw).expanduser() if raw else pathlib.Path.cwd()
 
 
-def settings_sources(argv: list[str], *, home=None, cwd=None) -> list[tuple[str, object]]:
+def settings_sources(argv: list[str], *, home=None, cwd=None, managed=None) -> list[tuple[str, object]]:
     """The (label, parsed-or-None) settings sources Claude would apply.
 
-    ~/.claude/settings.json, ~/.claude/settings.local.json,
-    <cwd>/.claude/settings.json, <cwd>/.claude/settings.local.json, and the
-    argv's own --settings source (inline JSON or file).  HOME/cwd can be
-    overridden for tests via CLAUDE_WARM_HOME_OVERRIDE / CLAUDE_WARM_CWD_OVERRIDE.
-    Unreadable sources are returned as None and skipped by the scan.
+    The managed settings file (highest precedence), ~/.claude/settings.json,
+    ~/.claude/settings.local.json, <cwd>/.claude/settings.json,
+    <cwd>/.claude/settings.local.json, and the argv's own --settings source
+    (inline JSON or file).  HOME/cwd can be overridden for tests via
+    CLAUDE_WARM_HOME_OVERRIDE / CLAUDE_WARM_CWD_OVERRIDE; the managed path via
+    CLAUDE_WARM_MANAGED_SETTINGS or managed=.  Unreadable sources are returned
+    as None and skipped by the scan.
     """
     home = pathlib.Path(home) if home is not None else _override_home()
     cwd = pathlib.Path(cwd) if cwd is not None else _override_cwd()
     sources: list[tuple[str, object]] = []
+    managed_path = pathlib.Path(managed) if managed is not None else managed_settings_path()
+    try:
+        sources.append((str(managed_path), _read_json_file(managed_path)))
+    except SettingsUnreadable:
+        sources.append((str(managed_path), None))
     for base in (home / ".claude", cwd / ".claude"):
         for name in ("settings.json", "settings.local.json"):
             path = base / name
@@ -13792,15 +14590,16 @@ def settings_sources(argv: list[str], *, home=None, cwd=None) -> list[tuple[str,
     return sources
 
 
-def env_conflicts(argv: list[str], *, home=None, cwd=None) -> list[dict]:
+def env_conflicts(argv: list[str], *, home=None, cwd=None, managed=None) -> list[dict]:
     """Settings env blocks that re-enable a native compaction knob (D3c).
 
-    Returns [{"file": ..., "key": ...}] for every source whose env block sets
-    one of ENV_CONFLICT_KEYS to anything other than "1".  Values are never
-    returned or logged -- only the file and the key.
+    Returns [{"file": ..., "key": ...}] for every source -- including the
+    managed settings file -- whose env block sets one of ENV_CONFLICT_KEYS to
+    anything other than "1".  Values are never returned or logged -- only the
+    file and the key.
     """
     conflicts: list[dict] = []
-    for label, data in settings_sources(argv, home=home, cwd=cwd):
+    for label, data in settings_sources(argv, home=home, cwd=cwd, managed=managed):
         if not isinstance(data, dict):
             continue
         env = data.get("env")
@@ -13812,19 +14611,71 @@ def env_conflicts(argv: list[str], *, home=None, cwd=None) -> list[dict]:
     return conflicts
 
 
-def size_trigger_tokens() -> int:
-    """CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS, read per call.  NO default.
+def size_trigger_tokens(window_tokens: int | None = None) -> int:
+    """Verified operator Telegram 10690: 80% of the reported seat capacity.
 
-    Unset, empty, non-numeric or 0 means OFF; the operator chooses the number
-    and it is set nowhere in this code (D4b).
+    Unknown capacity stays unknown. A legacy absolute threshold cannot replace
+    the percentage policy, and no model-name guess supplies missing telemetry.
     """
-    raw = os.environ.get("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS", "").strip()
-    if not raw:
+    if isinstance(window_tokens, bool) or not isinstance(window_tokens, int) or window_tokens <= 0:
         return 0
-    try:
-        return int(raw)
-    except ValueError:
-        return 0
+    return (window_tokens * 4 + 4) // 5
+
+
+def size_due(owner) -> bool:
+    threshold = size_trigger_tokens(getattr(owner, "current_context_window_tokens", None))
+    tokens = getattr(owner, "current_tokens", None)
+    return bool(threshold and isinstance(tokens, int) and not isinstance(tokens, bool)
+                and tokens >= threshold)
+
+
+def schedule_size_compaction(owner):
+    """Shorten the existing timer at a genuine idle Stop; retain retry bounds."""
+    if not (getattr(owner, "enabled", False) and getattr(owner, "dirty", False)
+            and getattr(owner, "status", None) == "idle"
+            and getattr(owner, "last_normal_stop", None)
+            and getattr(owner, "completed_turn_epoch", 0) > 0
+            and getattr(owner, "offline_size_attempt_epoch", None) != (owner.session_id, owner.completed_turn_epoch)
+            and getattr(owner, "timer_kind", None) in (None, "compact")
+            and not getattr(owner, "compacting", False)
+            and not getattr(owner, "recovery_pending", False)
+            and not getattr(owner, "transcript_quiescence_deadline", None)
+            and not getattr(owner, "mailcortex_input_dirty", False)
+            and not getattr(owner, "offline_compact_retry_count", 0)):
+        return False
+    classifier = getattr(owner, "screen_classifier", None)
+    if classifier is None or classifier.prompt_input_state() != "empty":
+        return False
+    # Round 5 nit: the idle loop runs this every tick, so the snapshot READ is
+    # cached per Stop epoch -- a read already valid for this epoch is reused
+    # instead of rewriting supervisor state on every tick.  Round 6 (R5-1,
+    # BLOCKING): the read is cached, never the DECISION -- on a cache hit
+    # size_due is still evaluated on the stored current_tokens and window, so
+    # a seat below 80% never arms.  A read that FAILED in this epoch is cached
+    # as failed too (status_snapshot_error_epoch), so a failed read never
+    # counts as a valid one.
+    epoch = getattr(owner, "completed_turn_epoch", 0)
+    if getattr(owner, "status_snapshot_error_epoch", None) == epoch:
+        return False
+    if getattr(owner, "status_snapshot_epoch", None) != epoch:
+        _, error = owner._read_snapshot()
+        if error:
+            owner.status_snapshot_error_epoch = epoch
+            return False
+        owner.status_snapshot_error_epoch = None
+    if not size_due(owner):
+        return False
+    deadline = time.time() + 0.25
+    if owner.timer_deadline is not None and owner.timer_deadline <= deadline:
+        return False
+    owner.timer_generation += 1
+    owner.timer_deadline = deadline
+    owner.timer_kind = "compact"
+    owner._guard_log("offline-compact:size-armed", fraction=0.8,
+        window_tokens=owner.current_context_window_tokens,
+        trigger_tokens=size_trigger_tokens(owner.current_context_window_tokens))
+    owner._write_state()
+    return True
 
 
 def offline_compact_due(
@@ -13834,18 +14685,12 @@ def offline_compact_due(
     cache_idle_seconds: float | None,
     usage_limited: bool,
     current_tokens: int | None = None,
+    context_window_tokens: int | None = None,
 ) -> tuple[bool, str]:
-    """Is the deterministic pass due?  The cold boundary, plus the size trigger.
+    """Offline-only pressure at 80% reported capacity, plus cache/quota paths.
 
-    A large session is the NORMAL state and is paid for out of the provider
-    prompt cache, so size alone must never trigger a pass -- except the
-    operator-armed CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS (D4b: no default,
-    unset/0 = off): with native auto-compaction off, a busy seat on a warm
-    cache never reaches a cold boundary and would grow into the hard limit.
-    Due when (a) idle and the cache is at/past its compact-before boundary,
-    (b) usage-limited, or (c) the size trigger is set and current_tokens
-    reaches it -- even on a warm cache, reason "size-trigger".  A warm cache
-    on an active seat is CORRECT inaction, ``not-due``, never a failure.
+    Missing capacity suppresses only the pressure path. No absolute native or
+    offline window is substituted; cache-boundary and quota preservation remain.
     """
     if status == "active":
         return False, "seat-active"
@@ -13854,7 +14699,7 @@ def offline_compact_due(
     if idle_age is None or cache_idle_seconds is None:
         return True, "cache-unmeasured"
     if idle_age < cache_idle_seconds:
-        trigger = size_trigger_tokens()
+        trigger = size_trigger_tokens(context_window_tokens)
         if trigger > 0 and current_tokens is not None and current_tokens >= trigger:
             return True, "size-trigger"
         return False, "cache-warm"
@@ -13862,20 +14707,30 @@ def offline_compact_due(
 
 
 def apply_child_settings(owner, argv: list[str]) -> list[str]:
-    """D3a: merge the required keys into the argv's --settings, logging on owner.
+    """D3a: verify/merge the argv's --settings, logging on owner.
 
     Raises SettingsUnreadable -- after logging ``idle-compaction-settings-
-    unreadable`` on the owner, which is in claude-warm's OPERATOR_ALERT_EVENTS
-    -- when a --settings source cannot be read or parsed; the caller then
-    refuses to launch.
+    unreadable`` on the owner -- when a --settings source cannot be read or
+    parsed (including a non-dict env block), and SettingsKeysMissing -- after
+    logging ``idle-compaction-settings-missing`` with the missing keys -- when
+    a --settings FILE does not carry the three required keys set to false.
+    Both events are in claude-warm's OPERATOR_ALERT_EVENTS; the caller then
+    refuses to launch.  A --settings FILE is never copied or rewritten.
     """
     try:
-        return merge_settings_argv(argv, state_dir=owner.state_root, channel=owner.channel)
+        return merge_settings_argv(argv)
     except SettingsUnreadable as error:
         owner._guard_log(
             "idle-compaction-settings-unreadable",
             file=str(error.path)[:200],
             detail=str(error.detail)[:120],
+        )
+        raise
+    except SettingsKeysMissing as error:
+        owner._guard_log(
+            "idle-compaction-settings-missing",
+            file=str(error.path)[:200],
+            missing=list(error.missing)[:10],
         )
         raise
 
@@ -13897,6 +14752,57 @@ def log_env_conflicts(owner, argv: list[str]) -> None:
             file=str(item.get("file", ""))[:200],
             key=str(item.get("key", "")),
         )
+
+
+def _input_veto(owner, condition: str) -> None:
+    """Log which quiet-check condition fired.
+
+    Round 5 (item 3 watch): a spurious veto -- a Claude TUI that repaints while
+    idle makes the PTY readable through select(0) -- must be told apart from a
+    real one, so the guard event names the condition.
+    """
+    logger = getattr(owner, "_guard_log", None)
+    if callable(logger):
+        try:
+            logger("owner-input-not-quiet", condition=condition)
+        except Exception:
+            pass
+
+
+def owner_input_quiet(owner):
+    """Check draft and pending input before synchronous paging work starts.
+
+    A veto logs ``owner-input-not-quiet`` with the condition that fired:
+    ``status-not-idle``, ``queued-input`` (MailCortex input pending),
+    ``no-classifier``, ``draft`` (the prompt box is not empty),
+    ``pty-not-owned``, ``pty-readable`` (select(0) saw PTY output) or
+    ``error:<TypeName>``.
+    """
+    try:
+        classifier = getattr(owner, "screen_classifier", None)
+        if getattr(owner, "status", None) != "idle":
+            _input_veto(owner, "status-not-idle")
+            return False
+        if getattr(owner, "mailcortex_input_dirty", False):
+            _input_veto(owner, "queued-input")
+            return False
+        if classifier is None:
+            _input_veto(owner, "no-classifier")
+            return False
+        if classifier.prompt_input_state() != "empty":
+            _input_veto(owner, "draft")
+            return False
+        if not owner._pty_still_owned():
+            _input_veto(owner, "pty-not-owned")
+            return False
+        selector = getattr(owner, "selector", None)
+        if selector is not None and selector.select(0):
+            _input_veto(owner, "pty-readable")
+            return False
+        return True
+    except (OSError, ValueError) as error:
+        _input_veto(owner, f"error:{type(error).__name__}")
+        return False
 
 
 def source_digest_matches(source, digest):
@@ -13931,19 +14837,24 @@ def human_relocation_accepted(report) -> bool:
     """Operator ruling (Telegram 10666, 2026-11-28): a changed human word is
     accepted ONLY when it was relocated into the index, never edited.
 
-    True iff ALL of: ``human_words_changed == human_blocks_relocated`` (every
-    changed word is a relocation, not an edit), ``human_relocation_missing`` is
-    empty (every relocated block is present in the index) and
-    ``human_relocation_mismatch`` is empty (every relocated block's index body
-    is byte-identical to the original text).  A report without the keys counts
-    as "nothing changed"; anything that is not a dict is never accepted, so a
-    missing or garbled report fails closed.
+    Round 5 (item 2): this is a PROOF, not a count.  The compactor reports
+    ``human_words_changed_keys`` -- the stable keys (record uuid plus block
+    index) of every changed human block -- and ``human_blocks_relocated_keys``,
+    the keys of the relocated blocks.  True iff the two SETS are equal (every
+    changed block is exactly a relocated one: an in-place edit of one block
+    combined with a relocation of another, even with equal counts, refuses),
+    ``human_relocation_missing`` is empty (every relocated block is present in
+    the index) and ``human_relocation_mismatch`` is empty (every relocated
+    block's index body is byte-identical to the original text).  A report
+    without the key sets, or that is not a dict, fails closed.
     """
     if not isinstance(report, dict):
         return False
-    changed = report.get("human_words_changed") or 0
-    relocated = report.get("human_blocks_relocated") or 0
-    if changed != relocated:
+    changed = report.get("human_words_changed_keys")
+    relocated = report.get("human_blocks_relocated_keys")
+    if not isinstance(changed, list) or not isinstance(relocated, list):
+        return False
+    if set(changed) != set(relocated):
         return False
     return not report.get("human_relocation_missing") and not report.get(
         "human_relocation_mismatch"
@@ -14064,10 +14975,15 @@ class OperatorAlertTests(unittest.TestCase):
         (self.channel_dir / ".env").write_text("TELEGRAM_BOT_TOKEN=123:abc\n")
         (self.channel_dir / "access.json").write_text(json.dumps({"allowFrom": ["42"]}))
         self.saved_env = dict(os.environ)
+        # Round 6 (test-alarm leak): never inherit a real Telegram state dir or
+        # agent label from the environment -- clear the alarm env first, then
+        # install this suite's own FAKE route (token 123:abc, urlopen faked).
+        for var in ("TELEGRAM_STATE_DIR", "CLAUDE_IDLE_ALERT_STATE_DIR",
+                    "CLAUDE_WARM_HERDR_AGENT", "CLAUDE_WARM_TEST"):
+            os.environ.pop(var, None)
         os.environ["CLAUDE_IDLE_ALERT_LEDGER"] = str(self.ledger)
         os.environ["TELEGRAM_STATE_DIR"] = str(self.channel_dir)
         os.environ["CLAUDE_WARM_HERDR_AGENT"] = "Fable"
-        os.environ.pop("CLAUDE_IDLE_ALERT_STATE_DIR", None)
         self.requests = []
         self.sent = threading.Event()
         import urllib.request
@@ -14081,6 +14997,9 @@ class OperatorAlertTests(unittest.TestCase):
         urllib.request.urlopen = fake_urlopen
         obj = warm.Supervisor.__new__(warm.Supervisor)
         obj.channel = "claude-test-channel-0001"
+        # Deliberately NOT one of operator_alert.TEST_FIXTURE_SESSIONS: this
+        # suite exercises the real paging path (with urlopen faked), so its
+        # session id must stay pageable.
         obj.session_id = "11111111-2222-4333-8444-555555555555"
         obj.watched_servers = set()
         obj.development_channel_opt_ins = set()
@@ -14092,6 +15011,11 @@ class OperatorAlertTests(unittest.TestCase):
     def tearDown(self):
         import urllib.request
         urllib.request.urlopen = self.real_urlopen
+        # Round 6: nothing may have gone outward -- every request this suite
+        # made went through the faked urlopen to the fixture token, never to a
+        # real bot endpoint.
+        for url, _body, _timeout in self.requests:
+            self.assertIn("/bot123:abc/sendMessage", url)
         os.environ.clear()
         os.environ.update(self.saved_env)
         self.tmp.cleanup()
@@ -14148,6 +15072,31 @@ class OperatorAlertTests(unittest.TestCase):
         self.assertTrue(self.sent.wait(5))
         self.assertEqual(len(self.requests), 2)
 
+    def test_a_repeating_failure_alarms_once_per_stop(self):
+        """Round 5 (D4a nit): operator alarms are deduped by reason WITHIN one
+        Stop -- a failure that repeats on every attempt sends one alarm per Stop,
+        and the next Stop can alarm again."""
+        self.obj.completed_turn_epoch = 7
+        self.obj.operator_alert_sent = {}
+        self.obj._guard_log("offline-compact:failed", reason="ceiling-not-met")
+        self.wait_delivered()
+        self.sent.clear()
+        for _ in range(3):  # the same failure repeats within this Stop
+            self.obj._guard_log("offline-compact:failed", reason="ceiling-not-met")
+        self.assertFalse(self.sent.wait(0.5))
+        self.assertEqual(len(self.requests), 1)
+        self.assertIn("suppressed-repeat", [row.get("delivery") for row in self.ledger_rows()])
+        # a different reason in the same Stop still alarms
+        self.obj._guard_log("offline-compact:failed", reason="chain-mismatch")
+        self.assertTrue(self.sent.wait(5))
+        self.assertEqual(len(self.requests), 2)
+        # the next Stop re-arms the alarm for the repeated reason
+        self.sent.clear()
+        self.obj.completed_turn_epoch = 8
+        self.obj._guard_log("offline-compact:failed", reason="ceiling-not-met")
+        self.assertTrue(self.sent.wait(5))
+        self.assertEqual(len(self.requests), 3)
+
     def test_no_recipient_is_guessed(self):
         (self.channel_dir / "access.json").write_text(json.dumps({"allowFrom": ["42", "43"]}))
         self.obj._guard_log("compaction-failed", reason="timeout")
@@ -14183,6 +15132,51 @@ class OperatorAlertTests(unittest.TestCase):
                 return
             threading.Event().wait(0.05)
         self.fail(f"failure not ledgered: {outcomes}")
+
+    def test_claude_warm_test_env_refuses_to_page(self):
+        """Round 6 (test-alarm leak): with CLAUDE_WARM_TEST=1 the alarm is
+        ledgered locally only -- no route is resolved, no request is made, so
+        a test run can never page the operator's real Telegram."""
+        os.environ["CLAUDE_WARM_TEST"] = "1"
+        try:
+            self.obj.operator_alert_sent = {}
+            self.obj._guard_log("compaction-failed", reason="timeout")
+            self.assertFalse(self.sent.wait(0.5), "a request was made despite CLAUDE_WARM_TEST=1")
+            self.assertEqual(self.requests, [])
+            deliveries = [row.get("delivery") for row in self.ledger_rows()]
+            self.assertIn("test-suppressed", deliveries)
+            self.assertNotIn("no-route", deliveries)
+        finally:
+            os.environ.pop("CLAUDE_WARM_TEST", None)
+
+    def test_a_known_fixture_session_id_refuses_to_page(self):
+        """Round 6 (test-alarm leak): a known test-fixture session id refuses
+        to page even without CLAUDE_WARM_TEST -- the suites that run
+        claude-warm use exactly these ids."""
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "dotcortex_operator_alert_probe",
+            ROOT / "all/.local/lib/dotcortex/operator_alert.py",
+        )
+        alert_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(alert_mod)
+        self.assertIn("fixture-session", alert_mod.TEST_FIXTURE_SESSIONS)
+        for fixture_id in sorted(alert_mod.TEST_FIXTURE_SESSIONS):
+            with self.subTest(fixture_id=fixture_id):
+                self.requests.clear()
+                self.sent.clear()
+                self.obj.session_id = fixture_id
+                self.obj.operator_alert_sent = {}
+                self.obj._guard_log("compaction-failed", reason="timeout")
+                self.assertFalse(self.sent.wait(0.5))
+                self.assertEqual(self.requests, [])
+                self.assertIn("test-suppressed",
+                              [row.get("delivery") for row in self.ledger_rows()])
+        # a production-shaped session id is NOT refused
+        self.obj.session_id = "11111111-2222-4333-8444-555555555555"
+        self.obj.operator_alert_sent = {}
+        self.obj._guard_log("compaction-failed", reason="timeout")
+        self.wait_delivered()
 
 
 if __name__ == "__main__":

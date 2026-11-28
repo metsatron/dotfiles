@@ -80,6 +80,26 @@ def human_prose_rows(turns=6, human_chars=3000):
     return rows
 
 
+def human_prose_rows_leading_image(turns=6, human_chars=3000):
+    """Round 6 nit: same as human_prose_rows, but every user record carries a
+    NON-TEXT part (an image) BEFORE its text block, so the text sits at
+    content-list index 1 while a text-only block counter would say 0.  The
+    changed-key set (content-list index) and the relocated hkey (the write
+    loop's block index) must still name the SAME key."""
+    image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "a" * 64}}
+    rows = []
+    parent = None
+    for index in range(turns):
+        role = "user" if index % 2 == 0 else "assistant"
+        if role == "user":
+            content = [image, {"type": "text", "text": "operator words %d: " % index + "h" * human_chars}]
+        else:
+            content = [{"type": "text", "text": "reply %d" % index}]
+        rows.append(record(role, role, content, parent))
+        parent = rows[-1]["uuid"]
+    return rows
+
+
 def boundary_rows(pre=6, post=6, pre_chars=60_000, post_chars=2_000, metadata=None):
     """A native compact_boundary transcript: big pre-boundary tool output, a small post-boundary tail.
 
@@ -250,9 +270,41 @@ class ContextTests(unittest.TestCase):
         self.assertTrue(result.ok, result.reason)
         self.assertGreater(report["human_blocks_relocated"], 0)
         self.assertEqual(report["human_words_changed"], report["human_blocks_relocated"])
+        # round 5: the changed and relocated blocks are reported as stable keys
+        # (record uuid plus block index) and the two sets are EQUAL
+        self.assertGreater(len(report["human_blocks_relocated_keys"]), 0)
+        self.assertEqual(
+            set(report["human_words_changed_keys"]), set(report["human_blocks_relocated_keys"])
+        )
         self.assertEqual(report["human_relocation_missing"], [])
         self.assertEqual(report["human_relocation_mismatch"], [])
         # the stub replaced his words in the working copy
+        self.assertNotIn("operator words 0", json.dumps(written))
+
+    def test_relocated_key_set_matches_when_a_non_text_part_precedes_the_text(self):
+        """Round 6 nit (Bunta): the changed keys use the content-list index
+        (operator_blocks_indexed) while the relocated hkey uses the write
+        loop's block index.  With an image before the text in a user record
+        those two numbering schemes differ (text-only 0 vs content-list 1),
+        and the gate must still match EXACTLY -- every relocated key is a
+        changed key, keyed at the content-list index."""
+        rows = human_prose_rows_leading_image()
+        result, written = self.run_compact(
+            rows, ceiling_tokens=1000, harness={"harness_tokens": 0}
+        )
+        report = result.report
+        self.assertTrue(result.ok, result.reason)
+        self.assertGreater(report["human_blocks_relocated"], 0)
+        changed = set(report["human_words_changed_keys"])
+        relocated = set(report["human_blocks_relocated_keys"])
+        self.assertGreater(len(relocated), 0)
+        self.assertEqual(changed, relocated)
+        # the text block sits AFTER the image: content-list index 1, so every
+        # key must end in ":1" (a text-only index 0 would mismatch and refuse)
+        self.assertTrue(relocated, "no relocated keys reported")
+        self.assertTrue(all(key.endswith(":1") for key in relocated), sorted(relocated))
+        self.assertEqual(report["human_relocation_missing"], [])
+        self.assertEqual(report["human_relocation_mismatch"], [])
         self.assertNotIn("operator words 0", json.dumps(written))
 
     def test_relocated_block_missing_from_the_index_refuses(self):

@@ -51,10 +51,15 @@ class OperatorAlertTests(unittest.TestCase):
         (self.channel_dir / ".env").write_text("TELEGRAM_BOT_TOKEN=123:abc\n")
         (self.channel_dir / "access.json").write_text(json.dumps({"allowFrom": ["42"]}))
         self.saved_env = dict(os.environ)
+        # Round 6 (test-alarm leak): never inherit a real Telegram state dir or
+        # agent label from the environment -- clear the alarm env first, then
+        # install this suite's own FAKE route (token 123:abc, urlopen faked).
+        for var in ("TELEGRAM_STATE_DIR", "CLAUDE_IDLE_ALERT_STATE_DIR",
+                    "CLAUDE_WARM_HERDR_AGENT", "CLAUDE_WARM_TEST"):
+            os.environ.pop(var, None)
         os.environ["CLAUDE_IDLE_ALERT_LEDGER"] = str(self.ledger)
         os.environ["TELEGRAM_STATE_DIR"] = str(self.channel_dir)
         os.environ["CLAUDE_WARM_HERDR_AGENT"] = "Fable"
-        os.environ.pop("CLAUDE_IDLE_ALERT_STATE_DIR", None)
         self.requests = []
         self.sent = threading.Event()
         import urllib.request
@@ -68,6 +73,9 @@ class OperatorAlertTests(unittest.TestCase):
         urllib.request.urlopen = fake_urlopen
         obj = warm.Supervisor.__new__(warm.Supervisor)
         obj.channel = "claude-test-channel-0001"
+        # Deliberately NOT one of operator_alert.TEST_FIXTURE_SESSIONS: this
+        # suite exercises the real paging path (with urlopen faked), so its
+        # session id must stay pageable.
         obj.session_id = "11111111-2222-4333-8444-555555555555"
         obj.watched_servers = set()
         obj.development_channel_opt_ins = set()
@@ -79,6 +87,11 @@ class OperatorAlertTests(unittest.TestCase):
     def tearDown(self):
         import urllib.request
         urllib.request.urlopen = self.real_urlopen
+        # Round 6: nothing may have gone outward -- every request this suite
+        # made went through the faked urlopen to the fixture token, never to a
+        # real bot endpoint.
+        for url, _body, _timeout in self.requests:
+            self.assertIn("/bot123:abc/sendMessage", url)
         os.environ.clear()
         os.environ.update(self.saved_env)
         self.tmp.cleanup()
@@ -135,6 +148,31 @@ class OperatorAlertTests(unittest.TestCase):
         self.assertTrue(self.sent.wait(5))
         self.assertEqual(len(self.requests), 2)
 
+    def test_a_repeating_failure_alarms_once_per_stop(self):
+        """Round 5 (D4a nit): operator alarms are deduped by reason WITHIN one
+        Stop -- a failure that repeats on every attempt sends one alarm per Stop,
+        and the next Stop can alarm again."""
+        self.obj.completed_turn_epoch = 7
+        self.obj.operator_alert_sent = {}
+        self.obj._guard_log("offline-compact:failed", reason="ceiling-not-met")
+        self.wait_delivered()
+        self.sent.clear()
+        for _ in range(3):  # the same failure repeats within this Stop
+            self.obj._guard_log("offline-compact:failed", reason="ceiling-not-met")
+        self.assertFalse(self.sent.wait(0.5))
+        self.assertEqual(len(self.requests), 1)
+        self.assertIn("suppressed-repeat", [row.get("delivery") for row in self.ledger_rows()])
+        # a different reason in the same Stop still alarms
+        self.obj._guard_log("offline-compact:failed", reason="chain-mismatch")
+        self.assertTrue(self.sent.wait(5))
+        self.assertEqual(len(self.requests), 2)
+        # the next Stop re-arms the alarm for the repeated reason
+        self.sent.clear()
+        self.obj.completed_turn_epoch = 8
+        self.obj._guard_log("offline-compact:failed", reason="ceiling-not-met")
+        self.assertTrue(self.sent.wait(5))
+        self.assertEqual(len(self.requests), 3)
+
     def test_no_recipient_is_guessed(self):
         (self.channel_dir / "access.json").write_text(json.dumps({"allowFrom": ["42", "43"]}))
         self.obj._guard_log("compaction-failed", reason="timeout")
@@ -170,6 +208,51 @@ class OperatorAlertTests(unittest.TestCase):
                 return
             threading.Event().wait(0.05)
         self.fail(f"failure not ledgered: {outcomes}")
+
+    def test_claude_warm_test_env_refuses_to_page(self):
+        """Round 6 (test-alarm leak): with CLAUDE_WARM_TEST=1 the alarm is
+        ledgered locally only -- no route is resolved, no request is made, so
+        a test run can never page the operator's real Telegram."""
+        os.environ["CLAUDE_WARM_TEST"] = "1"
+        try:
+            self.obj.operator_alert_sent = {}
+            self.obj._guard_log("compaction-failed", reason="timeout")
+            self.assertFalse(self.sent.wait(0.5), "a request was made despite CLAUDE_WARM_TEST=1")
+            self.assertEqual(self.requests, [])
+            deliveries = [row.get("delivery") for row in self.ledger_rows()]
+            self.assertIn("test-suppressed", deliveries)
+            self.assertNotIn("no-route", deliveries)
+        finally:
+            os.environ.pop("CLAUDE_WARM_TEST", None)
+
+    def test_a_known_fixture_session_id_refuses_to_page(self):
+        """Round 6 (test-alarm leak): a known test-fixture session id refuses
+        to page even without CLAUDE_WARM_TEST -- the suites that run
+        claude-warm use exactly these ids."""
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "dotcortex_operator_alert_probe",
+            ROOT / "all/.local/lib/dotcortex/operator_alert.py",
+        )
+        alert_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(alert_mod)
+        self.assertIn("fixture-session", alert_mod.TEST_FIXTURE_SESSIONS)
+        for fixture_id in sorted(alert_mod.TEST_FIXTURE_SESSIONS):
+            with self.subTest(fixture_id=fixture_id):
+                self.requests.clear()
+                self.sent.clear()
+                self.obj.session_id = fixture_id
+                self.obj.operator_alert_sent = {}
+                self.obj._guard_log("compaction-failed", reason="timeout")
+                self.assertFalse(self.sent.wait(0.5))
+                self.assertEqual(self.requests, [])
+                self.assertIn("test-suppressed",
+                              [row.get("delivery") for row in self.ledger_rows()])
+        # a production-shaped session id is NOT refused
+        self.obj.session_id = "11111111-2222-4333-8444-555555555555"
+        self.obj.operator_alert_sent = {}
+        self.obj._guard_log("compaction-failed", reason="timeout")
+        self.wait_delivered()
 
 
 if __name__ == "__main__":
