@@ -676,7 +676,12 @@ MIN_TOKENS = env_int("CLAUDE_IDLE_COMPACT_MIN_TOKENS", 70000)
 # The pass runs on a COPY of the transcript, indexes every block it elides
 # BEFORE eliding it, and never installs a session above the ceiling.  70_000 is
 # the operator's hard post-compaction ceiling, not a target to approach.
-OFFLINE_COMPACT_MODES = frozenset({"native", "deterministic"})
+# The deterministic offline engine is the ONLY compaction mode on every seat
+# (Mètsàtron's order, 28 Nov 2026): Claude's native auto-compaction, idle
+# compaction, per-seat token window and the local decider /compact all write a
+# prose summary over the engine's stubs-and-pointers index, so a configured
+# "native" -- or any unrecognised value -- is refused, never selected.
+OFFLINE_COMPACT_MODES = frozenset({"deterministic"})
 # Compactor verdicts that mean "nothing to do", not "the pass broke": they must
 # never be answered with a paid /compact on a session that is already small.
 OFFLINE_COMPACT_REFUSALS = frozenset({"no-elision-needed"})
@@ -762,9 +767,15 @@ def offline_compact_due(
 
 
 def compaction_mode() -> str:
-    """Return the compaction mode; an unrecognised value keeps today's native path."""
-    value = os.environ.get("CLAUDE_IDLE_COMPACT_MODE", "native").strip().lower()
-    return value if value in OFFLINE_COMPACT_MODES else "native"
+    """Return the compaction mode; only the deterministic offline engine is allowed.
+
+    The default is "deterministic" and every unrecognised value -- including
+    "native" -- is refused back to it: nothing may fall back to Claude's own
+    compaction, which would overwrite the engine's stubs-and-pointers index
+    with a prose summary.
+    """
+    value = os.environ.get("CLAUDE_IDLE_COMPACT_MODE", "deterministic").strip().lower()
+    return value if value in OFFLINE_COMPACT_MODES else "deterministic"
 
 
 def argv_with_session(argv: list[str], session_id: str) -> list[str]:
@@ -896,7 +907,7 @@ def now() -> float:
 # operator.  The sender lives in lib/dotcortex/operator_alert.py, because this
 # source block sits at the size where org-babel's block regexp overflows.
 OPERATOR_ALERT_EVENTS = frozenset({
-    "offline-compact:failed", "offline-compact:native-fallback", "compaction-failed",
+    "offline-compact:failed", "compaction-failed",
     "decider-compact-backoff", "channel-attach-failed",
 })
 
@@ -2935,7 +2946,7 @@ class Supervisor:
         # CLAUDE_IDLE_COMPACT_STATE_DIR are overridable so a test never reads
         # or writes a real ~/.claude session.
         self.compact_mode = compaction_mode()
-        configured_mode = os.environ.get("CLAUDE_IDLE_COMPACT_MODE", "native").strip().lower()
+        configured_mode = os.environ.get("CLAUDE_IDLE_COMPACT_MODE", "deterministic").strip().lower()
         self.compact_projects_dir = pathlib.Path(
             os.environ.get("CLAUDE_PROJECTS_DIR")
             or (pathlib.Path.home() / ".claude/projects")
@@ -2960,6 +2971,11 @@ class Supervisor:
         self.lifecycle_deadline = monotonic() + LIFECYCLE_WAIT_SECONDS
         self.lifecycle_alarm_path = self.state_root / f"{self.channel}.LIFECYCLE-HOOKS-MISSING"
         self._guard_log("supervisor-started")
+        if configured_mode not in OFFLINE_COMPACT_MODES:
+            # Refused once at startup, with the configured value: a native (or
+            # any unrecognised) mode would hand compaction back to Claude,
+            # whose prose summary overwrites the engine's pointer index.
+            self._guard_log("offline-compact:native-refused", configured=configured_mode[:40])
         self._guard_log(
             "offline-compact:mode",
             mode=self.compact_mode,
@@ -4026,8 +4042,17 @@ class Supervisor:
                 "CLAUDE_IDLE_RUNTIME_DIR": str(self.session_dir),
                 "CLAUDE_IDLE_SUPERVISOR_PID": str(os.getpid()),
                 "CLAUDE_IDLE_WATCHED_SERVERS": ",".join(self.watched_servers),
+                # Claude's own auto-compaction is off on every supervised child:
+                # the offline deterministic engine is the only compaction (verified
+                # in Claude Code 2.1.332: DISABLE_AUTO_COMPACT=1 disables
+                # auto-compact, manual /compact stays available).
+                "DISABLE_AUTO_COMPACT": "1",
             }
         )
+        # A per-seat native token window would let Claude compact behind the
+        # engine's back and overwrite the stubs-and-pointers index with a prose
+        # summary, so it is removed from the child env when inherited.
+        environment.pop("CLAUDE_CODE_AUTO_COMPACT_WINDOW", None)
         pid, master_fd = pty.fork()
         if pid == 0:
             try:
@@ -4234,6 +4259,15 @@ class Supervisor:
             argument == "--debug" or argument.startswith("--debug-") for argument in argv
         ):
             argv.extend(["--debug-file", str(self.debug_log_path)])
+        if not any(
+            argument == "--settings" or argument.startswith("--settings=") for argument in argv
+        ):
+            # Claude's idle compaction is disabled on every supervised child;
+            # the offline engine is the only compaction (Mètsàtron's order).
+            argv.extend(["--settings", '{"idleCompaction":false}'])
+        else:
+            # A launcher that already carries --settings is left alone, loudly.
+            self._guard_log("idle-compaction-settings-present")
         return argv
 
     def _read_snapshot(self) -> tuple[dict | None, str | None]:
@@ -4613,8 +4647,9 @@ class Supervisor:
         "failed"}: ``refused`` is an ordinary gate veto that changed nothing,
         ``not-due`` means the cold-boundary rule says there is nothing to do (a
         warm cache and a live seat: correct behaviour, never a failure), and
-        ``failed`` is a loud local failure the caller may answer with the native
-        path when the provider is not usage-limited.
+        ``failed`` is a loud local failure with NO fallback: the deterministic
+        pass is the only compaction on every seat, so the caller returns False
+        and lets the next Stop re-arm.
 
         This method owns no wall-clock timer.  It is reachable only through
         ``attempt(purpose="compact")`` -- the same funnel the Stop-driven idle
@@ -4932,6 +4967,9 @@ class Supervisor:
         """Run the final gate and inject one validated command through the PTY."""
         # Deterministic mode replaces THIS injection, not the trigger: the same
         # Stop-driven funnel calls in, and no /compact ever reaches the PTY.
+        # compaction_mode() only ever returns "deterministic" (a configured
+        # "native" is refused at startup), so this branch is always taken for a
+        # compaction purpose and always returns below.
         if (
             purpose == "compact"
             and command == "/compact"
@@ -4955,21 +4993,23 @@ class Supervisor:
                 self._guard_log("offline-compact:refused", reason=offline_reason)
                 self._write_state()
                 return False
-            if self.usage_limit_until and now() < self.usage_limit_until:
-                # The native path is refused by the provider right now: spending
-                # the attempt on it would only burn the retry budget.
-                self.last_state_transition = "offline-compact:waiting"
-                self._guard_log(
-                    "offline-compact:waiting",
-                    reason=offline_reason,
-                    until=int(self.usage_limit_until),
-                )
-                self._write_state()
-                return False
-            self._guard_log("offline-compact:native-fallback", reason=offline_reason)
+            # outcome == "failed": the deterministic pass is the ONLY compaction
+            # path on every seat, so there is nothing to fall back to.
+            # _offline_compact_attempt already logged offline-compact:failed via
+            # _guard_offline, and that event is in OPERATOR_ALERT_EVENTS, which
+            # _guard_log routes to operator_alert -- that is how the failure
+            # reaches the operator.  No /compact and no /compact
+            # decider-local-only may ever be injected from here, and no timer is
+            # re-armed after a failure (a deterministic failure would loop);
+            # the next turn's Stop re-arms naturally.
+            self.last_gate_rejection_reason = offline_reason
+            self.last_state_transition = f"offline-compact:failed:{offline_reason}"
             self._write_state()
+            return False
         # Every governor caller, including the idle timer and preservation,
         # takes this same local path once the native mod confirms its load.
+        # (Unreachable in production: the deterministic branch above returns for
+        # every outcome, because compaction_mode() never yields anything else.)
         if purpose == "compact" and command == "/compact" and self._decider_summary_ready():
             command, purpose = "/compact decider-local-only", "decider-compact"
         if expected_generation is not None and expected_generation != self.timer_generation:
@@ -6102,8 +6142,11 @@ def main(argv: list[str]) -> int:
         print("CLAUDE_WARM_HERDR_AGENT, CLAUDE_WARM_HERDR_HEARTBEAT_SECONDS,")
         print("CLAUDE_WARM_HERDR_REGISTRATION_TTL_MS")
         print("CLAUDE_WARM_PRESERVATION_* (all bindings are required; unset is inert)")
-        print("CLAUDE_IDLE_COMPACT_MODE=native|deterministic (deterministic runs a local,")
-        print("provider-free pass over a transcript copy instead of injecting /compact)")
+        print("CLAUDE_IDLE_COMPACT_MODE=deterministic -- the only mode: a local, provider-")
+        print("free pass over a transcript copy.  Any other value (including native) is")
+        print("refused at startup and logged as offline-compact:native-refused.  Every child")
+        print("runs with DISABLE_AUTO_COMPACT=1, no CLAUDE_CODE_AUTO_COMPACT_WINDOW and")
+        print("--settings '{\"idleCompaction\":false}', so no native compaction can fire)")
         print("  deterministic is due at the COLD CACHE BOUNDARY (idle + cache at/over its")
         print("  compact-before window) or when the provider is usage-limited -- never")
         print("  merely because the transcript is large; MIN_TOKENS is only a floor)")
@@ -7336,7 +7379,7 @@ class DeciderWarmTests(unittest.TestCase):
             obj.decider_mod_path = Path(directory)
             (obj.decider_mod_path / ".claude-plugin").mkdir()
             (obj.decider_mod_path / ".claude-plugin/plugin.json").write_text("{}")
-            expected = [*obj.argv, "--plugin-dir", directory]
+            expected = [*obj.argv, "--plugin-dir", directory, "--settings", '{"idleCompaction":false}']
             self.assertEqual(obj._child_argv(), expected)
             obj.argv = expected
             self.assertEqual(obj._child_argv(), expected)
@@ -9323,6 +9366,18 @@ def compact(
     report["orphans_excluded"] = orphans
     report["orphan_count"] = len(orphans)
 
+    # What a resume actually LOADS: loader_visible_positions resolves the newest
+    # compact_boundary, the preserved tail and the attached dependencies into a
+    # set of source positions.  Records outside that view (pre-boundary history,
+    # inactive side branches) are not counted below and eliding them saves
+    # nothing -- a pointer into a record the resume never reads is a pointer to
+    # nothing.  A view that cannot be resolved fails the pass loudly.
+    try:
+        view = loader_visible_positions(records, chain_before, excluded_positions)
+    except ChainError as error:
+        report["loader_view_error"] = str(error)
+        return CompactResult(False, "loader-view-error", report)
+
     # Ledger attachments (see LEDGER_ATTACHMENT_TYPES) are archived whole and then
     # removed; the chain is closed over each one by pointing its children at its
     # parent.  The records list itself keeps its length so positions stay stable.
@@ -9340,6 +9395,8 @@ def compact(
             ):
                 ledger_positions.add(position)
                 dropped_parent[record["uuid"]] = record.get("parentUuid")
+
+    visible = view.positions - excluded_positions - ledger_positions
 
     def resolve_parent(parent):
         seen = set()
@@ -9361,10 +9418,15 @@ def compact(
     )
     report["non_context_chars_excluded"] = non_context_chars
     report["non_context_records_excluded"] = sum(1 for record in records if not is_context_record(record))
+    chars_whole_file_before = sum(
+        all_text(record) + attachment_chars(record) for record in records
+    )
+    # The conversation budget counts ONLY the visible records: what Claude does
+    # not load on resume is neither counted nor elided.
     chars_before = sum(
         all_text(record) + attachment_chars(record)
         for position, record in enumerate(records)
-        if position not in excluded_positions
+        if position in visible
     )
     tokens_before = estimate_tokens(chars_before, chars_per_token)
     report.update(
@@ -9373,6 +9435,8 @@ def compact(
             "chain_length": len(chain_before),
             "source_bytes": source.stat().st_size,
             "text_chars_before": chars_before,
+            "text_chars_whole_file_before": chars_whole_file_before,
+            "loader_visible_records": len(visible),
             "est_tokens_before": tokens_before,
         }
     )
@@ -9380,6 +9444,9 @@ def compact(
     candidates = elidable_candidates(
         records, keep_recent_records, stub_over_chars, include_prose=fold_prose
     )
+    candidates = [
+        candidate for candidate in candidates if candidate.position in visible
+    ]
     # The newest carried summary ("This session is being continued...") is the
     # one block that says what the work is. It stays verbatim: a pointer to it
     # would leave a resuming model with the last hour and not the week. Older
@@ -9612,7 +9679,14 @@ def compact(
         for position, record in enumerate(records)
         if position not in excluded_positions and position not in ledger_positions
     ]
-    chars_after = sum(all_text(record) + attachment_chars(record) for record in kept_records)
+    chars_after = sum(
+        all_text(record) + attachment_chars(record)
+        for position, record in enumerate(records)
+        if position in visible
+    )
+    chars_whole_file_after = sum(
+        all_text(record) + attachment_chars(record) for record in kept_records
+    )
     tokens_after = estimate_tokens(chars_after, chars_per_token)
     identities_after = identity_snapshot(
         [record for position, record in enumerate(records) if position not in ledger_positions]
@@ -9667,6 +9741,7 @@ def compact(
             "elided_blocks": elided,
             "kept_verbatim": len(candidates) - elided,
             "text_chars_after": chars_after,
+            "text_chars_whole_file_after": chars_whole_file_after,
             "est_tokens_after": tokens_after,
             "total_reload_tokens": total_reload_tokens,
             "size_after_bytes": out.stat().st_size,
@@ -9892,6 +9967,66 @@ def chain_rows(older_summary=False, newest_summary=True, length=12):
     return rows
 
 
+def boundary_rows(pre=6, post=6, pre_chars=60_000, post_chars=2_000, metadata=None):
+    """A native compact_boundary transcript: big pre-boundary tool output, a small post-boundary tail.
+
+    Returns (rows, boundary_position).  The boundary is a system record in the
+    main chain, exactly as Claude Code writes it after a native compaction.
+    """
+    rows = []
+    parent = None
+    for index in range(pre):
+        role = "user" if index % 2 == 0 else "assistant"
+        rows.append(
+            record(
+                role,
+                role,
+                [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "pre%d" % index,
+                        "content": "pre %d " % index + "p" * pre_chars,
+                    }
+                ],
+                parent,
+            )
+        )
+        parent = rows[-1]["uuid"]
+    boundary = {
+        "type": "system",
+        "subtype": "compact_boundary",
+        "uuid": str(uuid.uuid4()),
+        "parentUuid": parent,
+    }
+    if metadata is not None:
+        boundary["compactMetadata"] = metadata
+    rows.append(boundary)
+    boundary_position = len(rows) - 1
+    parent = boundary["uuid"]
+    for index in range(post):
+        role = "user" if index % 2 == 0 else "assistant"
+        rows.append(
+            record(
+                role,
+                role,
+                [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "post%d" % index,
+                        "content": "post %d " % index + "q" * post_chars,
+                    }
+                ],
+                parent,
+            )
+        )
+        parent = rows[-1]["uuid"]
+    return rows, boundary_position
+
+
+def boundary_of(rows):
+    return next(row for row in rows if row.get("subtype") == "compact_boundary")
+
+
 class ContextTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -10004,6 +10139,126 @@ class ContextTests(unittest.TestCase):
         rows.append(copy)
         result, _ = self.run_compact(rows)
         self.assertEqual(result.report["pinned_summary_position"], 0)
+
+    def test_native_boundary_ceiling_is_judged_on_visible_records_only(self):
+        """A native compact_boundary with huge pre-boundary records: the ceiling
+        is judged on the post-boundary chain plus preserved records only."""
+        rows, _boundary_position = boundary_rows(pre=6, post=6, pre_chars=60_000, post_chars=2_000)
+        result, written = self.run_compact(rows, ceiling_tokens=3000)
+        report = result.report
+        visible_chars = sum(len("post %d " % index) + 2_000 for index in range(6))
+        whole_chars = visible_chars + sum(len("pre %d " % index) + 60_000 for index in range(6))
+        # the loader view is the boundary record plus the six post-boundary records
+        self.assertEqual(report["loader_visible_records"], 7)
+        self.assertEqual(report["text_chars_before"], visible_chars)
+        self.assertEqual(report["text_chars_whole_file_before"], whole_chars)
+        self.assertEqual(report["est_tokens_before"], oc.estimate_tokens(visible_chars, 4.0))
+        # only post-boundary records are elidable (keep_recent_records=2 of 13)
+        self.assertEqual(report["elidable_candidates"], 4)
+        # the pre-boundary bulk alone (360k chars) would breach any ceiling
+        self.assertGreater(whole_chars, 300_000)
+        self.assertTrue(result.ok, result.reason)
+        self.assertTrue(report["ceiling_met"])
+        self.assertLessEqual(report["total_reload_tokens"], 3000)
+        # pre-boundary records are still written out, un-elided and uncounted
+        self.assertIn("p" * 60_000, json.dumps(written))
+
+    def test_preserved_messages_are_counted_in_the_visible_view(self):
+        rows, _ = boundary_rows(pre=4, post=3, pre_chars=100, post_chars=500)
+        big1 = record(
+            "user", "user",
+            [{"type": "tool_result", "tool_use_id": "b1", "content": "B" * 5_000}],
+            rows[0]["uuid"],
+        )
+        big2 = record(
+            "user", "user",
+            [{"type": "tool_result", "tool_use_id": "b2", "content": "C" * 5_000}],
+            big1["uuid"],
+        )
+        rows.insert(2, big1)
+        rows.insert(3, big2)
+        boundary = boundary_of(rows)
+        anchor = rows[rows.index(boundary) + 1]["uuid"]  # first post-boundary record
+        boundary["compactMetadata"] = {
+            "preservedMessages": {
+                "anchorUuid": anchor,
+                "uuids": [big1["uuid"], big2["uuid"]],
+                "allUuids": [],
+            }
+        }
+        result, _ = self.run_compact(rows)
+        report = result.report
+        post_chars = sum(len("post %d " % index) + 500 for index in range(3))
+        pre_chars = sum(len("pre %d " % index) + 100 for index in range(4))
+        # boundary + 3 post-boundary + the 2 preserved records
+        self.assertEqual(report["loader_visible_records"], 6)
+        self.assertEqual(report["text_chars_before"], post_chars + 10_000)
+        self.assertEqual(report["text_chars_whole_file_before"], post_chars + 10_000 + pre_chars)
+        self.assertTrue(result.ok, result.reason)
+
+    def test_preserved_segment_is_counted_in_the_visible_view(self):
+        rows, _ = boundary_rows(pre=4, post=3, pre_chars=100, post_chars=500)
+        boundary = boundary_of(rows)
+        anchor = rows[rows.index(boundary) + 1]["uuid"]
+        boundary["compactMetadata"] = {
+            "preservedSegment": {
+                "headUuid": rows[0]["uuid"],
+                "tailUuid": rows[3]["uuid"],
+                "anchorUuid": anchor,
+            }
+        }
+        result, _ = self.run_compact(rows)
+        report = result.report
+        post_chars = sum(len("post %d " % index) + 500 for index in range(3))
+        pre_chars = sum(len("pre %d " % index) + 100 for index in range(4))
+        # boundary + 3 post-boundary + the 4 preserved segment records
+        self.assertEqual(report["loader_visible_records"], 8)
+        self.assertEqual(report["text_chars_before"], post_chars + pre_chars)
+        self.assertTrue(report["ceiling_met"])
+        self.assertIn(result.reason, (None, "no-elision-needed"))
+
+    def test_an_inactive_side_branch_is_not_counted(self):
+        rows, _ = boundary_rows(pre=4, post=4, pre_chars=100, post_chars=500)
+        side = record(
+            "user", "user",
+            [{"type": "tool_result", "tool_use_id": "side", "content": "S" * 50_000}],
+            rows[0]["uuid"],
+            isSidechain=True,
+        )
+        rows.insert(3, side)
+        result, written = self.run_compact(rows, ceiling_tokens=3000)
+        report = result.report
+        post_chars = sum(len("post %d " % index) + 500 for index in range(4))
+        pre_chars = sum(len("pre %d " % index) + 100 for index in range(4))
+        # boundary + 4 post-boundary records only; the side branch is not loaded
+        self.assertEqual(report["loader_visible_records"], 5)
+        self.assertEqual(report["text_chars_before"], post_chars)
+        self.assertEqual(report["text_chars_whole_file_before"], post_chars + pre_chars + 50_000)
+        # the side branch is never elided (eliding it would save nothing)
+        self.assertIn("S" * 50_000, json.dumps(written))
+
+    def test_a_sidechain_in_the_preserved_set_fails_the_loader_view(self):
+        rows, _ = boundary_rows(pre=4, post=3, pre_chars=100, post_chars=500)
+        boundary = boundary_of(rows)
+        side = record(
+            "user", "user",
+            [{"type": "tool_result", "tool_use_id": "side", "content": "S" * 5_000}],
+            rows[0]["uuid"],
+            isSidechain=True,
+        )
+        rows.insert(3, side)
+        anchor = rows[rows.index(boundary) + 1]["uuid"]
+        boundary["compactMetadata"] = {
+            "preservedMessages": {
+                "anchorUuid": anchor,
+                "uuids": [side["uuid"]],
+                "allUuids": [],
+            }
+        }
+        result, _ = self.run_compact(rows)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "loader-view-error")
+        self.assertIn("sidechain", result.report["loader_view_error"])
 
 
 if __name__ == "__main__":
@@ -10283,17 +10538,83 @@ class OfflineCompactModeTests(unittest.TestCase):
         self.harnesses.append(harness)
         return harness
 
-    # -- 1. the native default is untouched -------------------------------
+    # -- 1. the mode is always deterministic; native is refused -------------
 
-    def test_native_mode_still_injects_compact(self):
-        harness = self.harness(mode="native")
+    def test_default_mode_is_deterministic_and_native_env_is_refused(self):
+        saved = os.environ.get("CLAUDE_IDLE_COMPACT_MODE")
+        try:
+            cases = (
+                (None, "deterministic"),
+                ("", "deterministic"),
+                ("native", "deterministic"),
+                ("NATIVE", "deterministic"),
+                ("300k", "deterministic"),
+                ("deterministic", "deterministic"),
+                (" deterministic ", "deterministic"),
+            )
+            for value, expected in cases:
+                if value is None:
+                    os.environ.pop("CLAUDE_IDLE_COMPACT_MODE", None)
+                else:
+                    os.environ["CLAUDE_IDLE_COMPACT_MODE"] = value
+                self.assertEqual(self.warm.compaction_mode(), expected, value)
+        finally:
+            if saved is None:
+                os.environ.pop("CLAUDE_IDLE_COMPACT_MODE", None)
+            else:
+                os.environ["CLAUDE_IDLE_COMPACT_MODE"] = saved
+        self.assertEqual(self.warm.OFFLINE_COMPACT_MODES, frozenset({"deterministic"}))
+
+    def test_a_failed_pass_never_injects_anything_into_the_pty(self):
+        harness = self.harness(mode="deterministic", usage_limit_until=None)
         obj = harness.obj
-        self.assertTrue(obj.attempt(command="/compact", purpose="compact"))
-        self.assertEqual(read_written(harness.read_fd), b"/compact\r")
-        self.assertIn("injection-attempted", obj.guard.names())
-        self.assertFalse(any(name.startswith("offline-compact:") for name in obj.guard.names()))
+        real_compact = self.module.compact
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("compactor exploded")
+
+        self.module.compact = boom
+        try:
+            self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+        finally:
+            self.module.compact = real_compact
+
+        # the deterministic failure is the end of the road: no /compact, no
+        # /compact decider-local-only, no waiting, no native fallback, no re-arm
+        self.assertEqual(read_written(harness.read_fd), b"")
         self.assertEqual(harness.installed_sessions(), [])
         self.assertEqual(obj.session_id, SESSION)
+        self.assertEqual(harness.stops, 0)
+        self.assertEqual(obj.launches, [])
+        self.assertIsNone(obj.timer_deadline)
+        failures = obj.guard.find("offline-compact:failed")
+        self.assertTrue(failures)
+        self.assertEqual(failures[-1]["reason"], "compactor-error:RuntimeError")
+        for event in (
+            "offline-compact:native-fallback",
+            "offline-compact:waiting",
+            "injection-attempted",
+            "compaction-requested",
+        ):
+            self.assertNotIn(event, obj.guard.names())
+        # the failure still alarms the operator: _guard_offline("failed", ...)
+        # logs offline-compact:failed, which _guard_log routes to operator_alert
+        self.assertIn("offline-compact:failed", self.warm.OPERATOR_ALERT_EVENTS)
+
+    def test_child_argv_disables_idle_compaction_via_settings(self):
+        harness = self.harness(mode="deterministic")
+        argv = harness.obj._child_argv()
+        self.assertIn("--settings", argv)
+        self.assertEqual(argv[argv.index("--settings") + 1], '{"idleCompaction":false}')
+
+    def test_child_argv_leaves_an_existing_settings_flag_alone_and_logs_it(self):
+        harness = self.harness(mode="deterministic")
+        obj = harness.obj
+        obj.argv = ["claude", "--settings", '{"other":true}', "--resume", SESSION]
+        argv = obj._child_argv()
+        self.assertEqual(argv.count("--settings"), 1)
+        self.assertEqual(argv[argv.index("--settings") + 1], '{"other":true}')
+        self.assertIn("idle-compaction-settings-present", obj.guard.names())
 
     # -- 2. deterministic installs a compacted copy, never writes /compact -
 
@@ -10443,13 +10764,13 @@ class OfflineCompactModeTests(unittest.TestCase):
         self.assertEqual(obj.launches, [])
         self.assertEqual(obj.session_id, SESSION)
         self.assertIn("offline-compact:failed", obj.guard.names())
-        waiting = obj.guard.find("offline-compact:waiting")
-        self.assertTrue(waiting)
-        self.assertEqual(waiting[-1]["reason"], "compactor-error")
+        # no waiting branch and no native fallback: the failure is final
+        self.assertNotIn("offline-compact:waiting", obj.guard.names())
+        self.assertNotIn("offline-compact:native-fallback", obj.guard.names())
         self.assertNotIn("injection-attempted", obj.guard.names())
         self.assertNotIn("compaction-requested", obj.guard.names())
 
-    # -- failure without a usage hold falls back to the native path -------
+    # -- a session already under the ceiling never spends a paid /compact ---
 
     def test_deterministic_session_under_ceiling_never_spends_paid_compact(self):
         harness = self.harness(mode="deterministic", usage_limit_until=None)
@@ -10481,22 +10802,6 @@ class OfflineCompactModeTests(unittest.TestCase):
         ]
         self.assertTrue(refused, obj.guard.events)
         self.assertNotIn("offline-compact:native-fallback", obj.guard.names())
-        self.assertEqual(harness.installed_sessions(), [])
-
-    def test_deterministic_failure_without_usage_hold_falls_back_to_native(self):
-        harness = self.harness(mode="deterministic", usage_limit_until=None)
-        obj = harness.obj
-        real_compact = self.module.compact
-        self.module.compact = lambda *args, **kwargs: (_ for _ in ()).throw(
-            RuntimeError("compactor exploded")
-        )
-        try:
-            self.assertTrue(obj.attempt(command="/compact", purpose="compact"))
-        finally:
-            self.module.compact = real_compact
-
-        self.assertEqual(read_written(harness.read_fd), b"/compact\r")
-        self.assertIn("offline-compact:native-fallback", obj.guard.names())
         self.assertEqual(harness.installed_sessions(), [])
 
     # -- 6. the ceiling trims the keep-set and the report shows both sizes -
@@ -10746,9 +11051,12 @@ class OfflineCompactModeTests(unittest.TestCase):
         self.warm.os.execvpe = fake_exec
         self.warm.os._exit = lambda code: None
         self.warm.os.set_blocking = lambda fd, value: None
+        # an inherited native window var must NOT reach the child
+        os.environ["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = "800000"
         try:
             self.warm.Supervisor.launch(obj)
         finally:
+            os.environ.pop("CLAUDE_CODE_AUTO_COMPACT_WINDOW", None)
             self.warm.pty.fork = real_fork
             self.warm.os.execvpe = real_exec
             self.warm.os._exit = real_exit
@@ -10758,6 +11066,12 @@ class OfflineCompactModeTests(unittest.TestCase):
         self.assertEqual(argv[0], "/usr/bin/claude")
         self.assertIn("--resume", argv)
         self.assertEqual(argv[argv.index("--resume") + 1], obj.session_override)
+        # native auto-compaction off in the child env, idle compaction off in argv
+        environment = recorded["environment"]
+        self.assertEqual(environment.get("DISABLE_AUTO_COMPACT"), "1")
+        self.assertNotIn("CLAUDE_CODE_AUTO_COMPACT_WINDOW", environment)
+        self.assertIn("--settings", argv)
+        self.assertEqual(argv[argv.index("--settings") + 1], '{"idleCompaction":false}')
 
     # -- argv rewriting ---------------------------------------------------
 
@@ -12278,9 +12592,11 @@ class OperatorAlertTests(unittest.TestCase):
                 self.assertEqual(timeout, 10)
 
     def test_the_fable_night_events_are_all_alarms(self):
-        for event in ("offline-compact:failed", "offline-compact:native-fallback",
+        for event in ("offline-compact:failed",
                       "compaction-failed", "decider-compact-backoff", "channel-attach-failed"):
             self.assertIn(event, warm.OPERATOR_ALERT_EVENTS)
+        # the native fallback is gone: the offline engine is the only compaction
+        self.assertNotIn("offline-compact:native-fallback", warm.OPERATOR_ALERT_EVENTS)
 
     def test_an_identical_repeat_is_ledgered_but_not_resent(self):
         self.obj._guard_log("compaction-failed", reason="transcript-rejected")
