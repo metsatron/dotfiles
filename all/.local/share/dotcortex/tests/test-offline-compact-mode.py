@@ -1336,7 +1336,16 @@ class OfflineCompactModeTests(unittest.TestCase):
         # the floor is a floor: the trigger was never consulted
         self.assertEqual(obj.guard.find("offline-compact:trigger"), [])
 
-    # -- D4b: the operator's size trigger (no default; unset/0 = off) ---------
+    # -- Capacity trigger: actual window required; legacy absolute knobs ignored ---------
+
+    def test_warm_veto_does_not_permanently_latch_engine_running(self):
+        harness=self.harness(mode="deterministic",tokens=300000)
+        owner=harness.obj;owner.cache_idle_seconds=3300;owner.last_normal_stop=time.time()-10
+        self.assertFalse(owner.attempt())
+        self.assertIsNone(owner.offline_compact_stage)
+        owner.last_normal_stop=time.time()-4000
+        self.assertTrue(owner.attempt())
+        self.assertEqual(len(harness.installed_sessions()),1)
 
     def test_size_trigger_unset_leaves_a_warm_cache_not_due(self):
         saved = os.environ.pop("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS", None)
@@ -1379,6 +1388,7 @@ class OfflineCompactModeTests(unittest.TestCase):
                     idle_age=10,
                     cache_idle_seconds=3300,
                     usage_limited=False,
+                    context_window_tokens=625_000,
                     current_tokens=600_000,
                 ),
                 (True, "size-trigger"),
@@ -1390,6 +1400,7 @@ class OfflineCompactModeTests(unittest.TestCase):
                     idle_age=10,
                     cache_idle_seconds=3300,
                     usage_limited=False,
+                    context_window_tokens=625_000,
                     current_tokens=500_000,
                 ),
                 (True, "size-trigger"),
@@ -1401,6 +1412,7 @@ class OfflineCompactModeTests(unittest.TestCase):
                     idle_age=10,
                     cache_idle_seconds=3300,
                     usage_limited=False,
+                    context_window_tokens=625_000,
                     current_tokens=499_999,
                 ),
                 (False, "cache-warm"),
@@ -1412,6 +1424,7 @@ class OfflineCompactModeTests(unittest.TestCase):
                     idle_age=10,
                     cache_idle_seconds=3300,
                     usage_limited=False,
+                    context_window_tokens=625_000,
                     current_tokens=600_000,
                 ),
                 (False, "seat-active"),
@@ -1429,6 +1442,7 @@ class OfflineCompactModeTests(unittest.TestCase):
         try:
             harness = self.harness(mode="deterministic", tokens=900_000)
             obj = harness.obj
+            obj.current_context_window_tokens = 625_000
             obj.cache_idle_seconds = 3300  # warm
             obj.last_normal_stop = time.time() - 120
             self.assertTrue(obj.attempt(command="/compact", purpose="compact"))
@@ -2011,6 +2025,85 @@ class StopFailureOwnershipTests(unittest.TestCase):
              patch.object(warm, "monotonic", side_effect=lambda:next(ticks)):
             self.assertFalse(warm.Supervisor._stop_child_for_relaunch(owner))
         self.assertEqual((owner.pid, owner.master_fd, owner.child_tty), (42, 8, "pty"))
+
+
+class CapacityTriggerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "warm_capacity_trigger")
+        cls.mod = cls.warm._compaction_settings_module()
+
+    def owner(self):
+        import types
+        return types.SimpleNamespace(session_id=SESSION, enabled=True, dirty=True, status="idle",
+            last_normal_stop=time.time()-10, completed_turn_epoch=1, compacting=False,
+            recovery_pending=False, transcript_quiescence_deadline=None,
+            mailcortex_input_dirty=False, offline_compact_retry_count=0,
+            current_tokens=160000, current_context_window_tokens=200000,
+            screen_classifier=types.SimpleNamespace(prompt_input_state=lambda:"empty"),
+            _read_snapshot=lambda:({},None), timer_deadline=time.time()+3300,
+            timer_generation=1, timer_kind="compact", _guard_log=lambda *a,**k:None,
+            _write_state=lambda:None)
+
+    def test_exact_eighty_percent_for_each_reported_capacity(self):
+        for capacity,threshold in [(1000000,800000),(200000,160000)]:
+            self.assertEqual(self.mod.size_trigger_tokens(capacity), threshold)
+            for tokens,expected in [(threshold-1,False),(threshold,True),(threshold+1,True)]:
+                owner=self.owner();owner.current_context_window_tokens=capacity;owner.current_tokens=tokens
+                self.assertEqual(self.mod.size_due(owner),expected)
+        for capacity in [None,True,False,0,-1,200000.5,"200000"]:
+            self.assertEqual(self.mod.size_trigger_tokens(capacity),0)
+
+    def test_pressure_shortens_ttl_and_late_capacity_can_arm(self):
+        owner=self.owner();owner.current_context_window_tokens=None
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        owner.current_context_window_tokens=200000
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+        self.assertLess(owner.timer_deadline-time.time(),1)
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+
+    def test_pressure_preserves_active_draft_and_retry_guards(self):
+        for field,value in [("status","active"),("mailcortex_input_dirty",True),
+                            ("offline_compact_retry_count",1),("completed_turn_epoch",0),
+                            ("recovery_pending",True),("transcript_quiescence_deadline",time.time()+1)]:
+            owner=self.owner();setattr(owner,field,value);deadline=owner.timer_deadline
+            self.assertFalse(self.mod.schedule_size_compaction(owner),(field,value))
+            self.assertEqual(owner.timer_deadline,deadline)
+        owner=self.owner();owner.screen_classifier.prompt_input_state=lambda:"dirty"
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        owner=self.owner();owner._read_snapshot=lambda:(None,"status-session-mismatch")
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        owner=self.owner();owner.offline_size_attempt_epoch=(owner.session_id,owner.completed_turn_epoch)
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        owner.completed_turn_epoch += 1
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+        owner=self.owner();owner.offline_size_attempt_epoch=(owner.session_id,owner.completed_turn_epoch)
+        owner.session_id="new-session"
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+
+    def test_fresh_pressure_is_not_deferred_by_cache_refresh(self):
+        from unittest.mock import patch
+        owner=self.owner();owner.current_model="claude-test";owner.cache_profile="long"
+        owner.cache_policy={"mode":"old"};owner._idle_anchor=lambda:time.time()-10
+        with patch.object(self.warm,"measured_cache_window",return_value=(3300,3600,{"mode":"test"})):
+            self.assertTrue(self.warm.Supervisor._refresh_cache_policy_for_action(owner))
+        self.assertEqual(owner.timer_generation,1)
+
+    def test_stale_pressure_callback_cannot_start_a_pass(self):
+        owner=self.owner();owner.timer_generation=2
+        self.assertFalse(self.warm.Supervisor.attempt(owner,expected_generation=1))
+        self.assertEqual(owner.last_gate_rejection_reason,"stale-timer")
+
+    def test_missing_or_foreign_snapshot_clears_cached_capacity(self):
+        owner=self.owner();owner.channel="claude-test";owner.session_id=SESSION
+        with tempfile.TemporaryDirectory() as tmp:
+            owner.snapshot_path=Path(tmp)/"status.json"
+            self.assertIsNotNone(self.warm.Supervisor._read_snapshot(owner)[1])
+            self.assertIsNone(owner.current_context_window_tokens)
+            owner.current_context_window_tokens=1000000
+            owner.snapshot_path.write_text(json.dumps({"channel":owner.channel,"session_id":"foreign"}))
+            self.assertEqual(self.warm.Supervisor._read_snapshot(owner)[1],"status-session-mismatch")
+            self.assertIsNone(owner.current_context_window_tokens)
 
 
 if __name__ == "__main__":

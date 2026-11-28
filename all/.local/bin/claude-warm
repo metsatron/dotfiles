@@ -549,6 +549,7 @@ def offline_compact_due(
     cache_idle_seconds: float | None,
     usage_limited: bool,
     current_tokens: int | None = None,
+    context_window_tokens: int | None = None,
 ) -> tuple[bool, str]:
     """Is the deterministic pass due?  Delegated to compaction_settings.py (D4b
     size trigger included); without the lib the cold-boundary rule alone runs."""
@@ -560,6 +561,7 @@ def offline_compact_due(
             cache_idle_seconds=cache_idle_seconds,
             usage_limited=usage_limited,
             current_tokens=current_tokens,
+            context_window_tokens=context_window_tokens,
         )
     if status == "active":
         return False, "seat-active"
@@ -2872,6 +2874,8 @@ class Supervisor:
             "channel_debug_log": str(self.debug_log_path) if self.watched_servers else None,
             "status": self.status,
             "current_input_context_tokens": self.current_tokens,
+            "context_window_tokens": getattr(self, "current_context_window_tokens", None),
+            "offline_size_trigger_fraction": 0.8,
             "current_model": self.current_model,
             "post_compact_baseline_tokens": self.post_compact_baseline_tokens,
             "post_compact_baseline_at": self.post_compact_baseline_at,
@@ -3160,6 +3164,9 @@ class Supervisor:
             "policy_sample_count": self.cache_policy.get("sample_count"),
             "policy_session_count": self.cache_policy.get("session_count"),
         }
+        size_settings = _compaction_settings_module()
+        if snapshot_error is None and size_settings is not None and size_settings.size_due(self):
+            return True
         if refreshed_deadline is not None and refreshed_deadline > now():
             self.timer_generation += 1
             self.timer_deadline = refreshed_deadline
@@ -4088,6 +4095,7 @@ class Supervisor:
 
     def _read_snapshot(self) -> tuple[dict | None, str | None]:
         """Read a session-bound snapshot valid for the governed Stop epoch."""
+        self.current_context_window_tokens = None
         try:
             with self.snapshot_path.open(encoding="utf-8") as stream:
                 payload = json.load(stream)
@@ -4102,9 +4110,10 @@ class Supervisor:
         tokens = payload.get("current_input_context_tokens")
         model = payload.get("model")
         timestamp = payload.get("update_timestamp")
-        if not isinstance(tokens, int) or tokens < 0:
+        if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 0:
             return None, "status-token-invalid"
-        if not isinstance(timestamp, (int, float)):
+        if (isinstance(timestamp, bool) or not isinstance(timestamp, (int, float))
+                or not (0 < timestamp <= now() + SNAPSHOT_STOP_SKEW_SECONDS)):
             return None, "status-timestamp-invalid"
         if model is not None and (
             not isinstance(model, str)
@@ -4119,6 +4128,9 @@ class Supervisor:
         ):
             return None, "status-snapshot-before-stop"
         self.current_tokens = tokens
+        capacity = payload.get("context_window_tokens")
+        self.current_context_window_tokens = (
+            capacity if isinstance(capacity, int) and not isinstance(capacity, bool) and capacity > 0 else None)
         self.current_model = model
         self.status_timestamp = float(timestamp)
         self.status_snapshot_epoch = self.completed_turn_epoch
@@ -4400,6 +4412,7 @@ class Supervisor:
             cache_idle_seconds=cache_idle,
             usage_limited=usage_limited,
             current_tokens=self.current_tokens,
+            context_window_tokens=getattr(self, "current_context_window_tokens", None),
         )
 
     def _infer_scope(self) -> str:
@@ -4516,6 +4529,9 @@ class Supervisor:
         if source is None:
             self._guard_offline("failed", reason="no-transcript")
             return "failed", "no-transcript"
+        settings_mod = _compaction_settings_module()
+        if settings_mod is None or not settings_mod.owner_input_quiet(self):
+            return "refused", "pending-input-or-pty"
         workdir = self._compaction_workdir()
         self._guard_offline(
             "start",
@@ -4831,10 +4847,14 @@ class Supervisor:
             purpose == "compact"
             and command == "/compact"
         ):
+            size_settings = _compaction_settings_module()
+            if size_settings is not None and size_settings.size_due(self):
+                self.offline_size_attempt_epoch = (self.session_id, getattr(self, "completed_turn_epoch", None))
             outcome, offline_reason = self._offline_compact_attempt()
             if outcome == "landed":
                 return True
             if outcome == "not-due":
+                self.offline_compact_stage = None
                 # Warm cache, idle seat, large session: nothing to do and nothing
                 # to alarm about.  This is correct behaviour (R-0032), logged as
                 # such so an operator never reads it as a skipped compaction.
@@ -4844,6 +4864,8 @@ class Supervisor:
                 self._write_state()
                 return False
             if outcome == "refused":
+                if self.offline_compact_stage == "trigger":
+                    self.offline_compact_stage = None
                 self.last_gate_rejection_reason = offline_reason
                 self.last_state_transition = f"offline-compact:refused:{offline_reason}"
                 self._guard_log("offline-compact:refused", reason=offline_reason)
@@ -5781,6 +5803,9 @@ class Supervisor:
                     self._release_after_failed_compaction("timeout")
                     self.rearm("compaction-timeout")
                     self._write_state()
+                size_settings = _compaction_settings_module()
+                if size_settings is not None:
+                    size_settings.schedule_size_compaction(self)
                 if self.timer_deadline is not None and now() >= self.timer_deadline:
                     generation = self.timer_generation
                     kind = self.timer_kind
