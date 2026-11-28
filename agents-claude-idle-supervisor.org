@@ -892,6 +892,30 @@ def now() -> float:
     return time.time()
 
 
+# Mètsàtron's order of 28 Nov 2026: a compaction that did not happen alarms the
+# operator.  The sender lives in lib/dotcortex/operator_alert.py, because this
+# source block sits at the size where org-babel's block regexp overflows.
+OPERATOR_ALERT_EVENTS = frozenset({
+    "offline-compact:failed", "offline-compact:native-fallback", "compaction-failed",
+    "decider-compact-backoff", "channel-attach-failed",
+})
+
+
+def operator_alert(owner: object, event: str, fields: dict) -> None:
+    """Hand one alarm to lib/dotcortex/operator_alert.py; never raises."""
+    try:
+        import importlib.util
+        path = pathlib.Path(__file__).resolve().parent.parent / "lib/dotcortex/operator_alert.py"
+        if not path.is_file():
+            path = pathlib.Path.home() / ".local/lib/dotcortex/operator_alert.py"
+        spec = importlib.util.spec_from_file_location("dotcortex_operator_alert", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.alert(owner, event, fields)
+    except Exception as error:
+        owner._debug(f"operator-alert-failed event={event} error={type(error).__name__}")
+
+
 def monotonic() -> float:
     """Return monotonic seconds used only for local retry/poll scheduling."""
     return time.monotonic()
@@ -3067,6 +3091,10 @@ class Supervisor:
 
     def _guard_log(self, event: str, **fields: object) -> None:
         """Append one safe, durable channel-guard observation."""
+        if event in OPERATOR_ALERT_EVENTS:
+            # Before the watched-server early return: an alarm reaches the
+            # operator whether or not this seat carries a channel.
+            operator_alert(self, event, fields)
         if (not self.watched_servers and not self.development_channel_opt_ins
                 and not event.startswith("pty-hold-")
                 and not event.startswith("offline-compact:")):
@@ -11840,6 +11868,309 @@ class AttachmentTests(unittest.TestCase):
         _, written, _ = self.run_compact(chain())
         kept = [row["attachment"] for row in written if row["type"] == "attachment"]
         self.assertEqual(kept, [KEPT])
+
+
+if __name__ == "__main__":
+    unittest.main()
+#+END_SRC
+
+* Operator alarm
+
+Mètsàtron's order of 28 Nov 2026 (Telegram 10444-10513): a compaction that did not happen is never silent. On 28 Nov Fable's offline engine refused three folds, the native fallback failed `transcript-rejected`, and the seat backed off without a word until it woke cold at 04:28. claude-warm hands every event in its `OPERATOR_ALERT_EVENTS` to this module. The module writes one ledger line every time. When a route exists, it also sends one Telegram message through the seat's own bot, or through `CLAUDE_IDLE_ALERT_STATE_DIR` when the seat has no bot. Delivery runs on a daemon thread with a hard timeout, so the supervisor loop never waits on the network. An identical event and reason within ten minutes is ledgered, not resent. The module lives outside the claude-warm block because that block is at the size where org-babel's source-block regexp overflows.
+
+#+BEGIN_SRC python :tangle all/.local/lib/dotcortex/operator_alert.py :comments no :tangle-mode (identity #o644)
+"""Operator alarm for claude-warm: a compaction that did not happen is announced."""
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+REPEAT_SECONDS = 10 * 60
+TIMEOUT_SECONDS = 10
+
+
+def ledger_path() -> pathlib.Path:
+    return pathlib.Path(os.environ.get(
+        "CLAUDE_IDLE_ALERT_LEDGER",
+        str(pathlib.Path.home() / ".local/state/claude-idle-compaction/operator-alerts.jsonl"),
+    ))
+
+
+def append(ledger: pathlib.Path, entry: dict) -> None:
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    with ledger.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(entry, sort_keys=True, separators=(",", ":")) + "\n")
+
+
+def route() -> tuple[str, str] | None:
+    """Return (bot token, operator chat) from the first Telegram state dir that has both.
+
+    The seat's own TELEGRAM_STATE_DIR comes first, then CLAUDE_IDLE_ALERT_STATE_DIR.
+    A dir counts only with a TELEGRAM_BOT_TOKEN in .env and exactly one allowFrom
+    entry in access.json, so an alarm never goes to a guessed recipient."""
+    for name in ("TELEGRAM_STATE_DIR", "CLAUDE_IDLE_ALERT_STATE_DIR"):
+        raw = os.environ.get(name, "")
+        if not raw:
+            continue
+        base = pathlib.Path(raw).expanduser()
+        token = ""
+        try:
+            for line in (base / ".env").read_text(encoding="utf-8").splitlines():
+                key, sep, value = line.partition("=")
+                if sep and key.strip() == "TELEGRAM_BOT_TOKEN" and value.strip():
+                    token = value.strip().strip('"').strip("'")
+                    break
+            allow = json.loads((base / "access.json").read_text(encoding="utf-8")).get("allowFrom")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if token and isinstance(allow, list) and len(allow) == 1 and str(allow[0]).strip():
+            return token, str(allow[0]).strip()
+    return None
+
+
+def send(target: tuple[str, str], text: str, ledger: pathlib.Path, label: str, event: str) -> None:
+    """Send one alarm and ledger the outcome; never raises."""
+    token, chat = target
+    outcome = "delivered"
+    try:
+        payload = urllib.parse.urlencode({"chat_id": chat, "text": text}).encode("utf-8")
+        request = urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/sendMessage", data=payload, method="POST"
+        )
+        with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+            if response.status != 200 or json.loads(response.read()).get("ok") is not True:
+                outcome = "rejected"
+    except Exception as error:
+        outcome = f"failed:{type(error).__name__}"
+    try:
+        append(ledger, {"timestamp": time.time(), "seat": label, "event": event, "delivery": outcome})
+    except OSError:
+        pass
+
+
+def alert(owner: object, event: str, fields: dict) -> None:
+    """Ledger one alarm and, unless it repeats within REPEAT_SECONDS, send it."""
+    label = os.environ.get("CLAUDE_WARM_HERDR_AGENT", "") or "unnamed seat"
+    reason = str(fields.get("reason", "") or "")
+    key = f"{event}|{reason}"
+    sent = getattr(owner, "operator_alert_sent", None)
+    if not isinstance(sent, dict):
+        sent = {}
+        setattr(owner, "operator_alert_sent", sent)
+    stamp = time.time()
+    repeat = key in sent and stamp - sent[key] < REPEAT_SECONDS
+    channel = str(getattr(owner, "channel", "") or "unknown")
+    channel = channel if len(channel) <= 12 else channel[:8] + "…"
+    session = getattr(owner, "session_id", None) or "unknown"
+    detail = " ".join(f"{name}={value}" for name, value in sorted(fields.items()) if value not in (None, ""))
+    text = (
+        f"COMPACTION ALARM: {label}\n"
+        f"event: {event}\n"
+        f"{detail}\n"
+        f"channel {channel}, session {session}\n"
+        f"Nothing was compacted by this attempt."
+    )
+    ledger = ledger_path()
+    append(ledger, {
+        "timestamp": stamp,
+        "seat": label,
+        "channel": channel,
+        "session": session,
+        "event": event,
+        "fields": {name: value for name, value in fields.items()
+                   if value is None or isinstance(value, (str, int, float, bool))},
+        "delivery": "suppressed-repeat" if repeat else "queued",
+    })
+    if repeat:
+        return
+    sent[key] = stamp
+    target = route()
+    if target is None:
+        append(ledger, {"timestamp": stamp, "seat": label, "event": event, "delivery": "no-route"})
+        return
+    threading.Thread(target=send, args=(target, text, ledger, label, event), daemon=True).start()
+#+END_SRC
+
+* Operator alarm tests
+
+Mètsàtron's order of 28 Nov 2026: a compaction that does not happen is never silent. These tests drive `Supervisor._guard_log` with each alarm event and check the ledger line, the Telegram request (faked, no network), the repeat suppression, the refusal to guess a recipient, and that an ordinary event raises no alarm.
+
+#+BEGIN_SRC python :tangle all/.local/share/dotcortex/tests/test-claude-warm-operator-alert.py :comments no
+#!/usr/bin/env python3
+"""Tests for the claude-warm operator alarm. No network: urlopen is replaced."""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[5]
+WARM = ROOT / "all/.local/bin/claude-warm"
+
+
+def load_warm():
+    loader = importlib.machinery.SourceFileLoader("claude_warm_alert_test", str(WARM))
+    spec = importlib.util.spec_from_loader("claude_warm_alert_test", loader)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["claude_warm_alert_test"] = module
+    loader.exec_module(module)
+    return module
+
+
+warm = load_warm()
+
+
+class FakeResponse:
+    status = 200
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self, *args):
+        return b'{"ok": true}'
+
+
+class OperatorAlertTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        self.ledger = base / "alerts.jsonl"
+        self.channel_dir = base / "telegram-seat"
+        self.channel_dir.mkdir()
+        (self.channel_dir / ".env").write_text("TELEGRAM_BOT_TOKEN=123:abc\n")
+        (self.channel_dir / "access.json").write_text(json.dumps({"allowFrom": ["42"]}))
+        self.saved_env = dict(os.environ)
+        os.environ["CLAUDE_IDLE_ALERT_LEDGER"] = str(self.ledger)
+        os.environ["TELEGRAM_STATE_DIR"] = str(self.channel_dir)
+        os.environ["CLAUDE_WARM_HERDR_AGENT"] = "Fable"
+        os.environ.pop("CLAUDE_IDLE_ALERT_STATE_DIR", None)
+        self.requests = []
+        self.sent = threading.Event()
+        import urllib.request
+        self.real_urlopen = urllib.request.urlopen
+
+        def fake_urlopen(request, timeout=None):
+            self.requests.append((request.full_url, request.data.decode(), timeout))
+            self.sent.set()
+            return FakeResponse()
+
+        urllib.request.urlopen = fake_urlopen
+        obj = warm.Supervisor.__new__(warm.Supervisor)
+        obj.channel = "claude-test-channel-0001"
+        obj.session_id = "11111111-2222-4333-8444-555555555555"
+        obj.watched_servers = set()
+        obj.development_channel_opt_ins = set()
+        obj.guard_log_path = base / "guard.log"
+        obj.channel_health = "field"
+        obj._debug = lambda message: None
+        self.obj = obj
+
+    def tearDown(self):
+        import urllib.request
+        urllib.request.urlopen = self.real_urlopen
+        os.environ.clear()
+        os.environ.update(self.saved_env)
+        self.tmp.cleanup()
+
+    def ledger_rows(self):
+        return [json.loads(line) for line in self.ledger.read_text().splitlines()]
+
+    def wait_delivered(self):
+        self.assertTrue(self.sent.wait(5), "no Telegram request was made")
+        for _ in range(50):
+            if any(row.get("delivery") == "delivered" for row in self.ledger_rows()):
+                return
+            threading.Event().wait(0.05)
+        self.fail("delivery outcome never ledgered")
+
+    def test_each_failure_event_alarms_with_seat_reason_and_numbers(self):
+        for event in sorted(warm.OPERATOR_ALERT_EVENTS):
+            with self.subTest(event=event):
+                self.requests.clear()
+                self.sent.clear()
+                self.obj.operator_alert_sent = {}
+                self.obj._guard_log(event, reason="ceiling-not-met", total_reload_tokens=161745,
+                                    ceiling_tokens=70000)
+                self.wait_delivered()
+                url, body, timeout = self.requests[0]
+                self.assertIn("/bot123:abc/sendMessage", url)
+                self.assertIn("chat_id=42", body)
+                self.assertIn("Fable", body)
+                self.assertIn("ceiling-not-met", body)
+                self.assertIn("161745", body)
+                self.assertEqual(timeout, 10)
+
+    def test_the_fable_night_events_are_all_alarms(self):
+        for event in ("offline-compact:failed", "offline-compact:native-fallback",
+                      "compaction-failed", "decider-compact-backoff", "channel-attach-failed"):
+            self.assertIn(event, warm.OPERATOR_ALERT_EVENTS)
+
+    def test_an_identical_repeat_is_ledgered_but_not_resent(self):
+        self.obj._guard_log("compaction-failed", reason="transcript-rejected")
+        self.wait_delivered()
+        self.sent.clear()
+        self.obj._guard_log("compaction-failed", reason="transcript-rejected")
+        self.assertFalse(self.sent.wait(0.5))
+        self.assertEqual(len(self.requests), 1)
+        self.assertIn("suppressed-repeat", [row.get("delivery") for row in self.ledger_rows()])
+
+    def test_a_different_reason_is_sent(self):
+        self.obj._guard_log("compaction-failed", reason="transcript-rejected")
+        self.wait_delivered()
+        self.sent.clear()
+        self.obj._guard_log("compaction-failed", reason="timeout")
+        self.assertTrue(self.sent.wait(5))
+        self.assertEqual(len(self.requests), 2)
+
+    def test_no_recipient_is_guessed(self):
+        (self.channel_dir / "access.json").write_text(json.dumps({"allowFrom": ["42", "43"]}))
+        self.obj._guard_log("compaction-failed", reason="timeout")
+        self.assertFalse(self.sent.wait(0.5))
+        self.assertEqual(self.ledger_rows()[0]["event"], "compaction-failed")
+
+    def test_fallback_route_is_used_when_the_seat_has_no_bot(self):
+        empty = Path(self.tmp.name) / "telegram-sibling-none"
+        empty.mkdir()
+        os.environ["TELEGRAM_STATE_DIR"] = str(empty)
+        os.environ["CLAUDE_IDLE_ALERT_STATE_DIR"] = str(self.channel_dir)
+        self.obj._guard_log("offline-compact:failed", reason="ceiling-not-met")
+        self.wait_delivered()
+
+    def test_an_ordinary_event_raises_no_alarm(self):
+        self.obj._guard_log("offline-compact:not-due", reason="cache-warm")
+        self.assertFalse(self.sent.wait(0.3))
+        self.assertFalse(self.ledger.exists())
+
+    def test_a_network_failure_never_raises_and_is_ledgered(self):
+        import urllib.request
+
+        def broken(request, timeout=None):
+            self.sent.set()
+            raise OSError("down")
+
+        urllib.request.urlopen = broken
+        self.obj._guard_log("compaction-failed", reason="timeout")
+        self.assertTrue(self.sent.wait(5))
+        for _ in range(50):
+            outcomes = [row.get("delivery") for row in self.ledger_rows()]
+            if "failed:OSError" in outcomes:
+                return
+            threading.Event().wait(0.05)
+        self.fail(f"failure not ledgered: {outcomes}")
 
 
 if __name__ == "__main__":
