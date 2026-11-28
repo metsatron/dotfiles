@@ -1,10 +1,15 @@
-"""Child --settings merge and native-compaction env scan for claude-warm.
+"""Child --settings verification and native-compaction env scan for claude-warm.
 
-D3a: a launcher that already passes --settings must not silently keep native
-idle compaction on, so the required keys are MERGED into whatever --settings
-the argv carries.  D3c: a settings file's env block is applied by Claude after
-launch, so any of the native-compaction env keys set to something other than
-"1" in a settings file is a conflict and is reported by file and key only.
+D3a (round 5, Bunta's review): a launcher that passes a --settings FILE is only
+READ and VERIFIED -- on Honey that file is the root-owned hooks template, so a
+merged copy in a seat-writable directory would let a seat drop its own Stop
+guard.  The three required keys must be present and false in the file itself,
+else the launch refuses with idle-compaction-settings-missing; the file is
+never written and never copied.  Inline --settings JSON keeps the merge-in-place
+behaviour.  D3c: a settings file's env block is applied by Claude after launch,
+so any of the native-compaction env keys set to something other than "1" in a
+settings file is a conflict and is reported by file and key only; managed
+settings (/etc/claude-code/managed-settings.json) are scanned too.
 """
 from __future__ import annotations
 
@@ -34,6 +39,18 @@ ENV_CONFLICT_KEYS = (
 HOME_OVERRIDE_ENV = "CLAUDE_WARM_HOME_OVERRIDE"
 CWD_OVERRIDE_ENV = "CLAUDE_WARM_CWD_OVERRIDE"
 
+# Managed settings (/etc/claude-code/managed-settings.json) take the highest
+# precedence in Claude Code, so the env-conflict scan covers them too (D3c nit,
+# round 5).  The path is overridable for tests via CLAUDE_WARM_MANAGED_SETTINGS
+# or the managed= keyword.
+MANAGED_SETTINGS_ENV = "CLAUDE_WARM_MANAGED_SETTINGS"
+DEFAULT_MANAGED_SETTINGS = pathlib.Path("/etc/claude-code/managed-settings.json")
+
+
+def managed_settings_path() -> pathlib.Path:
+    raw = os.environ.get(MANAGED_SETTINGS_ENV, "").strip()
+    return pathlib.Path(raw).expanduser() if raw else DEFAULT_MANAGED_SETTINGS
+
 
 class SettingsUnreadable(Exception):
     """A --settings source that cannot be read or parsed; the launch refuses."""
@@ -42,6 +59,34 @@ class SettingsUnreadable(Exception):
         super().__init__(f"{path}: {detail}")
         self.path = path
         self.detail = detail
+
+
+class SettingsKeysMissing(Exception):
+    """A --settings FILE lacks a required key set to false; the launch refuses."""
+
+    def __init__(self, path: str, missing: list[str]):
+        super().__init__(f"{path}: missing {','.join(missing)}")
+        self.path = path
+        self.missing = list(missing)
+
+
+def missing_required_keys(data: dict) -> list[str]:
+    """The required idle-compaction keys that are absent or not exactly false."""
+    return [
+        key
+        for key, expected in REQUIRED_CHILD_SETTINGS.items()
+        if key not in data or data[key] is not expected
+    ]
+
+
+def _env_block(data: dict, label: str) -> dict:
+    """Return the env block (or {}); a non-dict env is unreadable, not a TypeError."""
+    env = data.get("env")
+    if env is None:
+        return {}
+    if not isinstance(env, dict):
+        raise SettingsUnreadable(label, "env-not-an-object")
+    return env
 
 
 def find_settings_flag(argv: list[str]) -> tuple[int | None, str | None]:
@@ -78,16 +123,18 @@ def _read_json_file(path: pathlib.Path) -> dict:
     return data
 
 
-def merge_settings_argv(argv: list[str], *, state_dir, channel: str) -> list[str]:
+def merge_settings_argv(argv: list[str]) -> list[str]:
     """Force the required compaction keys into the argv's --settings.
 
     No --settings: append ``--settings <json of the three keys>``.  Inline JSON
     (value starts with "{"): parse, set the three keys (overriding), re-serialise
-    in place.  A file path: read and parse it -- it may be root-owned and
-    read-only, so it is NEVER written -- set the three keys, write the merged
-    JSON to a 0600 file under the supervisor's state dir named per channel, and
-    substitute that path.  An unreadable source raises SettingsUnreadable and
-    the caller refuses to launch.
+    in place -- today's merge-in-place behaviour.  A file path: the file is only
+    READ and VERIFIED -- it may be the root-owned hooks template, so it is NEVER
+    written and NEVER copied into a seat-writable merged file (round 5, D3a):
+    if any required key is missing or not false, SettingsKeysMissing refuses the
+    launch and the argv keeps the original path.  An unreadable source (or a
+    non-dict env block) raises SettingsUnreadable and the caller refuses to
+    launch.
     """
     argv = list(argv)
     required = dict(REQUIRED_CHILD_SETTINGS)
@@ -100,22 +147,17 @@ def merge_settings_argv(argv: list[str], *, state_dir, channel: str) -> list[str
     if value.startswith("{"):
         data = _parse_inline(value)
         data.update(REQUIRED_CHILD_SETTINGS)
-        data["env"] = {**(data.get("env") or {}), **required["env"]}
+        data["env"] = {**_env_block(data, "--settings inline"), **required["env"]}
         replacement = json.dumps(data, sort_keys=True)
     else:
         source = pathlib.Path(value).expanduser()
         data = _read_json_file(source)
-        data.update(REQUIRED_CHILD_SETTINGS)
-        data["env"] = {**(data.get("env") or {}), **required["env"]}
-        state_dir = pathlib.Path(state_dir)
-        state_dir.mkdir(parents=True, exist_ok=True)
-        merged = state_dir / f"{channel}.child-settings.json"
-        payload = json.dumps(data, sort_keys=True, indent=1) + "\n"
-        fd = os.open(str(merged), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(payload)
-        os.chmod(merged, 0o600)
-        replacement = str(merged)
+        # A non-dict env is unreadable here too, not a bare TypeError.
+        _env_block(data, str(source))
+        missing = missing_required_keys(data)
+        if missing:
+            raise SettingsKeysMissing(str(source), missing)
+        replacement = value  # verified in place; never copied or rewritten
     if argv[index] == "--settings":
         argv[index + 1] = replacement
     else:
@@ -133,18 +175,25 @@ def _override_cwd() -> pathlib.Path:
     return pathlib.Path(raw).expanduser() if raw else pathlib.Path.cwd()
 
 
-def settings_sources(argv: list[str], *, home=None, cwd=None) -> list[tuple[str, object]]:
+def settings_sources(argv: list[str], *, home=None, cwd=None, managed=None) -> list[tuple[str, object]]:
     """The (label, parsed-or-None) settings sources Claude would apply.
 
-    ~/.claude/settings.json, ~/.claude/settings.local.json,
-    <cwd>/.claude/settings.json, <cwd>/.claude/settings.local.json, and the
-    argv's own --settings source (inline JSON or file).  HOME/cwd can be
-    overridden for tests via CLAUDE_WARM_HOME_OVERRIDE / CLAUDE_WARM_CWD_OVERRIDE.
-    Unreadable sources are returned as None and skipped by the scan.
+    The managed settings file (highest precedence), ~/.claude/settings.json,
+    ~/.claude/settings.local.json, <cwd>/.claude/settings.json,
+    <cwd>/.claude/settings.local.json, and the argv's own --settings source
+    (inline JSON or file).  HOME/cwd can be overridden for tests via
+    CLAUDE_WARM_HOME_OVERRIDE / CLAUDE_WARM_CWD_OVERRIDE; the managed path via
+    CLAUDE_WARM_MANAGED_SETTINGS or managed=.  Unreadable sources are returned
+    as None and skipped by the scan.
     """
     home = pathlib.Path(home) if home is not None else _override_home()
     cwd = pathlib.Path(cwd) if cwd is not None else _override_cwd()
     sources: list[tuple[str, object]] = []
+    managed_path = pathlib.Path(managed) if managed is not None else managed_settings_path()
+    try:
+        sources.append((str(managed_path), _read_json_file(managed_path)))
+    except SettingsUnreadable:
+        sources.append((str(managed_path), None))
     for base in (home / ".claude", cwd / ".claude"):
         for name in ("settings.json", "settings.local.json"):
             path = base / name
@@ -169,15 +218,16 @@ def settings_sources(argv: list[str], *, home=None, cwd=None) -> list[tuple[str,
     return sources
 
 
-def env_conflicts(argv: list[str], *, home=None, cwd=None) -> list[dict]:
+def env_conflicts(argv: list[str], *, home=None, cwd=None, managed=None) -> list[dict]:
     """Settings env blocks that re-enable a native compaction knob (D3c).
 
-    Returns [{"file": ..., "key": ...}] for every source whose env block sets
-    one of ENV_CONFLICT_KEYS to anything other than "1".  Values are never
-    returned or logged -- only the file and the key.
+    Returns [{"file": ..., "key": ...}] for every source -- including the
+    managed settings file -- whose env block sets one of ENV_CONFLICT_KEYS to
+    anything other than "1".  Values are never returned or logged -- only the
+    file and the key.
     """
     conflicts: list[dict] = []
-    for label, data in settings_sources(argv, home=home, cwd=cwd):
+    for label, data in settings_sources(argv, home=home, cwd=cwd, managed=managed):
         if not isinstance(data, dict):
             continue
         env = data.get("env")
@@ -189,19 +239,71 @@ def env_conflicts(argv: list[str], *, home=None, cwd=None) -> list[dict]:
     return conflicts
 
 
-def size_trigger_tokens() -> int:
-    """CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS, read per call.  NO default.
+def size_trigger_tokens(window_tokens: int | None = None) -> int:
+    """Verified operator Telegram 10690: 80% of the reported seat capacity.
 
-    Unset, empty, non-numeric or 0 means OFF; the operator chooses the number
-    and it is set nowhere in this code (D4b).
+    Unknown capacity stays unknown. A legacy absolute threshold cannot replace
+    the percentage policy, and no model-name guess supplies missing telemetry.
     """
-    raw = os.environ.get("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS", "").strip()
-    if not raw:
+    if isinstance(window_tokens, bool) or not isinstance(window_tokens, int) or window_tokens <= 0:
         return 0
-    try:
-        return int(raw)
-    except ValueError:
-        return 0
+    return (window_tokens * 4 + 4) // 5
+
+
+def size_due(owner) -> bool:
+    threshold = size_trigger_tokens(getattr(owner, "current_context_window_tokens", None))
+    tokens = getattr(owner, "current_tokens", None)
+    return bool(threshold and isinstance(tokens, int) and not isinstance(tokens, bool)
+                and tokens >= threshold)
+
+
+def schedule_size_compaction(owner):
+    """Shorten the existing timer at a genuine idle Stop; retain retry bounds."""
+    if not (getattr(owner, "enabled", False) and getattr(owner, "dirty", False)
+            and getattr(owner, "status", None) == "idle"
+            and getattr(owner, "last_normal_stop", None)
+            and getattr(owner, "completed_turn_epoch", 0) > 0
+            and getattr(owner, "offline_size_attempt_epoch", None) != (owner.session_id, owner.completed_turn_epoch)
+            and getattr(owner, "timer_kind", None) in (None, "compact")
+            and not getattr(owner, "compacting", False)
+            and not getattr(owner, "recovery_pending", False)
+            and not getattr(owner, "transcript_quiescence_deadline", None)
+            and not getattr(owner, "mailcortex_input_dirty", False)
+            and not getattr(owner, "offline_compact_retry_count", 0)):
+        return False
+    classifier = getattr(owner, "screen_classifier", None)
+    if classifier is None or classifier.prompt_input_state() != "empty":
+        return False
+    # Round 5 nit: the idle loop runs this every tick, so the snapshot READ is
+    # cached per Stop epoch -- a read already valid for this epoch is reused
+    # instead of rewriting supervisor state on every tick.  Round 6 (R5-1,
+    # BLOCKING): the read is cached, never the DECISION -- on a cache hit
+    # size_due is still evaluated on the stored current_tokens and window, so
+    # a seat below 80% never arms.  A read that FAILED in this epoch is cached
+    # as failed too (status_snapshot_error_epoch), so a failed read never
+    # counts as a valid one.
+    epoch = getattr(owner, "completed_turn_epoch", 0)
+    if getattr(owner, "status_snapshot_error_epoch", None) == epoch:
+        return False
+    if getattr(owner, "status_snapshot_epoch", None) != epoch:
+        _, error = owner._read_snapshot()
+        if error:
+            owner.status_snapshot_error_epoch = epoch
+            return False
+        owner.status_snapshot_error_epoch = None
+    if not size_due(owner):
+        return False
+    deadline = time.time() + 0.25
+    if owner.timer_deadline is not None and owner.timer_deadline <= deadline:
+        return False
+    owner.timer_generation += 1
+    owner.timer_deadline = deadline
+    owner.timer_kind = "compact"
+    owner._guard_log("offline-compact:size-armed", fraction=0.8,
+        window_tokens=owner.current_context_window_tokens,
+        trigger_tokens=size_trigger_tokens(owner.current_context_window_tokens))
+    owner._write_state()
+    return True
 
 
 def offline_compact_due(
@@ -211,18 +313,12 @@ def offline_compact_due(
     cache_idle_seconds: float | None,
     usage_limited: bool,
     current_tokens: int | None = None,
+    context_window_tokens: int | None = None,
 ) -> tuple[bool, str]:
-    """Is the deterministic pass due?  The cold boundary, plus the size trigger.
+    """Offline-only pressure at 80% reported capacity, plus cache/quota paths.
 
-    A large session is the NORMAL state and is paid for out of the provider
-    prompt cache, so size alone must never trigger a pass -- except the
-    operator-armed CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS (D4b: no default,
-    unset/0 = off): with native auto-compaction off, a busy seat on a warm
-    cache never reaches a cold boundary and would grow into the hard limit.
-    Due when (a) idle and the cache is at/past its compact-before boundary,
-    (b) usage-limited, or (c) the size trigger is set and current_tokens
-    reaches it -- even on a warm cache, reason "size-trigger".  A warm cache
-    on an active seat is CORRECT inaction, ``not-due``, never a failure.
+    Missing capacity suppresses only the pressure path. No absolute native or
+    offline window is substituted; cache-boundary and quota preservation remain.
     """
     if status == "active":
         return False, "seat-active"
@@ -231,7 +327,7 @@ def offline_compact_due(
     if idle_age is None or cache_idle_seconds is None:
         return True, "cache-unmeasured"
     if idle_age < cache_idle_seconds:
-        trigger = size_trigger_tokens()
+        trigger = size_trigger_tokens(context_window_tokens)
         if trigger > 0 and current_tokens is not None and current_tokens >= trigger:
             return True, "size-trigger"
         return False, "cache-warm"
@@ -239,20 +335,30 @@ def offline_compact_due(
 
 
 def apply_child_settings(owner, argv: list[str]) -> list[str]:
-    """D3a: merge the required keys into the argv's --settings, logging on owner.
+    """D3a: verify/merge the argv's --settings, logging on owner.
 
     Raises SettingsUnreadable -- after logging ``idle-compaction-settings-
-    unreadable`` on the owner, which is in claude-warm's OPERATOR_ALERT_EVENTS
-    -- when a --settings source cannot be read or parsed; the caller then
-    refuses to launch.
+    unreadable`` on the owner -- when a --settings source cannot be read or
+    parsed (including a non-dict env block), and SettingsKeysMissing -- after
+    logging ``idle-compaction-settings-missing`` with the missing keys -- when
+    a --settings FILE does not carry the three required keys set to false.
+    Both events are in claude-warm's OPERATOR_ALERT_EVENTS; the caller then
+    refuses to launch.  A --settings FILE is never copied or rewritten.
     """
     try:
-        return merge_settings_argv(argv, state_dir=owner.state_root, channel=owner.channel)
+        return merge_settings_argv(argv)
     except SettingsUnreadable as error:
         owner._guard_log(
             "idle-compaction-settings-unreadable",
             file=str(error.path)[:200],
             detail=str(error.detail)[:120],
+        )
+        raise
+    except SettingsKeysMissing as error:
+        owner._guard_log(
+            "idle-compaction-settings-missing",
+            file=str(error.path)[:200],
+            missing=list(error.missing)[:10],
         )
         raise
 
@@ -274,6 +380,57 @@ def log_env_conflicts(owner, argv: list[str]) -> None:
             file=str(item.get("file", ""))[:200],
             key=str(item.get("key", "")),
         )
+
+
+def _input_veto(owner, condition: str) -> None:
+    """Log which quiet-check condition fired.
+
+    Round 5 (item 3 watch): a spurious veto -- a Claude TUI that repaints while
+    idle makes the PTY readable through select(0) -- must be told apart from a
+    real one, so the guard event names the condition.
+    """
+    logger = getattr(owner, "_guard_log", None)
+    if callable(logger):
+        try:
+            logger("owner-input-not-quiet", condition=condition)
+        except Exception:
+            pass
+
+
+def owner_input_quiet(owner):
+    """Check draft and pending input before synchronous paging work starts.
+
+    A veto logs ``owner-input-not-quiet`` with the condition that fired:
+    ``status-not-idle``, ``queued-input`` (MailCortex input pending),
+    ``no-classifier``, ``draft`` (the prompt box is not empty),
+    ``pty-not-owned``, ``pty-readable`` (select(0) saw PTY output) or
+    ``error:<TypeName>``.
+    """
+    try:
+        classifier = getattr(owner, "screen_classifier", None)
+        if getattr(owner, "status", None) != "idle":
+            _input_veto(owner, "status-not-idle")
+            return False
+        if getattr(owner, "mailcortex_input_dirty", False):
+            _input_veto(owner, "queued-input")
+            return False
+        if classifier is None:
+            _input_veto(owner, "no-classifier")
+            return False
+        if classifier.prompt_input_state() != "empty":
+            _input_veto(owner, "draft")
+            return False
+        if not owner._pty_still_owned():
+            _input_veto(owner, "pty-not-owned")
+            return False
+        selector = getattr(owner, "selector", None)
+        if selector is not None and selector.select(0):
+            _input_veto(owner, "pty-readable")
+            return False
+        return True
+    except (OSError, ValueError) as error:
+        _input_veto(owner, f"error:{type(error).__name__}")
+        return False
 
 
 def source_digest_matches(source, digest):
@@ -308,19 +465,24 @@ def human_relocation_accepted(report) -> bool:
     """Operator ruling (Telegram 10666, 2026-11-28): a changed human word is
     accepted ONLY when it was relocated into the index, never edited.
 
-    True iff ALL of: ``human_words_changed == human_blocks_relocated`` (every
-    changed word is a relocation, not an edit), ``human_relocation_missing`` is
-    empty (every relocated block is present in the index) and
-    ``human_relocation_mismatch`` is empty (every relocated block's index body
-    is byte-identical to the original text).  A report without the keys counts
-    as "nothing changed"; anything that is not a dict is never accepted, so a
-    missing or garbled report fails closed.
+    Round 5 (item 2): this is a PROOF, not a count.  The compactor reports
+    ``human_words_changed_keys`` -- the stable keys (record uuid plus block
+    index) of every changed human block -- and ``human_blocks_relocated_keys``,
+    the keys of the relocated blocks.  True iff the two SETS are equal (every
+    changed block is exactly a relocated one: an in-place edit of one block
+    combined with a relocation of another, even with equal counts, refuses),
+    ``human_relocation_missing`` is empty (every relocated block is present in
+    the index) and ``human_relocation_mismatch`` is empty (every relocated
+    block's index body is byte-identical to the original text).  A report
+    without the key sets, or that is not a dict, fails closed.
     """
     if not isinstance(report, dict):
         return False
-    changed = report.get("human_words_changed") or 0
-    relocated = report.get("human_blocks_relocated") or 0
-    if changed != relocated:
+    changed = report.get("human_words_changed_keys")
+    relocated = report.get("human_blocks_relocated_keys")
+    if not isinstance(changed, list) or not isinstance(relocated, list):
+        return False
+    if set(changed) != set(relocated):
         return False
     return not report.get("human_relocation_missing") and not report.get(
         "human_relocation_mismatch"

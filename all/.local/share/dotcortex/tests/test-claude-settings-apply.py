@@ -113,6 +113,19 @@ class ClaudeSettingsApplyTest(unittest.TestCase):
         self.assertIn(self.private, merged["hooks"]["Stop"])
         self.assertTrue(merged["agentPushNotifEnabled"])
 
+    def test_shared_baseline_carries_none_of_the_compaction_keys(self):
+        """Round 6 (Bunta's scope ruling): the shared baseline reaches EVERY
+        Claude Code session on every machine -- including seats with no
+        offline engine (Doom's claude-code-ide, Ductor's seam, ad-hoc runs) --
+        so idleCompaction/autoCompactEnabled/precomputeCompactionEnabled must
+        NOT be forced false here.  They live only in the seat templates
+        (agents-bots-honey.org, agents-voice.org); claude-warm verifies any
+        --settings file a seat must carry.  This guard keeps the keys from
+        creeping back into the shared baseline."""
+        baseline = json.loads((ROOT / "all/.claude/settings.shared.json").read_text())
+        for key in ("idleCompaction", "autoCompactEnabled", "precomputeCompactionEnabled"):
+            self.assertNotIn(key, baseline)
+
     def test_stow_ignores_only_live_settings_artifact(self):
         package = self.home / "packages/all/.claude"
         target = self.home / "target/.claude"

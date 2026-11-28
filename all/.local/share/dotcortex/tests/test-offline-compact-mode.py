@@ -22,8 +22,10 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.request
 import uuid
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[5]
 WARM = ROOT / "all/.local/bin/claude-warm"
@@ -198,7 +200,7 @@ class Harness:
         obj.offline_compact_chars_per_token = 4.0
         obj.offline_compact_stage = None
         obj.session_override = None
-        obj.state_root = self.state_dir  # D3a: merged child settings land here
+        obj.state_root = self.state_dir  # D3a: a --settings FILE is verified, never copied here
         obj.rearm_count = 0
         obj.offline_compact_retry_count = 0  # D4a
         obj.lifecycle_health = "wired"
@@ -258,7 +260,44 @@ class Harness:
         os.close(self.write_fd)
 
 
-class OfflineCompactModeTests(unittest.TestCase):
+class AlarmLeakGuard(unittest.TestCase):
+    """Round 6 (test-alarm leak): this suite runs claude-warm, whose alarm
+    events page the operator through TELEGRAM_STATE_DIR /
+    CLAUDE_IDLE_ALERT_STATE_DIR / CLAUDE_WARM_HERDR_AGENT inherited from the
+    environment.  Every test clears them, ledgers locally into a temp file,
+    and records any outward HTTP request; a cleanup asserts at the end that
+    operator_alert sent nothing outward."""
+
+    def setUp(self):
+        super().setUp()
+        self._alarm_env = mock.patch.dict(os.environ, {})
+        self._alarm_env.start()
+        self.addCleanup(self._alarm_env.stop)
+        for var in ("TELEGRAM_STATE_DIR", "CLAUDE_IDLE_ALERT_STATE_DIR", "CLAUDE_WARM_HERDR_AGENT"):
+            os.environ.pop(var, None)
+        # Spawned claude-warm children inherit this, so operator_alert refuses to page from them too.
+        os.environ["CLAUDE_WARM_TEST"] = "1"
+        self._alarm_ledger = tempfile.TemporaryDirectory()
+        self.addCleanup(self._alarm_ledger.cleanup)
+        os.environ["CLAUDE_IDLE_ALERT_LEDGER"] = str(
+            Path(self._alarm_ledger.name) / "operator-alerts.jsonl")
+        self.outward_requests = []
+        self._real_urlopen = urllib.request.urlopen
+
+        def _record_outward(request, timeout=None):
+            self.outward_requests.append(getattr(request, "full_url", str(request)))
+            raise OSError("test guard: outward alarm send refused")
+
+        urllib.request.urlopen = _record_outward
+        self.addCleanup(setattr, urllib.request, "urlopen", self._real_urlopen)
+        self.addCleanup(self._assert_nothing_paged_outward)
+
+    def _assert_nothing_paged_outward(self):
+        self.assertEqual(self.outward_requests, [],
+                         "operator_alert sent a request outward during a test")
+
+
+class OfflineCompactModeTests(AlarmLeakGuard):
     @classmethod
     def setUpClass(cls):
         cls.warm = load_module(WARM, "claude_warm_offline_compact")
@@ -389,34 +428,112 @@ class OfflineCompactModeTests(unittest.TestCase):
         self.assertEqual(payload["precomputeCompactionEnabled"], False)
         self.assertNotIn("idle-compaction-settings-present", obj.guard.names())
 
-    def test_child_argv_merges_settings_file_into_a_0600_copy_and_keeps_source(self):
-        """D3a: a --settings FILE (root-owned/read-only) is never written; the
-        merged JSON goes to a 0600 file under the state dir, named per channel."""
+    def test_child_argv_verifies_a_settings_file_and_never_copies_it(self):
+        """D3a round 5 (blocking): a --settings FILE is only READ and VERIFIED --
+        never written, never copied into a seat-writable merged file.  The argv
+        keeps the original path and the source stays byte-identical; the three
+        keys must be false in the file itself."""
         harness = self.harness(mode="deterministic")
         obj = harness.obj
         source = self.tmp / "template.json"
-        source.write_text(json.dumps({"hooks": {"Stop": []}, "env": {"X": "1"}}), encoding="utf-8")
+        source.write_text(
+            json.dumps(
+                {
+                    "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "claude-hook-stop"}]}]},
+                    "env": {"X": "1"},
+                    "idleCompaction": False,
+                    "autoCompactEnabled": False,
+                    "precomputeCompactionEnabled": False,
+                }
+            ),
+            encoding="utf-8",
+        )
         os.chmod(source, 0o444)  # read-only, as a root-owned template would be
         before = source.read_bytes()
         obj.argv = ["claude", "--settings=" + str(source), "--resume", SESSION]
         argv = obj._child_argv()
         flags = [a for a in argv if a == "--settings" or a.startswith("--settings=")]
-        self.assertEqual(len(flags), 1)
-        self.assertTrue(flags[0].startswith("--settings="))
-        merged_path = Path(flags[0][len("--settings="):])
-        # the source file is untouched
+        # exactly one flag, still pointing at the SOURCE: no merged copy anywhere
+        self.assertEqual(flags, ["--settings=" + str(source)])
         self.assertEqual(source.read_bytes(), before)
         self.assertEqual(os.stat(source).st_mode & 0o777, 0o444)
-        # the merged copy is 0600, under the state root, named per channel
-        self.assertEqual(merged_path.parent, obj.state_root)
-        self.assertIn(obj.channel, merged_path.name)
-        self.assertEqual(os.stat(merged_path).st_mode & 0o777, 0o600)
-        payload = json.loads(merged_path.read_text(encoding="utf-8"))
-        self.assertEqual(payload["hooks"], {"Stop": []})
-        self.assertEqual(payload["env"], {"X": "1", "DISABLE_AUTO_COMPACT": "1", "DISABLE_COMPACT": "1"})
-        self.assertEqual(payload["idleCompaction"], False)
-        self.assertEqual(payload["autoCompactEnabled"], False)
-        self.assertEqual(payload["precomputeCompactionEnabled"], False)
+        self.assertEqual(list(self.tmp.glob("**/*child-settings*")), [])
+        self.assertNotIn("idle-compaction-settings-missing", obj.guard.names())
+        self.assertNotIn("idle-compaction-settings-unreadable", obj.guard.names())
+        # the separate-argument form behaves the same
+        obj.argv = ["claude", "--settings", str(source), "--resume", SESSION]
+        argv = obj._child_argv()
+        self.assertEqual(argv[argv.index("--settings") + 1], str(source))
+        self.assertEqual(list(self.tmp.glob("**/*child-settings*")), [])
+
+    def test_child_argv_refuses_a_settings_file_missing_the_required_keys(self):
+        """D3a round 5 (blocking): a --settings FILE without any of the three
+        keys set to false refuses the launch and raises the
+        idle-compaction-settings-missing alarm naming the missing keys; no
+        merged copy is written anywhere."""
+        harness = self.harness(mode="deterministic")
+        obj = harness.obj
+        source = self.tmp / "hooks-template.json"
+        source.write_text(
+            json.dumps(
+                {
+                    "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "claude-hook-stop"}]}]},
+                    "idleCompaction": True,
+                }
+            ),
+            encoding="utf-8",
+        )
+        obj.argv = ["claude", "--settings", str(source), "--resume", SESSION]
+        with self.assertRaises(Exception):
+            obj._child_argv()
+        events = obj.guard.find("idle-compaction-settings-missing")
+        self.assertEqual(len(events), 1, obj.guard.events)
+        # idleCompaction is present but true (not false), the other two absent:
+        # all three are named as missing
+        self.assertEqual(
+            set(events[0]["missing"]),
+            {"idleCompaction", "autoCompactEnabled", "precomputeCompactionEnabled"},
+        )
+        self.assertIn(str(source), events[0]["file"])
+        self.assertIn("idle-compaction-settings-missing", self.warm.OPERATOR_ALERT_EVENTS)
+        self.assertEqual(list(self.tmp.glob("**/*child-settings*")), [])
+        # a key that is present but not exactly false (0, "false", null, 1) also refuses
+        for bad in (0, "false", None, 1):
+            source.write_text(
+                json.dumps(
+                    {"idleCompaction": bad, "autoCompactEnabled": False, "precomputeCompactionEnabled": False}
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(Exception):
+                obj._child_argv()
+        self.assertEqual(len(obj.guard.find("idle-compaction-settings-missing")), 5)
+        self.assertEqual(list(self.tmp.glob("**/*child-settings*")), [])
+
+    def test_child_argv_refuses_a_settings_with_a_non_dict_env(self):
+        """Round 5 nit: a non-dict "env" value raises SettingsUnreadable, so the
+        idle-compaction-settings-unreadable alarm fires, not a bare TypeError --
+        for inline JSON and for a FILE alike."""
+        harness = self.harness(mode="deterministic")
+        obj = harness.obj
+        obj.argv = ["claude", "--settings", '{"env": [1, 2]}', "--resume", SESSION]
+        with self.assertRaises(Exception) as raised:
+            obj._child_argv()
+        self.assertIn("SettingsUnreadable", type(raised.exception).__name__)
+        source = self.tmp / "env-list.json"
+        source.write_text(
+            '{"env": "x", "idleCompaction": false, "autoCompactEnabled": false, "precomputeCompactionEnabled": false}',
+            encoding="utf-8",
+        )
+        obj.argv = ["claude", "--settings", str(source), "--resume", SESSION]
+        with self.assertRaises(Exception) as raised:
+            obj._child_argv()
+        self.assertIn("SettingsUnreadable", type(raised.exception).__name__)
+        events = obj.guard.find("idle-compaction-settings-unreadable")
+        self.assertEqual(len(events), 2, obj.guard.events)
+        self.assertEqual(events[-1]["detail"], "env-not-an-object")
+        self.assertIn(str(source), events[-1]["file"])
+        self.assertEqual(list(self.tmp.glob("**/*child-settings*")), [])
 
     def test_child_argv_refuses_an_unreadable_settings_file(self):
         """D3a: an unreadable/unparseable --settings source refuses the launch
@@ -517,6 +634,11 @@ class OfflineCompactModeTests(unittest.TestCase):
         def dishonest(source, out, archive, **kwargs):
             result = real_compact(source, out, archive, **kwargs)
             result.report["human_words_changed"] = 1
+            # round 5: the gate reads the KEY SETS, so the dishonest report adds
+            # a changed key that was never relocated
+            result.report["human_words_changed_keys"] = (
+                result.report.get("human_words_changed_keys", []) + ["dishonest-uuid:0"]
+            )
             return result
 
         self.module.compact = dishonest
@@ -616,6 +738,14 @@ class OfflineCompactModeTests(unittest.TestCase):
         self.assertTrue(report["fold_prose"])
         self.assertGreater(report["human_blocks_relocated"], 0)
         self.assertEqual(report["human_words_changed"], report["human_blocks_relocated"])
+        # round 5: the compactor reports the changed and relocated blocks as
+        # stable keys (record uuid plus block index) and the sets are EQUAL
+        self.assertGreater(len(report["human_blocks_relocated_keys"]), 0)
+        self.assertEqual(
+            set(report["human_words_changed_keys"]), set(report["human_blocks_relocated_keys"])
+        )
+        for key in report["human_words_changed_keys"]:
+            self.assertRegex(key, r"^[0-9a-f-]{36}:-?\d+$")
         self.assertEqual(report["human_relocation_missing"], [])
         self.assertEqual(report["human_relocation_mismatch"], [])
         self.assertIn("offline-compact:installed", obj.guard.names())
@@ -698,6 +828,11 @@ class OfflineCompactModeTests(unittest.TestCase):
         def edited(source, out, archive, **kwargs):
             result = real_compact(source, out, archive, **kwargs)
             result.report["human_words_changed"] = result.report["human_blocks_relocated"] + 1
+            # round 5: the in-place edit shows up as a changed key that is NOT in
+            # the relocated set (equal counts, different sets -> refuse)
+            result.report["human_words_changed_keys"] = (
+                result.report["human_blocks_relocated_keys"] + ["edited-uuid:0"]
+            )
             return result
 
         self.module.compact = edited
@@ -718,18 +853,60 @@ class OfflineCompactModeTests(unittest.TestCase):
         self.assertIsNotNone(mod)
         accept = mod.human_relocation_accepted
         empty = {"human_relocation_missing": [], "human_relocation_mismatch": []}
-        self.assertTrue(accept({}))  # no keys at all: nothing changed
-        self.assertTrue(accept({"human_words_changed": 0, "human_blocks_relocated": 0, **empty}))
-        self.assertTrue(accept({"human_words_changed": 3, "human_blocks_relocated": 3, **empty}))
+        # round 5: the gate is a PROOF over the key sets, not a count
+        self.assertTrue(accept({"human_words_changed_keys": [], "human_blocks_relocated_keys": [], **empty}))
+        self.assertTrue(
+            accept(
+                {
+                    "human_words_changed_keys": ["u1:0", "u2:3"],
+                    "human_blocks_relocated_keys": ["u2:3", "u1:0"],
+                    **empty,
+                }
+            )
+        )
+        # a report without the key sets fails closed (counts alone are no proof)
+        self.assertFalse(accept({}))
+        self.assertFalse(accept({"human_words_changed": 0, "human_blocks_relocated": 0, **empty}))
+        self.assertFalse(accept({"human_words_changed": 3, "human_blocks_relocated": 3, **empty}))
         # edited in place, not relocated
-        self.assertFalse(accept({"human_words_changed": 1, "human_blocks_relocated": 0, **empty}))
-        self.assertFalse(accept({"human_words_changed": 2, "human_blocks_relocated": 1, **empty}))
+        self.assertFalse(
+            accept(
+                {
+                    "human_words_changed_keys": ["u1:0"],
+                    "human_blocks_relocated_keys": [],
+                    **empty,
+                }
+            )
+        )
+        self.assertFalse(
+            accept(
+                {
+                    "human_words_changed_keys": ["u1:0", "u2:1"],
+                    "human_blocks_relocated_keys": ["u2:1"],
+                    **empty,
+                }
+            )
+        )
+        # round 5 regression: an in-place edit of one block combined with a
+        # relocation of another, with EQUAL counts -- the sets differ, so it
+        # must refuse even though human_words_changed == human_blocks_relocated
+        self.assertFalse(
+            accept(
+                {
+                    "human_words_changed_keys": ["u1:0", "u2:0"],
+                    "human_blocks_relocated_keys": ["u2:0", "u3:0"],
+                    "human_words_changed": 2,
+                    "human_blocks_relocated": 2,
+                    **empty,
+                }
+            )
+        )
         # relocated but missing from the index
         self.assertFalse(
             accept(
                 {
-                    "human_words_changed": 1,
-                    "human_blocks_relocated": 1,
+                    "human_words_changed_keys": ["u1:0"],
+                    "human_blocks_relocated_keys": ["u1:0"],
                     "human_relocation_missing": ["r0-1"],
                     "human_relocation_mismatch": [],
                 }
@@ -739,8 +916,8 @@ class OfflineCompactModeTests(unittest.TestCase):
         self.assertFalse(
             accept(
                 {
-                    "human_words_changed": 1,
-                    "human_blocks_relocated": 1,
+                    "human_words_changed_keys": ["u1:0"],
+                    "human_blocks_relocated_keys": ["u1:0"],
                     "human_relocation_missing": [],
                     "human_relocation_mismatch": ["r0-1"],
                 }
@@ -779,6 +956,30 @@ class OfflineCompactModeTests(unittest.TestCase):
         failures = obj.guard.find("offline-compact:failed")
         self.assertTrue(failures)
         self.assertEqual(failures[-1]["reason"], "chain-mismatch")
+
+    def test_source_changed_at_stop_relaunch_removes_the_installed_jsonl(self):
+        """Round 5 (item 3 defect): when the source changes while the child is
+        stopping, the restore path relaunches the OLD session and must unlink the
+        installed new-session JSONL, like every other post-install failure path
+        -- no stray JSONL may remain for --continue or the resume picker."""
+        harness = self.harness(mode="deterministic", usage_limit_until=time.time() + 600)
+        obj = harness.obj
+        mod = self.warm._compaction_settings_module()
+        real = mod.source_digest_matches
+        mod.source_digest_matches = lambda source, digest: False  # the source "changed" at the stop
+        try:
+            self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+        finally:
+            mod.source_digest_matches = real
+        failures = obj.guard.find("offline-compact:failed")
+        self.assertTrue(failures)
+        self.assertEqual(failures[-1]["reason"], "source-changed-at-stop")
+        self.assertEqual(obj.session_id, SESSION)  # the old session is restored ...
+        self.assertEqual(len(obj.launches), 1)  # ... and relaunched
+        self.assertEqual(
+            harness.installed_sessions(), [], "no stray new-session JSONL may remain"
+        )
+        self.assertEqual(read_written(harness.read_fd), b"")
 
     # -- 5. usage-limited: no /compact is attempted at all ----------------
 
@@ -1336,7 +1537,16 @@ class OfflineCompactModeTests(unittest.TestCase):
         # the floor is a floor: the trigger was never consulted
         self.assertEqual(obj.guard.find("offline-compact:trigger"), [])
 
-    # -- D4b: the operator's size trigger (no default; unset/0 = off) ---------
+    # -- Capacity trigger: actual window required; legacy absolute knobs ignored ---------
+
+    def test_warm_veto_does_not_permanently_latch_engine_running(self):
+        harness=self.harness(mode="deterministic",tokens=300000)
+        owner=harness.obj;owner.cache_idle_seconds=3300;owner.last_normal_stop=time.time()-10
+        self.assertFalse(owner.attempt())
+        self.assertIsNone(owner.offline_compact_stage)
+        owner.last_normal_stop=time.time()-4000
+        self.assertTrue(owner.attempt())
+        self.assertEqual(len(harness.installed_sessions()),1)
 
     def test_size_trigger_unset_leaves_a_warm_cache_not_due(self):
         saved = os.environ.pop("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS", None)
@@ -1379,6 +1589,7 @@ class OfflineCompactModeTests(unittest.TestCase):
                     idle_age=10,
                     cache_idle_seconds=3300,
                     usage_limited=False,
+                    context_window_tokens=625_000,
                     current_tokens=600_000,
                 ),
                 (True, "size-trigger"),
@@ -1390,6 +1601,7 @@ class OfflineCompactModeTests(unittest.TestCase):
                     idle_age=10,
                     cache_idle_seconds=3300,
                     usage_limited=False,
+                    context_window_tokens=625_000,
                     current_tokens=500_000,
                 ),
                 (True, "size-trigger"),
@@ -1401,6 +1613,7 @@ class OfflineCompactModeTests(unittest.TestCase):
                     idle_age=10,
                     cache_idle_seconds=3300,
                     usage_limited=False,
+                    context_window_tokens=625_000,
                     current_tokens=499_999,
                 ),
                 (False, "cache-warm"),
@@ -1412,6 +1625,7 @@ class OfflineCompactModeTests(unittest.TestCase):
                     idle_age=10,
                     cache_idle_seconds=3300,
                     usage_limited=False,
+                    context_window_tokens=625_000,
                     current_tokens=600_000,
                 ),
                 (False, "seat-active"),
@@ -1429,6 +1643,7 @@ class OfflineCompactModeTests(unittest.TestCase):
         try:
             harness = self.harness(mode="deterministic", tokens=900_000)
             obj = harness.obj
+            obj.current_context_window_tokens = 625_000
             obj.cache_idle_seconds = 3300  # warm
             obj.last_normal_stop = time.time() - 120
             self.assertTrue(obj.attempt(command="/compact", purpose="compact"))
@@ -1553,6 +1768,9 @@ class OfflineCompactModeTests(unittest.TestCase):
             cwd = root / "cwd"
             (home / ".claude").mkdir(parents=True)
             (cwd / ".claude").mkdir(parents=True)
+            # pin the managed-settings path so the test never reads the host's
+            saved_managed = os.environ.get(mod.MANAGED_SETTINGS_ENV)
+            os.environ[mod.MANAGED_SETTINGS_ENV] = str(root / "no-managed-settings.json")
             (home / ".claude" / "settings.json").write_text(
                 json.dumps({"env": {"DISABLE_AUTO_COMPACT": "0", "OTHER": "x"}})
             )
@@ -1572,7 +1790,8 @@ class OfflineCompactModeTests(unittest.TestCase):
                     ["claude", "--settings", str(settings_file), "--resume", SESSION]
                 )
             finally:
-                for var, saved in ((mod.HOME_OVERRIDE_ENV, saved_home), (mod.CWD_OVERRIDE_ENV, saved_cwd)):
+                for var, saved in ((mod.HOME_OVERRIDE_ENV, saved_home), (mod.CWD_OVERRIDE_ENV, saved_cwd),
+                                   (mod.MANAGED_SETTINGS_ENV, saved_managed)):
                     if saved is None:
                         os.environ.pop(var, None)
                     else:
@@ -1602,6 +1821,9 @@ class OfflineCompactModeTests(unittest.TestCase):
             cwd = root / "cwd"
             (home / ".claude").mkdir(parents=True)
             (cwd / ".claude").mkdir(parents=True)
+            # pin the managed-settings path so the test never reads the host's
+            saved_managed = os.environ.get(mod.MANAGED_SETTINGS_ENV)
+            os.environ[mod.MANAGED_SETTINGS_ENV] = str(root / "no-managed-settings.json")
             (home / ".claude" / "settings.json").write_text(
                 json.dumps({"env": {"DISABLE_AUTO_COMPACT": "1", "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "1"}})
             )
@@ -1624,7 +1846,58 @@ class OfflineCompactModeTests(unittest.TestCase):
                 self.assertIn("settings.local.json", events[0]["file"])
                 self.assertNotIn("80", json.dumps(events[0]))
             finally:
-                for var, value in zip((mod.HOME_OVERRIDE_ENV, mod.CWD_OVERRIDE_ENV), saved):
+                for var, value in zip(
+                    (mod.HOME_OVERRIDE_ENV, mod.CWD_OVERRIDE_ENV, mod.MANAGED_SETTINGS_ENV),
+                    (*saved, saved_managed),
+                ):
+                    if value is None:
+                        os.environ.pop(var, None)
+                    else:
+                        os.environ[var] = value
+
+    def test_managed_settings_file_is_scanned_and_the_path_is_overridable(self):
+        """D3c round 5 nit: /etc/claude-code/managed-settings.json (the highest
+        precedence) is scanned for env conflicts too, and the path is
+        overridable for tests (env var and keyword)."""
+        mod = self.warm._compaction_settings_module()
+        self.assertEqual(str(mod.DEFAULT_MANAGED_SETTINGS), "/etc/claude-code/managed-settings.json")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            cwd = root / "cwd"
+            (home / ".claude").mkdir(parents=True)
+            (cwd / ".claude").mkdir(parents=True)
+            managed = root / "managed-settings.json"
+            managed.write_text(json.dumps({"env": {"DISABLE_AUTO_COMPACT": "0"}}), encoding="utf-8")
+            saved = (
+                os.environ.get(mod.HOME_OVERRIDE_ENV),
+                os.environ.get(mod.CWD_OVERRIDE_ENV),
+                os.environ.get(mod.MANAGED_SETTINGS_ENV),
+            )
+            os.environ[mod.HOME_OVERRIDE_ENV] = str(home)
+            os.environ[mod.CWD_OVERRIDE_ENV] = str(cwd)
+            os.environ[mod.MANAGED_SETTINGS_ENV] = str(managed)
+            try:
+                conflicts = mod.env_conflicts(["claude", "--resume", SESSION])
+                self.assertEqual(
+                    conflicts, [{"file": str(managed), "key": "DISABLE_AUTO_COMPACT"}]
+                )
+                # the managed= keyword overrides the environment
+                other = root / "other-managed.json"
+                other.write_text(
+                    json.dumps({"env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "300000"}}), encoding="utf-8"
+                )
+                conflicts = mod.env_conflicts(["claude", "--resume", SESSION], managed=other)
+                self.assertEqual(
+                    conflicts, [{"file": str(other), "key": "CLAUDE_CODE_AUTO_COMPACT_WINDOW"}]
+                )
+                # settings_sources lists the managed file first
+                labels = [label for label, _data in mod.settings_sources(["claude", "--resume", SESSION])]
+                self.assertEqual(labels[0], str(managed))
+            finally:
+                for var, value in zip(
+                    (mod.HOME_OVERRIDE_ENV, mod.CWD_OVERRIDE_ENV, mod.MANAGED_SETTINGS_ENV), saved
+                ):
                     if value is None:
                         os.environ.pop(var, None)
                     else:
@@ -1996,7 +2269,7 @@ class FakeSelector:
         return []
 
 
-class StopFailureOwnershipTests(unittest.TestCase):
+class StopFailureOwnershipTests(AlarmLeakGuard):
     def test_failed_stop_keeps_pid_and_pty(self):
         from unittest.mock import patch
         import types
@@ -2011,6 +2284,265 @@ class StopFailureOwnershipTests(unittest.TestCase):
              patch.object(warm, "monotonic", side_effect=lambda:next(ticks)):
             self.assertFalse(warm.Supervisor._stop_child_for_relaunch(owner))
         self.assertEqual((owner.pid, owner.master_fd, owner.child_tty), (42, 8, "pty"))
+
+
+class CapacityTriggerTests(AlarmLeakGuard):
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "warm_capacity_trigger")
+        cls.mod = cls.warm._compaction_settings_module()
+
+    def owner(self):
+        import types
+        return types.SimpleNamespace(session_id=SESSION, enabled=True, dirty=True, status="idle",
+            last_normal_stop=time.time()-10, completed_turn_epoch=1, compacting=False,
+            recovery_pending=False, transcript_quiescence_deadline=None,
+            mailcortex_input_dirty=False, offline_compact_retry_count=0,
+            current_tokens=160000, current_context_window_tokens=200000,
+            screen_classifier=types.SimpleNamespace(prompt_input_state=lambda:"empty"),
+            _pty_still_owned=lambda:True,
+            _read_snapshot=lambda:({},None), timer_deadline=time.time()+3300,
+            timer_generation=1, timer_kind="compact", _guard_log=lambda *a,**k:None,
+            _write_state=lambda:None)
+
+    def test_exact_eighty_percent_for_each_reported_capacity(self):
+        for capacity,threshold in [(1000000,800000),(200000,160000)]:
+            self.assertEqual(self.mod.size_trigger_tokens(capacity), threshold)
+            for tokens,expected in [(threshold-1,False),(threshold,True),(threshold+1,True)]:
+                owner=self.owner();owner.current_context_window_tokens=capacity;owner.current_tokens=tokens
+                self.assertEqual(self.mod.size_due(owner),expected)
+        for capacity in [None,True,False,0,-1,200000.5,"200000"]:
+            self.assertEqual(self.mod.size_trigger_tokens(capacity),0)
+
+    def test_pressure_shortens_ttl_and_late_capacity_can_arm(self):
+        owner=self.owner();owner.current_context_window_tokens=None
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        owner.current_context_window_tokens=200000
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+        self.assertLess(owner.timer_deadline-time.time(),1)
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+
+    def test_pressure_preserves_active_draft_and_retry_guards(self):
+        for field,value in [("status","active"),("mailcortex_input_dirty",True),
+                            ("offline_compact_retry_count",1),("completed_turn_epoch",0),
+                            ("recovery_pending",True),("transcript_quiescence_deadline",time.time()+1)]:
+            owner=self.owner();setattr(owner,field,value);deadline=owner.timer_deadline
+            self.assertFalse(self.mod.schedule_size_compaction(owner),(field,value))
+            self.assertEqual(owner.timer_deadline,deadline)
+        owner=self.owner();owner.screen_classifier.prompt_input_state=lambda:"dirty"
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        owner=self.owner();owner._read_snapshot=lambda:(None,"status-session-mismatch")
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        owner=self.owner();owner.offline_size_attempt_epoch=(owner.session_id,owner.completed_turn_epoch)
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        owner.completed_turn_epoch += 1
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+        owner=self.owner();owner.offline_size_attempt_epoch=(owner.session_id,owner.completed_turn_epoch)
+        owner.session_id="new-session"
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+
+    def test_fresh_pressure_is_not_deferred_by_cache_refresh(self):
+        from unittest.mock import patch
+        owner=self.owner();owner.current_model="claude-test";owner.cache_profile="long"
+        owner.cache_policy={"mode":"old"};owner._idle_anchor=lambda:time.time()-10
+        with patch.object(self.warm,"measured_cache_window",return_value=(3300,3600,{"mode":"test"})):
+            self.assertTrue(self.warm.Supervisor._refresh_cache_policy_for_action(owner))
+        self.assertEqual(owner.timer_generation,1)
+
+    def test_stale_pressure_callback_cannot_start_a_pass(self):
+        owner=self.owner();owner.timer_generation=2
+        self.assertFalse(self.warm.Supervisor.attempt(owner,expected_generation=1))
+        self.assertEqual(owner.last_gate_rejection_reason,"stale-timer")
+
+    def test_missing_or_foreign_snapshot_clears_cached_capacity(self):
+        owner=self.owner();owner.channel="claude-test";owner.session_id=SESSION
+        with tempfile.TemporaryDirectory() as tmp:
+            owner.snapshot_path=Path(tmp)/"status.json"
+            self.assertIsNotNone(self.warm.Supervisor._read_snapshot(owner)[1])
+            self.assertIsNone(owner.current_context_window_tokens)
+            owner.current_context_window_tokens=1000000
+            owner.snapshot_path.write_text(json.dumps({"channel":owner.channel,"session_id":"foreign"}))
+            self.assertEqual(self.warm.Supervisor._read_snapshot(owner)[1],"status-session-mismatch")
+            self.assertIsNone(owner.current_context_window_tokens)
+            # Review finding (c): a bool, NaN, +/-inf, negative or non-numeric
+            # update_timestamp is invalid telemetry; the cached capacity is
+            # cleared with it so the pressure trigger cannot fire on it.
+            def snap(**over):
+                payload={"channel":owner.channel,"session_id":owner.session_id,
+                         "current_input_context_tokens":160000,
+                         "context_window_tokens":200000,
+                         "update_timestamp":time.time()}
+                payload.update(over)
+                owner.snapshot_path.write_text(json.dumps(payload))
+                return self.warm.Supervisor._read_snapshot(owner)
+            for bad in (True,False,0,-1,"now",None,float("nan"),float("inf"),float("-inf"),1e999):
+                payload,error=snap(update_timestamp=bad)
+                self.assertEqual(error,"status-timestamp-invalid",bad)
+                self.assertIsNone(payload,bad)
+                self.assertIsNone(owner.current_context_window_tokens,bad)
+                self.assertFalse(self.mod.size_due(owner),bad)
+            # ...and an unusable capacity value is dropped the same way.
+            for bad_capacity in (None,True,False,0,-1,200000.5,"200000"):
+                payload,error=snap(context_window_tokens=bad_capacity)
+                self.assertIsNone(error,bad_capacity)
+                self.assertIsNone(owner.current_context_window_tokens,bad_capacity)
+                self.assertFalse(self.mod.size_due(owner),bad_capacity)
+            # A fresh, valid snapshot still reports capacity and arms the trigger.
+            payload,error=snap()
+            self.assertIsNone(error)
+            self.assertEqual(owner.current_context_window_tokens,200000)
+            self.assertTrue(self.mod.size_due(owner))
+
+    def test_once_per_stop_marker_is_keyed_by_session_id_and_epoch(self):
+        # Review finding (a): the once-per-Stop marker carries BOTH the session
+        # id and the turn epoch, so a new session that reuses an epoch number
+        # never inherits an old Stop's marker.
+        owner=self.owner();owner.offline_size_attempt_epoch=(owner.session_id,owner.completed_turn_epoch)
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        owner.session_id="new-session"  # same epoch number, different session
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+        owner=self.owner();owner.offline_size_attempt_epoch=("other-session",owner.completed_turn_epoch+1)
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+
+    def test_owner_input_quiet_logs_which_condition_vetoed(self):
+        """Round 5 (item 3 watch): a veto names the condition that fired -- draft,
+        queued input, or PTY readable via select -- in the guard event's fields,
+        so a spurious veto (a repainting TUI) can be told from a real one."""
+        import types
+        cases = [
+            ({"screen_classifier": types.SimpleNamespace(prompt_input_state=lambda: "dirty")}, "draft"),
+            ({"mailcortex_input_dirty": True}, "queued-input"),
+            ({"selector": types.SimpleNamespace(select=lambda timeout: [("master",)])}, "pty-readable"),
+            ({"status": "active"}, "status-not-idle"),
+        ]
+        for patch, condition in cases:
+            owner = self.owner()
+            events = []
+            owner._guard_log = lambda event, **fields: events.append((event, fields))
+            for key, value in patch.items():
+                setattr(owner, key, value)
+            self.assertFalse(self.mod.owner_input_quiet(owner), patch)
+            self.assertIn(("owner-input-not-quiet", {"condition": condition}), events, patch)
+            # clearing the condition makes the seat quiet again
+            for key in patch:
+                if key == "screen_classifier":
+                    owner.screen_classifier = types.SimpleNamespace(prompt_input_state=lambda: "empty")
+                elif key == "selector":
+                    owner.selector = None
+                else:
+                    setattr(owner, key, {"status": "idle", "mailcortex_input_dirty": False}[key])
+            self.assertTrue(self.mod.owner_input_quiet(owner), patch)
+
+    def test_the_snapshot_read_is_cached_per_stop_epoch(self):
+        """Round 5 (item 4 nit): the idle loop runs schedule_size_compaction every
+        tick; the _read_snapshot result is cached per Stop epoch, so the state is
+        not rewritten on every tick."""
+        owner = self.owner()
+        reads = []
+
+        def snap():
+            reads.append(1)
+            owner.status_snapshot_epoch = owner.completed_turn_epoch
+            return ({}, None)
+
+        owner._read_snapshot = snap
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+        self.assertEqual(len(reads), 1)
+        owner.timer_deadline = None  # the fire consumed the timer
+        owner.timer_kind = None
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+        self.assertEqual(len(reads), 1, "the second tick must reuse the cached snapshot")
+        # a NEW Stop epoch re-reads exactly once
+        owner.completed_turn_epoch += 1
+        owner.status_snapshot_epoch = None
+        owner.timer_deadline = None
+        owner.timer_kind = None
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+        self.assertEqual(len(reads), 2)
+
+    def test_a_cached_snapshot_read_is_never_a_cached_decision(self):
+        """Round 6 (R5-1, BLOCKING): the snapshot READ is cached per Stop epoch,
+        never the 80% decision.  A tick below 80% of the window returns False
+        even when the read is already cached for this epoch, and a second tick
+        in the same epoch returns False too; the due case still arms.  A read
+        that failed in this epoch is cached as failed and never counts as
+        valid."""
+        owner = self.owner()
+        owner.current_tokens = 100_000  # 50% of the 200k window: NOT due
+        owner.timer_deadline = None
+        owner.timer_kind = None
+        reads = []
+
+        def snap():
+            reads.append(1)
+            owner.status_snapshot_epoch = owner.completed_turn_epoch
+            return ({}, None)
+
+        owner._read_snapshot = snap
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        self.assertEqual(len(reads), 1)
+        self.assertIsNone(owner.timer_deadline)
+        self.assertIsNone(owner.timer_kind)
+        # second tick in the SAME epoch: the read is cached, but the decision is
+        # re-evaluated on the stored tokens -- still False, no arm
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        self.assertEqual(len(reads), 1, "the read is cached; the decision is not")
+        self.assertIsNone(owner.timer_deadline)
+        self.assertIsNone(owner.timer_kind)
+        # the existing due case still arms (exactly 80%)
+        owner.current_tokens = 160_000
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+        self.assertEqual(owner.timer_kind, "compact")
+        # a failed read is cached per epoch too: it never arms and is not
+        # retried within the same epoch
+        failing = self.owner()
+        failing.current_tokens = 160_000  # would be due if the read were valid
+        failing.timer_deadline = None
+        failing.timer_kind = None
+        attempts = []
+
+        def bad_snap():
+            attempts.append(1)
+            return (None, "status-session-mismatch")
+
+        failing._read_snapshot = bad_snap
+        self.assertFalse(self.mod.schedule_size_compaction(failing))
+        self.assertIsNone(failing.timer_kind)
+        self.assertFalse(self.mod.schedule_size_compaction(failing))
+        self.assertEqual(len(attempts), 1, "a failed read is cached per epoch too")
+        self.assertIsNone(failing.timer_kind)
+
+    def test_draft_or_queued_input_between_arm_and_fire_skips_the_pass(self):
+        # Review finding (b) + boundary: the timer armed on an empty prompt,
+        # then a draft or queued operator input appeared before the fire.  The
+        # fire must recheck both BEFORE the synchronous pass starts and skip.
+        import types
+        patches=[
+            {"screen_classifier":types.SimpleNamespace(prompt_input_state=lambda:"dirty")},
+            {"mailcortex_input_dirty":True},
+            {"selector":types.SimpleNamespace(select=lambda timeout:[("master",)])},
+        ]
+        for patch in patches:
+            owner=self.owner()
+            owner.offline_compact_stage=None
+            owner.pid=os.getpid()
+            owner.usage_limit_until=None
+            owner.cache_idle_seconds=3300
+            owner.transcript_gate_active=lambda:False
+            owner._offline_compact_trigger=lambda:(True,"size-trigger")
+            owner._offline_idle_age=lambda:10.0
+            events=[]
+            owner._guard_offline=lambda event,**kw:events.append(event)
+            with tempfile.TemporaryDirectory() as tmp:
+                source=Path(tmp)/"transcript.jsonl";source.write_text("{}\n")
+                owner._offline_transcript_path=lambda:source
+                # Arm first on an empty prompt, THEN the draft/queued input
+                # appears between arm and fire.
+                self.assertTrue(self.mod.schedule_size_compaction(owner),patch)
+                for key,value in patch.items(): setattr(owner,key,value)
+                outcome,reason=self.warm.Supervisor._offline_compact_attempt(owner)
+            self.assertEqual((outcome,reason),("refused","pending-input-or-pty"),patch)
+            self.assertNotIn("start",events,patch)
 
 
 if __name__ == "__main__":

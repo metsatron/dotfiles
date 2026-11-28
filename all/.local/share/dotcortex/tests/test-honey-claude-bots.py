@@ -10,7 +10,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.request
 from pathlib import Path
+from unittest import mock
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[5]
@@ -87,7 +89,42 @@ class Home:
         self.tmp.cleanup()
 
 
-class LauncherTests(unittest.TestCase):
+class AlarmLeakGuard(unittest.TestCase):
+    """Round 6 (test-alarm leak): these tests launch the Honey seats' warm
+    launchers, whose claude-warm alarms page the operator through
+    TELEGRAM_STATE_DIR / CLAUDE_IDLE_ALERT_STATE_DIR / CLAUDE_WARM_HERDR_AGENT
+    inherited from the environment.  Every test clears them, ledgers locally
+    into a temp file, and records any outward HTTP request; a cleanup asserts
+    at the end that operator_alert sent nothing outward."""
+
+    def setUp(self):
+        super().setUp()
+        self._alarm_env = mock.patch.dict(os.environ, {})
+        self._alarm_env.start()
+        self.addCleanup(self._alarm_env.stop)
+        for var in ("TELEGRAM_STATE_DIR", "CLAUDE_IDLE_ALERT_STATE_DIR", "CLAUDE_WARM_HERDR_AGENT"):
+            os.environ.pop(var, None)
+        self._alarm_ledger = tempfile.TemporaryDirectory()
+        self.addCleanup(self._alarm_ledger.cleanup)
+        os.environ["CLAUDE_IDLE_ALERT_LEDGER"] = str(
+            Path(self._alarm_ledger.name) / "operator-alerts.jsonl")
+        self.outward_requests = []
+        self._real_urlopen = urllib.request.urlopen
+
+        def _record_outward(request, timeout=None):
+            self.outward_requests.append(getattr(request, "full_url", str(request)))
+            raise OSError("test guard: outward alarm send refused")
+
+        urllib.request.urlopen = _record_outward
+        self.addCleanup(setattr, urllib.request, "urlopen", self._real_urlopen)
+        self.addCleanup(self._assert_nothing_paged_outward)
+
+    def _assert_nothing_paged_outward(self):
+        self.assertEqual(self.outward_requests, [],
+                         "operator_alert sent a request outward during a test")
+
+
+class LauncherTests(AlarmLeakGuard):
     def test_each_bot_launches_its_telegram_warm_session(self):
         box = Home()
         try:
@@ -260,7 +297,7 @@ class LauncherTests(unittest.TestCase):
             box.close()
 
 
-class ServiceTests(unittest.TestCase):
+class ServiceTests(AlarmLeakGuard):
     def test_one_body_for_the_three_services(self):
         self.assertEqual(sorted(p.name for p in OPENRC.iterdir()), ["honey-bot", "honey-claude-install"])
 
@@ -325,7 +362,7 @@ class ServiceTests(unittest.TestCase):
                 self.assertNotEqual(real.returncode, 0)
 
 
-class LaneTests(unittest.TestCase):
+class LaneTests(AlarmLeakGuard):
     """The lane is a host service: never stowed, never on anyone's PATH."""
 
     def test_no_honey_overlay_launchers(self):
@@ -379,7 +416,7 @@ class LaneTests(unittest.TestCase):
         self.assertIsNone(re.search(r"\b\d{1,3}(\.\d{1,3}){3}\b", text))
 
 
-class SparseTests(unittest.TestCase):
+class SparseTests(AlarmLeakGuard):
     """The sparse system checkout carries everything the lane runs from DotCortex."""
 
     # all/.local/bin names that occur here only as English, or (mailcortex) as
@@ -465,9 +502,9 @@ class SparseTests(unittest.TestCase):
             chan = run / "claude-idle-compaction" / channel
             chan.mkdir(parents=True)
             (chan / "state.json").write_text(json.dumps({"session_id": session, "pid": os.getpid(), "pty_master_owned": True}))
-            def feed(session_id):
+            def feed(session_id, capacity=200000):
                 payload = {"session_id": session_id, "cwd": tmp, "workspace": {"current_dir": tmp}, "model": {"display_name": "Claude Haiku 5.5"},
-                           "context_window": {"total_input_tokens": 41234, "used_percentage": 4.1}}
+                           "context_window": {"total_input_tokens": 41234, "context_window_size": capacity, "used_percentage": 4.1}}
                 env = {"PATH": os.environ["PATH"], "XDG_RUNTIME_DIR": str(run), "HOME": tmp}
                 return subprocess.run(["bash", str(ROOT / "all/.local/bin/claude-statusline")], input=json.dumps(payload), text=True, capture_output=True, env=env, timeout=30)
             result = feed("00000000-0000-0000-0000-000000000000")
@@ -477,6 +514,10 @@ class SparseTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0)
             snap = json.loads((chan / "status.json").read_text())
             self.assertEqual((snap["channel"], snap["session_id"], snap["current_input_context_tokens"]), (channel, session, 41234))
+            self.assertEqual(snap["context_window_tokens"], 200000)
+            for invalid in (None, True, "200000", 0, -1, 200000.5):
+                self.assertEqual(feed(session,invalid).returncode,0)
+                self.assertIsNone(json.loads((chan/"status.json").read_text())["context_window_tokens"])
             self.assertEqual(snap["model"], "Haiku 5.5")
             self.assertEqual(stat.S_IMODE((chan / "status.json").stat().st_mode), 0o600)
 
