@@ -7794,6 +7794,169 @@ def main_chain(records: list[dict]) -> tuple[list[str], list[dict]]:
     )
 
 
+@dataclass(frozen=True)
+class LoaderView:
+    """Resume order and additional protected native dependencies by source position."""
+
+    chain: tuple[int, ...]
+    dependencies: frozenset[int]
+    protected: frozenset[int]
+
+    @property
+    def positions(self) -> frozenset[int]:
+        return frozenset(self.chain) | self.dependencies
+
+
+def _compact_preservation(
+    metadata: dict, records: list[dict], positions: dict[str, int],
+) -> tuple[str | None, list[str], list[str]]:
+    listed = metadata.get("preservedMessages")
+    if listed is not None:
+        if not isinstance(listed, dict):
+            raise ChainError("preservedMessages is not an object")
+        primary = listed.get("uuids")
+        auxiliary = listed.get("allUuids", [])
+        if not isinstance(primary, list) or not isinstance(auxiliary, list):
+            raise ChainError("preservedMessages UUID fields are not lists")
+        if any(not isinstance(uuid, str) or not uuid for uuid in primary + auxiliary):
+            raise ChainError("preservedMessages has an invalid UUID")
+        return listed.get("anchorUuid"), primary, auxiliary
+
+    segment = metadata.get("preservedSegment")
+    if segment is None:
+        return None, [], []
+    if not isinstance(segment, dict):
+        raise ChainError("preservedSegment is not an object")
+    head, tail = segment.get("headUuid"), segment.get("tailUuid")
+    if not isinstance(head, str) or not isinstance(tail, str) or not head or not tail:
+        raise ChainError("preservedSegment has invalid endpoints")
+    reverse = []
+    seen = set()
+    cursor = tail
+    while isinstance(cursor, str) and cursor in positions and cursor not in seen:
+        seen.add(cursor)
+        reverse.append(cursor)
+        if cursor == head:
+            return segment.get("anchorUuid"), list(reversed(reverse)), []
+        cursor = records[positions[cursor]].get("parentUuid")
+    raise ChainError("preservedSegment tail does not reach its head")
+
+
+def _context_dependencies(
+    records: list[dict], positions: dict[str, int], chain: tuple[int, ...],
+) -> frozenset[int]:
+    """Conservatively count attached metadata and split tool response records."""
+    def blocks(record, kind, field):
+        message = record.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        return {
+            block[field] for block in content
+            if isinstance(block, dict) and block.get("type") == kind
+            and isinstance(block.get(field), str)
+        } if isinstance(content, list) else set()
+
+    def response(record):
+        message = record.get("message")
+        if record.get("type") != "assistant" or not isinstance(message, dict):
+            return None
+        identity = message.get("id")
+        if isinstance(identity, str) and identity:
+            return (identity, record.get("agentId"), bool(record.get("isSidechain")))
+        return None
+
+    children: dict[str, list[int]] = {}
+    responses: dict[tuple, list[int]] = {}
+    tool_results: dict[str, list[int]] = {}
+    for position in positions.values():
+        record = records[position]
+        parent = record.get("parentUuid")
+        if isinstance(parent, str) and record.get("type") in {"attachment", "system"}:
+            children.setdefault(parent, []).append(position)
+        response_id = response(record)
+        if response_id is not None:
+            responses.setdefault(response_id, []).append(position)
+        for tool_id in blocks(record, "tool_result", "tool_use_id"):
+            tool_results.setdefault(tool_id, []).append(position)
+
+    seen = set(chain)
+    queue = list(chain)
+    while queue:
+        record = records[queue.pop()]
+        related = list(children.get(record.get("uuid"), ()))
+        related.extend(responses.get(response(record), ()))
+        for tool_id in blocks(record, "tool_use", "id"):
+            related.extend(tool_results.get(tool_id, ()))
+        for item in related:
+            if item not in seen and not records[item].get("isSidechain"):
+                seen.add(item)
+                queue.append(item)
+    return frozenset(seen.difference(chain))
+
+
+def loader_visible_positions(
+    records: list[dict], chain: list[str], excluded: set[int] | None = None,
+) -> LoaderView:
+    """Resolve the newest boundary and preserved tail without rewriting records.
+
+    Native file resume prefers preservedMessages.uuids over the legacy segment.
+    Auxiliary event IDs may be absent. Count and protect those still present.
+    """
+    skipped = excluded or set()
+    positions = {
+        record["uuid"]: position for position, record in enumerate(records)
+        if position not in skipped and isinstance(record.get("uuid"), str) and record["uuid"]
+    }
+    if not chain:
+        if any(all_text(record) or attachment_chars(record) for record in records):
+            raise ChainError("conversation has no linked resume tip")
+        return LoaderView((), frozenset(), frozenset())
+
+    boundary = next(
+        (position for position in reversed(positions.values())
+         if records[position].get("type") == "system"
+         and records[position].get("subtype") == "compact_boundary"), None,
+    )
+    auxiliary = []
+    preserved = []
+    anchor = None
+    selection = list(reversed(chain))
+    if boundary is not None:
+        boundary_record = records[boundary]
+        boundary_id = boundary_record["uuid"]
+        if boundary_id not in chain:
+            raise ChainError("latest compact boundary is outside the foreground chain")
+        metadata = boundary_record.get("compactMetadata")
+        if metadata is not None and not isinstance(metadata, dict):
+            raise ChainError("compactMetadata is not an object")
+        anchor, preserved, auxiliary = _compact_preservation(metadata or {}, records, positions)
+        selection = selection[selection.index(boundary_id):]
+        if (preserved or auxiliary) and (not isinstance(anchor, str) or anchor not in selection):
+            raise ChainError("preserved messages have no foreground anchor")
+        if len(preserved) != len(set(preserved)) or any(uuid not in positions for uuid in preserved):
+            raise ChainError("preserved UUID is missing or repeated")
+        if anchor in preserved or boundary_id in preserved:
+            raise ChainError("preserved messages include their anchor or boundary")
+        kept = set(preserved)
+        selection = [uuid for uuid in selection if uuid not in kept]
+        if preserved:
+            insertion = selection.index(anchor) + 1
+            selection[insertion:insertion] = preserved
+        retained = kept | set(auxiliary)
+        positions = {
+            uuid: position for uuid, position in positions.items()
+            if position >= boundary or uuid in retained
+        }
+
+    active = tuple(positions[uuid] for uuid in selection)
+    if any(records[position].get("isSidechain") for position in active):
+        raise ChainError("resume tip or preserved messages cross a sidechain")
+    protected = {positions[uuid] for uuid in preserved + auxiliary if uuid in positions}
+    if isinstance(anchor, str) and anchor in positions:
+        protected.add(positions[anchor])
+    dependencies = _context_dependencies(records, positions, active) | (protected - set(active))
+    return LoaderView(active, frozenset(dependencies), frozenset(protected) | dependencies)
+
+
 def repair_orphan_chain(lines: list[str]) -> tuple[list[str], list[dict]]:
     """Reconnect a trailing orphan fragment to the real tip by rewriting ONE parentUuid.
 
