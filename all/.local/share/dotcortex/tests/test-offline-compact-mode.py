@@ -270,17 +270,83 @@ class OfflineCompactModeTests(unittest.TestCase):
         self.harnesses.append(harness)
         return harness
 
-    # -- 1. the native default is untouched -------------------------------
+    # -- 1. the mode is always deterministic; native is refused -------------
 
-    def test_native_mode_still_injects_compact(self):
-        harness = self.harness(mode="native")
+    def test_default_mode_is_deterministic_and_native_env_is_refused(self):
+        saved = os.environ.get("CLAUDE_IDLE_COMPACT_MODE")
+        try:
+            cases = (
+                (None, "deterministic"),
+                ("", "deterministic"),
+                ("native", "deterministic"),
+                ("NATIVE", "deterministic"),
+                ("300k", "deterministic"),
+                ("deterministic", "deterministic"),
+                (" deterministic ", "deterministic"),
+            )
+            for value, expected in cases:
+                if value is None:
+                    os.environ.pop("CLAUDE_IDLE_COMPACT_MODE", None)
+                else:
+                    os.environ["CLAUDE_IDLE_COMPACT_MODE"] = value
+                self.assertEqual(self.warm.compaction_mode(), expected, value)
+        finally:
+            if saved is None:
+                os.environ.pop("CLAUDE_IDLE_COMPACT_MODE", None)
+            else:
+                os.environ["CLAUDE_IDLE_COMPACT_MODE"] = saved
+        self.assertEqual(self.warm.OFFLINE_COMPACT_MODES, frozenset({"deterministic"}))
+
+    def test_a_failed_pass_never_injects_anything_into_the_pty(self):
+        harness = self.harness(mode="deterministic", usage_limit_until=None)
         obj = harness.obj
-        self.assertTrue(obj.attempt(command="/compact", purpose="compact"))
-        self.assertEqual(read_written(harness.read_fd), b"/compact\r")
-        self.assertIn("injection-attempted", obj.guard.names())
-        self.assertFalse(any(name.startswith("offline-compact:") for name in obj.guard.names()))
+        real_compact = self.module.compact
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("compactor exploded")
+
+        self.module.compact = boom
+        try:
+            self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+        finally:
+            self.module.compact = real_compact
+
+        # the deterministic failure is the end of the road: no /compact, no
+        # /compact decider-local-only, no waiting, no native fallback, no re-arm
+        self.assertEqual(read_written(harness.read_fd), b"")
         self.assertEqual(harness.installed_sessions(), [])
         self.assertEqual(obj.session_id, SESSION)
+        self.assertEqual(harness.stops, 0)
+        self.assertEqual(obj.launches, [])
+        self.assertIsNone(obj.timer_deadline)
+        failures = obj.guard.find("offline-compact:failed")
+        self.assertTrue(failures)
+        self.assertEqual(failures[-1]["reason"], "compactor-error:RuntimeError")
+        for event in (
+            "offline-compact:native-fallback",
+            "offline-compact:waiting",
+            "injection-attempted",
+            "compaction-requested",
+        ):
+            self.assertNotIn(event, obj.guard.names())
+        # the failure still alarms the operator: _guard_offline("failed", ...)
+        # logs offline-compact:failed, which _guard_log routes to operator_alert
+        self.assertIn("offline-compact:failed", self.warm.OPERATOR_ALERT_EVENTS)
+
+    def test_child_argv_disables_idle_compaction_via_settings(self):
+        harness = self.harness(mode="deterministic")
+        argv = harness.obj._child_argv()
+        self.assertIn("--settings", argv)
+        self.assertEqual(argv[argv.index("--settings") + 1], '{"idleCompaction":false}')
+
+    def test_child_argv_leaves_an_existing_settings_flag_alone_and_logs_it(self):
+        harness = self.harness(mode="deterministic")
+        obj = harness.obj
+        obj.argv = ["claude", "--settings", '{"other":true}', "--resume", SESSION]
+        argv = obj._child_argv()
+        self.assertEqual(argv.count("--settings"), 1)
+        self.assertEqual(argv[argv.index("--settings") + 1], '{"other":true}')
+        self.assertIn("idle-compaction-settings-present", obj.guard.names())
 
     # -- 2. deterministic installs a compacted copy, never writes /compact -
 
@@ -430,13 +496,13 @@ class OfflineCompactModeTests(unittest.TestCase):
         self.assertEqual(obj.launches, [])
         self.assertEqual(obj.session_id, SESSION)
         self.assertIn("offline-compact:failed", obj.guard.names())
-        waiting = obj.guard.find("offline-compact:waiting")
-        self.assertTrue(waiting)
-        self.assertEqual(waiting[-1]["reason"], "compactor-error")
+        # no waiting branch and no native fallback: the failure is final
+        self.assertNotIn("offline-compact:waiting", obj.guard.names())
+        self.assertNotIn("offline-compact:native-fallback", obj.guard.names())
         self.assertNotIn("injection-attempted", obj.guard.names())
         self.assertNotIn("compaction-requested", obj.guard.names())
 
-    # -- failure without a usage hold falls back to the native path -------
+    # -- a session already under the ceiling never spends a paid /compact ---
 
     def test_deterministic_session_under_ceiling_never_spends_paid_compact(self):
         harness = self.harness(mode="deterministic", usage_limit_until=None)
@@ -468,22 +534,6 @@ class OfflineCompactModeTests(unittest.TestCase):
         ]
         self.assertTrue(refused, obj.guard.events)
         self.assertNotIn("offline-compact:native-fallback", obj.guard.names())
-        self.assertEqual(harness.installed_sessions(), [])
-
-    def test_deterministic_failure_without_usage_hold_falls_back_to_native(self):
-        harness = self.harness(mode="deterministic", usage_limit_until=None)
-        obj = harness.obj
-        real_compact = self.module.compact
-        self.module.compact = lambda *args, **kwargs: (_ for _ in ()).throw(
-            RuntimeError("compactor exploded")
-        )
-        try:
-            self.assertTrue(obj.attempt(command="/compact", purpose="compact"))
-        finally:
-            self.module.compact = real_compact
-
-        self.assertEqual(read_written(harness.read_fd), b"/compact\r")
-        self.assertIn("offline-compact:native-fallback", obj.guard.names())
         self.assertEqual(harness.installed_sessions(), [])
 
     # -- 6. the ceiling trims the keep-set and the report shows both sizes -
@@ -733,9 +783,12 @@ class OfflineCompactModeTests(unittest.TestCase):
         self.warm.os.execvpe = fake_exec
         self.warm.os._exit = lambda code: None
         self.warm.os.set_blocking = lambda fd, value: None
+        # an inherited native window var must NOT reach the child
+        os.environ["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = "800000"
         try:
             self.warm.Supervisor.launch(obj)
         finally:
+            os.environ.pop("CLAUDE_CODE_AUTO_COMPACT_WINDOW", None)
             self.warm.pty.fork = real_fork
             self.warm.os.execvpe = real_exec
             self.warm.os._exit = real_exit
@@ -745,6 +798,12 @@ class OfflineCompactModeTests(unittest.TestCase):
         self.assertEqual(argv[0], "/usr/bin/claude")
         self.assertIn("--resume", argv)
         self.assertEqual(argv[argv.index("--resume") + 1], obj.session_override)
+        # native auto-compaction off in the child env, idle compaction off in argv
+        environment = recorded["environment"]
+        self.assertEqual(environment.get("DISABLE_AUTO_COMPACT"), "1")
+        self.assertNotIn("CLAUDE_CODE_AUTO_COMPACT_WINDOW", environment)
+        self.assertIn("--settings", argv)
+        self.assertEqual(argv[argv.index("--settings") + 1], '{"idleCompaction":false}')
 
     # -- argv rewriting ---------------------------------------------------
 

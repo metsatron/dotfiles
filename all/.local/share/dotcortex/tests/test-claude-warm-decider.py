@@ -117,7 +117,7 @@ class DeciderWarmTests(unittest.TestCase):
             obj.decider_mod_path = Path(directory)
             (obj.decider_mod_path / ".claude-plugin").mkdir()
             (obj.decider_mod_path / ".claude-plugin/plugin.json").write_text("{}")
-            expected = [*obj.argv, "--plugin-dir", directory]
+            expected = [*obj.argv, "--plugin-dir", directory, "--settings", '{"idleCompaction":false}']
             self.assertEqual(obj._child_argv(), expected)
             obj.argv = expected
             self.assertEqual(obj._child_argv(), expected)

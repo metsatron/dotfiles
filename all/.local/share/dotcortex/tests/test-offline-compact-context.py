@@ -63,6 +63,66 @@ def chain_rows(older_summary=False, newest_summary=True, length=12):
     return rows
 
 
+def boundary_rows(pre=6, post=6, pre_chars=60_000, post_chars=2_000, metadata=None):
+    """A native compact_boundary transcript: big pre-boundary tool output, a small post-boundary tail.
+
+    Returns (rows, boundary_position).  The boundary is a system record in the
+    main chain, exactly as Claude Code writes it after a native compaction.
+    """
+    rows = []
+    parent = None
+    for index in range(pre):
+        role = "user" if index % 2 == 0 else "assistant"
+        rows.append(
+            record(
+                role,
+                role,
+                [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "pre%d" % index,
+                        "content": "pre %d " % index + "p" * pre_chars,
+                    }
+                ],
+                parent,
+            )
+        )
+        parent = rows[-1]["uuid"]
+    boundary = {
+        "type": "system",
+        "subtype": "compact_boundary",
+        "uuid": str(uuid.uuid4()),
+        "parentUuid": parent,
+    }
+    if metadata is not None:
+        boundary["compactMetadata"] = metadata
+    rows.append(boundary)
+    boundary_position = len(rows) - 1
+    parent = boundary["uuid"]
+    for index in range(post):
+        role = "user" if index % 2 == 0 else "assistant"
+        rows.append(
+            record(
+                role,
+                role,
+                [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "post%d" % index,
+                        "content": "post %d " % index + "q" * post_chars,
+                    }
+                ],
+                parent,
+            )
+        )
+        parent = rows[-1]["uuid"]
+    return rows, boundary_position
+
+
+def boundary_of(rows):
+    return next(row for row in rows if row.get("subtype") == "compact_boundary")
+
+
 class ContextTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -175,6 +235,126 @@ class ContextTests(unittest.TestCase):
         rows.append(copy)
         result, _ = self.run_compact(rows)
         self.assertEqual(result.report["pinned_summary_position"], 0)
+
+    def test_native_boundary_ceiling_is_judged_on_visible_records_only(self):
+        """A native compact_boundary with huge pre-boundary records: the ceiling
+        is judged on the post-boundary chain plus preserved records only."""
+        rows, _boundary_position = boundary_rows(pre=6, post=6, pre_chars=60_000, post_chars=2_000)
+        result, written = self.run_compact(rows, ceiling_tokens=3000)
+        report = result.report
+        visible_chars = sum(len("post %d " % index) + 2_000 for index in range(6))
+        whole_chars = visible_chars + sum(len("pre %d " % index) + 60_000 for index in range(6))
+        # the loader view is the boundary record plus the six post-boundary records
+        self.assertEqual(report["loader_visible_records"], 7)
+        self.assertEqual(report["text_chars_before"], visible_chars)
+        self.assertEqual(report["text_chars_whole_file_before"], whole_chars)
+        self.assertEqual(report["est_tokens_before"], oc.estimate_tokens(visible_chars, 4.0))
+        # only post-boundary records are elidable (keep_recent_records=2 of 13)
+        self.assertEqual(report["elidable_candidates"], 4)
+        # the pre-boundary bulk alone (360k chars) would breach any ceiling
+        self.assertGreater(whole_chars, 300_000)
+        self.assertTrue(result.ok, result.reason)
+        self.assertTrue(report["ceiling_met"])
+        self.assertLessEqual(report["total_reload_tokens"], 3000)
+        # pre-boundary records are still written out, un-elided and uncounted
+        self.assertIn("p" * 60_000, json.dumps(written))
+
+    def test_preserved_messages_are_counted_in_the_visible_view(self):
+        rows, _ = boundary_rows(pre=4, post=3, pre_chars=100, post_chars=500)
+        big1 = record(
+            "user", "user",
+            [{"type": "tool_result", "tool_use_id": "b1", "content": "B" * 5_000}],
+            rows[0]["uuid"],
+        )
+        big2 = record(
+            "user", "user",
+            [{"type": "tool_result", "tool_use_id": "b2", "content": "C" * 5_000}],
+            big1["uuid"],
+        )
+        rows.insert(2, big1)
+        rows.insert(3, big2)
+        boundary = boundary_of(rows)
+        anchor = rows[rows.index(boundary) + 1]["uuid"]  # first post-boundary record
+        boundary["compactMetadata"] = {
+            "preservedMessages": {
+                "anchorUuid": anchor,
+                "uuids": [big1["uuid"], big2["uuid"]],
+                "allUuids": [],
+            }
+        }
+        result, _ = self.run_compact(rows)
+        report = result.report
+        post_chars = sum(len("post %d " % index) + 500 for index in range(3))
+        pre_chars = sum(len("pre %d " % index) + 100 for index in range(4))
+        # boundary + 3 post-boundary + the 2 preserved records
+        self.assertEqual(report["loader_visible_records"], 6)
+        self.assertEqual(report["text_chars_before"], post_chars + 10_000)
+        self.assertEqual(report["text_chars_whole_file_before"], post_chars + 10_000 + pre_chars)
+        self.assertTrue(result.ok, result.reason)
+
+    def test_preserved_segment_is_counted_in_the_visible_view(self):
+        rows, _ = boundary_rows(pre=4, post=3, pre_chars=100, post_chars=500)
+        boundary = boundary_of(rows)
+        anchor = rows[rows.index(boundary) + 1]["uuid"]
+        boundary["compactMetadata"] = {
+            "preservedSegment": {
+                "headUuid": rows[0]["uuid"],
+                "tailUuid": rows[3]["uuid"],
+                "anchorUuid": anchor,
+            }
+        }
+        result, _ = self.run_compact(rows)
+        report = result.report
+        post_chars = sum(len("post %d " % index) + 500 for index in range(3))
+        pre_chars = sum(len("pre %d " % index) + 100 for index in range(4))
+        # boundary + 3 post-boundary + the 4 preserved segment records
+        self.assertEqual(report["loader_visible_records"], 8)
+        self.assertEqual(report["text_chars_before"], post_chars + pre_chars)
+        self.assertTrue(report["ceiling_met"])
+        self.assertIn(result.reason, (None, "no-elision-needed"))
+
+    def test_an_inactive_side_branch_is_not_counted(self):
+        rows, _ = boundary_rows(pre=4, post=4, pre_chars=100, post_chars=500)
+        side = record(
+            "user", "user",
+            [{"type": "tool_result", "tool_use_id": "side", "content": "S" * 50_000}],
+            rows[0]["uuid"],
+            isSidechain=True,
+        )
+        rows.insert(3, side)
+        result, written = self.run_compact(rows, ceiling_tokens=3000)
+        report = result.report
+        post_chars = sum(len("post %d " % index) + 500 for index in range(4))
+        pre_chars = sum(len("pre %d " % index) + 100 for index in range(4))
+        # boundary + 4 post-boundary records only; the side branch is not loaded
+        self.assertEqual(report["loader_visible_records"], 5)
+        self.assertEqual(report["text_chars_before"], post_chars)
+        self.assertEqual(report["text_chars_whole_file_before"], post_chars + pre_chars + 50_000)
+        # the side branch is never elided (eliding it would save nothing)
+        self.assertIn("S" * 50_000, json.dumps(written))
+
+    def test_a_sidechain_in_the_preserved_set_fails_the_loader_view(self):
+        rows, _ = boundary_rows(pre=4, post=3, pre_chars=100, post_chars=500)
+        boundary = boundary_of(rows)
+        side = record(
+            "user", "user",
+            [{"type": "tool_result", "tool_use_id": "side", "content": "S" * 5_000}],
+            rows[0]["uuid"],
+            isSidechain=True,
+        )
+        rows.insert(3, side)
+        anchor = rows[rows.index(boundary) + 1]["uuid"]
+        boundary["compactMetadata"] = {
+            "preservedMessages": {
+                "anchorUuid": anchor,
+                "uuids": [side["uuid"]],
+                "allUuids": [],
+            }
+        }
+        result, _ = self.run_compact(rows)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "loader-view-error")
+        self.assertIn("sidechain", result.report["loader_view_error"])
 
 
 if __name__ == "__main__":

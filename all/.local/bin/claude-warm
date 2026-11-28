@@ -495,7 +495,12 @@ MIN_TOKENS = env_int("CLAUDE_IDLE_COMPACT_MIN_TOKENS", 70000)
 # The pass runs on a COPY of the transcript, indexes every block it elides
 # BEFORE eliding it, and never installs a session above the ceiling.  70_000 is
 # the operator's hard post-compaction ceiling, not a target to approach.
-OFFLINE_COMPACT_MODES = frozenset({"native", "deterministic"})
+# The deterministic offline engine is the ONLY compaction mode on every seat
+# (Mètsàtron's order, 28 Nov 2026): Claude's native auto-compaction, idle
+# compaction, per-seat token window and the local decider /compact all write a
+# prose summary over the engine's stubs-and-pointers index, so a configured
+# "native" -- or any unrecognised value -- is refused, never selected.
+OFFLINE_COMPACT_MODES = frozenset({"deterministic"})
 # Compactor verdicts that mean "nothing to do", not "the pass broke": they must
 # never be answered with a paid /compact on a session that is already small.
 OFFLINE_COMPACT_REFUSALS = frozenset({"no-elision-needed"})
@@ -581,9 +586,15 @@ def offline_compact_due(
 
 
 def compaction_mode() -> str:
-    """Return the compaction mode; an unrecognised value keeps today's native path."""
-    value = os.environ.get("CLAUDE_IDLE_COMPACT_MODE", "native").strip().lower()
-    return value if value in OFFLINE_COMPACT_MODES else "native"
+    """Return the compaction mode; only the deterministic offline engine is allowed.
+
+    The default is "deterministic" and every unrecognised value -- including
+    "native" -- is refused back to it: nothing may fall back to Claude's own
+    compaction, which would overwrite the engine's stubs-and-pointers index
+    with a prose summary.
+    """
+    value = os.environ.get("CLAUDE_IDLE_COMPACT_MODE", "deterministic").strip().lower()
+    return value if value in OFFLINE_COMPACT_MODES else "deterministic"
 
 
 def argv_with_session(argv: list[str], session_id: str) -> list[str]:
@@ -715,7 +726,7 @@ def now() -> float:
 # operator.  The sender lives in lib/dotcortex/operator_alert.py, because this
 # source block sits at the size where org-babel's block regexp overflows.
 OPERATOR_ALERT_EVENTS = frozenset({
-    "offline-compact:failed", "offline-compact:native-fallback", "compaction-failed",
+    "offline-compact:failed", "compaction-failed",
     "decider-compact-backoff", "channel-attach-failed",
 })
 
@@ -2754,7 +2765,7 @@ class Supervisor:
         # CLAUDE_IDLE_COMPACT_STATE_DIR are overridable so a test never reads
         # or writes a real ~/.claude session.
         self.compact_mode = compaction_mode()
-        configured_mode = os.environ.get("CLAUDE_IDLE_COMPACT_MODE", "native").strip().lower()
+        configured_mode = os.environ.get("CLAUDE_IDLE_COMPACT_MODE", "deterministic").strip().lower()
         self.compact_projects_dir = pathlib.Path(
             os.environ.get("CLAUDE_PROJECTS_DIR")
             or (pathlib.Path.home() / ".claude/projects")
@@ -2779,6 +2790,11 @@ class Supervisor:
         self.lifecycle_deadline = monotonic() + LIFECYCLE_WAIT_SECONDS
         self.lifecycle_alarm_path = self.state_root / f"{self.channel}.LIFECYCLE-HOOKS-MISSING"
         self._guard_log("supervisor-started")
+        if configured_mode not in OFFLINE_COMPACT_MODES:
+            # Refused once at startup, with the configured value: a native (or
+            # any unrecognised) mode would hand compaction back to Claude,
+            # whose prose summary overwrites the engine's pointer index.
+            self._guard_log("offline-compact:native-refused", configured=configured_mode[:40])
         self._guard_log(
             "offline-compact:mode",
             mode=self.compact_mode,
@@ -3845,8 +3861,17 @@ class Supervisor:
                 "CLAUDE_IDLE_RUNTIME_DIR": str(self.session_dir),
                 "CLAUDE_IDLE_SUPERVISOR_PID": str(os.getpid()),
                 "CLAUDE_IDLE_WATCHED_SERVERS": ",".join(self.watched_servers),
+                # Claude's own auto-compaction is off on every supervised child:
+                # the offline deterministic engine is the only compaction (verified
+                # in Claude Code 2.1.332: DISABLE_AUTO_COMPACT=1 disables
+                # auto-compact, manual /compact stays available).
+                "DISABLE_AUTO_COMPACT": "1",
             }
         )
+        # A per-seat native token window would let Claude compact behind the
+        # engine's back and overwrite the stubs-and-pointers index with a prose
+        # summary, so it is removed from the child env when inherited.
+        environment.pop("CLAUDE_CODE_AUTO_COMPACT_WINDOW", None)
         pid, master_fd = pty.fork()
         if pid == 0:
             try:
@@ -4053,6 +4078,15 @@ class Supervisor:
             argument == "--debug" or argument.startswith("--debug-") for argument in argv
         ):
             argv.extend(["--debug-file", str(self.debug_log_path)])
+        if not any(
+            argument == "--settings" or argument.startswith("--settings=") for argument in argv
+        ):
+            # Claude's idle compaction is disabled on every supervised child;
+            # the offline engine is the only compaction (Mètsàtron's order).
+            argv.extend(["--settings", '{"idleCompaction":false}'])
+        else:
+            # A launcher that already carries --settings is left alone, loudly.
+            self._guard_log("idle-compaction-settings-present")
         return argv
 
     def _read_snapshot(self) -> tuple[dict | None, str | None]:
@@ -4432,8 +4466,9 @@ class Supervisor:
         "failed"}: ``refused`` is an ordinary gate veto that changed nothing,
         ``not-due`` means the cold-boundary rule says there is nothing to do (a
         warm cache and a live seat: correct behaviour, never a failure), and
-        ``failed`` is a loud local failure the caller may answer with the native
-        path when the provider is not usage-limited.
+        ``failed`` is a loud local failure with NO fallback: the deterministic
+        pass is the only compaction on every seat, so the caller returns False
+        and lets the next Stop re-arm.
 
         This method owns no wall-clock timer.  It is reachable only through
         ``attempt(purpose="compact")`` -- the same funnel the Stop-driven idle
@@ -4751,6 +4786,9 @@ class Supervisor:
         """Run the final gate and inject one validated command through the PTY."""
         # Deterministic mode replaces THIS injection, not the trigger: the same
         # Stop-driven funnel calls in, and no /compact ever reaches the PTY.
+        # compaction_mode() only ever returns "deterministic" (a configured
+        # "native" is refused at startup), so this branch is always taken for a
+        # compaction purpose and always returns below.
         if (
             purpose == "compact"
             and command == "/compact"
@@ -4774,21 +4812,23 @@ class Supervisor:
                 self._guard_log("offline-compact:refused", reason=offline_reason)
                 self._write_state()
                 return False
-            if self.usage_limit_until and now() < self.usage_limit_until:
-                # The native path is refused by the provider right now: spending
-                # the attempt on it would only burn the retry budget.
-                self.last_state_transition = "offline-compact:waiting"
-                self._guard_log(
-                    "offline-compact:waiting",
-                    reason=offline_reason,
-                    until=int(self.usage_limit_until),
-                )
-                self._write_state()
-                return False
-            self._guard_log("offline-compact:native-fallback", reason=offline_reason)
+            # outcome == "failed": the deterministic pass is the ONLY compaction
+            # path on every seat, so there is nothing to fall back to.
+            # _offline_compact_attempt already logged offline-compact:failed via
+            # _guard_offline, and that event is in OPERATOR_ALERT_EVENTS, which
+            # _guard_log routes to operator_alert -- that is how the failure
+            # reaches the operator.  No /compact and no /compact
+            # decider-local-only may ever be injected from here, and no timer is
+            # re-armed after a failure (a deterministic failure would loop);
+            # the next turn's Stop re-arms naturally.
+            self.last_gate_rejection_reason = offline_reason
+            self.last_state_transition = f"offline-compact:failed:{offline_reason}"
             self._write_state()
+            return False
         # Every governor caller, including the idle timer and preservation,
         # takes this same local path once the native mod confirms its load.
+        # (Unreachable in production: the deterministic branch above returns for
+        # every outcome, because compaction_mode() never yields anything else.)
         if purpose == "compact" and command == "/compact" and self._decider_summary_ready():
             command, purpose = "/compact decider-local-only", "decider-compact"
         if expected_generation is not None and expected_generation != self.timer_generation:
@@ -5921,8 +5961,11 @@ def main(argv: list[str]) -> int:
         print("CLAUDE_WARM_HERDR_AGENT, CLAUDE_WARM_HERDR_HEARTBEAT_SECONDS,")
         print("CLAUDE_WARM_HERDR_REGISTRATION_TTL_MS")
         print("CLAUDE_WARM_PRESERVATION_* (all bindings are required; unset is inert)")
-        print("CLAUDE_IDLE_COMPACT_MODE=native|deterministic (deterministic runs a local,")
-        print("provider-free pass over a transcript copy instead of injecting /compact)")
+        print("CLAUDE_IDLE_COMPACT_MODE=deterministic -- the only mode: a local, provider-")
+        print("free pass over a transcript copy.  Any other value (including native) is")
+        print("refused at startup and logged as offline-compact:native-refused.  Every child")
+        print("runs with DISABLE_AUTO_COMPACT=1, no CLAUDE_CODE_AUTO_COMPACT_WINDOW and")
+        print("--settings '{\"idleCompaction\":false}', so no native compaction can fire)")
         print("  deterministic is due at the COLD CACHE BOUNDARY (idle + cache at/over its")
         print("  compact-before window) or when the provider is usage-limited -- never")
         print("  merely because the transcript is large; MIN_TOKENS is only a floor)")
