@@ -198,7 +198,7 @@ class Harness:
         obj.offline_compact_chars_per_token = 4.0
         obj.offline_compact_stage = None
         obj.session_override = None
-        obj.state_root = self.state_dir  # D3a: merged child settings land here
+        obj.state_root = self.state_dir  # D3a: a --settings FILE is verified, never copied here
         obj.rearm_count = 0
         obj.offline_compact_retry_count = 0  # D4a
         obj.lifecycle_health = "wired"
@@ -389,34 +389,112 @@ class OfflineCompactModeTests(unittest.TestCase):
         self.assertEqual(payload["precomputeCompactionEnabled"], False)
         self.assertNotIn("idle-compaction-settings-present", obj.guard.names())
 
-    def test_child_argv_merges_settings_file_into_a_0600_copy_and_keeps_source(self):
-        """D3a: a --settings FILE (root-owned/read-only) is never written; the
-        merged JSON goes to a 0600 file under the state dir, named per channel."""
+    def test_child_argv_verifies_a_settings_file_and_never_copies_it(self):
+        """D3a round 5 (blocking): a --settings FILE is only READ and VERIFIED --
+        never written, never copied into a seat-writable merged file.  The argv
+        keeps the original path and the source stays byte-identical; the three
+        keys must be false in the file itself."""
         harness = self.harness(mode="deterministic")
         obj = harness.obj
         source = self.tmp / "template.json"
-        source.write_text(json.dumps({"hooks": {"Stop": []}, "env": {"X": "1"}}), encoding="utf-8")
+        source.write_text(
+            json.dumps(
+                {
+                    "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "claude-hook-stop"}]}]},
+                    "env": {"X": "1"},
+                    "idleCompaction": False,
+                    "autoCompactEnabled": False,
+                    "precomputeCompactionEnabled": False,
+                }
+            ),
+            encoding="utf-8",
+        )
         os.chmod(source, 0o444)  # read-only, as a root-owned template would be
         before = source.read_bytes()
         obj.argv = ["claude", "--settings=" + str(source), "--resume", SESSION]
         argv = obj._child_argv()
         flags = [a for a in argv if a == "--settings" or a.startswith("--settings=")]
-        self.assertEqual(len(flags), 1)
-        self.assertTrue(flags[0].startswith("--settings="))
-        merged_path = Path(flags[0][len("--settings="):])
-        # the source file is untouched
+        # exactly one flag, still pointing at the SOURCE: no merged copy anywhere
+        self.assertEqual(flags, ["--settings=" + str(source)])
         self.assertEqual(source.read_bytes(), before)
         self.assertEqual(os.stat(source).st_mode & 0o777, 0o444)
-        # the merged copy is 0600, under the state root, named per channel
-        self.assertEqual(merged_path.parent, obj.state_root)
-        self.assertIn(obj.channel, merged_path.name)
-        self.assertEqual(os.stat(merged_path).st_mode & 0o777, 0o600)
-        payload = json.loads(merged_path.read_text(encoding="utf-8"))
-        self.assertEqual(payload["hooks"], {"Stop": []})
-        self.assertEqual(payload["env"], {"X": "1", "DISABLE_AUTO_COMPACT": "1", "DISABLE_COMPACT": "1"})
-        self.assertEqual(payload["idleCompaction"], False)
-        self.assertEqual(payload["autoCompactEnabled"], False)
-        self.assertEqual(payload["precomputeCompactionEnabled"], False)
+        self.assertEqual(list(self.tmp.glob("**/*child-settings*")), [])
+        self.assertNotIn("idle-compaction-settings-missing", obj.guard.names())
+        self.assertNotIn("idle-compaction-settings-unreadable", obj.guard.names())
+        # the separate-argument form behaves the same
+        obj.argv = ["claude", "--settings", str(source), "--resume", SESSION]
+        argv = obj._child_argv()
+        self.assertEqual(argv[argv.index("--settings") + 1], str(source))
+        self.assertEqual(list(self.tmp.glob("**/*child-settings*")), [])
+
+    def test_child_argv_refuses_a_settings_file_missing_the_required_keys(self):
+        """D3a round 5 (blocking): a --settings FILE without any of the three
+        keys set to false refuses the launch and raises the
+        idle-compaction-settings-missing alarm naming the missing keys; no
+        merged copy is written anywhere."""
+        harness = self.harness(mode="deterministic")
+        obj = harness.obj
+        source = self.tmp / "hooks-template.json"
+        source.write_text(
+            json.dumps(
+                {
+                    "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "claude-hook-stop"}]}]},
+                    "idleCompaction": True,
+                }
+            ),
+            encoding="utf-8",
+        )
+        obj.argv = ["claude", "--settings", str(source), "--resume", SESSION]
+        with self.assertRaises(Exception):
+            obj._child_argv()
+        events = obj.guard.find("idle-compaction-settings-missing")
+        self.assertEqual(len(events), 1, obj.guard.events)
+        # idleCompaction is present but true (not false), the other two absent:
+        # all three are named as missing
+        self.assertEqual(
+            set(events[0]["missing"]),
+            {"idleCompaction", "autoCompactEnabled", "precomputeCompactionEnabled"},
+        )
+        self.assertIn(str(source), events[0]["file"])
+        self.assertIn("idle-compaction-settings-missing", self.warm.OPERATOR_ALERT_EVENTS)
+        self.assertEqual(list(self.tmp.glob("**/*child-settings*")), [])
+        # a key that is present but not exactly false (0, "false", null, 1) also refuses
+        for bad in (0, "false", None, 1):
+            source.write_text(
+                json.dumps(
+                    {"idleCompaction": bad, "autoCompactEnabled": False, "precomputeCompactionEnabled": False}
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(Exception):
+                obj._child_argv()
+        self.assertEqual(len(obj.guard.find("idle-compaction-settings-missing")), 5)
+        self.assertEqual(list(self.tmp.glob("**/*child-settings*")), [])
+
+    def test_child_argv_refuses_a_settings_with_a_non_dict_env(self):
+        """Round 5 nit: a non-dict "env" value raises SettingsUnreadable, so the
+        idle-compaction-settings-unreadable alarm fires, not a bare TypeError --
+        for inline JSON and for a FILE alike."""
+        harness = self.harness(mode="deterministic")
+        obj = harness.obj
+        obj.argv = ["claude", "--settings", '{"env": [1, 2]}', "--resume", SESSION]
+        with self.assertRaises(Exception) as raised:
+            obj._child_argv()
+        self.assertIn("SettingsUnreadable", type(raised.exception).__name__)
+        source = self.tmp / "env-list.json"
+        source.write_text(
+            '{"env": "x", "idleCompaction": false, "autoCompactEnabled": false, "precomputeCompactionEnabled": false}',
+            encoding="utf-8",
+        )
+        obj.argv = ["claude", "--settings", str(source), "--resume", SESSION]
+        with self.assertRaises(Exception) as raised:
+            obj._child_argv()
+        self.assertIn("SettingsUnreadable", type(raised.exception).__name__)
+        events = obj.guard.find("idle-compaction-settings-unreadable")
+        self.assertEqual(len(events), 2, obj.guard.events)
+        self.assertEqual(events[-1]["detail"], "env-not-an-object")
+        self.assertIn(str(source), events[-1]["file"])
+        self.assertEqual(list(self.tmp.glob("**/*child-settings*")), [])
 
     def test_child_argv_refuses_an_unreadable_settings_file(self):
         """D3a: an unreadable/unparseable --settings source refuses the launch
@@ -517,6 +595,11 @@ class OfflineCompactModeTests(unittest.TestCase):
         def dishonest(source, out, archive, **kwargs):
             result = real_compact(source, out, archive, **kwargs)
             result.report["human_words_changed"] = 1
+            # round 5: the gate reads the KEY SETS, so the dishonest report adds
+            # a changed key that was never relocated
+            result.report["human_words_changed_keys"] = (
+                result.report.get("human_words_changed_keys", []) + ["dishonest-uuid:0"]
+            )
             return result
 
         self.module.compact = dishonest
@@ -616,6 +699,14 @@ class OfflineCompactModeTests(unittest.TestCase):
         self.assertTrue(report["fold_prose"])
         self.assertGreater(report["human_blocks_relocated"], 0)
         self.assertEqual(report["human_words_changed"], report["human_blocks_relocated"])
+        # round 5: the compactor reports the changed and relocated blocks as
+        # stable keys (record uuid plus block index) and the sets are EQUAL
+        self.assertGreater(len(report["human_blocks_relocated_keys"]), 0)
+        self.assertEqual(
+            set(report["human_words_changed_keys"]), set(report["human_blocks_relocated_keys"])
+        )
+        for key in report["human_words_changed_keys"]:
+            self.assertRegex(key, r"^[0-9a-f-]{36}:-?\d+$")
         self.assertEqual(report["human_relocation_missing"], [])
         self.assertEqual(report["human_relocation_mismatch"], [])
         self.assertIn("offline-compact:installed", obj.guard.names())
@@ -698,6 +789,11 @@ class OfflineCompactModeTests(unittest.TestCase):
         def edited(source, out, archive, **kwargs):
             result = real_compact(source, out, archive, **kwargs)
             result.report["human_words_changed"] = result.report["human_blocks_relocated"] + 1
+            # round 5: the in-place edit shows up as a changed key that is NOT in
+            # the relocated set (equal counts, different sets -> refuse)
+            result.report["human_words_changed_keys"] = (
+                result.report["human_blocks_relocated_keys"] + ["edited-uuid:0"]
+            )
             return result
 
         self.module.compact = edited
@@ -718,18 +814,60 @@ class OfflineCompactModeTests(unittest.TestCase):
         self.assertIsNotNone(mod)
         accept = mod.human_relocation_accepted
         empty = {"human_relocation_missing": [], "human_relocation_mismatch": []}
-        self.assertTrue(accept({}))  # no keys at all: nothing changed
-        self.assertTrue(accept({"human_words_changed": 0, "human_blocks_relocated": 0, **empty}))
-        self.assertTrue(accept({"human_words_changed": 3, "human_blocks_relocated": 3, **empty}))
+        # round 5: the gate is a PROOF over the key sets, not a count
+        self.assertTrue(accept({"human_words_changed_keys": [], "human_blocks_relocated_keys": [], **empty}))
+        self.assertTrue(
+            accept(
+                {
+                    "human_words_changed_keys": ["u1:0", "u2:3"],
+                    "human_blocks_relocated_keys": ["u2:3", "u1:0"],
+                    **empty,
+                }
+            )
+        )
+        # a report without the key sets fails closed (counts alone are no proof)
+        self.assertFalse(accept({}))
+        self.assertFalse(accept({"human_words_changed": 0, "human_blocks_relocated": 0, **empty}))
+        self.assertFalse(accept({"human_words_changed": 3, "human_blocks_relocated": 3, **empty}))
         # edited in place, not relocated
-        self.assertFalse(accept({"human_words_changed": 1, "human_blocks_relocated": 0, **empty}))
-        self.assertFalse(accept({"human_words_changed": 2, "human_blocks_relocated": 1, **empty}))
+        self.assertFalse(
+            accept(
+                {
+                    "human_words_changed_keys": ["u1:0"],
+                    "human_blocks_relocated_keys": [],
+                    **empty,
+                }
+            )
+        )
+        self.assertFalse(
+            accept(
+                {
+                    "human_words_changed_keys": ["u1:0", "u2:1"],
+                    "human_blocks_relocated_keys": ["u2:1"],
+                    **empty,
+                }
+            )
+        )
+        # round 5 regression: an in-place edit of one block combined with a
+        # relocation of another, with EQUAL counts -- the sets differ, so it
+        # must refuse even though human_words_changed == human_blocks_relocated
+        self.assertFalse(
+            accept(
+                {
+                    "human_words_changed_keys": ["u1:0", "u2:0"],
+                    "human_blocks_relocated_keys": ["u2:0", "u3:0"],
+                    "human_words_changed": 2,
+                    "human_blocks_relocated": 2,
+                    **empty,
+                }
+            )
+        )
         # relocated but missing from the index
         self.assertFalse(
             accept(
                 {
-                    "human_words_changed": 1,
-                    "human_blocks_relocated": 1,
+                    "human_words_changed_keys": ["u1:0"],
+                    "human_blocks_relocated_keys": ["u1:0"],
                     "human_relocation_missing": ["r0-1"],
                     "human_relocation_mismatch": [],
                 }
@@ -739,8 +877,8 @@ class OfflineCompactModeTests(unittest.TestCase):
         self.assertFalse(
             accept(
                 {
-                    "human_words_changed": 1,
-                    "human_blocks_relocated": 1,
+                    "human_words_changed_keys": ["u1:0"],
+                    "human_blocks_relocated_keys": ["u1:0"],
                     "human_relocation_missing": [],
                     "human_relocation_mismatch": ["r0-1"],
                 }
@@ -779,6 +917,30 @@ class OfflineCompactModeTests(unittest.TestCase):
         failures = obj.guard.find("offline-compact:failed")
         self.assertTrue(failures)
         self.assertEqual(failures[-1]["reason"], "chain-mismatch")
+
+    def test_source_changed_at_stop_relaunch_removes_the_installed_jsonl(self):
+        """Round 5 (item 3 defect): when the source changes while the child is
+        stopping, the restore path relaunches the OLD session and must unlink the
+        installed new-session JSONL, like every other post-install failure path
+        -- no stray JSONL may remain for --continue or the resume picker."""
+        harness = self.harness(mode="deterministic", usage_limit_until=time.time() + 600)
+        obj = harness.obj
+        mod = self.warm._compaction_settings_module()
+        real = mod.source_digest_matches
+        mod.source_digest_matches = lambda source, digest: False  # the source "changed" at the stop
+        try:
+            self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+        finally:
+            mod.source_digest_matches = real
+        failures = obj.guard.find("offline-compact:failed")
+        self.assertTrue(failures)
+        self.assertEqual(failures[-1]["reason"], "source-changed-at-stop")
+        self.assertEqual(obj.session_id, SESSION)  # the old session is restored ...
+        self.assertEqual(len(obj.launches), 1)  # ... and relaunched
+        self.assertEqual(
+            harness.installed_sessions(), [], "no stray new-session JSONL may remain"
+        )
+        self.assertEqual(read_written(harness.read_fd), b"")
 
     # -- 5. usage-limited: no /compact is attempted at all ----------------
 
@@ -1567,6 +1729,9 @@ class OfflineCompactModeTests(unittest.TestCase):
             cwd = root / "cwd"
             (home / ".claude").mkdir(parents=True)
             (cwd / ".claude").mkdir(parents=True)
+            # pin the managed-settings path so the test never reads the host's
+            saved_managed = os.environ.get(mod.MANAGED_SETTINGS_ENV)
+            os.environ[mod.MANAGED_SETTINGS_ENV] = str(root / "no-managed-settings.json")
             (home / ".claude" / "settings.json").write_text(
                 json.dumps({"env": {"DISABLE_AUTO_COMPACT": "0", "OTHER": "x"}})
             )
@@ -1586,7 +1751,8 @@ class OfflineCompactModeTests(unittest.TestCase):
                     ["claude", "--settings", str(settings_file), "--resume", SESSION]
                 )
             finally:
-                for var, saved in ((mod.HOME_OVERRIDE_ENV, saved_home), (mod.CWD_OVERRIDE_ENV, saved_cwd)):
+                for var, saved in ((mod.HOME_OVERRIDE_ENV, saved_home), (mod.CWD_OVERRIDE_ENV, saved_cwd),
+                                   (mod.MANAGED_SETTINGS_ENV, saved_managed)):
                     if saved is None:
                         os.environ.pop(var, None)
                     else:
@@ -1616,6 +1782,9 @@ class OfflineCompactModeTests(unittest.TestCase):
             cwd = root / "cwd"
             (home / ".claude").mkdir(parents=True)
             (cwd / ".claude").mkdir(parents=True)
+            # pin the managed-settings path so the test never reads the host's
+            saved_managed = os.environ.get(mod.MANAGED_SETTINGS_ENV)
+            os.environ[mod.MANAGED_SETTINGS_ENV] = str(root / "no-managed-settings.json")
             (home / ".claude" / "settings.json").write_text(
                 json.dumps({"env": {"DISABLE_AUTO_COMPACT": "1", "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "1"}})
             )
@@ -1638,7 +1807,58 @@ class OfflineCompactModeTests(unittest.TestCase):
                 self.assertIn("settings.local.json", events[0]["file"])
                 self.assertNotIn("80", json.dumps(events[0]))
             finally:
-                for var, value in zip((mod.HOME_OVERRIDE_ENV, mod.CWD_OVERRIDE_ENV), saved):
+                for var, value in zip(
+                    (mod.HOME_OVERRIDE_ENV, mod.CWD_OVERRIDE_ENV, mod.MANAGED_SETTINGS_ENV),
+                    (*saved, saved_managed),
+                ):
+                    if value is None:
+                        os.environ.pop(var, None)
+                    else:
+                        os.environ[var] = value
+
+    def test_managed_settings_file_is_scanned_and_the_path_is_overridable(self):
+        """D3c round 5 nit: /etc/claude-code/managed-settings.json (the highest
+        precedence) is scanned for env conflicts too, and the path is
+        overridable for tests (env var and keyword)."""
+        mod = self.warm._compaction_settings_module()
+        self.assertEqual(str(mod.DEFAULT_MANAGED_SETTINGS), "/etc/claude-code/managed-settings.json")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            cwd = root / "cwd"
+            (home / ".claude").mkdir(parents=True)
+            (cwd / ".claude").mkdir(parents=True)
+            managed = root / "managed-settings.json"
+            managed.write_text(json.dumps({"env": {"DISABLE_AUTO_COMPACT": "0"}}), encoding="utf-8")
+            saved = (
+                os.environ.get(mod.HOME_OVERRIDE_ENV),
+                os.environ.get(mod.CWD_OVERRIDE_ENV),
+                os.environ.get(mod.MANAGED_SETTINGS_ENV),
+            )
+            os.environ[mod.HOME_OVERRIDE_ENV] = str(home)
+            os.environ[mod.CWD_OVERRIDE_ENV] = str(cwd)
+            os.environ[mod.MANAGED_SETTINGS_ENV] = str(managed)
+            try:
+                conflicts = mod.env_conflicts(["claude", "--resume", SESSION])
+                self.assertEqual(
+                    conflicts, [{"file": str(managed), "key": "DISABLE_AUTO_COMPACT"}]
+                )
+                # the managed= keyword overrides the environment
+                other = root / "other-managed.json"
+                other.write_text(
+                    json.dumps({"env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "300000"}}), encoding="utf-8"
+                )
+                conflicts = mod.env_conflicts(["claude", "--resume", SESSION], managed=other)
+                self.assertEqual(
+                    conflicts, [{"file": str(other), "key": "CLAUDE_CODE_AUTO_COMPACT_WINDOW"}]
+                )
+                # settings_sources lists the managed file first
+                labels = [label for label, _data in mod.settings_sources(["claude", "--resume", SESSION])]
+                self.assertEqual(labels[0], str(managed))
+            finally:
+                for var, value in zip(
+                    (mod.HOME_OVERRIDE_ENV, mod.CWD_OVERRIDE_ENV, mod.MANAGED_SETTINGS_ENV), saved
+                ):
                     if value is None:
                         os.environ.pop(var, None)
                     else:
@@ -2144,6 +2364,62 @@ class CapacityTriggerTests(unittest.TestCase):
         self.assertTrue(self.mod.schedule_size_compaction(owner))
         owner=self.owner();owner.offline_size_attempt_epoch=("other-session",owner.completed_turn_epoch+1)
         self.assertTrue(self.mod.schedule_size_compaction(owner))
+
+    def test_owner_input_quiet_logs_which_condition_vetoed(self):
+        """Round 5 (item 3 watch): a veto names the condition that fired -- draft,
+        queued input, or PTY readable via select -- in the guard event's fields,
+        so a spurious veto (a repainting TUI) can be told from a real one."""
+        import types
+        cases = [
+            ({"screen_classifier": types.SimpleNamespace(prompt_input_state=lambda: "dirty")}, "draft"),
+            ({"mailcortex_input_dirty": True}, "queued-input"),
+            ({"selector": types.SimpleNamespace(select=lambda timeout: [("master",)])}, "pty-readable"),
+            ({"status": "active"}, "status-not-idle"),
+        ]
+        for patch, condition in cases:
+            owner = self.owner()
+            events = []
+            owner._guard_log = lambda event, **fields: events.append((event, fields))
+            for key, value in patch.items():
+                setattr(owner, key, value)
+            self.assertFalse(self.mod.owner_input_quiet(owner), patch)
+            self.assertIn(("owner-input-not-quiet", {"condition": condition}), events, patch)
+            # clearing the condition makes the seat quiet again
+            for key in patch:
+                if key == "screen_classifier":
+                    owner.screen_classifier = types.SimpleNamespace(prompt_input_state=lambda: "empty")
+                elif key == "selector":
+                    owner.selector = None
+                else:
+                    setattr(owner, key, {"status": "idle", "mailcortex_input_dirty": False}[key])
+            self.assertTrue(self.mod.owner_input_quiet(owner), patch)
+
+    def test_the_snapshot_read_is_cached_per_stop_epoch(self):
+        """Round 5 (item 4 nit): the idle loop runs schedule_size_compaction every
+        tick; the _read_snapshot result is cached per Stop epoch, so the state is
+        not rewritten on every tick."""
+        owner = self.owner()
+        reads = []
+
+        def snap():
+            reads.append(1)
+            owner.status_snapshot_epoch = owner.completed_turn_epoch
+            return ({}, None)
+
+        owner._read_snapshot = snap
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+        self.assertEqual(len(reads), 1)
+        owner.timer_deadline = None  # the fire consumed the timer
+        owner.timer_kind = None
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+        self.assertEqual(len(reads), 1, "the second tick must reuse the cached snapshot")
+        # a NEW Stop epoch re-reads exactly once
+        owner.completed_turn_epoch += 1
+        owner.status_snapshot_epoch = None
+        owner.timer_deadline = None
+        owner.timer_kind = None
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+        self.assertEqual(len(reads), 2)
 
     def test_draft_or_queued_input_between_arm_and_fire_skips_the_pass(self):
         # Review finding (b) + boundary: the timer armed on an empty prompt,

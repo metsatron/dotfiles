@@ -135,6 +135,31 @@ class OperatorAlertTests(unittest.TestCase):
         self.assertTrue(self.sent.wait(5))
         self.assertEqual(len(self.requests), 2)
 
+    def test_a_repeating_failure_alarms_once_per_stop(self):
+        """Round 5 (D4a nit): operator alarms are deduped by reason WITHIN one
+        Stop -- a failure that repeats on every attempt sends one alarm per Stop,
+        and the next Stop can alarm again."""
+        self.obj.completed_turn_epoch = 7
+        self.obj.operator_alert_sent = {}
+        self.obj._guard_log("offline-compact:failed", reason="ceiling-not-met")
+        self.wait_delivered()
+        self.sent.clear()
+        for _ in range(3):  # the same failure repeats within this Stop
+            self.obj._guard_log("offline-compact:failed", reason="ceiling-not-met")
+        self.assertFalse(self.sent.wait(0.5))
+        self.assertEqual(len(self.requests), 1)
+        self.assertIn("suppressed-repeat", [row.get("delivery") for row in self.ledger_rows()])
+        # a different reason in the same Stop still alarms
+        self.obj._guard_log("offline-compact:failed", reason="chain-mismatch")
+        self.assertTrue(self.sent.wait(5))
+        self.assertEqual(len(self.requests), 2)
+        # the next Stop re-arms the alarm for the repeated reason
+        self.sent.clear()
+        self.obj.completed_turn_epoch = 8
+        self.obj._guard_log("offline-compact:failed", reason="ceiling-not-met")
+        self.assertTrue(self.sent.wait(5))
+        self.assertEqual(len(self.requests), 3)
+
     def test_no_recipient_is_guessed(self):
         (self.channel_dir / "access.json").write_text(json.dumps({"allowFrom": ["42", "43"]}))
         self.obj._guard_log("compaction-failed", reason="timeout")

@@ -250,6 +250,12 @@ class ContextTests(unittest.TestCase):
         self.assertTrue(result.ok, result.reason)
         self.assertGreater(report["human_blocks_relocated"], 0)
         self.assertEqual(report["human_words_changed"], report["human_blocks_relocated"])
+        # round 5: the changed and relocated blocks are reported as stable keys
+        # (record uuid plus block index) and the two sets are EQUAL
+        self.assertGreater(len(report["human_blocks_relocated_keys"]), 0)
+        self.assertEqual(
+            set(report["human_words_changed_keys"]), set(report["human_blocks_relocated_keys"])
+        )
         self.assertEqual(report["human_relocation_missing"], [])
         self.assertEqual(report["human_relocation_mismatch"], [])
         # the stub replaced his words in the working copy

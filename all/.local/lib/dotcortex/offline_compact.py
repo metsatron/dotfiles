@@ -2029,7 +2029,26 @@ def compact(
             return [content]
         return [part.get("text", "") for part in (content if isinstance(content, list) else [])
                 if isinstance(part, dict) and part.get("type") == "text"]
+    def operator_blocks_indexed(record):
+        """(content-list block index, text) per human text block.
+
+        Round 5 (item 2): the relocation gate needs STABLE keys, so blocks are
+        indexed by their position in the content list (-1 for whole-string
+        content, matching the candidate key "r<pos>-s") -- not by the compacted
+        text-only index operator_blocks() returns.
+        """
+        message = record.get("message")
+        if not isinstance(message, dict) or message.get("role") != "user":
+            return []
+        content = message.get("content")
+        if isinstance(content, str):
+            return [(-1, content)]
+        if isinstance(content, list):
+            return [(index, part.get("text", "")) for index, part in enumerate(content)
+                    if isinstance(part, dict) and part.get("type") == "text"]
+        return []
     human_before = [operator_blocks(record) for record in records]
+    human_before_indexed = [operator_blocks_indexed(record) for record in records]
     non_context_chars = sum(
         len(json.dumps(record.get("message"))) if isinstance(record.get("message"), dict) else 0
         for record in records
@@ -2205,6 +2224,7 @@ def compact(
                             relocated_human.append(
                                 {
                                     "key": candidate.key,
+                                    "hkey": "{}:-1".format(record.get("uuid")),
                                     "chars": len(text),
                                     "kind": "text",
                                     "text": text,
@@ -2262,6 +2282,7 @@ def compact(
                             relocated_human.append(
                                 {
                                     "key": candidate.key,
+                                    "hkey": "{}:{}".format(record.get("uuid"), block_index),
                                     "chars": len(text),
                                     "kind": kind,
                                     "text": text,
@@ -2342,6 +2363,18 @@ def compact(
         + abs(len(before) - len(operator_blocks(record)))
         for before, record in zip(human_before, records)
     )
+    # Round 5 (item 2): the exact SET of changed human blocks as stable keys
+    # (record uuid plus content-list block index), so the install gate can prove
+    # the changed blocks are exactly the relocated ones -- not just equal in
+    # count.
+    human_changed_keys = []
+    for before, record in zip(human_before_indexed, records):
+        before_map = dict(before)
+        after_map = dict(operator_blocks_indexed(record))
+        uuid = record.get("uuid") if isinstance(record, dict) else None
+        for block_index in set(before_map) | set(after_map):
+            if before_map.get(block_index) != after_map.get(block_index):
+                human_changed_keys.append("{}:{}".format(uuid, block_index))
     # Every elision stub and group description must sit in a record the model
     # reads: a stub in a logging record is a pointer to nothing.  Only a record
     # THIS pass rewrote can hold such a stub.  A logging record that merely
@@ -2420,6 +2453,8 @@ def compact(
             "attachment_chars_dropped": attachment_dropped_chars,
             "attachment_index_missing": attachment_index_missing[:10],
             "human_words_changed": human_changed,
+            "human_words_changed_keys": sorted(set(human_changed_keys)),
+            "human_blocks_relocated_keys": sorted({item["hkey"] for item in relocated_human}),
             "identity_preserved": identities_before == identities_after,
             "pointer_stubs": elided,
             "pointers_verified": pointers_verified,
