@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""Tests for the claude-warm operator alarm. No network: urlopen is replaced."""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[5]
+WARM = ROOT / "all/.local/bin/claude-warm"
+
+
+def load_warm():
+    loader = importlib.machinery.SourceFileLoader("claude_warm_alert_test", str(WARM))
+    spec = importlib.util.spec_from_loader("claude_warm_alert_test", loader)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["claude_warm_alert_test"] = module
+    loader.exec_module(module)
+    return module
+
+
+warm = load_warm()
+
+
+class FakeResponse:
+    status = 200
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self, *args):
+        return b'{"ok": true}'
+
+
+class OperatorAlertTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        self.ledger = base / "alerts.jsonl"
+        self.channel_dir = base / "telegram-seat"
+        self.channel_dir.mkdir()
+        (self.channel_dir / ".env").write_text("TELEGRAM_BOT_TOKEN=123:abc\n")
+        (self.channel_dir / "access.json").write_text(json.dumps({"allowFrom": ["42"]}))
+        self.saved_env = dict(os.environ)
+        os.environ["CLAUDE_IDLE_ALERT_LEDGER"] = str(self.ledger)
+        os.environ["TELEGRAM_STATE_DIR"] = str(self.channel_dir)
+        os.environ["CLAUDE_WARM_HERDR_AGENT"] = "Fable"
+        os.environ.pop("CLAUDE_IDLE_ALERT_STATE_DIR", None)
+        self.requests = []
+        self.sent = threading.Event()
+        import urllib.request
+        self.real_urlopen = urllib.request.urlopen
+
+        def fake_urlopen(request, timeout=None):
+            self.requests.append((request.full_url, request.data.decode(), timeout))
+            self.sent.set()
+            return FakeResponse()
+
+        urllib.request.urlopen = fake_urlopen
+        obj = warm.Supervisor.__new__(warm.Supervisor)
+        obj.channel = "claude-test-channel-0001"
+        obj.session_id = "11111111-2222-4333-8444-555555555555"
+        obj.watched_servers = set()
+        obj.development_channel_opt_ins = set()
+        obj.guard_log_path = base / "guard.log"
+        obj.channel_health = "field"
+        obj._debug = lambda message: None
+        self.obj = obj
+
+    def tearDown(self):
+        import urllib.request
+        urllib.request.urlopen = self.real_urlopen
+        os.environ.clear()
+        os.environ.update(self.saved_env)
+        self.tmp.cleanup()
+
+    def ledger_rows(self):
+        return [json.loads(line) for line in self.ledger.read_text().splitlines()]
+
+    def wait_delivered(self):
+        self.assertTrue(self.sent.wait(5), "no Telegram request was made")
+        for _ in range(50):
+            if any(row.get("delivery") == "delivered" for row in self.ledger_rows()):
+                return
+            threading.Event().wait(0.05)
+        self.fail("delivery outcome never ledgered")
+
+    def test_each_failure_event_alarms_with_seat_reason_and_numbers(self):
+        for event in sorted(warm.OPERATOR_ALERT_EVENTS):
+            with self.subTest(event=event):
+                self.requests.clear()
+                self.sent.clear()
+                self.obj.operator_alert_sent = {}
+                self.obj._guard_log(event, reason="ceiling-not-met", total_reload_tokens=161745,
+                                    ceiling_tokens=70000)
+                self.wait_delivered()
+                url, body, timeout = self.requests[0]
+                self.assertIn("/bot123:abc/sendMessage", url)
+                self.assertIn("chat_id=42", body)
+                self.assertIn("Fable", body)
+                self.assertIn("ceiling-not-met", body)
+                self.assertIn("161745", body)
+                self.assertEqual(timeout, 10)
+
+    def test_the_fable_night_events_are_all_alarms(self):
+        for event in ("offline-compact:failed",
+                      "compaction-failed", "decider-compact-backoff", "channel-attach-failed"):
+            self.assertIn(event, warm.OPERATOR_ALERT_EVENTS)
+        # the native fallback is gone: the offline engine is the only compaction
+        self.assertNotIn("offline-compact:native-fallback", warm.OPERATOR_ALERT_EVENTS)
+
+    def test_an_identical_repeat_is_ledgered_but_not_resent(self):
+        self.obj._guard_log("compaction-failed", reason="transcript-rejected")
+        self.wait_delivered()
+        self.sent.clear()
+        self.obj._guard_log("compaction-failed", reason="transcript-rejected")
+        self.assertFalse(self.sent.wait(0.5))
+        self.assertEqual(len(self.requests), 1)
+        self.assertIn("suppressed-repeat", [row.get("delivery") for row in self.ledger_rows()])
+
+    def test_a_different_reason_is_sent(self):
+        self.obj._guard_log("compaction-failed", reason="transcript-rejected")
+        self.wait_delivered()
+        self.sent.clear()
+        self.obj._guard_log("compaction-failed", reason="timeout")
+        self.assertTrue(self.sent.wait(5))
+        self.assertEqual(len(self.requests), 2)
+
+    def test_no_recipient_is_guessed(self):
+        (self.channel_dir / "access.json").write_text(json.dumps({"allowFrom": ["42", "43"]}))
+        self.obj._guard_log("compaction-failed", reason="timeout")
+        self.assertFalse(self.sent.wait(0.5))
+        self.assertEqual(self.ledger_rows()[0]["event"], "compaction-failed")
+
+    def test_fallback_route_is_used_when_the_seat_has_no_bot(self):
+        empty = Path(self.tmp.name) / "telegram-sibling-none"
+        empty.mkdir()
+        os.environ["TELEGRAM_STATE_DIR"] = str(empty)
+        os.environ["CLAUDE_IDLE_ALERT_STATE_DIR"] = str(self.channel_dir)
+        self.obj._guard_log("offline-compact:failed", reason="ceiling-not-met")
+        self.wait_delivered()
+
+    def test_an_ordinary_event_raises_no_alarm(self):
+        self.obj._guard_log("offline-compact:not-due", reason="cache-warm")
+        self.assertFalse(self.sent.wait(0.3))
+        self.assertFalse(self.ledger.exists())
+
+    def test_a_network_failure_never_raises_and_is_ledgered(self):
+        import urllib.request
+
+        def broken(request, timeout=None):
+            self.sent.set()
+            raise OSError("down")
+
+        urllib.request.urlopen = broken
+        self.obj._guard_log("compaction-failed", reason="timeout")
+        self.assertTrue(self.sent.wait(5))
+        for _ in range(50):
+            outcomes = [row.get("delivery") for row in self.ledger_rows()]
+            if "failed:OSError" in outcomes:
+                return
+            threading.Event().wait(0.05)
+        self.fail(f"failure not ledgered: {outcomes}")
+
+
+if __name__ == "__main__":
+    unittest.main()

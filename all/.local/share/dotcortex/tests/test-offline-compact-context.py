@@ -63,6 +63,83 @@ def chain_rows(older_summary=False, newest_summary=True, length=12):
     return rows
 
 
+def human_prose_rows(turns=6, human_chars=3000):
+    """User records carry ONE big text block (his words); assistant records
+    carry only a short reply (below stub_over_chars, never folded), so the
+    only blocks that relocate are human ones."""
+    rows = []
+    parent = None
+    for index in range(turns):
+        role = "user" if index % 2 == 0 else "assistant"
+        if role == "user":
+            content = [{"type": "text", "text": "operator words %d: " % index + "h" * human_chars}]
+        else:
+            content = [{"type": "text", "text": "reply %d" % index}]
+        rows.append(record(role, role, content, parent))
+        parent = rows[-1]["uuid"]
+    return rows
+
+
+def boundary_rows(pre=6, post=6, pre_chars=60_000, post_chars=2_000, metadata=None):
+    """A native compact_boundary transcript: big pre-boundary tool output, a small post-boundary tail.
+
+    Returns (rows, boundary_position).  The boundary is a system record in the
+    main chain, exactly as Claude Code writes it after a native compaction.
+    """
+    rows = []
+    parent = None
+    for index in range(pre):
+        role = "user" if index % 2 == 0 else "assistant"
+        rows.append(
+            record(
+                role,
+                role,
+                [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "pre%d" % index,
+                        "content": "pre %d " % index + "p" * pre_chars,
+                    }
+                ],
+                parent,
+            )
+        )
+        parent = rows[-1]["uuid"]
+    boundary = {
+        "type": "system",
+        "subtype": "compact_boundary",
+        "uuid": str(uuid.uuid4()),
+        "parentUuid": parent,
+    }
+    if metadata is not None:
+        boundary["compactMetadata"] = metadata
+    rows.append(boundary)
+    boundary_position = len(rows) - 1
+    parent = boundary["uuid"]
+    for index in range(post):
+        role = "user" if index % 2 == 0 else "assistant"
+        rows.append(
+            record(
+                role,
+                role,
+                [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "post%d" % index,
+                        "content": "post %d " % index + "q" * post_chars,
+                    }
+                ],
+                parent,
+            )
+        )
+        parent = rows[-1]["uuid"]
+    return rows, boundary_position
+
+
+def boundary_of(rows):
+    return next(row for row in rows if row.get("subtype") == "compact_boundary")
+
+
 class ContextTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -156,9 +233,77 @@ class ContextTests(unittest.TestCase):
         self.assertGreaterEqual(report["elided_blocks"], 1)
         self.assertEqual(report["pointer_mismatch_count"], 0)
         self.assertEqual(report["human_relocation_missing"], [])
+        self.assertEqual(report["human_relocation_mismatch"], [])
         folded = [row for row in written if isinstance(row["message"]["content"], str) and "elided" in row["message"]["content"]]
         self.assertTrue(folded)
         self.assertNotIn(big, json.dumps(written))
+
+    def test_relocated_human_words_are_proven_byte_exact(self):
+        """Operator ruling Telegram 10666: relocation-only is accepted, and the
+        report proves it -- changed words == relocated blocks, nothing missing,
+        nothing off by a single byte."""
+        rows = human_prose_rows()
+        result, written = self.run_compact(
+            rows, ceiling_tokens=1000, harness={"harness_tokens": 0}
+        )
+        report = result.report
+        self.assertTrue(result.ok, result.reason)
+        self.assertGreater(report["human_blocks_relocated"], 0)
+        self.assertEqual(report["human_words_changed"], report["human_blocks_relocated"])
+        self.assertEqual(report["human_relocation_missing"], [])
+        self.assertEqual(report["human_relocation_mismatch"], [])
+        # the stub replaced his words in the working copy
+        self.assertNotIn("operator words 0", json.dumps(written))
+
+    def test_relocated_block_missing_from_the_index_refuses(self):
+        rows = human_prose_rows()
+        real_body = oc.ElisionIndex.body
+        missing = set()
+
+        def body_gone(self_index, key):
+            text = real_body(self_index, key)
+            if isinstance(text, str) and "operator words" in text:
+                missing.add(key)
+                return None
+            return text
+
+        oc.ElisionIndex.body = body_gone
+        try:
+            result, _written = self.run_compact(
+                rows, ceiling_tokens=1000, harness={"harness_tokens": 0}
+            )
+        finally:
+            oc.ElisionIndex.body = real_body
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "human-words-changed")
+        self.assertTrue(missing)
+        self.assertEqual(set(result.report["human_relocation_missing"]), missing)
+
+    def test_index_body_one_byte_off_refuses(self):
+        rows = human_prose_rows()
+        real_body = oc.ElisionIndex.body
+        lied = {}
+
+        def body_lies(self_index, key):
+            text = real_body(self_index, key)
+            if isinstance(text, str) and "operator words" in text:
+                if key not in lied:
+                    lied[key] = text
+                return text[:-1] + ("X" if text[-1] != "X" else "Y")
+            return text
+
+        oc.ElisionIndex.body = body_lies
+        try:
+            result, _written = self.run_compact(
+                rows, ceiling_tokens=1000, harness={"harness_tokens": 0}
+            )
+        finally:
+            oc.ElisionIndex.body = real_body
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "human-words-changed")
+        self.assertTrue(lied)
+        self.assertEqual(result.report["human_relocation_missing"], [])
+        self.assertEqual(set(result.report["human_relocation_mismatch"]), set(lied))
 
     def test_newest_summary_stays_verbatim_and_older_one_folds(self):
         rows = chain_rows(older_summary=True, newest_summary=True)
@@ -175,6 +320,365 @@ class ContextTests(unittest.TestCase):
         rows.append(copy)
         result, _ = self.run_compact(rows)
         self.assertEqual(result.report["pinned_summary_position"], 0)
+
+    def test_native_boundary_ceiling_is_judged_on_visible_records_only(self):
+        """A native compact_boundary with huge pre-boundary records: the ceiling
+        is judged on the post-boundary chain plus preserved records only."""
+        rows, _boundary_position = boundary_rows(pre=6, post=6, pre_chars=60_000, post_chars=2_000)
+        result, written = self.run_compact(rows, ceiling_tokens=3000)
+        report = result.report
+        visible_chars = sum(len("post %d " % index) + 2_000 for index in range(6))
+        whole_chars = visible_chars + sum(len("pre %d " % index) + 60_000 for index in range(6))
+        # the loader view is the boundary record plus the six post-boundary records
+        self.assertEqual(report["loader_visible_records"], 7)
+        self.assertEqual(report["text_chars_before"], visible_chars)
+        self.assertEqual(report["text_chars_whole_file_before"], whole_chars)
+        self.assertEqual(report["est_tokens_before"], oc.estimate_tokens(visible_chars, 4.0))
+        # only post-boundary records are elidable (keep_recent_records=2 of 13)
+        self.assertEqual(report["elidable_candidates"], 4)
+        # the pre-boundary bulk alone (360k chars) would breach any ceiling
+        self.assertGreater(whole_chars, 300_000)
+        self.assertTrue(result.ok, result.reason)
+        self.assertTrue(report["ceiling_met"])
+        self.assertLessEqual(report["total_reload_tokens"], 3000)
+        # pre-boundary records are still written out, un-elided and uncounted
+        self.assertIn("p" * 60_000, json.dumps(written))
+
+    def test_preserved_messages_are_counted_in_the_visible_view(self):
+        rows, _ = boundary_rows(pre=4, post=3, pre_chars=100, post_chars=500)
+        big1 = record(
+            "user", "user",
+            [{"type": "tool_result", "tool_use_id": "b1", "content": "B" * 5_000}],
+            rows[0]["uuid"],
+        )
+        big2 = record(
+            "user", "user",
+            [{"type": "tool_result", "tool_use_id": "b2", "content": "C" * 5_000}],
+            big1["uuid"],
+        )
+        rows.insert(2, big1)
+        rows.insert(3, big2)
+        boundary = boundary_of(rows)
+        anchor = rows[rows.index(boundary) + 1]["uuid"]  # first post-boundary record
+        boundary["compactMetadata"] = {
+            "preservedMessages": {
+                "anchorUuid": anchor,
+                "uuids": [big1["uuid"], big2["uuid"]],
+                "allUuids": [],
+            }
+        }
+        result, _ = self.run_compact(rows)
+        report = result.report
+        post_chars = sum(len("post %d " % index) + 500 for index in range(3))
+        pre_chars = sum(len("pre %d " % index) + 100 for index in range(4))
+        # boundary + 3 post-boundary + the 2 preserved records
+        self.assertEqual(report["loader_visible_records"], 6)
+        self.assertEqual(report["text_chars_before"], post_chars + 10_000)
+        self.assertEqual(report["text_chars_whole_file_before"], post_chars + 10_000 + pre_chars)
+        # D1a: the preserved records are protected, so they may no longer be
+        # elided to meet the ceiling -- the pass refuses rather than stubbing them
+        self.assertEqual(result.reason, "ceiling-not-met")
+        self.assertEqual(report["loader_view_recheck"], "unchanged")
+
+    def test_preserved_segment_is_counted_in_the_visible_view(self):
+        rows, _ = boundary_rows(pre=4, post=3, pre_chars=100, post_chars=500)
+        boundary = boundary_of(rows)
+        anchor = rows[rows.index(boundary) + 1]["uuid"]
+        boundary["compactMetadata"] = {
+            "preservedSegment": {
+                "headUuid": rows[0]["uuid"],
+                "tailUuid": rows[3]["uuid"],
+                "anchorUuid": anchor,
+            }
+        }
+        result, _ = self.run_compact(rows)
+        report = result.report
+        post_chars = sum(len("post %d " % index) + 500 for index in range(3))
+        pre_chars = sum(len("pre %d " % index) + 100 for index in range(4))
+        # boundary + 3 post-boundary + the 4 preserved segment records
+        self.assertEqual(report["loader_visible_records"], 8)
+        self.assertEqual(report["text_chars_before"], post_chars + pre_chars)
+        self.assertTrue(report["ceiling_met"])
+        self.assertIn(result.reason, (None, "no-elision-needed"))
+
+    def test_an_inactive_side_branch_is_not_counted(self):
+        rows, _ = boundary_rows(pre=4, post=4, pre_chars=100, post_chars=500)
+        side = record(
+            "user", "user",
+            [{"type": "tool_result", "tool_use_id": "side", "content": "S" * 50_000}],
+            rows[0]["uuid"],
+            isSidechain=True,
+        )
+        rows.insert(3, side)
+        result, written = self.run_compact(rows, ceiling_tokens=3000)
+        report = result.report
+        post_chars = sum(len("post %d " % index) + 500 for index in range(4))
+        pre_chars = sum(len("pre %d " % index) + 100 for index in range(4))
+        # boundary + 4 post-boundary records only; the side branch is not loaded
+        self.assertEqual(report["loader_visible_records"], 5)
+        self.assertEqual(report["text_chars_before"], post_chars)
+        self.assertEqual(report["text_chars_whole_file_before"], post_chars + pre_chars + 50_000)
+        # the side branch is never elided (eliding it would save nothing)
+        self.assertIn("S" * 50_000, json.dumps(written))
+
+    def test_a_sidechain_in_the_preserved_set_fails_the_loader_view(self):
+        rows, _ = boundary_rows(pre=4, post=3, pre_chars=100, post_chars=500)
+        boundary = boundary_of(rows)
+        side = record(
+            "user", "user",
+            [{"type": "tool_result", "tool_use_id": "side", "content": "S" * 5_000}],
+            rows[0]["uuid"],
+            isSidechain=True,
+        )
+        rows.insert(3, side)
+        anchor = rows[rows.index(boundary) + 1]["uuid"]
+        boundary["compactMetadata"] = {
+            "preservedMessages": {
+                "anchorUuid": anchor,
+                "uuids": [side["uuid"]],
+                "allUuids": [],
+            }
+        }
+        result, _ = self.run_compact(rows)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "loader-view-error")
+        self.assertIn("sidechain", result.report["loader_view_error"])
+
+    # -- D1a: protected records are never elided or dropped --------------------
+
+    def test_a_preserved_ledger_attachment_is_never_dropped(self):
+        """A ledger-type attachment that is a preserved UUID survives whole (D1a):
+        dropping it would leave the boundary metadata naming a missing UUID."""
+        rows, _ = boundary_rows(pre=3, post=3, pre_chars=100, post_chars=500)
+        ledger = {
+            "type": "attachment",
+            "uuid": str(uuid.uuid4()),
+            "parentUuid": rows[0]["uuid"],
+            "attachment": {"type": "instructions", "content": "L" * 5_000},
+        }
+        rows.insert(2, ledger)
+        boundary = boundary_of(rows)
+        anchor = rows[rows.index(boundary) + 1]["uuid"]
+        boundary["compactMetadata"] = {
+            "preservedMessages": {"anchorUuid": anchor, "uuids": [ledger["uuid"]], "allUuids": []}
+        }
+        result, written = self.run_compact(rows, ceiling_tokens=50_000)
+        report = result.report
+        self.assertEqual(report["attachment_records_dropped"], 0)
+        kept = [row for row in written if row.get("uuid") == ledger["uuid"]]
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["attachment"]["content"], "L" * 5_000)
+        self.assertEqual(report["loader_view_recheck"], "unchanged")
+        self.assertIn(result.reason, (None, "no-elision-needed"))
+
+    def test_a_preserved_segment_head_ledger_attachment_is_never_dropped(self):
+        """A ledger-type attachment that is the HEAD of a preservedSegment survives (D1a)."""
+        rows, _ = boundary_rows(pre=3, post=3, pre_chars=100, post_chars=500)
+        ledger = {
+            "type": "attachment",
+            "uuid": str(uuid.uuid4()),
+            "parentUuid": rows[0]["uuid"],
+            "attachment": {"type": "prompt_snapshot", "content": "L" * 5_000},
+        }
+        rows.insert(2, ledger)
+        child = record(
+            "user", "user",
+            [{"type": "tool_result", "tool_use_id": "t", "content": "T" * 400}],
+            ledger["uuid"],
+        )
+        rows.insert(3, child)
+        boundary = boundary_of(rows)
+        anchor = rows[rows.index(boundary) + 1]["uuid"]
+        boundary["compactMetadata"] = {
+            "preservedSegment": {
+                "headUuid": ledger["uuid"],
+                "tailUuid": child["uuid"],
+                "anchorUuid": anchor,
+            }
+        }
+        result, written = self.run_compact(rows, ceiling_tokens=50_000)
+        report = result.report
+        self.assertEqual(report["attachment_records_dropped"], 0)
+        kept = [row for row in written if row.get("uuid") == ledger["uuid"]]
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["attachment"]["content"], "L" * 5_000)
+        self.assertEqual(report["loader_view_recheck"], "unchanged")
+        self.assertIn(result.reason, (None, "no-elision-needed"))
+
+    def test_preserved_records_are_never_stubbed(self):
+        """A preserved record with a big elidable block keeps its text verbatim (D1a)."""
+        rows, _ = boundary_rows(pre=6, post=3, pre_chars=100, post_chars=500)
+        big = record(
+            "user", "user",
+            [{"type": "tool_result", "tool_use_id": "big", "content": "B" * 20_000}],
+            rows[0]["uuid"],
+        )
+        rows.insert(2, big)
+        boundary = boundary_of(rows)
+        anchor = rows[rows.index(boundary) + 1]["uuid"]
+        boundary["compactMetadata"] = {
+            "preservedMessages": {"anchorUuid": anchor, "uuids": [big["uuid"]], "allUuids": []}
+        }
+        result, written = self.run_compact(rows, ceiling_tokens=30_000)
+        report = result.report
+        kept = [row for row in written if row.get("uuid") == big["uuid"]]
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["message"]["content"][0]["content"], "B" * 20_000)
+        self.assertNotIn("[elided", json.dumps(kept[0]))
+        self.assertEqual(report["loader_view_recheck"], "unchanged")
+
+    # -- D1b: the output loader view is re-checked -----------------------------
+
+    def test_the_output_loader_view_is_rechecked_and_unchanged_on_a_pass(self):
+        rows, _ = boundary_rows(pre=4, post=4, pre_chars=100, post_chars=500)
+        result, _ = self.run_compact(rows, ceiling_tokens=30_000)
+        self.assertEqual(result.report["loader_view_recheck"], "unchanged")
+
+    def test_a_changed_output_loader_view_refuses_with_loader_view_changed(self):
+        """D1b refusal: if the written records resolve to a different boundary,
+        the install is refused with reason loader-view-changed."""
+        rows, _ = boundary_rows(pre=4, post=4, pre_chars=100, post_chars=500)
+        real = oc.loader_visible_positions
+        calls = {"n": 0}
+
+        def tampered(records, chain, excluded=None):
+            calls["n"] += 1
+            view = real(records, chain, excluded)
+            if calls["n"] == 2:  # the re-run on the OUTPUT records
+                return oc.LoaderView(
+                    view.chain,
+                    view.dependencies,
+                    view.protected,
+                    boundary_uuid="00000000-0000-4000-8000-000000000000",
+                )
+            return view
+
+        oc.loader_visible_positions = tampered
+        try:
+            result, written = self.run_compact(rows, ceiling_tokens=30_000)
+        finally:
+            oc.loader_visible_positions = real
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "loader-view-changed")
+        self.assertEqual(
+            result.report["loader_view_recheck"], "boundary-anchor-or-preserved-changed"
+        )
+        self.assertEqual(written, [])  # the output file was removed again
+
+    def test_an_unresolvable_output_loader_view_refuses_with_loader_view_changed(self):
+        """D1b refusal: a ChainError when re-running the view on the output."""
+        rows, _ = boundary_rows(pre=4, post=4, pre_chars=100, post_chars=500)
+        real = oc.loader_visible_positions
+        calls = {"n": 0}
+
+        def raising(records, chain, excluded=None):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise oc.ChainError("boom")
+            return real(records, chain, excluded)
+
+        oc.loader_visible_positions = raising
+        try:
+            result, _ = self.run_compact(rows, ceiling_tokens=30_000)
+        finally:
+            oc.loader_visible_positions = real
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "loader-view-changed")
+        self.assertEqual(result.report["loader_view_recheck"], "loader-view-unresolvable-after-write")
+        self.assertIn("boom", result.report["loader_view_error_after"])
+
+    # -- D1 nit: a boundary on a sidechain record is ignored, not fatal --------
+
+    def test_a_boundary_on_a_sidechain_record_is_ignored_not_fatal(self):
+        rows = chain_rows(length=8)  # 9 records: summary + 8 turns
+        main_tip = rows[-1]
+        side_root = record(
+            "user", "user", [{"type": "text", "text": "side root"}], rows[0]["uuid"],
+            isSidechain=True,
+        )
+        side_boundary = {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "uuid": str(uuid.uuid4()),
+            "parentUuid": side_root["uuid"],
+            "isSidechain": True,
+        }
+        rows.append(side_root)
+        rows.append(side_boundary)
+        tip = record(
+            "assistant", "assistant", [{"type": "text", "text": "main tip"}], main_tip["uuid"]
+        )
+        rows.append(tip)
+        result, _ = self.run_compact(rows, ceiling_tokens=30_000)
+        report = result.report
+        # the sidechain boundary is ignored (the old code failed the whole pass
+        # with loader-view-error); the whole foreground chain is visible
+        self.assertNotEqual(result.reason, "loader-view-error")
+        self.assertEqual(report["loader_visible_records"], 10)
+        self.assertEqual(report["loader_view_recheck"], "unchanged")
+
+    def test_a_foreground_boundary_still_wins_over_a_newer_sidechain_one(self):
+        rows, _ = boundary_rows(pre=4, post=4, pre_chars=100, post_chars=500)
+        main_tip = rows[-1]
+        side_root = record(
+            "user", "user", [{"type": "text", "text": "side"}], rows[0]["uuid"],
+            isSidechain=True,
+        )
+        side_boundary = {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "uuid": str(uuid.uuid4()),
+            "parentUuid": side_root["uuid"],
+            "isSidechain": True,
+        }
+        rows.append(side_root)
+        rows.append(side_boundary)
+        # a newer MAIN-chain tip after the side branch, so the walk starts on
+        # the foreground chain and the sidechain boundary is not on it
+        rows.append(record(
+            "assistant", "assistant", [{"type": "text", "text": "main tip"}], main_tip["uuid"]
+        ))
+        result, _ = self.run_compact(rows, ceiling_tokens=30_000)
+        report = result.report
+        self.assertNotEqual(result.reason, "loader-view-error")
+        # the FOREGROUND boundary was used: boundary + 4 post-boundary + the tip
+        self.assertEqual(report["loader_visible_records"], 6)
+
+
+class FleetAcceptanceRegressionTests(unittest.TestCase):
+    def test_latest_of_two_native_boundaries_wins(self):
+        rows, first = boundary_rows(pre=2, post=2)
+        second = {"type": "system", "subtype": "compact_boundary",
+                  "uuid": str(uuid.uuid4()), "parentUuid": rows[-1]["uuid"],
+                  "compactMetadata": {}}
+        tail = record("user", "user", "LATEST OPERATOR INTENT", second["uuid"])
+        rows += [second, tail]
+        view = oc.loader_visible_positions(rows, oc.parent_chain(rows))
+        self.assertEqual(view.boundary_uuid, second["uuid"])
+        self.assertEqual(view.positions, frozenset({len(rows)-2, len(rows)-1}))
+
+    def test_source_compare_and_swap_rejects_growth_epoch_and_pending_input(self):
+        import hashlib
+        import types
+        path = Path(__file__).resolve().parents[5] / "all/.local/lib/dotcortex/compaction_settings.py"
+        spec = importlib.util.spec_from_file_location("cas_settings", path)
+        mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "source.jsonl"; src.write_bytes(b"original")
+            epoch = ("session", 10, 2, 100)
+            owner = types.SimpleNamespace(session_id="session", pid=10,
+                timer_generation=2, _idle_anchor=lambda:100, status="idle",
+                _pty_still_owned=lambda:True,
+                screen_classifier=types.SimpleNamespace(prompt_input_state=lambda:"empty"))
+            digest = hashlib.sha256(src.read_bytes()).digest()
+            self.assertTrue(mod.source_still_current(owner, src, digest, epoch))
+            src.write_bytes(b"original plus new operator input")
+            self.assertFalse(mod.source_still_current(owner, src, digest, epoch))
+            src.write_bytes(b"original"); owner.timer_generation=3
+            self.assertFalse(mod.source_still_current(owner, src, digest, epoch))
+            owner.timer_generation=2
+            owner.selector=types.SimpleNamespace(select=lambda timeout:["pending input"])
+            self.assertFalse(mod.source_still_current(owner, src, digest, epoch))
 
 
 if __name__ == "__main__":
