@@ -36,9 +36,11 @@ HERE = Path(__file__).resolve().parent
 WATCHER = HERE / "mailcortex-seat-watcher"
 APPLY_LOG = "wake-reconcile.log"
 
-# Buckets, in the order an operator reads them.
+# Buckets, in the order an operator reads them. Rev 4 (Bunta): `terminal_read` replaces
+# `hand_completed_read`; a read stamp is now reporting-only, never a classifier, and the
+# buckets name the two terminal shapes an operator has been watching by name.
 BUCKETS = ("recoverable", "waiting_defer_until", "exhausted", "stale", "handled",
-           "premature_held", "hand_completed_read", "other")
+           "premature_held", "terminal_read", "other")
 
 
 def load_watcher(path: Path = WATCHER):
@@ -130,31 +132,29 @@ def classify(watcher, receipt: dict, now: float,
              mail_path: Path | None = None) -> tuple[str, str | None]:
     """(bucket, base reason) for one receipt - read-only, no side effects.
 
-    `recoverable` is exactly what `--apply` would move or reopen: the branch asks the
-    watcher's own predicate, so the report total and the apply effect cannot disagree.
-    A completion recorded with no injection stays visible either way (the
-    `completion_without_injection` field is on every row), but when it sits outside the
-    mover's bounds - past the age window, or out of attempts - it is bucketed
-    `premature_held` instead of being counted as due. 2087 receipts on this fleet are
-    premature completions; reporting them all as due would promise moves that the
-    bounded mover refuses.
+    `recoverable` is exactly what `--apply` would move: the branch asks the watcher's own
+    predicate, so the report total and the apply effect cannot disagree.
 
-    Rev 3 (2026-11-30): `hand_completed_read` is the terminal twin and comes before the
-    generic `handled` bucket, so a completion that is evidence stays named rather than
-    disappearing into a count of settled mail. `mail_path` is the located message file
-    and is what tells the two classes apart; classify, survey and the mover all pass it.
+    Rev 4 (2026-11-30, Bunta's hard rule): a terminal handling receipt ends the question,
+    so every terminal row is reported as settled and none of them is ever moved. Two
+    terminal shapes keep their own names because an operator has been reading them by
+    name for a day: `premature_held` (completed while never injected - his 2,054 rows)
+    and `terminal_read` (any terminal row whose message carries a read stamp). Read
+    evidence changes which name a settled row carries; it can no longer make one
+    reclaimable.
     """
     base, deferred = watcher.MAILCORTEX.wake_reason(receipt)
-    if watcher.recoverable_deferred_wake(receipt, now, mail_path):
+    if watcher.recoverable_deferred_wake(receipt, now):
         return ("recoverable", base)
-    if watcher.completion_without_injection(receipt, mail_path):
-        return ("premature_held", base)
-    if watcher.hand_completed_read(receipt, mail_path):
-        return ("hand_completed_read", base)
+    if receipt.get("handling_state") in watcher.TERMINAL_HANDLING_STATES:
+        if (receipt.get("handling_state") == "handling_completed"
+                and receipt.get("wake_state") not in watcher.INJECTED_WAKE_STATES):
+            return ("premature_held", base)
+        if watcher.maildir_read_stamp(receipt, mail_path)[0] is not None:
+            return ("terminal_read", base)
+        return ("handled", base)
     if not deferred and base not in watcher.STALLED_WAKE_REASONS:
         return ("other", base)
-    if receipt.get("handling_state") in {"handling_completed", "handling_rejected"}:
-        return ("handled", base)
     attempts = receipt.get("wake_attempts")
     if isinstance(attempts, int) and attempts >= watcher.REQUEUE_MAX_ATTEMPTS:
         return ("exhausted", base)
@@ -186,32 +186,23 @@ def survey(watcher, now: float, seats: list[str] | None = None) -> list[dict]:
             except (OSError, ValueError):
                 rows.append({"seat": seat, "message_id": path.stem, "bucket": "unreadable",
                              "reason": None, "mail": "unknown",
-                             "completion_without_injection": False,
-                             "hand_completed_read": False})
+                             "read_evidence": None})
                 continue
             if not isinstance(receipt, dict):
                 continue
             message_id = str(receipt.get("message_id") or path.stem)
             mail_path = locate_mail(watcher, mailbox, message_id, index)
             bucket, base = classify(watcher, receipt, now, mail_path)
-            premature = watcher.completion_without_injection(receipt, mail_path)
             read_source, read_at = watcher.maildir_read_stamp(receipt, mail_path)
             row = {"seat": seat, "message_id": message_id, "bucket": bucket,
                    "reason": base,
                    "mail": (mail_path.parent.name if mail_path is not None
                             else ("no-mailbox" if mailbox is None else "missing")),
                    "mail_seen": bool(watcher.maildir_seen(mail_path)),
+                   "handling_state": receipt.get("handling_state"),
+                   "wake_state": receipt.get("wake_state"),
                    "read_evidence": read_source,
-                   "read_at": read_at,
-                   "completion_without_injection": bool(premature),
-                   "hand_completed_read": bool(
-                       watcher.hand_completed_read(receipt, mail_path))}
-            if bucket == "recoverable" and premature:
-                # requeue_stalled only moves mail out of cur/. A premature completion
-                # whose mail is already in new/ needs only its receipt repaired, and
-                # this is the pass that does it.
-                if row["mail"] == "new":
-                    row["reopen_in_place"] = True
+                   "read_at": read_at}
             rows.append(row)
     return rows
 
@@ -232,10 +223,14 @@ def counts(rows: list[dict]) -> dict:
 
 
 def apply_offers(watcher, now: float, seats: list[str] | None, rows: list[dict]) -> dict:
-    """Re-offer the recoverable rows through the watcher's own movers."""
+    """Re-offer the recoverable rows through the watcher's own mover.
+
+    Rev 4 (Bunta): there is no reopen path. A terminal receipt is final, so this mover
+    only ever moves mail whose receipt the predicate cleared, and the log records moves
+    alone.
+    """
     log_path = watcher.MAILCORTEX.runtime_root() / APPLY_LOG
     moved: dict[str, int] = {}
-    reopened: dict[str, int] = {}
     for seat in sorted({row["seat"] for row in rows if row["bucket"] == "recoverable"}):
         if seats and seat not in seats:
             continue
@@ -246,29 +241,15 @@ def apply_offers(watcher, now: float, seats: list[str] | None, rows: list[dict])
         # cycle can never both move one message or count one attempt twice.
         with watcher.seat_move_lock(seat):
             moved[seat] = watcher.requeue_stalled(seat, mailbox, now)
-            for row in rows:
-                if row["seat"] != seat or not row.get("reopen_in_place"):
-                    continue
-                receipt = watcher.MAILCORTEX.load_receipt(seat, row["message_id"])
-                # No path on the re-check: this branch is reached only for rows whose
-                # mail sits in `new/` (reopen_in_place), and nothing in `new/` carries
-                # the seen flag, so the completion cannot be read evidence.
-                if not receipt or not watcher.completion_without_injection(receipt):
-                    continue
-                watcher.MAILCORTEX.write_wake_receipt(
-                    seat, row["message_id"], "queued",
-                    **watcher.reopened_completion_fields(receipt, now))
-                reopened[seat] = reopened.get(seat, 0) + 1
-        if moved[seat] or reopened.get(seat):
-            line = json.dumps({"at": now, "seat": seat, "moved": moved[seat],
-                               "reopened": reopened.get(seat, 0)}, sort_keys=True)
+        if moved[seat]:
+            line = json.dumps({"at": now, "seat": seat, "moved": moved[seat]}, sort_keys=True)
             try:
                 log_path.parent.mkdir(parents=True, exist_ok=True)
                 with open(log_path, "a", encoding="utf-8") as handle:
                     handle.write(line + "\n")
             except OSError as error:
                 print(f"mailcortex-wake-reconcile: could not log: {error}", file=sys.stderr)
-    return {"moved": moved, "reopened": reopened}
+    return {"moved": moved}
 
 
 def render(rows: list[dict], summary: dict, applied: dict, now: float,
@@ -286,33 +267,35 @@ def render(rows: list[dict], summary: dict, applied: dict, now: float,
     totals = summary["totals"]
     lines.append("  totals: " + (", ".join(f"{k}={totals[k]}" for k in BUCKETS if totals.get(k))
                                  or "nothing stuck"))
-    # Rev 3 (SPEC 'Reconcile --apply is HELD'): the two completion classes are printed
-    # by name and never merged. They differ only in the Maildir seen flag and the order
-    # of two timestamps, and a mover that cannot tell them apart re-delivers answered
-    # mail at fleet scale - 27 of the 29 rows the one-sided predicate called recoverable
-    # were completions those seats had read and answered.
-    no_injection = sum(1 for row in rows if row.get("completion_without_injection"))
-    read_first = sum(1 for row in rows if row.get("hand_completed_read"))
-    # Rev 3 (Ecco): a read stamp can come from the receipt's own `read_at` or, for older
-    # receipts, from the seen file's ctime backfill. The split is printed because the
-    # ctime route is not portable across a copy: a mover should see how much of the
-    # terminal class rests on it before anyone authorises --apply.
-    explicit = sum(1 for row in rows if row.get("hand_completed_read")
+    # Rev 4 (Bunta): a terminal receipt ends the question. The report names the two
+    # terminal shapes an operator has been watching by name and says plainly that neither
+    # is movable, and it prints the recovery SET - the ids, not a count - because a count
+    # that matches a rule can hide a wrong member.
+    premature = sum(1 for row in rows if row["bucket"] == "premature_held")
+    terminal_read = sum(1 for row in rows if row["bucket"] == "terminal_read")
+    # The read split Ecco required stays visible even though the stamp no longer classifies
+    # anything: it is how an operator sees how much of the settled mail rests on the
+    # non-portable ctime backfill.
+    explicit = sum(1 for row in rows if row["bucket"] == "terminal_read"
                    and row.get("read_evidence") == watcher.READ_STAMP_RECEIPT)
-    backfilled = sum(1 for row in rows if row.get("hand_completed_read")
+    backfilled = sum(1 for row in rows if row["bucket"] == "terminal_read"
                      and row.get("read_evidence") == watcher.READ_STAMP_CTIME)
-    due_now = sum(1 for row in rows if row.get("completion_without_injection")
-                  and row["bucket"] == "recoverable")
-    lines.append(f"  class completion_without_injection: {no_injection} "
-                 f"(no injection and no read; {due_now} inside the mover's bounds)")
-    lines.append(f"  class hand_completed_read: {read_first} "
+    lines.append(f"  class premature_held: {premature} "
+                 f"(completed while never injected; terminal, never moved)")
+    lines.append(f"  class terminal_read: {terminal_read} "
                  f"(read then completed; terminal, never moved; read stamps: "
                  f"read_at={explicit}, ctime backfill={backfilled})")
+    recovery = [(row["seat"], row["message_id"]) for row in rows
+                if row["bucket"] == "recoverable"]
+    if recovery:
+        shown = ", ".join(f"{seat}:{mid}" for seat, mid in recovery[:20])
+        more = "" if len(recovery) <= 20 else f" (+{len(recovery) - 20} more)"
+        lines.append(f"  recovery set ({len(recovery)}): {shown}{more}")
+    else:
+        lines.append("  recovery set (0): nothing is recoverable")
     if applied:
         for seat, count in sorted(applied.get("moved", {}).items()):
             lines.append(f"  re-offered {seat}: {count}")
-        for seat, count in sorted(applied.get("reopened", {}).items()):
-            lines.append(f"  reopened {seat}: {count} (completion with no injection)")
     return "\n".join(lines)
 
 
