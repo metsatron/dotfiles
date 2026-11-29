@@ -117,7 +117,10 @@ class RequeueDefersInsteadOfRetiringTest(unittest.TestCase):
         self._requeue("busy", spent)
         seat, mid, state, extra = self.writes[-1]
         self.assertEqual(state, "queued", "a busy seat must not consume the mail")
-        self.assertEqual(extra["reason"], "busy_deferred")
+        self.assertEqual(extra["reason"], "busy")
+        self.assertTrue(extra["wake_deferred"],
+                        "round 5: the deferral is an explicit flag, not a `_deferred` suffix "
+                        "that no consumer compared against")
         self.assertEqual(extra["wake_attempts"], 0)
         self.assertEqual(extra["wake_defer_until"], 1_000.0 + self.module.DEFERRED_RETRY_SECONDS)
         self.assertEqual(extra["defer_cycles"], 1)
