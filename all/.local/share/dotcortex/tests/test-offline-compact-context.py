@@ -254,9 +254,22 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(report["pointer_mismatch_count"], 0)
         self.assertEqual(report["human_relocation_missing"], [])
         self.assertEqual(report["human_relocation_mismatch"], [])
-        folded = [row for row in written if isinstance(row["message"]["content"], str) and "elided" in row["message"]["content"]]
-        self.assertTrue(folded)
+        # round 8: the record may carry an individual elision pointer, be the
+        # head of a folded range (a "[folded ...]" range pointer), or be a range
+        # member whose text now lives only in the index -- in every case the
+        # text is gone from the working copy and byte-exact in the index
         self.assertNotIn(big, json.dumps(written))
+        stubbed = [
+            row for row in written
+            if isinstance(row["message"]["content"], str)
+            and ("elided" in row["message"]["content"] or "folded" in row["message"]["content"])
+        ] or [row for row in written if "[folded" in json.dumps(row.get("message"))]
+        self.assertTrue(stubbed)
+        index = oc.ElisionIndex(Path(report["index_path"]))
+        try:
+            self.assertEqual(index.body("r2-s"), big)
+        finally:
+            index.close()
 
     def test_relocated_human_words_are_proven_byte_exact(self):
         """Operator ruling Telegram 10666: relocation-only is accepted, and the
@@ -695,6 +708,182 @@ class ContextTests(unittest.TestCase):
         self.assertNotEqual(result.reason, "loader-view-error")
         # the FOREGROUND boundary was used: boundary + 4 post-boundary + the tip
         self.assertEqual(report["loader_visible_records"], 6)
+
+
+    # -- round 8: the converging fold -----------------------------------------
+
+    def range_fold_rows(self, old=120, tail=6, block_chars=120, human_chars=90):
+        """Built like the measured 29 Nov failure: many SHORT tool blocks
+        (below stub_over_chars, so the per-block pass cannot elide them) plus
+        human prose, so the ceiling is reachable only through range folds."""
+        rows = []
+        parent = None
+        for index in range(old + tail):
+            role = "user" if index % 2 == 0 else "assistant"
+            if index < old:
+                blocks = [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "t%d" % index,
+                        "content": "out %d " % index + "x" * block_chars,
+                    }
+                ]
+                if role == "user":
+                    blocks.append(
+                        {"type": "text", "text": "operator words %d: " % index + "y" * human_chars}
+                    )
+            else:
+                blocks = [{"type": "text", "text": "closing note %d " % index + "z" * 400}]
+            rows.append(record(role, role, blocks, parent))
+            parent = rows[-1]["uuid"]
+        return rows
+
+    def test_range_fold_converges_and_every_block_reads_back_byte_exact(self):
+        rows = self.range_fold_rows()
+        # every old block is below stub_over_chars, so the per-block pass elides
+        # nothing: only the converging fold can reach the ceiling
+        result, written = self.run_compact(
+            rows,
+            ceiling_tokens=1000,
+            harness={"harness_tokens": 200},
+            keep_recent_records=6,
+            stub_over_chars=300,
+            fold_prose=True,
+        )
+        report = result.report
+        self.assertTrue(result.ok, result.reason)
+        self.assertTrue(report["ceiling_met"])
+        self.assertGreater(report["range_folds"], 0)
+        self.assertGreater(report["convergence_steps"], 0)
+        self.assertEqual(report["tail_records_final"], 6)
+        self.assertEqual(report["loader_view_recheck"], "unchanged")
+        self.assertEqual(report["pointer_mismatch_count"], 0)
+        self.assertEqual(report["group_mismatch_count"], 0)
+        self.assertEqual(report["human_relocation_missing"], [])
+        self.assertEqual(report["human_relocation_mismatch"], [])
+        self.assertGreater(report["human_blocks_relocated"], 0)
+        self.assertEqual(
+            set(report["human_words_changed_keys"]), set(report["human_blocks_relocated_keys"])
+        )
+        # one stub record per range, carrying the range pointer
+        stubs = [row for row in written if "[folded" in json.dumps(row.get("message"))]
+        self.assertEqual(len(stubs), report["range_folds"])
+        # every folded block reads back byte-exact from the index
+        index = oc.ElisionIndex(Path(report["index_path"]))
+        try:
+            covered = set()
+            for span in report["ranges"]:
+                self.assertIn("first_line", span)
+                self.assertIn("last_line", span)
+                self.assertIn("blocks", span)
+                self.assertIn("human_messages", span)
+                covered.update(range(span["first_line"] - 1, span["last_line"]))
+            self.assertTrue(covered)
+            tail_start = len(rows) - 6
+            for position in sorted(covered):
+                self.assertLess(position, tail_start, "the recent tail is never folded")
+                content = rows[position]["message"]["content"]
+                if isinstance(content, str):
+                    keys = [("r%d-s" % position, content)]
+                else:
+                    keys = [
+                        (
+                            "r%d-%d" % (position, block_index),
+                            oc.block_text(part) or json.dumps(part, ensure_ascii=False, sort_keys=True),
+                        )
+                        for block_index, part in enumerate(content)
+                    ]
+                for key, original in keys:
+                    self.assertEqual(index.body(key), original, key)
+        finally:
+            index.close()
+
+    def test_protected_records_are_never_inside_a_range(self):
+        rows, boundary_position = boundary_rows(pre=4, post=30, pre_chars=100, post_chars=120)
+        boundary = boundary_of(rows)
+        anchor = rows[boundary_position + 1]["uuid"]
+        preserved = [rows[1]["uuid"], rows[3]["uuid"]]
+        boundary["compactMetadata"] = {
+            "preservedMessages": {"anchorUuid": anchor, "uuids": preserved, "allUuids": []}
+        }
+        result, written = self.run_compact(
+            rows,
+            ceiling_tokens=500,
+            harness={"harness_tokens": 100},
+            keep_recent_records=4,
+            stub_over_chars=300,
+            fold_prose=True,
+        )
+        report = result.report
+        self.assertGreater(report["range_folds"], 0)
+        self.assertEqual(report["loader_view_recheck"], "unchanged")
+        protected_lines = {
+            index + 1 for index, row in enumerate(rows) if row["uuid"] in set(preserved) | {anchor}
+        }
+        for span in report["ranges"]:
+            span_lines = set(range(span["first_line"], span["last_line"] + 1))
+            self.assertFalse(span_lines & protected_lines, span)
+        # the preserved records keep their text verbatim, not a range stub
+        by_uuid = {row["uuid"]: row for row in written}
+        for uid in preserved:
+            self.assertIn("p" * 100, json.dumps(by_uuid[uid]))
+            self.assertNotIn("[folded", json.dumps(by_uuid[uid]))
+
+    def test_tail_shrink_reaches_floor_and_installs_anyway_with_ceiling_reason(self):
+        """The recent tail alone is bigger than the whole conversation budget:
+        even folding every older stretch and shrinking the tail to the floor
+        cannot meet the ceiling, so the smallest result installs anyway and the
+        report marks ceiling_met False with reason tail-exceeds-ceiling."""
+        rows = self.range_fold_rows(old=40, tail=10, block_chars=100, human_chars=80)
+        for index in range(40, 50):
+            rows[index]["message"]["content"] = [
+                {"type": "text", "text": "huge tail %d " % index + "t" * 5000}
+            ]
+        result, written = self.run_compact(
+            rows,
+            ceiling_tokens=300,
+            harness={"harness_tokens": 100},
+            keep_recent_records=10,
+            stub_over_chars=300,
+            fold_prose=True,
+        )
+        report = result.report
+        self.assertTrue(result.ok, result.reason)
+        self.assertFalse(report["ceiling_met"])
+        self.assertEqual(report["ceiling_reason"], "tail-exceeds-ceiling")
+        self.assertEqual(report["tail_records_final"], oc.RANGE_TAIL_FLOOR)
+        self.assertGreaterEqual(report["tail_records_final"], 4)
+        self.assertGreater(report["range_folds"], 0)
+        self.assertIsNotNone(result.out_path)
+        self.assertTrue(result.out_path.exists())
+
+    def test_ceiling_not_met_still_refuses_when_nothing_can_be_folded(self):
+        """Round 8 keeps the old refusal: with prose folding off and every
+        record carrying prose, no range may fold, so the folded result is not
+        smaller than the source and the pass refuses with ceiling-not-met."""
+        rows = []
+        parent = None
+        for index in range(12):
+            rows.append(
+                record(
+                    "user", "user",
+                    [{"type": "text", "text": "note %d " % index + "y" * 40_000}],
+                    parent,
+                )
+            )
+            parent = rows[-1]["uuid"]
+        result, _ = self.run_compact(
+            rows,
+            ceiling_tokens=70_000,
+            harness={"harness_tokens": 0},
+            keep_recent_records=0,
+            stub_over_chars=400,
+            fold_prose=False,
+        )
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "ceiling-not-met")
+        self.assertEqual(result.report["range_folds"], 0)
+        self.assertIsNone(result.out_path)
 
 
 class FleetAcceptanceRegressionTests(unittest.TestCase):
