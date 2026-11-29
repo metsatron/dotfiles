@@ -2008,25 +2008,35 @@ def foldable_positions(
         # Round 10 (F4): a compact_boundary or a carried summary
         # (isCompactSummary) that still carries text is resume semantics, not
         # bulk -- it is never folded, wherever in the old history it sits.
-        if (
-            record.get("subtype") == "compact_boundary"
-            or record.get("type") == "compact_boundary"
-            or record.get("isCompactSummary")
-        ):
-            message = record.get("message")
-            content = message.get("content") if isinstance(message, dict) else None
-            if (isinstance(content, str) and content) or (
-                isinstance(content, list)
-                and any(
-                    isinstance(part, dict) and (part.get("text") or text_of_part(part))
-                    for part in content
-                )
-            ):
-                continue
+        if _carries_resume_text(record):
+            continue
         if not fold_prose and prose_chars(record) > 0:
             continue
         found.append(position)
     return found
+
+
+def _carries_resume_text(record: dict) -> bool:
+    """True for a compact_boundary / carried-summary record that still carries
+    text: resume semantics, never bulk (round 10, F4).  Used both to keep such
+    records out of the foldable set and as the hard barrier a range edge never
+    moves across (round 11)."""
+    if (
+        record.get("subtype") == "compact_boundary"
+        or record.get("type") == "compact_boundary"
+        or record.get("isCompactSummary")
+    ):
+        message = record.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if (isinstance(content, str) and content) or (
+            isinstance(content, list)
+            and any(
+                isinstance(part, dict) and (part.get("text") or text_of_part(part))
+                for part in content
+            )
+        ):
+            return True
+    return False
 
 
 def tool_use_positions(records: list[dict]) -> tuple[dict[str, int], dict[str, int]]:
@@ -2050,28 +2060,90 @@ def tool_use_positions(records: list[dict]) -> tuple[dict[str, int], dict[str, i
     return uses, results
 
 
-def runs_keep_tool_pairs_whole(records: list[dict], runs: list[list[int]]) -> list[list[int]]:
-    """Round 10 (F4): a run boundary never splits a tool_use from its
-    tool_result.  When the pair would land in two different runs -- or one
-    half is not foldable at all -- NEITHER half folds: one side folded to a
+def runs_keep_tool_pairs_whole(
+    records: list[dict],
+    runs: list[list[int]],
+    *,
+    pinned_summary: int | None = None,
+) -> list[list[int]]:
+    """Round 11 (R-0069): a tool_use and its tool_result are always folded
+    into the SAME range.  When the pair would straddle a range edge, the edge
+    MOVES -- every run between the two halves merges into one -- so the pair
+    is never split (round 10 folded neither half, which is why a live session
+    kept hundreds of unfolded tool blocks).  When one half is not foldable at
+    all (recent tail, protected), NEITHER half folds: one side folded to a
     placeholder against a verbatim other side is a pair the resume cannot
-    read."""
+    read.  A text-bearing compact_boundary / carried summary (or the pinned
+    summary) between the halves is a HARD barrier (round 10, F4): the edge
+    never moves across it, the pair drops instead.  Protected records stay
+    out of the ranges: a merge never adds a non-foldable position to a run,
+    so an intervening protected record keeps its content verbatim inside the
+    span but is never archived or placeholdered."""
     run_of: dict[int, int] = {}
     for index, run in enumerate(runs):
         for position in run:
             run_of[position] = index
     uses, results = tool_use_positions(records)
+    barriers: set[int] = {
+        position
+        for position, record in enumerate(records)
+        if _carries_resume_text(record)
+    }
+    if pinned_summary is not None:
+        barriers.add(pinned_summary)
+    parent = list(range(len(runs)))
+
+    def find(node: int) -> int:
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
     drop: set[int] = set()
+    merged_any = False
     for tool_id, use_position in uses.items():
         result_position = results.get(tool_id)
         if result_position is None:
             continue
-        if run_of.get(use_position) != run_of.get(result_position):
+        use_run = run_of.get(use_position)
+        result_run = run_of.get(result_position)
+        if use_run is None or result_run is None:
+            # one half is not foldable at all: never split the pair
+            if use_run is not None:
+                drop.add(use_position)
+            if result_run is not None:
+                drop.add(result_position)
+            continue
+        if use_run == result_run:
+            continue
+        low, high = min(use_position, result_position), max(use_position, result_position)
+        if any(low < barrier < high for barrier in barriers):
+            # resume semantics between the halves: the edge never moves
+            # across it, so the pair is not folded at all
             drop.add(use_position)
             drop.add(result_position)
-    if not drop:
+            continue
+        # move the edge: merge every run from use_run to result_run into one
+        merged_any = True
+        root = find(use_run)
+        for index in range(min(use_run, result_run), max(use_run, result_run) + 1):
+            other = find(index)
+            if other != root:
+                low_root, high_root = min(root, other), max(root, other)
+                parent[high_root] = low_root
+                root = low_root
+    if not drop and not merged_any:
         return runs
-    return [[position for position in run if position not in drop] for run in runs]
+    groups: dict[int, list[int]] = {}
+    for index, run in enumerate(runs):
+        groups.setdefault(find(index), []).extend(run)
+    merged: list[list[int]] = []
+    for positions in groups.values():
+        run = sorted(set(positions) - drop)
+        if run:
+            merged.append(run)
+    merged.sort(key=lambda run: run[0])
+    return merged
 
 
 def contiguous_runs(ordered, foldable) -> list[list[int]]:
@@ -2788,8 +2860,13 @@ def compact(
                 )
                 if position not in folded_positions
             ]
+            # Round 11 (R-0069): tool_use/tool_result PAIRS fold together --
+            # a pair straddling a range edge moves the edge (the runs merge)
+            # instead of losing both halves.
             runs = runs_keep_tool_pairs_whole(
-                records, contiguous_runs(sorted(visible), foldable)
+                records,
+                contiguous_runs(sorted(visible), foldable),
+                pinned_summary=pinned_summary,
             )
             # the oldest stretch that still carries text, folded whole --
             # repeated until the reload is under the ceiling or only the

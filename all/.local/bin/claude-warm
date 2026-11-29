@@ -16,6 +16,7 @@ import pathlib
 import pty
 import queue
 import re
+import select
 import selectors
 import shutil
 import signal
@@ -490,9 +491,44 @@ MIN_TOKENS = env_int("CLAUDE_IDLE_COMPACT_MIN_TOKENS", 70000)
 # prose summary over the engine's stubs-and-pointers index, so a configured
 # "native" -- or any unrecognised value -- is refused, never selected.
 OFFLINE_COMPACT_MODES = frozenset({"deterministic"})
+# Official per-seat native-compaction fallback (Mètsàtron, Telegram 11326-11351,
+# 30 Nov 2026; see 43a67f6dc): a seat named (CLAUDE_WARM_HERDR_AGENT, one name
+# per line, case-insensitive) in ~/.config/dotcortex/native-compaction-fallback
+# -- or with CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK=1 -- launches WITHOUT the
+# native-compaction blockers and its offline attempts refuse quietly as
+# "native-fallback".  Off by default; the nurse-joy (or Caddy) one-click
+# toggles the name in that file, and the daily and status passes list the
+# names.  Every other seat keeps the deterministic engine as the only
+# compaction.
+NATIVE_COMPACTION_FALLBACK_FILE = (
+    pathlib.Path.home() / ".config/dotcortex/native-compaction-fallback"
+)
+
+
+def native_compaction_fallback_names() -> list[str]:
+    """The seat names listed in the fallback file (daily/status passes)."""
+    try:
+        text = NATIVE_COMPACTION_FALLBACK_FILE.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    return sorted({name.strip().lower() for name in text.split() if name.strip()})
+
+
+def _native_compaction_fallback() -> bool:
+    if os.environ.get("CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK", "") == "1":
+        return True
+    agent = os.environ.get("CLAUDE_WARM_HERDR_AGENT", "").strip().lower()
+    if not agent:
+        return False
+    return agent in set(native_compaction_fallback_names())
+
+
+NATIVE_COMPACTION_FALLBACK = _native_compaction_fallback()
 # Compactor verdicts that mean "nothing to do", not "the pass broke": they must
 # never be answered with a paid /compact on a session that is already small.
-OFFLINE_COMPACT_REFUSALS = frozenset({"no-elision-needed"})
+# "native-fallback" is the official per-seat fallback refusal: no path may
+# answer it with a supervisor-issued /compact either.
+OFFLINE_COMPACT_REFUSALS = frozenset({"no-elision-needed", "native-fallback"})
 OFFLINE_COMPACT_CEILING_TOKENS = env_int(
     "CLAUDE_IDLE_COMPACT_CEILING_TOKENS", 70_000, 1_000
 )
@@ -631,6 +667,22 @@ OFFLINE_STALL_SECONDS = env_float("CLAUDE_IDLE_COMPACT_STALL_SECONDS", 15 * 60, 
 # the compaction handover note when the run relaunches the child.
 OFFLINE_BACKGROUND_TASK_LIMIT = 16
 OFFLINE_BACKGROUND_TASK_COMMAND_CHARS = 200
+# Round 11 (queue, measured 30 Nov 2026 on throwaway Claude Code 2.1.332
+# sessions): the relaunch asks the child to /exit first.  With a
+# run_in_background shell alive, /exit shows
+# "Background work is running … 1. Exit and stop tasks / 2. Move to background
+# and exit / 3. Stay".  Option 2 keeps the shell alive AND keeps the session
+# alive in a "claude bg-pty-host" daemon -- a second live copy that collides on
+# resume, FORBIDDEN for seats -- so the supervisor answers ONLY option 1.
+EXIT_DIALOG_MARKER = "background work is running"
+EXIT_DIALOG_STOP_TASKS_CHOICE = "1"  # "Exit and stop tasks"
+EXIT_DIALOG_NEVER_CHOICE = "2"  # "Move to background and exit" -- never sent
+# The handover record also names the child's task output files under
+# ~/.claude/tasks, each with its path and the last tail lines.
+OFFLINE_BACKGROUND_TASK_TAIL_LINES = 20
+OFFLINE_BACKGROUND_TASK_TAIL_LINE_CHARS = 200
+OFFLINE_BACKGROUND_TASK_TAIL_CHARS = 8_000
+CLAUDE_TASKS_DIRNAME = ".claude/tasks"
 PTY_CHECK_ATTEMPTS = 3
 PTY_CHECK_RETRY_SECONDS = 0.05
 # Gate refusals that cannot clear without a new Stop, a control command, or
@@ -2918,6 +2970,15 @@ class Supervisor:
             "channel_guard_log": str(self.guard_log_path),
             "channel_debug_log": str(self.debug_log_path) if self.watched_servers else None,
             "status": self.status,
+            # Round 11 (queue): the status pass (claude-warmctl list/show) and
+            # the daily pass that reads these state files list the official
+            # per-seat native-compaction fallback names.
+            "native_compaction_fallback": (
+                (os.environ.get("CLAUDE_WARM_HERDR_AGENT", "").strip().lower() or None)
+                if NATIVE_COMPACTION_FALLBACK
+                else None
+            ),
+            "native_compaction_fallback_seats": native_compaction_fallback_names(),
             "current_input_context_tokens": self.current_tokens,
             "context_window_tokens": getattr(self, "current_context_window_tokens", None),
             "offline_size_trigger_fraction": 0.8,
@@ -3658,43 +3719,106 @@ class Supervisor:
                 and not getattr(self, "turn_open", False))
 
     def _background_tasks(self) -> list[dict]:
-        """Live descendant processes of the agent child, as known (round 7).
-
-        Background Bash shells, Monitor tasks and background agents survive
-        in the child's process tree; the relaunch ends them, so they are
-        recorded (pid plus a sanitized command line) rather than blocking
-        the run."""
-        if not self.pid:
-            return []
-        pending = proc_children(self.pid)
-        seen: set[int] = set()
+        """Live background shells of the agent child, as known (round 7,
+        extended round 11): every descendant process of the child (command,
+        pid, alive state) plus the task output files under ~/.claude/tasks
+        (output path and the last tail lines).  The relaunch ends the
+        processes -- the /exit dialog is answered with "Exit and stop tasks"
+        -- so they are recorded in the guard log and the compaction handover
+        note rather than blocking the run."""
         tasks: list[dict] = []
-        while pending and len(tasks) < OFFLINE_BACKGROUND_TASK_LIMIT:
-            candidate = pending.pop()
-            if candidate in seen:
+        if self.pid:
+            pending = proc_children(self.pid)
+            seen: set[int] = set()
+            while pending and len(tasks) < OFFLINE_BACKGROUND_TASK_LIMIT:
+                candidate = pending.pop()
+                if candidate in seen:
+                    continue
+                seen.add(candidate)
+                command = process_command_line(candidate)
+                if command.strip():
+                    printable = "".join(
+                        ch if 32 <= ord(ch) < 127 else " " for ch in command
+                    ).strip()
+                    tasks.append({
+                        "kind": "process",
+                        "pid": candidate,
+                        "alive": child_alive(candidate),
+                        "command": printable[:OFFLINE_BACKGROUND_TASK_COMMAND_CHARS],
+                        "output_path": None,
+                        "tail": [],
+                    })
+                pending.extend(proc_children(candidate))
+        tasks.extend(self._task_output_files(OFFLINE_BACKGROUND_TASK_LIMIT - len(tasks)))
+        return tasks[:OFFLINE_BACKGROUND_TASK_LIMIT]
+
+    def _task_output_files(self, limit: int) -> list[dict]:
+        """The child's task output files under ~/.claude/tasks (round 11).
+
+        Each entry names the output path, its size and the last
+        OFFLINE_BACKGROUND_TASK_TAIL_LINES lines (each line truncated), so the
+        handover note and the guard log say what the ended background shells
+        were doing.  Bounded, newest first; unreadable entries are skipped."""
+        if limit <= 0:
+            return []
+        root = pathlib.Path.home() / CLAUDE_TASKS_DIRNAME
+        entries: list[dict] = []
+        try:
+            directories = sorted(
+                (item for item in root.iterdir() if item.is_dir()),
+                key=lambda item: item.stat().st_mtime,
+                reverse=True,
+            )
+        except OSError:
+            return []
+        for directory in directories:
+            if len(entries) >= limit:
+                break
+            try:
+                files = sorted(
+                    (
+                        item for item in directory.iterdir()
+                        if item.is_file() and not item.name.startswith(".")
+                    ),
+                    key=lambda item: item.stat().st_mtime,
+                    reverse=True,
+                )
+            except OSError:
                 continue
-            seen.add(candidate)
-            command = process_command_line(candidate)
-            if command.strip():
-                printable = "".join(
-                    ch if 32 <= ord(ch) < 127 else " " for ch in command
-                ).strip()
-                tasks.append({
-                    "pid": candidate,
-                    "command": printable[:OFFLINE_BACKGROUND_TASK_COMMAND_CHARS],
+            for path in files:
+                if len(entries) >= limit:
+                    break
+                try:
+                    stat = path.stat()
+                    raw = path.read_bytes()[-OFFLINE_BACKGROUND_TASK_TAIL_CHARS:]
+                    lines = raw.decode("utf-8", errors="replace").splitlines()
+                except OSError:
+                    continue
+                entries.append({
+                    "kind": "task-output",
+                    "pid": None,
+                    "alive": None,
+                    "command": directory.name[:OFFLINE_BACKGROUND_TASK_COMMAND_CHARS],
+                    "output_path": str(path),
+                    "bytes": stat.st_size,
+                    "tail": [
+                        line[:OFFLINE_BACKGROUND_TASK_TAIL_LINE_CHARS]
+                        for line in lines[-OFFLINE_BACKGROUND_TASK_TAIL_LINES:]
+                    ],
                 })
-            pending.extend(proc_children(candidate))
-        return tasks
+        return entries
 
     def _write_handover_note(self, workdir: object, tasks: list[dict]) -> None:
         """Write the compaction handover note naming the ended background tasks.
 
         The resumed session reads this note and knows the relaunch ended
-        them; the same list is recorded in the guard log."""
+        them (the /exit dialog was answered with "Exit and stop tasks", never
+        "Move to background"); the same list is recorded in the guard log."""
         note = {
-            "schema": "dotcortex.compaction-handover.v1",
+            "schema": "dotcortex.compaction-handover.v2",
             "session": short_id(self.session_id or ""),
             "ended_by": "offline-compaction-relaunch",
+            "exit_dialog": "exit-and-stop-tasks",
             "tasks": tasks,
         }
         try:
@@ -3723,6 +3847,12 @@ class Supervisor:
             return
         self.offline_stall_due_at = None  # one alarm per fired timer
         reason = self.last_gate_rejection_reason or "unrun"
+        if reason == "native-fallback":
+            # Round 11 (queue): the official per-seat native-compaction
+            # fallback is exempt from the stalled alarm -- the seat is on
+            # Claude's own compaction on purpose, so an unrun offline pass is
+            # not a stall.
+            return
         self.last_state_transition = f"offline-compact:stalled:{reason}"
         self._guard_log(
             "offline-compact:stalled",
@@ -3895,6 +4025,23 @@ class Supervisor:
                 self._handle_attachment_delta(entry["attachment"])
                 self._record_transcript_observation("internal-attachment")
                 continue
+            # Round 11 (queue): on a native-fallback seat a
+            # system/compact_boundary record is written by Claude's OWN
+            # compaction.  It is expected, never a tripwire: it never
+            # gate-blocks the seat, it refreshes the PostCompact baseline, and
+            # it is logged once per process.
+            if (
+                NATIVE_COMPACTION_FALLBACK
+                and not self.compacting
+                and entry.get("type") == "system"
+                and entry.get("subtype") == "compact_boundary"
+            ):
+                if not getattr(self, "_native_fallback_boundary_logged", False):
+                    self._native_fallback_boundary_logged = True
+                    self._guard_log("native-fallback:compact-boundary", seat=self.channel)
+                self._load_latest_compaction_baseline(require_recent=True)
+                self._record_transcript_observation("native-fallback-boundary")
+                continue
             # A compacting session is expected to append system/boundary lines.
             # PostCompact clears the governor state; these lines must not look
             # like a remote Telegram turn in the meantime.
@@ -4059,10 +4206,16 @@ class Supervisor:
                 "DISABLE_COMPACT": "1",
             }
         )
+        if NATIVE_COMPACTION_FALLBACK:
+            # Official per-seat fallback (Telegram 11326-11351): this seat is
+            # handed back to Claude's own compaction on purpose.
+            environment.pop("DISABLE_AUTO_COMPACT", None)
+            environment.pop("DISABLE_COMPACT", None)
         # A per-seat native token window would let Claude compact behind the
         # engine's back and overwrite the stubs-and-pointers index with a prose
         # summary, so it is removed from the child env when inherited.
         environment.pop("CLAUDE_CODE_AUTO_COMPACT_WINDOW", None)
+        self._log_native_fallback_launch()
         child_argv = self._child_argv()  # before the fork: D3a may raise here
         pid, master_fd = pty.fork()
         if pid == 0:
@@ -4088,6 +4241,24 @@ class Supervisor:
         self.herdr.child_pid = pid
         self._register_herdr()
         self._write_state()
+
+    def _log_native_fallback_launch(self) -> None:
+        """Round 11 (queue): the launch guard line -- "native-fallback ON for
+        <seat>" -- so a fallback seat is visible in the guard log and every
+        listing.  Emitted once per launch, only on a fallback seat."""
+        if not NATIVE_COMPACTION_FALLBACK:
+            return
+        herdr = getattr(self, "herdr", None)
+        agent = (getattr(herdr, "agent", "") or "") if herdr is not None else ""
+        self._guard_log(
+            "native-fallback:on",
+            seat=self.channel,
+            agent=agent,
+            source=(
+                "env" if os.environ.get("CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK", "") == "1"
+                else "names-file"
+            ),
+        )
 
     def _read_child_tty(self) -> str | None:
         """Return the child stdin terminal path from the live process table."""
@@ -4272,6 +4443,10 @@ class Supervisor:
         # D3a: verify the --settings (never skip it): inline JSON is merged in
         # place, a FILE is only read and verified -- never copied -- and an
         # unreadable or non-compliant source raises and refuses the launch.
+        if NATIVE_COMPACTION_FALLBACK:
+            # Official per-seat fallback: the child keeps the launcher's argv
+            # byte for byte, no forced compaction-keys settings.
+            return argv
         mod = _compaction_settings_module()
         if mod is None:
             raise RuntimeError("compaction_settings lib missing; refusing to launch")
@@ -4674,7 +4849,19 @@ class Supervisor:
         timer and the preservation path use -- so the trigger is that event, and
         ``offline_compact_due`` then decides whether the event means the cache
         boundary was crossed.  The token count is only a floor.
+
+        Round 11 (queue): compaction ALWAYS runs inside the cache window --
+        there is no deferral for background shells or agents (round 7 already
+        treats a seat active only by non-turn activity as idle).
         """
+        if NATIVE_COMPACTION_FALLBACK:
+            # Official per-seat fallback (Telegram 11326-11351): this seat is
+            # handed to Claude's own compaction on purpose; the offline pass
+            # refuses quietly.  "native-fallback" is in OFFLINE_COMPACT_REFUSALS,
+            # so no path answers it with a supervisor-issued /compact, and it
+            # is exempt from the refusal recheck, the stalled alarm and the
+            # compact_boundary tripwire.
+            return "refused", "native-fallback"
         if self.offline_compact_stage not in (None, "failed", "relaunched", "waiting"):
             return "refused", "already-running"
         if not self.enabled:
@@ -4901,9 +5088,13 @@ class Supervisor:
                 self, source, source_digest, source_epoch):
             self._guard_offline("failed", reason="source-or-input-changed-before-stop")
             return "failed", "source-or-input-changed-before-stop"
-        # Round 7: a live background Bash child / Monitor task / background
-        # agent never blocks the run; the relaunch ends it, so record it in
-        # the guard log and in the compaction handover note.
+        # Round 7 + round 11: a live background Bash child / Monitor task /
+        # background agent never blocks the run (compaction ALWAYS runs inside
+        # the cache window -- there is no deferral for background shells or
+        # agents); the relaunch ends them via /exit answered with "Exit and
+        # stop tasks", so record them -- command, pid, alive state, output
+        # path, last 20 lines -- in the guard log and the compaction handover
+        # note BEFORE the /exit.
         background_tasks = self._background_tasks()
         if background_tasks:
             self._guard_offline(
@@ -4974,6 +5165,9 @@ class Supervisor:
             return "failed", "relaunch-failed"
         self._guard_offline(
             "relaunched",
+            # round 11: which /exit dialog choice the relaunch used (never
+            # "move-to-background")
+            _exit_dialog=getattr(self, "last_exit_dialog", None),
             session=new_session,
             child_pid=self.pid,
             est_tokens_after=after,
@@ -4998,19 +5192,99 @@ class Supervisor:
         except OSError:
             pass
 
+    def _pty_drain(self, seconds: float) -> bytes:
+        """Bounded drain of the PTY master; returns what arrived (round 11).
+
+        Stops early once the /exit dialog marker shows up, so the dialog is
+        answered as soon as it is painted.  A dead or bogus fd just ends the
+        drain."""
+        fd = self.master_fd
+        if fd is None:
+            return b""
+        collected = b""
+        deadline = monotonic() + seconds
+        marker = EXIT_DIALOG_MARKER.encode()
+        while monotonic() < deadline:
+            try:
+                ready, _writable, _errored = select.select([fd], [], [], 0.05)
+            except (OSError, ValueError):
+                break
+            if not ready:
+                continue
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            collected += chunk
+            if marker in collected.lower():
+                break
+        return collected
+
+    def _exit_via_pty(self, pid: int) -> dict:
+        """Ask the child to /exit and handle the background-work dialog (round 11).
+
+        Measured 30 Nov 2026 on throwaway Claude Code 2.1.332 sessions: /exit
+        with a run_in_background shell alive paints
+        "Background work is running … 1. Exit and stop tasks / 2. Move to
+        background and exit / 3. Stay".  Option 2 keeps the shell alive AND
+        keeps the session alive in a "claude bg-pty-host" daemon -- a second
+        live copy that collides on resume, FORBIDDEN for seats -- so the
+        dialog is detected deterministically (case-insensitive marker) and
+        answered ONLY with option 1 ("Exit and stop tasks"); choice "2" is
+        never written to the PTY.  Returns a small report dict.
+        """
+        report = {"sent": False, "dialog": False, "choice": None}
+        fd = self.master_fd
+        if fd is None or not child_alive(pid):
+            return report
+        try:
+            write_all(fd, b"/exit\r")
+            report["sent"] = True
+        except OSError:
+            return report
+        deadline = monotonic() + OFFLINE_COMPACT_STOP_GRACE_SECONDS
+        seen = b""
+        while child_alive(pid) and monotonic() < deadline:
+            seen += self._pty_drain(0.1)
+            if EXIT_DIALOG_MARKER.encode() in seen.lower():
+                report["dialog"] = True
+                # option 1, "Exit and stop tasks" -- never option 2
+                report["choice"] = "exit-and-stop-tasks"
+                try:
+                    write_all(fd, EXIT_DIALOG_STOP_TASKS_CHOICE.encode() + b"\r")
+                except OSError:
+                    pass
+                seen = b""
+                deadline = min(deadline, monotonic() + OFFLINE_COMPACT_STOP_GRACE_SECONDS)
+        return report
+
     def _stop_child_for_relaunch(self) -> bool:
         """Stop the agent child gracefully, reap it and detach its PTY.
 
-        SIGHUP is what the supervisor forwards for a normal terminal shutdown;
-        SIGTERM and SIGKILL are bounded escalations.  Every wait is capped so a
-        wedged child cannot hold the supervisor forever, and a zombie is reaped
-        explicitly (a zombie still answers ``kill(pid, 0)``).  Returns True only
-        when the child is gone.
+        Round 11: the child is asked to /exit through the PTY FIRST; when the
+        background-work dialog appears it is answered with "Exit and stop
+        tasks" only (see ``_exit_via_pty`` -- "Move to background" is never
+        chosen).  SIGHUP is what the supervisor forwards for a normal terminal
+        shutdown; SIGTERM and SIGKILL are bounded escalations.  Every wait is
+        capped so a wedged child cannot hold the supervisor forever, and a
+        zombie is reaped explicitly (a zombie still answers ``kill(pid, 0)``).
+        Returns True only when the child is gone.
         """
         pid = self.pid
         if not pid:
             self._detach_master_fd()
             return True
+        exit_report = self._exit_via_pty(pid)
+        self.last_exit_dialog = exit_report
+        if exit_report["sent"]:
+            self._guard_log(
+                "exit-dialog",
+                sent=True,
+                dialog=exit_report["dialog"],
+                choice=exit_report["choice"],
+            )
         for signum, wait_for in (
             (signal.SIGHUP, OFFLINE_COMPACT_STOP_GRACE_SECONDS),
             (signal.SIGTERM, OFFLINE_COMPACT_STOP_GRACE_SECONDS),
@@ -5139,10 +5413,18 @@ class Supervisor:
                 # one size check, and a seat still unrun past
                 # OFFLINE_STALL_SECONDS raises one OPERATOR_ALERT.
                 if expected_generation is not None:
-                    self.offline_stall_due_at = getattr(self, "offline_stall_due_at", None) or now()
-                    _s = _compaction_settings_module()
-                    if _s is not None:
-                        _s.schedule_offline_refusal_recheck(self)
+                    if offline_reason == "native-fallback":
+                        # Round 11 (queue): the official per-seat fallback is
+                        # EXEMPT from the 60 s refusal recheck and from the
+                        # offline-compact:stalled alarm -- the seat is on
+                        # Claude's own compaction on purpose; re-checking or
+                        # paging about it would be noise.
+                        self.offline_stall_due_at = None
+                    else:
+                        self.offline_stall_due_at = getattr(self, "offline_stall_due_at", None) or now()
+                        _s = _compaction_settings_module()
+                        if _s is not None:
+                            _s.schedule_offline_refusal_recheck(self)
                     self._write_state()
                 return False
             # outcome == "failed": the deterministic pass is the ONLY compaction
@@ -6364,7 +6646,13 @@ def main(argv: list[str]) -> int:
         print("a FILE is only read and verified, never copied); an unreadable or")
         print("non-compliant --settings refuses the launch, a native-knob env block logs a conflict)")
         print("  due at the COLD CACHE BOUNDARY or when usage-limited -- never merely because")
-        print("  the transcript is large; MIN_TOKENS is only a floor)")
+        print("  the transcript is large; MIN_TOKENS is only a floor; compaction always runs inside")
+        print("  the cache window -- no deferral for background shells or agents.  Long-running work")
+        print("  goes detached (setsid nohup ... > out.log 2>&1 & disown) so it survives the relaunch;")
+        print("  the relaunch's /exit dialog is always answered 'Exit and stop tasks', never background")
+        print("CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK=1 or a name in ~/.config/dotcortex/native-compaction-fallback")
+        print("  = the official per-seat native-compaction fallback (nurse-joy/Caddy one-click toggles")
+        print("  the name there); it logs native-fallback:on at launch and refuses offline passes quietly)")
         print("CLAUDE_IDLE_COMPACT_CEILING_TOKENS (total cold reload), CLAUDE_IDLE_COMPACT_CHARS_PER_TOKEN,")
         print("CLAUDE_IDLE_COMPACT_KEEP_RECENT_RECORDS, CLAUDE_IDLE_COMPACT_STUB_OVER_CHARS,")
         print("CLAUDE_IDLE_COMPACT_GROUP_POINTERS=1|0 (group elisions by task into one")

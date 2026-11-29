@@ -1072,10 +1072,14 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(written[use_position]["message"]["content"][0]["input"], {"command": "make all", "description": "d" * 300})
         self.assertIn("build ok", written[result_position]["message"]["content"][0]["content"])
 
-    def test_pair_lying_in_two_runs_neither_half_folds(self):
-        """F4: when a non-foldable record (an attachment-bearing one) sits
-        between a tool_use and its tool_result, the pair lands in two
-        different runs and NEITHER half folds."""
+    def test_pair_straddling_a_range_edge_moves_the_edge(self):
+        """Round 11 (R-0069): when a non-foldable record (an attachment-bearing
+        one) sits between a tool_use and its tool_result, the pair lands in two
+        different runs -- the EDGE MOVES: the runs merge and BOTH halves fold
+        into the SAME range.  The attachment record between them stays out of
+        the range (never archived, never placeholdered): it keeps its payload
+        verbatim.  The tool_use keeps its id and name with input {}, the
+        tool_result keeps its tool_use_id with content "[in range gNN]"."""
         rows = []
         parent = None
         for index in range(12):
@@ -1085,8 +1089,10 @@ class ContextTests(unittest.TestCase):
         rows.append(record("assistant", "assistant", [{"type": "tool_use", "id": "toolu_split", "name": "Bash", "input": {"command": "make", "description": "d" * 300}}], parent))
         use_position = len(rows) - 1
         parent = rows[-1]["uuid"]
-        rows.append({"type": "attachment", "uuid": str(uuid.uuid4()), "parentUuid": parent, "attachment": {"type": "file", "content": "a" * 500}})
-        parent = rows[-1]["uuid"]
+        attachment = {"type": "attachment", "uuid": str(uuid.uuid4()), "parentUuid": parent, "attachment": {"type": "file", "content": "a" * 500}}
+        attachment_position = len(rows)
+        rows.append(attachment)
+        parent = attachment["uuid"]
         rows.append(record("user", "user", [{"type": "tool_result", "tool_use_id": "toolu_split", "content": "done " + "b" * 200}], parent))
         result_position = len(rows) - 1
         parent = rows[-1]["uuid"]
@@ -1104,13 +1110,83 @@ class ContextTests(unittest.TestCase):
         report = result.report
         self.assertTrue(result.ok, result.reason)
         self.assertGreater(report["range_folds"], 0)
+        spans = [span for span in report["ranges"]]
+        pair_spans = [
+            span for span in spans
+            if span["first_line"] - 1 <= use_position < span["last_line"]
+            and span["first_line"] - 1 <= result_position < span["last_line"]
+        ]
+        # both halves folded into ONE range: the edge moved, the pair is whole
+        self.assertEqual(len(pair_spans), 1)
+        placeholder = "[in range {}]".format(pair_spans[0]["gid"])
+        # the tool_use keeps its id and name, input {} (R-0069 placeholder)
+        use_block = written[use_position]["message"]["content"][0]
+        self.assertEqual(use_block["type"], "tool_use")
+        self.assertEqual(use_block["id"], "toolu_split")
+        self.assertEqual(use_block["name"], "Bash")
+        self.assertEqual(use_block["input"], {})
+        # the tool_result keeps its tool_use_id, content "[in range gNN]"
+        result_block = written[result_position]["message"]["content"][0]
+        self.assertEqual(result_block["type"], "tool_result")
+        self.assertEqual(result_block["tool_use_id"], "toolu_split")
+        self.assertEqual(result_block["content"], placeholder)
+        # the attachment record between the halves is NOT folded: it stays
+        # byte-identical to the source record (never archived, never a
+        # placeholder) even though the range span steps over its line
+        self.assertEqual(
+            json.dumps(written[attachment_position], sort_keys=True),
+            json.dumps(attachment, sort_keys=True),
+        )
+        self.assertEqual(written[attachment_position]["attachment"], {"type": "file", "content": "a" * 500})
+
+    def test_pair_straddling_a_text_bearing_boundary_drops_instead(self):
+        """Round 11 (R-0069) with F4: a text-bearing compact_boundary between
+        the halves is a HARD barrier -- the edge never moves across it, so
+        NEITHER half folds (the boundary keeps resume semantics verbatim)."""
+        rows = []
+        parent = None
+        for index in range(8):
+            role = "user" if index % 2 == 0 else "assistant"
+            rows.append(record(role, role, [{"type": "tool_result", "tool_use_id": "t%d" % index, "content": "out %d " % index + "x" * 200}], parent))
+            parent = rows[-1]["uuid"]
+        rows.append(record("assistant", "assistant", [{"type": "tool_use", "id": "toolu_barrier", "name": "Bash", "input": {"command": "make", "description": "d" * 300}}], parent))
+        use_position = len(rows) - 1
+        parent = rows[-1]["uuid"]
+        boundary = {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "uuid": str(uuid.uuid4()),
+            "parentUuid": parent,
+            "message": {"role": "system", "content": [{"type": "text", "text": "boundary note " + "b" * 300}]},
+        }
+        rows.append(boundary)
+        boundary_position = len(rows) - 1
+        parent = boundary["uuid"]
+        rows.append(record("user", "user", [{"type": "tool_result", "tool_use_id": "toolu_barrier", "content": "done " + "b" * 200}], parent))
+        result_position = len(rows) - 1
+        parent = rows[-1]["uuid"]
+        for index in range(4):
+            rows.append(record("user", "user", [{"type": "text", "text": "closing %d " % index + "z" * 400}], parent))
+            parent = rows[-1]["uuid"]
+        result, written = self.run_compact(
+            rows,
+            ceiling_tokens=400,
+            harness={"harness_tokens": 50},
+            keep_recent_records=2,
+            stub_over_chars=10_000,
+            fold_prose=True,
+        )
+        report = result.report
+        self.assertTrue(result.ok, result.reason)
         covered = set()
         for span in report["ranges"]:
             covered.update(range(span["first_line"] - 1, span["last_line"]))
         self.assertNotIn(use_position, covered)
         self.assertNotIn(result_position, covered)
+        self.assertNotIn(boundary_position, covered)
         self.assertEqual(written[use_position]["message"]["content"][0]["input"], {"command": "make", "description": "d" * 300})
         self.assertIn("done", written[result_position]["message"]["content"][0]["content"])
+        self.assertIn("boundary note", json.dumps(written[boundary_position]))
 
     def test_text_bearing_boundary_and_carried_summary_are_never_folded(self):
         """F4: a compact_boundary or an isCompactSummary record that carries
