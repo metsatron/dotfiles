@@ -739,6 +739,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import contextlib
 import fcntl
 import hashlib
 import ipaddress
@@ -750,6 +751,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 import sys
 import time
 import urllib.error
@@ -2313,8 +2315,13 @@ STALLED_WAKE_REASONS = frozenset({"busy", "rate_limited", "transport_unavailable
 REQUEUE_MAX_AGE_SECONDS = 12 * 60 * 60
 REQUEUE_MAX_ATTEMPTS = 8
 # Transient refusals never retire a mail; they cool off and return with a fresh budget.
-TRANSIENT_DEFER_REASONS = {"busy", "rate_limited", "reply_pending", "transport_unavailable",
-                           "observe_deadline"}
+# The stored form of a deferral is structured (round 5, 2026-11-30): the base reason in
+# `reason` plus `wake_deferred: true`. This set is the helper's legacy base set - the same
+# reasons that the old writer suffixed with `_deferred` - so one list drives both the
+# writer and the legacy reader instead of two that must agree by hand.
+TRANSIENT_DEFER_REASONS = frozenset(getattr(
+    MAILCORTEX, "LEGACY_DEFERRED_BASES",
+    {"busy", "rate_limited", "reply_pending", "transport_unavailable", "observe_deadline"}))
 DEFERRED_RETRY_SECONDS = 15 * 60
 
 # A wake recorded as delivered is only evidence that a prompt entered the pane. When the
@@ -2348,6 +2355,138 @@ def injection_stranded(receipt: dict | None, now: float) -> bool:
     return isinstance(attempts, int) and attempts < INJECTION_MAX_REATTEMPTS
 
 
+INJECTED_WAKE_STATES = frozenset({"injecting", "injected", "delivery_unknown"})
+
+
+def completion_without_injection(receipt: dict | None) -> bool:
+    """A completion recorded with no wake ever attempted is not evidence of work done.
+
+    2026-11-30 (wake-lane-defer-orphan): Auryn's urgent relaunch mail was marked
+    handling_completed with `wake_attempts=0` and `wake_state=queued`, three minutes
+    BEFORE its own defer window expired. No wake had ever been injected, so the
+    completion could not describe the seat reading the mail - the relaunch was done by
+    hand - yet handling_completed is terminal everywhere, so nothing ever looked again.
+
+    Read-only: the caller decides to reopen. A completion that follows a genuine
+    `injected` wake is evidence and stays terminal.
+    """
+    if not isinstance(receipt, dict):
+        return False
+    if receipt.get("handling_state") != "handling_completed":
+        return False
+    if receipt.get("wake_state") in INJECTED_WAKE_STATES:
+        return False
+    attempts = receipt.get("wake_attempts")
+    return not isinstance(attempts, int) or attempts == 0
+
+
+def recoverable_deferred_wake(receipt: dict | None, now: float) -> bool:
+    """THE predicate: is this queued wake due for one more offer?
+
+    Round 5 (2026-11-30), the single decision the dag expected from five places.
+    Recoverable when the reason is a deferral of a transient refusal - structured
+    (`wake_deferred: true`) or a legacy `<base>_deferred` string, both read through
+    MAILCORTEX.wake_reason - or a bare stalled reason, AND the mail is not handled
+    (a completion with no injection excepted: it is not evidence), AND the defer
+    window has passed, AND the receipt is inside REQUEUE_MAX_AGE_SECONDS, AND its
+    attempt count is below REQUEUE_MAX_ATTEMPTS.
+    """
+    if not isinstance(receipt, dict) or receipt.get("wake_state") != "queued":
+        return False
+    base, deferred = MAILCORTEX.wake_reason(receipt)
+    if not deferred and base not in STALLED_WAKE_REASONS:
+        return False
+    handled = receipt.get("handling_state") in {"handling_completed", "handling_rejected"}
+    if handled and not completion_without_injection(receipt):
+        return False
+    try:
+        defer_until = float(receipt.get("wake_defer_until") or 0)
+    except (TypeError, ValueError):
+        defer_until = 0.0
+    if now < defer_until:
+        return False
+    updated = receipt.get("wake_updated_at")
+    if not isinstance(updated, (int, float)) or now - updated > REQUEUE_MAX_AGE_SECONDS:
+        return False
+    attempts = receipt.get("wake_attempts")
+    attempts = attempts if isinstance(attempts, int) else 0
+    return attempts < REQUEUE_MAX_ATTEMPTS
+
+
+def reopened_completion_fields(receipt: dict, now: float) -> dict:
+    """The receipt fields that re-open a completion recorded with no injection.
+
+    One implementation for both movers: the watcher's requeue_stalled (mail still in
+    cur/) and the reconcile tool (mail already in new/, so only the receipt is
+    repaired). Clearing handling_state is what makes the reopen real - the scan's
+    admission skip trusts that field, and leaving it set would file the mail back into
+    terminal silence. The old disposition is kept in `handling_reopened_from`.
+    """
+    base, _deferred = MAILCORTEX.wake_reason(receipt)
+    attempts = receipt.get("wake_attempts")
+    attempts = attempts if isinstance(attempts, int) else 0
+    return {"reason": base, "wake_deferred": False, "wake_attempts": attempts + 1,
+            "wake_defer_until": 0.0, "wake_updated_at": now,
+            "handling_state": None, "handling_reopened_at": now,
+            "handling_reopened_from": "completion_without_injection"}
+
+
+# One seat, one carrier. The watcher and the one-shot reconcile tool both move mail
+# `cur/ -> new/` and rewrite the same receipts. Without a lock they can both read
+# `wake_attempts: 0`, both rename, and write one attempt twice - or one can move a
+# message while the other rewrites its receipt from a stale read. The scan lock
+# (locked_scan) serialises watcher cycles with each other, but a person or an agent
+# running the reconcile tool is outside it, so the lock below is the one that holds.
+#
+# Invariant: anything that moves a message between `cur/` and `new/`, or rewrites a
+# wake receipt for a seat, holds that seat's move lock across the whole move and
+# write. The lock is re-entrant per thread so reconcile -> requeue_stalled nests.
+MOVE_LOCK_TIMEOUT_SECONDS = 30.0
+MOVE_LOCK_POLL_SECONDS = 0.02
+_MOVE_LOCKS = threading.local()
+
+
+def seat_move_lock_path(seat: str) -> Path:
+    return MAILCORTEX.runtime_root() / "locks" / f"{seat}.move.lock"
+
+
+@contextlib.contextmanager
+def seat_move_lock(seat: str, timeout: float = MOVE_LOCK_TIMEOUT_SECONDS):
+    """Hold one seat's move lock for the whole move-and-receipt operation."""
+    held = getattr(_MOVE_LOCKS, "held", None)
+    if held is None:
+        held = _MOVE_LOCKS.held = {}
+    if seat in held:
+        held[seat] += 1
+        try:
+            yield
+        finally:
+            held[seat] -= 1
+        return
+    path = seat_move_lock_path(seat)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise WatcherError(
+                        f"another carrier holds the {seat} move lock") from None
+                time.sleep(MOVE_LOCK_POLL_SECONDS)
+        held[seat] = 1
+        try:
+            yield
+        finally:
+            held.pop(seat, None)
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+    finally:
+        os.close(descriptor)
+
+
 def requeue_stalled(seat: str, mailbox: Path, now: float) -> int:
     """Re-offer queued wakes that were filed to `cur/` while the seat was busy.
 
@@ -2356,40 +2495,64 @@ def requeue_stalled(seat: str, mailbox: Path, now: float) -> int:
     only reads `new/` — so that mail was never offered again and sat unread
     indefinitely. This moves such messages back for one more attempt, bounded by
     age and attempt count so a chatty seat cannot cause an endless wake loop.
+
+    Round 5 (2026-11-30): the recoverability test is one predicate
+    (recoverable_deferred_wake), so the structured deferral `wake_deferred: true`
+    and the legacy `<base>_deferred` string are both re-offered, the defer window
+    is honoured, and a completion recorded with no injection is reopened instead of
+    being read as terminal work.
+
+    Round 6 (2026-11-30, Ecco A6/A7): the move and its receipt write are one
+    operation under the seat's move lock. The message is renamed into `new/` and
+    only then does the receipt describe it; if the receipt cannot be written the
+    rename is rolled back so no message ever sits in `new/` without the receipt
+    that explains its re-offer. The lock is what stops a reconcile pass and a
+    watcher cycle from both moving the same message and counting one attempt twice.
     """
     cur = mailbox / "cur"
     target = mailbox / "new"
     if not cur.is_dir():
         return 0
     moved = 0
-    for path in sorted(cur.iterdir(), key=lambda p: p.name):
-        if not path.is_file() or path.is_symlink() or path.name.startswith("."):
-            continue
-        mid = message_id(path)
-        receipt = safe_receipt(seat, mid)
-        if not receipt or receipt.get("wake_state") != "queued":
-            continue
-        # A handled message is finished, whatever its wake state says. Re-queueing it
-        # because the wake never landed re-delivers work the seat already did: the
-        # operator reads it again, and the same alert arrives on every scan.
-        if receipt.get("handling_state") in {"handling_completed", "handling_rejected"}:
-            continue
-        if receipt.get("reason") not in STALLED_WAKE_REASONS:
-            continue
-        updated = receipt.get("wake_updated_at")
-        if not isinstance(updated, (int, float)) or now - updated > REQUEUE_MAX_AGE_SECONDS:
-            continue
-        attempts = receipt.get("wake_attempts")
-        attempts = attempts if isinstance(attempts, int) else 0
-        if attempts >= REQUEUE_MAX_ATTEMPTS:
-            continue
-        destination = target / path.name.split(":2,", 1)[0]
-        if destination.exists():
-            continue
-        path.rename(destination)
-        MAILCORTEX.write_wake_receipt(seat, mid, "queued",
-            reason=receipt.get("reason"), wake_attempts=attempts + 1, wake_updated_at=now)
-        moved += 1
+    with seat_move_lock(seat):
+        for path in sorted(cur.iterdir(), key=lambda p: p.name):
+            if not path.is_file() or path.is_symlink() or path.name.startswith("."):
+                continue
+            mid = message_id(path)
+            receipt = safe_receipt(seat, mid)
+            if not recoverable_deferred_wake(receipt, now):
+                continue
+            base, deferred = MAILCORTEX.wake_reason(receipt)
+            attempts = receipt.get("wake_attempts")
+            attempts = attempts if isinstance(attempts, int) else 0
+            destination = target / path.name.split(":2,", 1)[0]
+            if destination.exists():
+                continue
+            reopened = completion_without_injection(receipt)
+            if reopened:
+                extra = reopened_completion_fields(receipt, now)
+            else:
+                extra = {"reason": base, "wake_deferred": False,
+                         "wake_attempts": attempts + 1, "wake_defer_until": 0.0,
+                         "wake_updated_at": now}
+            path.rename(destination)
+            try:
+                MAILCORTEX.write_wake_receipt(seat, mid, "queued", **extra)
+            except Exception as error:
+                # A message must never sit in `new/` without the receipt describing
+                # its re-offer: the seat would see mail the ledger calls delivered
+                # when nothing was attempted. Undo the rename, exactly, flags and all.
+                try:
+                    destination.rename(path)
+                    where = "returned to cur/"
+                except OSError as rollback_error:
+                    where = "COULD NOT be returned to cur/: %s" % diagnostic(rollback_error)
+                print("mailcortex-seat-watcher: seat=%s item=%s: receipt write failed "
+                      "after the move; the message was %s" % (seat, path.name, where),
+                      file=sys.stderr)
+                report_error(seat, path.name, error, now=now)
+                continue
+            moved += 1
     return moved
 
 
@@ -2419,7 +2582,7 @@ def requeue_with_attempts(seat: str, mid: str, reason: str, old: dict | None, no
             cycles = (old or {}).get("defer_cycles")
             cycles = (cycles if isinstance(cycles, int) else 0) + 1
             MAILCORTEX.write_wake_receipt(
-                seat, mid, "queued", reason=f"{reason}_deferred",
+                seat, mid, "queued", reason=reason, wake_deferred=True,
                 wake_attempts=0, defer_cycles=cycles,
                 wake_defer_until=now + DEFERRED_RETRY_SECONDS, wake_updated_at=now)
             return 0
@@ -3093,4 +3256,793 @@ RestartPreventExitStatus=2
 
 [Install]
 WantedBy=default.target
+#+END_SRC
+
+* Wake deferral reconciliation
+
+A deferral is only recoverable if something re-offers it. Since round 5 the
+watcher's own pass does that from `cur/`; this tool covers the receipts written
+before the fix, reports what is still stuck, and is safe to run at any time.
+
+#+BEGIN_SRC python :tangle all/.local/bin/mailcortex-wake-reconcile :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
+"""One-shot reconciliation for orphaned MailCortex wake deferrals.
+
+Why this exists (2026-11-30): a wake deferred because a seat was busy was stored as
+`reason="<base>_deferred"` and its mail filed to `cur/`, while the scan reads only
+`new/` and the recovery pass compared bare reason names. 383 receipts on the fleet
+sat in that state - invisible to the seat and skipped by the very function written to
+recover them. The watcher is fixed; this tool reports and, on request, repairs the
+receipts that predate the fix.
+
+Dry run is the DEFAULT. `--apply` moves a message `cur/ -> new/` and writes its
+receipt in the same operation, bounded by the watcher's own caps
+(REQUEUE_MAX_ATTEMPTS, REQUEUE_MAX_AGE_SECONDS) and idempotent: a second pass over the
+same mailbox moves nothing and writes no receipt. It never deletes mail.
+
+    mailcortex-wake-reconcile                  # counts by seat and reason, no changes
+    mailcortex-wake-reconcile --seat hermes    # one seat
+    mailcortex-wake-reconcile --apply          # re-offer what is due
+    mailcortex-wake-reconcile --json           # machine-readable
+    mailcortex-wake-reconcile --now 1795967142 # injected clock (tests, audits)
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+WATCHER = HERE / "mailcortex-seat-watcher"
+APPLY_LOG = "wake-reconcile.log"
+
+# Buckets, in the order an operator reads them.
+BUCKETS = ("recoverable", "waiting_defer_until", "exhausted", "stale", "handled",
+           "premature_held", "other")
+
+
+def load_watcher(path: Path = WATCHER):
+    """The watcher module, for its ONE predicate and its ONE mover.
+
+    Imported rather than copied: the whole defect was two implementations of
+    "is this wake recoverable" that could disagree.
+    """
+    loader = importlib.machinery.SourceFileLoader("mailcortex_seat_watcher_reconcile", str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    if not spec or not spec.loader:
+        raise RuntimeError(f"cannot load {path}")
+    loader.exec_module(module)
+    return module
+
+
+def seat_mailbox(mailcortex, seat: str) -> Path | None:
+    for namespace in ("consorts", "seats"):
+        candidate = mailcortex.mail_root() / namespace / seat
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
+def mailbox_index(watcher, mailbox: Path | None) -> tuple[dict, dict]:
+    """(name -> sub, message-id -> sub) for one seat, from ONE pass over its maildir.
+
+    Built once per seat, never once per receipt. The fleet's largest seat holds 2648
+    receipts over 2644 message files; a per-receipt scan re-reads every header tens
+    of thousands of times, and the tool looks like it has hung when it is only
+    re-deriving the same index over and over. One pass makes the dry run seconds.
+    """
+    by_name: dict[str, str] = {}
+    by_mid: dict[str, str] = {}
+    if mailbox is None:
+        return by_name, by_mid
+    for sub in ("new", "cur"):
+        folder = mailbox / sub
+        if not folder.is_dir():
+            continue
+        for path in folder.iterdir():
+            if not path.is_file() or path.name.startswith("."):
+                continue
+            by_name.setdefault(path.name, sub)
+            try:
+                by_mid.setdefault(watcher.message_id(path), sub)
+            except Exception:
+                continue
+    return by_name, by_mid
+
+
+def carry_mail(watcher, mailbox: Path | None, message_id: str,
+               index: tuple[dict, dict] | None = None) -> str:
+    """Where the message file is: new/, cur/, or missing (read-only).
+
+    Maildir filenames do not carry the Message-ID, so the identity is read the way
+    the watcher reads it - from the header - with the receipt's recorded `filename`
+    as a fast path when it is present and still lands on the same message.
+    """
+    if mailbox is None:
+        return "no-mailbox"
+    by_name, by_mid = index if index is not None else mailbox_index(watcher, mailbox)
+    recorded = None
+    try:
+        receipt = watcher.MAILCORTEX.load_receipt(mailbox.name, message_id) or {}
+        recorded = receipt.get("filename")
+    except Exception:
+        recorded = None
+    if isinstance(recorded, str) and recorded in by_name:
+        return by_name[recorded]
+    return by_mid.get(message_id, "missing")
+
+
+def classify(watcher, receipt: dict, now: float) -> tuple[str, str | None]:
+    """(bucket, base reason) for one receipt - read-only, no side effects.
+
+    `recoverable` is exactly what `--apply` would move or reopen: the branch asks the
+    watcher's own predicate, so the report total and the apply effect cannot disagree.
+    A completion recorded with no injection stays visible either way (the
+    `completion_without_injection` field is on every row), but when it sits outside the
+    mover's bounds - past the age window, or out of attempts - it is bucketed
+    `premature_held` instead of being counted as due. 2087 receipts on this fleet are
+    premature completions; reporting them all as due would promise moves that the
+    bounded mover refuses.
+    """
+    base, deferred = watcher.MAILCORTEX.wake_reason(receipt)
+    if watcher.recoverable_deferred_wake(receipt, now):
+        return ("recoverable", base)
+    if watcher.completion_without_injection(receipt):
+        return ("premature_held", base)
+    if not deferred and base not in watcher.STALLED_WAKE_REASONS:
+        return ("other", base)
+    if receipt.get("handling_state") in {"handling_completed", "handling_rejected"}:
+        return ("handled", base)
+    attempts = receipt.get("wake_attempts")
+    if isinstance(attempts, int) and attempts >= watcher.REQUEUE_MAX_ATTEMPTS:
+        return ("exhausted", base)
+    try:
+        defer_until = float(receipt.get("wake_defer_until") or 0)
+    except (TypeError, ValueError):
+        defer_until = 0.0
+    if now < defer_until:
+        return ("waiting_defer_until", base)
+    return ("stale", base)
+
+
+def survey(watcher, now: float, seats: list[str] | None = None) -> list[dict]:
+    """One row per receipt under the seat's receipt directory, read-only."""
+    mailcortex = watcher.MAILCORTEX
+    runtime = mailcortex.runtime_root() / "receipts"
+    rows: list[dict] = []
+    if not runtime.is_dir():
+        return rows
+    names = sorted(p.name for p in runtime.iterdir() if p.is_dir())
+    for seat in names:
+        if seats and seat not in seats:
+            continue
+        mailbox = seat_mailbox(mailcortex, seat)
+        index = mailbox_index(watcher, mailbox)
+        for path in sorted((runtime / seat).glob("*.json")):
+            try:
+                receipt = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                rows.append({"seat": seat, "message_id": path.stem, "bucket": "unreadable",
+                             "reason": None, "mail": "unknown",
+                             "completion_without_injection": False})
+                continue
+            if not isinstance(receipt, dict):
+                continue
+            message_id = str(receipt.get("message_id") or path.stem)
+            bucket, base = classify(watcher, receipt, now)
+            premature = watcher.completion_without_injection(receipt)
+            row = {"seat": seat, "message_id": message_id, "bucket": bucket,
+                   "reason": base, "mail": carry_mail(watcher, mailbox, message_id, index),
+                   "completion_without_injection": bool(premature)}
+            if bucket == "recoverable" and premature:
+                # requeue_stalled only moves mail out of cur/. A premature completion
+                # whose mail is already in new/ needs only its receipt repaired, and
+                # this is the pass that does it.
+                if row["mail"] == "new":
+                    row["reopen_in_place"] = True
+            rows.append(row)
+    return rows
+
+
+def counts(rows: list[dict]) -> dict:
+    per_seat: dict[str, Counter] = {}
+    per_reason: dict[str, Counter] = {}
+    for row in rows:
+        bucket = row["bucket"]
+        if bucket == "other":
+            continue
+        per_seat.setdefault(row["seat"], Counter())[bucket] += 1
+        if row.get("reason"):
+            per_reason.setdefault(str(row["reason"]), Counter())[bucket] += 1
+    return {"by_seat": {seat: dict(c) for seat, c in sorted(per_seat.items())},
+            "by_reason": {reason: dict(c) for reason, c in sorted(per_reason.items())},
+            "totals": dict(Counter(r["bucket"] for r in rows if r["bucket"] != "other"))}
+
+
+def apply_offers(watcher, now: float, seats: list[str] | None, rows: list[dict]) -> dict:
+    """Re-offer the recoverable rows through the watcher's own movers."""
+    log_path = watcher.MAILCORTEX.runtime_root() / APPLY_LOG
+    moved: dict[str, int] = {}
+    reopened: dict[str, int] = {}
+    for seat in sorted({row["seat"] for row in rows if row["bucket"] == "recoverable"}):
+        if seats and seat not in seats:
+            continue
+        mailbox = seat_mailbox(watcher.MAILCORTEX, seat)
+        if mailbox is None:
+            continue
+        # The same lock the watcher's own mover takes: a one-shot pass and a watcher
+        # cycle can never both move one message or count one attempt twice.
+        with watcher.seat_move_lock(seat):
+            moved[seat] = watcher.requeue_stalled(seat, mailbox, now)
+            for row in rows:
+                if row["seat"] != seat or not row.get("reopen_in_place"):
+                    continue
+                receipt = watcher.MAILCORTEX.load_receipt(seat, row["message_id"])
+                if not receipt or not watcher.completion_without_injection(receipt):
+                    continue
+                watcher.MAILCORTEX.write_wake_receipt(
+                    seat, row["message_id"], "queued",
+                    **watcher.reopened_completion_fields(receipt, now))
+                reopened[seat] = reopened.get(seat, 0) + 1
+        if moved[seat] or reopened.get(seat):
+            line = json.dumps({"at": now, "seat": seat, "moved": moved[seat],
+                               "reopened": reopened.get(seat, 0)}, sort_keys=True)
+            try:
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(log_path, "a", encoding="utf-8") as handle:
+                    handle.write(line + "\n")
+            except OSError as error:
+                print(f"mailcortex-wake-reconcile: could not log: {error}", file=sys.stderr)
+    return {"moved": moved, "reopened": reopened}
+
+
+def render(rows: list[dict], summary: dict, applied: dict, now: float) -> str:
+    lines = [f"mailcortex-wake-reconcile  now={now:.0f}  receipts={len(rows)}"]
+    for seat, buckets in summary["by_seat"].items():
+        parts = ", ".join(f"{name}={count}" for name, count in sorted(buckets.items()))
+        lines.append(f"  {seat}: {parts}")
+    for reason, buckets in summary["by_reason"].items():
+        parts = ", ".join(f"{name}={count}" for name, count in sorted(buckets.items()))
+        lines.append(f"  reason {reason}: {parts}")
+    totals = summary["totals"]
+    lines.append("  totals: " + (", ".join(f"{k}={totals[k]}" for k in BUCKETS if totals.get(k))
+                                 or "nothing stuck"))
+    if applied:
+        for seat, count in sorted(applied.get("moved", {}).items()):
+            lines.append(f"  re-offered {seat}: {count}")
+        for seat, count in sorted(applied.get("reopened", {}).items()):
+            lines.append(f"  reopened {seat}: {count} (completion with no injection)")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Report, and optionally re-offer, orphaned MailCortex wake deferrals.")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="report only, move nothing (the default; accepted so a "
+                             "script or a runbook can say what it means)")
+    parser.add_argument("--apply", action="store_true",
+                        help="move due messages cur/ -> new/ and write their receipts "
+                             "(default: report only)")
+    parser.add_argument("--seat", action="append", default=None,
+                        help="limit to one seat (repeatable)")
+    parser.add_argument("--now", type=float, default=None,
+                        help="injected clock, epoch seconds (default: now)")
+    parser.add_argument("--json", action="store_true", help="machine-readable output")
+    parser.add_argument("--verbose", action="store_true", help="one line per receipt")
+    args = parser.parse_args(argv)
+    now = time.time() if args.now is None else args.now
+    watcher = load_watcher()
+    rows = survey(watcher, now, args.seat)
+    summary = counts(rows)
+    applied: dict[str, int] = {}
+    if args.apply:
+        applied = apply_offers(watcher, now, args.seat, rows)
+    if args.json:
+        print(json.dumps({"now": now, "rows": rows, "summary": summary, "applied": applied},
+                         indent=1, sort_keys=True))
+        return 0
+    if args.verbose:
+        for row in rows:
+            if row["bucket"] == "other":
+                continue
+            print(f"  {row['seat']:16s} {row['bucket']:20s} {str(row.get('reason')):24s} "
+                  f"{row['mail']:8s} {row['message_id']}")
+    print(render(rows, summary, applied, now))
+    if not args.apply and summary["totals"].get("recoverable"):
+        print("  dry run: nothing moved. Re-run with --apply to re-offer these.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+#+END_SRC
+* Wake deferral reconciliation tests
+
+A1-A7 of `ROOTS/MailCortex/wake-lane-defer-orphan/SPEC.md`, revision 2: the
+deferred form is recoverable, the defer window is honoured, a completion with no
+injection is not terminal, the reconcile pass is idempotent, the reason is a
+structured pair that no consumer re-derives from a suffix, a move and its receipt
+are atomic, and the one-shot reconcile contends for the watcher's seat lock rather
+than racing it. Throwaway HOME, synthetic mailbox, injected clock, no sleeps.
+
+#+BEGIN_SRC python :tangle all/.local/share/dotcortex/tests/test-mailcortex-wake-reconcile.py :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
+#!/usr/bin/env python3
+"""A1-A7 of ROOTS/MailCortex/wake-lane-defer-orphan/SPEC.md, revision 2.
+
+The 30 Nov defect: requeue_with_attempts wrote `reason="<base>_deferred"` while
+requeue_stalled compared bare reasons, so a deferred wake was invisible to the seat
+(the mail was in cur/, the scan reads new/) and skipped by the recovery function. 383
+fleet receipts, 48 of them in a day; one was an urgent relaunch that had to be done by
+hand. Every test here fails on that code and passes on the fix.
+
+Revision 2 adds Ecco's conditions: A6 the move and its receipt are atomic, A7 the
+one-shot reconcile and the watcher cannot both carry the same message, A5 is a
+consumer inventory (no suffix comparison anywhere) rather than a round-trip, and A3
+asserts the exact report field plus both controls.
+"""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[5]
+WATCHER = ROOT / "all/.local/bin/mailcortex-seat-watcher"
+MAILCORTEX_BIN = ROOT / "all/.local/bin/mailcortex"
+RECONCILER = ROOT / "all/.local/bin/mailcortex-wake-reconcile"
+SEAT = "builder"
+NOW = 1_000_000.0
+
+
+def load_module(path: Path, name: str):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    module = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    loader.exec_module(module)
+    return module
+
+
+def mail_file(mid: str) -> str:
+    return ("From: hermes@kikin.helm\nTo: builder@kikin.helm\n"
+            f"Subject: fixture\nMessage-ID: {mid}\nDate: Mon, 30 Nov 2026 03:00:00 +1100\n\nbody\n")
+
+
+class WakeFixture(unittest.TestCase):
+    module_name = "seat_watcher_wake_reconcile"
+
+    def setUp(self):
+        self._saved = {key: os.environ.get(key) for key in
+                       ("HOME", "MAILCORTEX_ROOT", "MAILCORTEX_RUNTIME")}
+        self.home = Path(tempfile.mkdtemp(prefix="wake-reconcile-"))
+        os.environ["HOME"] = str(self.home)
+        os.environ["MAILCORTEX_ROOT"] = str(self.home / "Mail")
+        os.environ["MAILCORTEX_RUNTIME"] = str(self.home / "state")
+        self.watcher = load_module(WATCHER, self.module_name)
+        self.mailcortex = self.watcher.MAILCORTEX
+        self.mailbox = self.home / "Mail" / "consorts" / SEAT
+        for sub in ("new", "cur", "tmp"):
+            (self.mailbox / sub).mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self):
+        for key, value in self._saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    # -- fixture helpers -------------------------------------------------
+    def deliver(self, mid: str, folder: str = "cur") -> Path:
+        path = self.mailbox / folder / f"1_{mid.strip('<>').split('@')[0]}.kikin-kushi:2,S"
+        path.write_text(mail_file(mid), encoding="utf-8")
+        return path
+
+    def receipt(self, mid: str, **fields):
+        self.mailcortex.write_wake_receipt(SEAT, mid, fields.pop("wake_state", "queued"),
+                                           **fields)
+
+    def read(self, mid: str) -> dict:
+        return self.mailcortex.load_receipt(SEAT, mid)
+
+    def in_new(self) -> int:
+        return len([p for p in (self.mailbox / "new").iterdir() if not p.name.startswith(".")])
+
+    def in_cur(self) -> int:
+        return len([p for p in (self.mailbox / "cur").iterdir() if not p.name.startswith(".")])
+
+    # -- named failures on the unfixed tree ------------------------------
+    def consumer(self, module, name: str, subject: str):
+        """The named consumer, or a failure that says which requirement is missing."""
+        function = getattr(module, name, None)
+        if function is None:
+            self.fail(f"{subject} has no {name}(); SPEC 'Required behaviour' is not "
+                      f"implemented on this tree")
+        return function
+
+    def reconciler(self):
+        """Load the one-shot tool, failing by name when the deliverable is absent."""
+        if not RECONCILER.is_file():
+            self.fail(f"the one-shot reconcile tool does not exist at {RECONCILER} "
+                      f"(SPEC deliverable 3); nothing can re-offer the pre-fix receipts")
+        self.reconciler_module = load_module(RECONCILER, f"reconciler_{self.id().rsplit('.', 1)[-1]}")
+        return self.reconciler_module
+
+
+class RecoverableDeferralTest(WakeFixture):
+    """A1: the deferred form of a transient reason is re-offered."""
+
+    def test_deferred_reason_is_recoverable(self):
+        mid = "<a1@node.helm>"
+        self.deliver(mid, "cur")
+        self.receipt(mid, reason="busy", wake_deferred=True, wake_attempts=0,
+                     wake_updated_at=NOW - 60, filename=None)
+        moved = self.watcher.requeue_stalled(SEAT, self.mailbox, NOW)
+        self.assertEqual(moved, 1, "a structured deferred wake must be re-offered exactly once")
+        self.assertEqual(self.in_cur(), 0, "the message must leave cur/")
+        self.assertEqual(self.in_new(), 1, "the message must be offered again from new/")
+        receipt = self.read(mid)
+        self.assertEqual(receipt["wake_attempts"], 1, "one attempt must be counted")
+        self.assertEqual(receipt["reason"], "busy")
+        self.assertFalse(receipt["wake_deferred"],
+                         "a re-offered wake is no longer deferred; the stale flag would "
+                         "make the next scan skip it")
+
+    def test_legacy_suffixed_reason_is_recoverable(self):
+        """The 383 receipts written before the fix carry the suffix, not the flag."""
+        mid = "<a1legacy@node.helm>"
+        self.deliver(mid, "cur")
+        self.receipt(mid, reason="busy_deferred", wake_attempts=0,
+                     wake_updated_at=NOW - 60, filename=None)
+        moved = self.watcher.requeue_stalled(SEAT, self.mailbox, NOW)
+        self.assertEqual(moved, 1, "a legacy `<base>_deferred` receipt must be re-offered")
+        receipt = self.read(mid)
+        self.assertEqual(receipt["reason"], "busy", "the suffix is replaced by the base reason")
+        self.assertEqual(receipt["wake_attempts"], 1)
+
+    def test_waiting_receipt_is_left_alone(self):
+        mid = "<a1wait@node.helm>"
+        self.deliver(mid, "cur")
+        self.receipt(mid, reason="rate_limited", wake_deferred=True, wake_attempts=0,
+                     wake_defer_until=NOW + 900, wake_updated_at=NOW - 60)
+        self.assertEqual(self.watcher.requeue_stalled(SEAT, self.mailbox, NOW), 0,
+                         "a wake waiting out its cool-off window is not orphaned")
+        self.assertEqual(self.read(mid)["wake_attempts"], 0)
+        self.assertEqual(self.in_cur(), 1)
+
+
+class DeferWindowTest(WakeFixture):
+    """A2: re-offering respects wake_defer_until."""
+
+    def test_requeue_respects_defer_window(self):
+        mid = "<a2@node.helm>"
+        self.deliver(mid, "cur")
+        self.receipt(mid, reason="busy", wake_deferred=True, wake_attempts=0,
+                     wake_defer_until=NOW + 900, wake_updated_at=NOW - 60)
+        self.assertEqual(self.watcher.requeue_stalled(SEAT, self.mailbox, NOW), 0,
+                         "inside the cool-off window nothing may move")
+        self.assertEqual(self.in_cur(), 1)
+        self.assertEqual(
+            self.watcher.requeue_stalled(SEAT, self.mailbox, NOW + 901), 1,
+            "the moment the window closes it must be offered again")
+        self.assertEqual(self.in_new(), 1)
+
+
+class CompletionWithoutInjectionTest(WakeFixture):
+    """A3: exact report field, plus both controls."""
+
+    def test_completion_without_injection_is_not_terminal(self):
+        mid = "<a3@node.helm>"
+        self.deliver(mid, "cur")
+        self.receipt(mid, reason="busy", wake_deferred=True, wake_attempts=0,
+                     handling_state="handling_completed", wake_updated_at=NOW - 60)
+        receipt = self.read(mid)
+        predicate = self.consumer(self.watcher, "completion_without_injection", "the watcher")
+        self.assertTrue(predicate(receipt),
+                        "a completion with wake_attempts=0 and no injected wake is not evidence")
+        self.assertEqual(self.watcher.requeue_stalled(SEAT, self.mailbox, NOW), 1,
+                         "a premature completion must be re-offered, not treated as terminal")
+        reopened = self.read(mid)
+        self.assertIsNone(reopened["handling_state"], "a premature completion must clear")
+        self.assertEqual(reopened["handling_reopened_from"], "completion_without_injection")
+        self.assertEqual(self.in_new(), 1)
+
+    def test_report_names_the_field(self):
+        mid = "<a3field@node.helm>"
+        self.deliver(mid, "cur")
+        self.receipt(mid, reason="busy", wake_deferred=True, wake_attempts=0,
+                     handling_state="handling_completed", wake_updated_at=NOW - 60)
+        reconciler = self.reconciler()
+        rows = reconciler.survey(self.watcher, NOW)
+        self.assertEqual(len(rows), 1)
+        self.assertIn("completion_without_injection", rows[0],
+                      "the report must carry the exact field completion_without_injection")
+        self.assertIs(rows[0]["completion_without_injection"], True)
+        self.assertEqual(rows[0]["bucket"], "recoverable")
+
+    def test_completion_after_real_injection_stays_terminal(self):
+        mid = "<a3done@node.helm>"
+        self.deliver(mid, "cur")
+        self.receipt(mid, reason="stale_injection", wake_state="injected", wake_attempts=1,
+                     handling_state="handling_completed", wake_updated_at=NOW - 60)
+        predicate = self.consumer(self.watcher, "completion_without_injection", "the watcher")
+        self.assertFalse(predicate(self.read(mid)))
+        self.assertEqual(self.watcher.requeue_stalled(SEAT, self.mailbox, NOW), 0)
+        self.assertEqual(self.read(mid)["handling_state"], "handling_completed")
+
+    def test_queued_completion_with_zero_attempts_is_reoffered(self):
+        """The second control: a queued completion with no attempt behind it comes back."""
+        mid = "<a3queued@node.helm>"
+        self.deliver(mid, "cur")
+        self.receipt(mid, reason="rate_limited", wake_state="queued", wake_attempts=0,
+                     handling_state="handling_completed", wake_updated_at=NOW - 60)
+        predicate = self.consumer(self.watcher, "completion_without_injection", "the watcher")
+        self.assertTrue(predicate(self.read(mid)))
+        self.assertEqual(self.watcher.requeue_stalled(SEAT, self.mailbox, NOW), 1)
+        self.assertIsNone(self.read(mid)["handling_state"])
+        self.assertEqual(self.in_new(), 1)
+
+
+class ReconcileIdempotenceTest(WakeFixture):
+    """A4: a second pass moves nothing and writes no receipt."""
+
+    def snapshot(self):
+        rows = {}
+        receipts = self.home / "state" / "receipts" / SEAT
+        for path in sorted(receipts.glob("*.json")):
+            rows[path.name] = path.read_bytes()
+        return rows
+
+    def test_reconcile_is_idempotent(self):
+        reconciler = self.reconciler()
+        for index, reason in enumerate(("busy", "rate_limited")):
+            mid = f"<a4-{index}@node.helm>"
+            self.deliver(mid, "cur")
+            self.receipt(mid, reason=reason, wake_deferred=True, wake_attempts=0,
+                         wake_updated_at=NOW - 60, filename=f"f{index}")
+        future = "<a4-future@node.helm>"
+        self.deliver(future, "cur")
+        self.receipt(future, reason="busy", wake_deferred=True, wake_attempts=0,
+                     wake_defer_until=NOW + 900, wake_updated_at=NOW - 60)
+        self.assertEqual(reconciler.main(["--apply", "--now", str(NOW)]), 0)
+        first = self.snapshot()
+        self.assertEqual(self.in_new(), 2, "only the two due receipts may be re-offered")
+        self.assertEqual(reconciler.main(["--apply", "--now", str(NOW)]), 0)
+        second = self.snapshot()
+        self.assertEqual(first, second, "a second pass must not rewrite receipts")
+        self.assertEqual(self.in_new(), 2, "a second pass must not move more mail")
+
+    def test_reconcile_reports_by_seat_and_reason(self):
+        reconciler = self.reconciler()
+        mid = "<a4-report@node.helm>"
+        self.deliver(mid, "cur")
+        self.receipt(mid, reason="transport_unavailable", wake_deferred=True,
+                     wake_attempts=0, wake_updated_at=NOW - 60, filename="f")
+        rows = reconciler.survey(self.watcher, NOW)
+        summary = reconciler.counts(rows)
+        self.assertEqual(summary["by_seat"][SEAT]["recoverable"], 1)
+        self.assertEqual(summary["by_reason"]["transport_unavailable"]["recoverable"], 1)
+        self.assertEqual(rows[0]["mail"], "cur")
+
+    def test_recoverable_total_is_what_apply_would_move(self):
+        """A completion with no injection is visible either way, but only one the
+        bounded mover can actually take may be counted as due."""
+        reconciler = self.reconciler()
+        due = "<a4-due@node.helm>"
+        self.deliver(due, "cur")
+        self.receipt(due, reason="mail_no_longer_unread", wake_deferred=True,
+                     wake_attempts=0, wake_updated_at=NOW - 60, filename="a",
+                     handling_state="handling_completed")
+        expired = "<a4-expired@node.helm>"
+        self.deliver(expired, "cur")
+        self.receipt(expired, reason="mail_no_longer_unread", wake_deferred=True,
+                     wake_attempts=0, filename="b",
+                     handling_state="handling_completed",
+                     wake_updated_at=NOW - self.watcher.REQUEUE_MAX_AGE_SECONDS - 60)
+        rows = {row["message_id"]: row for row in reconciler.survey(self.watcher, NOW)}
+        self.assertEqual(rows[due]["bucket"], "recoverable")
+        self.assertTrue(rows[due]["completion_without_injection"])
+        self.assertEqual(rows[expired]["bucket"], "premature_held",
+                         "a completion past the mover's age window is held, not due")
+        self.assertTrue(rows[expired]["completion_without_injection"],
+                        "held is still reported as a completion with no injection")
+        self.assertEqual(reconciler.main(["--apply", "--now", str(NOW)]), 0)
+        self.assertEqual(self.in_new(), 1, "apply moves exactly the one row counted due")
+        self.assertEqual(self.in_cur(), 1, "the held row stays where it was")
+
+
+class ReasonRoundtripTest(WakeFixture):
+    """A5 tightened: the consumer inventory, not a round-trip."""
+
+    # A deferral is written as (base, flag). Anything that re-derives it from the
+    # string is the defect this whole lane exists for, so the inventory is checked
+    # mechanically against the sources rather than by inspection.
+    SUFFIX_PATTERNS = (
+        (re.compile(r"endswith\(\s*[\"']_?deferred"), "a suffix comparison"),
+        (re.compile(r"\}\s*_deferred"), "a concatenated deferral reason"),
+        (re.compile(r"==\s*[\"'][a-z_]+_deferred[\"']"), "a literal suffixed comparison"),
+    )
+
+    def test_no_consumer_parses_the_deferral_suffix(self):
+        for path in (WATCHER, RECONCILER):
+            if not path.is_file():
+                self.fail(f"missing consumer: {path}")
+            lines = path.read_text(encoding="utf-8").splitlines()
+            for number, line in enumerate(lines, start=1):
+                if line.lstrip().startswith("#"):
+                    continue
+                for pattern, what in self.SUFFIX_PATTERNS:
+                    self.assertIsNone(
+                        pattern.search(line),
+                        f"{path.name}:{number} still uses {what}: {line.strip()}\n"
+                        f"a deferral is (base reason, wake_deferred flag); "
+                        f"read it through MAILCORTEX.wake_reason")
+        helper = MAILCORTEX_BIN.read_text(encoding="utf-8")
+        self.assertIn("def wake_reason", helper,
+                      "the shared receipt helper must own the one interpretation")
+
+    def test_reason_roundtrip(self):
+        write = self.consumer(self.mailcortex, "wake_reason", "the receipt helper")
+        for base in sorted(self.mailcortex.LEGACY_DEFERRED_BASES):
+            mid = f"<a5-{base}@node.helm>"
+            self.receipt(mid, reason=base, wake_deferred=True, wake_attempts=0,
+                         wake_updated_at=NOW)
+            self.assertEqual(write(self.read(mid)), (base, True))
+
+    def test_legacy_suffix_reads_as_structured_pair(self):
+        write = self.consumer(self.mailcortex, "wake_reason", "the receipt helper")
+        self.receipt("<a5-legacy@node.helm>", reason="rate_limited_deferred", wake_attempts=0)
+        self.assertEqual(write(self.read("<a5-legacy@node.helm>")), ("rate_limited", True),
+                         "a legacy rate_limited_deferred receipt must read as "
+                         "(base=rate_limited, deferred=True)")
+
+    def test_ambiguous_terminal_suffix_is_not_a_deferral(self):
+        write = self.consumer(self.mailcortex, "wake_reason", "the receipt helper")
+        self.receipt("<a5-terminal@node.helm>", reason="stale_injection_deferred")
+        self.assertEqual(write(self.read("<a5-terminal@node.helm>")),
+                         ("stale_injection_deferred", False),
+                         "a terminal base that ends in _deferred is not a deferral")
+
+    def test_transient_set_is_the_helper_legacy_set(self):
+        bases = getattr(self.mailcortex, "LEGACY_DEFERRED_BASES", None)
+        if bases is None:
+            self.fail("the receipt helper defines no LEGACY_DEFERRED_BASES; the watcher "
+                      "cannot derive its transient set from one list (SPEC A5)")
+        self.assertEqual(set(self.watcher.TRANSIENT_DEFER_REASONS), set(bases),
+                         "one list must drive the writer and the legacy reader")
+
+
+class MoveReceiptAtomicityTest(WakeFixture):
+    """A6: a message never sits in new/ without the receipt of its re-offer."""
+
+    def test_move_and_receipt_are_atomic(self):
+        mid = "<a6@node.helm>"
+        self.deliver(mid, "cur")
+        self.receipt(mid, reason="busy", wake_deferred=True, wake_attempts=0,
+                     wake_updated_at=NOW - 60)
+        before = self.read(mid)
+        with mock.patch.object(self.mailcortex, "write_wake_receipt",
+                               side_effect=OSError("receipt store is not writable")):
+            try:
+                moved = self.watcher.requeue_stalled(SEAT, self.mailbox, NOW)
+            except OSError as exc:
+                self.fail("requeue_stalled let the receipt-write failure escape "
+                          f"({exc}); the message was moved with no receipt and no "
+                          "rollback (SPEC A6)")
+        self.assertEqual(moved, 0, "a failed receipt write is not a completed re-offer")
+        self.assertEqual(self.in_new(), 0,
+                         "the message must never sit in new/ without its receipt write")
+        self.assertEqual(self.in_cur(), 1, "the move must roll back to cur/")
+        after = self.read(mid)
+        self.assertEqual(after.get("wake_attempts"), before.get("wake_attempts"),
+                         "a rolled-back move must not count an attempt")
+
+    def test_dry_run_moves_nothing_and_writes_nothing(self):
+        reconciler = self.reconciler()
+        mid = "<a6dry@node.helm>"
+        self.deliver(mid, "cur")
+        self.receipt(mid, reason="busy", wake_deferred=True, wake_attempts=0,
+                     wake_updated_at=NOW - 60)
+        receipt = self.home / "state" / "receipts" / SEAT
+        before = {p.name: p.read_bytes() for p in sorted(receipt.glob("*.json"))}
+        self.assertEqual(reconciler.main(["--dry-run", "--now", str(NOW)]), 0)
+        self.assertEqual(reconciler.main(["--now", str(NOW)]), 0)
+        after = {p.name: p.read_bytes() for p in sorted(receipt.glob("*.json"))}
+        self.assertEqual(before, after, "--dry-run must not write receipts")
+        self.assertEqual(self.in_cur(), 1, "--dry-run must not move mail")
+        self.assertEqual(self.in_new(), 0)
+
+
+class ReconcileLockTest(WakeFixture):
+    """A7: the watcher and the one-shot reconcile cannot both carry one message."""
+
+    def test_reconcile_is_locked_against_watcher(self):
+        reconciler = self.reconciler()
+        other = reconciler.load_watcher()
+        lock = getattr(self.watcher, "seat_move_lock", None)
+        if lock is None:
+            self.fail("the watcher has no seat_move_lock(); a move and its receipt are "
+                      "unprotected against a concurrent reconcile pass (A7)")
+
+        mid = "<a7@node.helm>"
+        self.deliver(mid, "cur")
+        self.receipt(mid, reason="busy", wake_deferred=True, wake_attempts=0,
+                     wake_updated_at=NOW - 60)
+
+        started = threading.Event()
+        release = threading.Event()
+        watched: list[int] = []
+        replayed: list[int] = []
+        real_watcher_write = self.mailcortex.write_wake_receipt
+        real_other_write = other.MAILCORTEX.write_wake_receipt
+
+        def held_writer(*args, **kwargs):
+            # Hold the watcher's mover mid-move, between its rename and its receipt,
+            # so the reconcile pass is forced to contend for the seat's lock.
+            started.set()
+            release.wait(10)
+            watched.append(1)
+            return real_watcher_write(*args, **kwargs)
+
+        def counted_writer(*args, **kwargs):
+            replayed.append(1)
+            return real_other_write(*args, **kwargs)
+
+        errors: list[BaseException] = []
+
+        def watcher_pass():
+            try:
+                self.watcher.requeue_stalled(SEAT, self.mailbox, NOW)
+            except BaseException as error:  # noqa: BLE001 - reported below
+                errors.append(error)
+
+        def reconcile_pass():
+            try:
+                rows = reconciler.survey(other, NOW)
+                reconciler.apply_offers(other, NOW, None, rows)
+            except BaseException as error:  # noqa: BLE001 - reported below
+                errors.append(error)
+
+        with mock.patch.object(self.mailcortex, "write_wake_receipt", side_effect=held_writer), \
+                mock.patch.object(other.MAILCORTEX, "write_wake_receipt", side_effect=counted_writer):
+            first = threading.Thread(target=watcher_pass)
+            first.start()
+            self.assertTrue(started.wait(10), "the watcher pass never reached its receipt write")
+            second = threading.Thread(target=reconcile_pass)
+            second.start()
+            time.sleep(0.3)
+            self.assertTrue(second.is_alive(),
+                            "the reconcile pass must wait for the seat's move lock, not race it")
+            release.set()
+            first.join(10)
+            second.join(10)
+
+        self.assertEqual(errors, [], f"a carrier raised: {errors}")
+        self.assertEqual(len(watched), 1, "the watcher must complete exactly one re-offer")
+        self.assertEqual(self.in_new(), 1, "one move, no duplicate")
+        self.assertEqual(self.in_cur(), 0)
+        self.assertEqual(self.read(mid)["wake_attempts"], 1,
+                         "one attempt increment, not two")
+        self.assertEqual(replayed, [],
+                         "the reconcile pass must find nothing left to move once the lock frees")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
 #+END_SRC
