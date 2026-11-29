@@ -1717,8 +1717,12 @@ def _group_summary(count: int, chars: int, members: list[Candidate], texts: dict
     """A deterministic summary of what a group contains: no model, no guessing.
 
     What a reader needs from a summary is what the blocks WERE: which files they
-    touched and how they began.  Both are read off the text itself, so the summary
-    cannot drift from the content it describes.
+    touched.  That is read off the text itself, so the summary cannot drift from
+    the content it describes.  Round 9 (Telegram 11253): the summary carries NO
+    per-block preview text -- no verbatim first lines of member blocks.  The
+    index is the store and keeps the full block bodies byte-exact; the pointer
+    stub that travels in the transcript stays minimal (counts and file paths
+    only), so no block content rides in a pointer.
     """
     paths: list[str] = []
     for candidate in members:
@@ -1727,21 +1731,9 @@ def _group_summary(count: int, chars: int, members: list[Candidate], texts: dict
                 paths.append(match)
         if len(paths) >= 4:
             break
-    heads: list[str] = []
-    seen: set[str] = set()
-    for candidate in members:
-        first = next((line.strip() for line in texts.get(candidate.key, "").splitlines() if line.strip()), "")
-        first = " ".join(first.split())[:60]
-        if first and first not in seen:
-            seen.add(first)
-            heads.append(first)
-        if len(heads) >= 2:
-            break
     parts = ["{} blocks, {:,} chars".format(count, chars)]
     if paths:
         parts.append("files: " + ", ".join(paths[:4]))
-    if heads:
-        parts.append('begins: "' + '" / "'.join(heads) + '"')
     summary = "; ".join(parts)
     return summary[:POINTER_GROUP_MAX_SUMMARY_CHARS]
 
