@@ -198,6 +198,50 @@ def staged_stub(part: dict, stub: str) -> dict:
     return out
 
 
+RANGE_PLACEHOLDER_TEMPLATE = "[in range {gid}]"
+
+
+def range_placeholder(gid: str) -> str:
+    """The minimal NON-EMPTY stand-in a folded range member keeps (R-0069).
+
+    Measured on a real resumed session (round 10, F1): a folded member emptied
+    to ``""`` or ``[]`` makes ``claude --resume`` fail its first turn with
+    API 400 "user messages must have non-empty content", so no folded member
+    may ever be empty.  The budget loop measures these placeholders like any
+    other text.
+    """
+    return RANGE_PLACEHOLDER_TEMPLATE.format(gid=gid)
+
+
+def placeholder_part(part: object, placeholder: str) -> object:
+    """One folded block's minimal non-empty stand-in, keeping the block KIND
+    valid for the loader and the API: a text block keeps ``text``, a tool call
+    keeps its id and name with ``input`` {}, a tool result keeps its
+    ``tool_use_id`` with the placeholder as ``content``, thinking keeps its
+    signature with the placeholder as ``thinking``; any other block collapses
+    to a single text placeholder block."""
+    if not isinstance(part, dict):
+        return {"type": "text", "text": placeholder}
+    kind = part.get("type")
+    if kind == "tool_use":
+        out = {key: value for key, value in part.items() if key != "input"}
+        out["input"] = {}
+        return out
+    if kind == "tool_result":
+        out = {key: value for key, value in part.items() if key != "content"}
+        out["content"] = placeholder
+        return out
+    if kind == "text":
+        out = dict(part)
+        out["text"] = placeholder
+        return out
+    if kind == "thinking":
+        out = dict(part)
+        out["thinking"] = placeholder
+        return out
+    return {"type": "text", "text": placeholder}
+
+
 def text_of_part(part: dict) -> str:
     content = part.get("content")
     if isinstance(content, str):
@@ -1961,10 +2005,73 @@ def foldable_positions(
         record = records[position]
         if attachment_chars(record) > 0:
             continue
+        # Round 10 (F4): a compact_boundary or a carried summary
+        # (isCompactSummary) that still carries text is resume semantics, not
+        # bulk -- it is never folded, wherever in the old history it sits.
+        if (
+            record.get("subtype") == "compact_boundary"
+            or record.get("type") == "compact_boundary"
+            or record.get("isCompactSummary")
+        ):
+            message = record.get("message")
+            content = message.get("content") if isinstance(message, dict) else None
+            if (isinstance(content, str) and content) or (
+                isinstance(content, list)
+                and any(
+                    isinstance(part, dict) and (part.get("text") or text_of_part(part))
+                    for part in content
+                )
+            ):
+                continue
         if not fold_prose and prose_chars(record) > 0:
             continue
         found.append(position)
     return found
+
+
+def tool_use_positions(records: list[dict]) -> tuple[dict[str, int], dict[str, int]]:
+    """tool_use_id -> position of the tool_use record and of its tool_result."""
+    uses: dict[str, int] = {}
+    results: dict[str, int] = {}
+    for position, record in enumerate(records):
+        message = record.get("message")
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "tool_use" and isinstance(part.get("id"), str):
+                uses[part["id"]] = position
+            elif part.get("type") == "tool_result" and isinstance(part.get("tool_use_id"), str):
+                results[part["tool_use_id"]] = position
+    return uses, results
+
+
+def runs_keep_tool_pairs_whole(records: list[dict], runs: list[list[int]]) -> list[list[int]]:
+    """Round 10 (F4): a run boundary never splits a tool_use from its
+    tool_result.  When the pair would land in two different runs -- or one
+    half is not foldable at all -- NEITHER half folds: one side folded to a
+    placeholder against a verbatim other side is a pair the resume cannot
+    read."""
+    run_of: dict[int, int] = {}
+    for index, run in enumerate(runs):
+        for position in run:
+            run_of[position] = index
+    uses, results = tool_use_positions(records)
+    drop: set[int] = set()
+    for tool_id, use_position in uses.items():
+        result_position = results.get(tool_id)
+        if result_position is None:
+            continue
+        if run_of.get(use_position) != run_of.get(result_position):
+            drop.add(use_position)
+            drop.add(result_position)
+    if not drop:
+        return runs
+    return [[position for position in run if position not in drop] for run in runs]
 
 
 def contiguous_runs(ordered, foldable) -> list[list[int]]:
@@ -2008,10 +2115,13 @@ def fold_range(
 
     Every block of every record in the range is archived in the index BEFORE
     the record loses it (the same ordering rule as the per-block pass).  The
-    head record then carries the single range stub; the other records carry an
-    empty content OF THE SAME SHAPE, so the changed-key bookkeeping keeps its
-    block indexes stable and every relocated human word stays provable.
+    head record then carries the single range stub; the other records keep a
+    NON-EMPTY placeholder OF THE SAME SHAPE (round 10, F1/R-0069: an emptied
+    member breaks resume with API 400 "user messages must have non-empty
+    content"), so the changed-key bookkeeping keeps its block indexes stable
+    and every relocated human word stays provable.
     """
+    placeholder = range_placeholder(gid)
     def processable(position: int) -> bool:
         """A member the fold actually rewrites: it has message text to archive."""
         record = records[position]
@@ -2071,13 +2181,21 @@ def fold_range(
             if position == head:
                 head_pointer = {"block_index": -1, "chars": len(text), "uuid": uuid}
             # keep the content SHAPE (str stays str, list stays list) so the
-            # changed-key bookkeeping keeps its block indexes stable
-            message["content"] = ""
+            # changed-key bookkeeping keeps its block indexes stable; the
+            # placeholder is non-empty, so the record still resumes
+            message["content"] = placeholder
         elif isinstance(content, list):
             for block_index, part in enumerate(content):
                 key = "r{}-{}".format(position, block_index)
                 if isinstance(part, dict):
-                    text = block_text(part) or json.dumps(part, ensure_ascii=False, sort_keys=True)
+                    if part.get("type") == "text" and isinstance(part.get("text"), str):
+                        text = part["text"]
+                    else:
+                        # Round 10 (F3): every NON-TEXT block is archived WHOLE
+                        # (sorted json.dumps) so it reads back byte-exact --
+                        # block_text is lossy for tool_use (id/name) and
+                        # tool_result (tool_use_id/is_error) blocks.
+                        text = json.dumps(part, ensure_ascii=False, sort_keys=True)
                 else:
                     text = json.dumps(part, ensure_ascii=False)
                 if key in chosen_keys:
@@ -2114,7 +2232,8 @@ def fold_range(
                     }
             if role == "user":
                 human_count += 1
-            message["content"] = []
+            # same shape, one non-empty placeholder per original block
+            message["content"] = [placeholder_part(part, placeholder) for part in content]
     stub = RANGE_POINTER_TEMPLATE.format(
         records=len(run),
         blocks=block_count,
@@ -2137,7 +2256,8 @@ def fold_range(
                 new_content.append({"type": "text", "text": stub})
                 placed = True
             elif isinstance(part, dict):
-                new_content.append(staged_stub(part, ""))
+                # non-empty placeholder, same block kind (round 10, F1)
+                new_content.append(placeholder_part(part, placeholder))
             else:
                 new_content.append(part)
         if not placed:
@@ -2651,8 +2771,10 @@ def compact(
         range_name = Path(pointer_name).name if pointer_name else "source.jsonl"
         # The fold runs only with prose folding on: its payload is the prose-
         # bearing stretches, and with fold_prose=0 the operator has forbidden
-        # exactly that relocation, so the pass refuses (ceiling-not-met) rather
-        # than shipping a cut that leaves every human word in place.
+        # exactly that relocation, so no range folds.  Round 10 (F2): that no
+        # longer means refusal -- a big per-block cut with no range fold still
+        # installs over-ceiling (one OPERATOR_ALERT); only a result that is
+        # NOT smaller than the source refuses with ceiling-not-met.
         while bool(fold_prose) and chars_now > budget_chars:
             foldable = [
                 position
@@ -2666,7 +2788,9 @@ def compact(
                 )
                 if position not in folded_positions
             ]
-            runs = contiguous_runs(sorted(visible), foldable)
+            runs = runs_keep_tool_pairs_whole(
+                records, contiguous_runs(sorted(visible), foldable)
+            )
             # the oldest stretch that still carries text, folded whole --
             # repeated until the reload is under the ceiling or only the
             # recent tail remains; stretches of empty records are stepped
@@ -2846,12 +2970,13 @@ def compact(
         and tokens_after <= conversation_budget_tokens
         and chars_after <= conversation_budget_tokens * float(chars_per_token)
     )
-    # Round 8: a large cut always installs.  When the converging fold ran (and
-    # so the folded result IS smaller than the source) but the ceiling is still
-    # not met -- every older stretch folded and the tail at its floor -- the
-    # smallest result ships anyway and claude-warm raises one OPERATOR_ALERT.
+    # Round 8 + round 10 (F2): a large cut always installs.  When the result IS
+    # smaller than the source but the ceiling is still not met -- every older
+    # stretch folded and the tail at its floor, or a big per-block cut with no
+    # range fold at all (fold_prose off) -- the smallest result ships anyway
+    # and claude-warm raises one OPERATOR_ALERT.
     report["ceiling_reason"] = None
-    if not ceiling_met and range_rows and chars_after < chars_before:
+    if not ceiling_met and chars_after < chars_before:
         report["ceiling_reason"] = "tail-exceeds-ceiling"
     report.update(
         {

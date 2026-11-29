@@ -744,7 +744,9 @@ class ContextTests(unittest.TestCase):
         # nothing: only the converging fold can reach the ceiling
         result, written = self.run_compact(
             rows,
-            ceiling_tokens=1000,
+            # round 10 (F1): folded members keep non-empty placeholders, which
+            # the budget loop measures, so the ceiling must leave room for them
+            ceiling_tokens=3000,
             harness={"harness_tokens": 200},
             keep_recent_records=6,
             stub_over_chars=300,
@@ -789,7 +791,13 @@ class ContextTests(unittest.TestCase):
                     keys = [
                         (
                             "r%d-%d" % (position, block_index),
-                            oc.block_text(part) or json.dumps(part, ensure_ascii=False, sort_keys=True),
+                            # round 10 (F3): text blocks archive their text,
+                            # every non-text block archives its whole sorted json
+                            part["text"]
+                            if isinstance(part, dict)
+                            and part.get("type") == "text"
+                            and isinstance(part.get("text"), str)
+                            else json.dumps(part, ensure_ascii=False, sort_keys=True),
                         )
                         for block_index, part in enumerate(content)
                     ]
@@ -884,6 +892,273 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(result.reason, "ceiling-not-met")
         self.assertEqual(result.report["range_folds"], 0)
         self.assertIsNone(result.out_path)
+
+    # -- round 10: Bunta's HOLD on rounds 7+8 (F1-F4) ------------------------
+
+    def test_folded_members_keep_non_empty_placeholders(self):
+        """F1 (measured on a real resumed session): a folded member emptied to
+        "" or [] makes `claude --resume` fail its first turn with API 400
+        "user messages must have non-empty content".  Every folded member
+        keeps a minimal non-empty placeholder; no empty text block remains."""
+        rows = self.range_fold_rows()
+        result, written = self.run_compact(
+            rows,
+            ceiling_tokens=1000,
+            harness={"harness_tokens": 200},
+            keep_recent_records=6,
+            stub_over_chars=300,
+            fold_prose=True,
+        )
+        report = result.report
+        self.assertTrue(result.ok, result.reason)
+        self.assertGreater(report["range_folds"], 0)
+        folded_positions = set()
+        for span in report["ranges"]:
+            folded_positions.update(range(span["first_line"] - 1, span["last_line"]))
+        heads = len(report["ranges"])
+        self.assertTrue(folded_positions)
+        placeholders = 0
+        for row in written:
+            message = row.get("message")
+            if not isinstance(message, dict):
+                continue
+            content = message.get("content")
+            self.assertNotEqual(content, "", "an emptied string member breaks resume")
+            self.assertNotEqual(content, [], "an emptied list member breaks resume")
+            if isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        self.assertTrue(part.get("text"), "an empty text block breaks resume")
+            if "[in range g" in json.dumps(message):
+                placeholders += 1
+        # every folded member is either the head stub or a range placeholder
+        # (a head whose list carried several blocks keeps placeholders in the
+        # non-stub parts too, so it may count on both sides)
+        self.assertGreaterEqual(placeholders, len(folded_positions) - heads)
+        for position in folded_positions:
+            body = json.dumps(written[position]["message"])
+            self.assertTrue("[folded" in body or "[in range g" in body, position)
+
+    def test_non_text_blocks_archive_whole_sorted_json(self):
+        """F3: a tool_use, a tool_result and a thinking block folded by a range
+        archive their WHOLE block (sorted json.dumps) in the index, so each
+        index body equals the SOURCE line's block, not block_text's excerpt."""
+        rows = []
+        parent = None
+        for index in range(39):
+            if index % 3 == 0:
+                role = "assistant"
+                content = [
+                    {"type": "thinking", "thinking": "ponder %d " % index + "h" * 200, "signature": "sig%d" % index},
+                    {"type": "tool_use", "id": "toolu_%d" % index, "name": "Bash", "input": {"command": "ls %d" % index, "description": "d" * 200}},
+                ]
+            elif index % 3 == 1:
+                role = "user"
+                content = [
+                    {"type": "tool_result", "tool_use_id": "toolu_%d" % (index - 1), "content": "out %d " % index + "o" * 200, "is_error": False},
+                ]
+            else:
+                role = "user" if index % 2 == 0 else "assistant"
+                content = [{"type": "text", "text": "note %d " % index + "n" * 200}]
+            rows.append(record(role, role, content, parent))
+            parent = rows[-1]["uuid"]
+        for index in range(6):
+            rows.append(record("user", "user", [{"type": "text", "text": "closing %d " % index + "z" * 400}], parent))
+            parent = rows[-1]["uuid"]
+        result, written = self.run_compact(
+            rows,
+            ceiling_tokens=800,
+            harness={"harness_tokens": 100},
+            keep_recent_records=6,
+            stub_over_chars=10_000,
+            fold_prose=True,
+        )
+        report = result.report
+        self.assertTrue(result.ok, result.reason)
+        self.assertGreater(report["range_folds"], 0)
+        index = oc.ElisionIndex(Path(report["index_path"]))
+        try:
+            covered = set()
+            for span in report["ranges"]:
+                covered.update(range(span["first_line"] - 1, span["last_line"]))
+            self.assertTrue(covered)
+            checked = 0
+            for position in sorted(covered):
+                if position >= len(rows) - 6:
+                    continue  # the recent tail is never folded
+                content = rows[position]["message"]["content"]
+                for block_index, part in enumerate(content):
+                    key = "r%d-%d" % (position, block_index)
+                    body = index.body(key)
+                    self.assertIsNotNone(body, key)
+                    if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                        self.assertEqual(body, part["text"], key)
+                    else:
+                        # compared with the SOURCE line's block, whole
+                        self.assertEqual(body, json.dumps(part, ensure_ascii=False, sort_keys=True), key)
+                        checked += 1
+            # tool_use, tool_result and thinking blocks were all folded and archived whole
+            self.assertGreaterEqual(checked, 3)
+        finally:
+            index.close()
+
+    def test_big_per_block_cut_without_range_fold_installs_over_ceiling(self):
+        """F2: with fold_prose=0 no range fold runs, but a large per-block cut
+        (tool output over stub_over_chars) that still leaves the reload over
+        the ceiling INSTALLS anyway -- R-0069: a large cut never refuses; the
+        caller alarms over-ceiling."""
+        rows = []
+        parent = None
+        for index in range(20):
+            role = "user" if index % 2 == 0 else "assistant"
+            rows.append(record(role, role, [{"type": "tool_result", "tool_use_id": "t%d" % index, "content": "out %d " % index + "x" * 2000}], parent))
+            parent = rows[-1]["uuid"]
+        for index in range(4):
+            rows.append(record("user", "user", [{"type": "text", "text": "huge tail %d " % index + "t" * 9000}], parent))
+            parent = rows[-1]["uuid"]
+        result, written = self.run_compact(
+            rows,
+            ceiling_tokens=300,
+            harness={"harness_tokens": 100},
+            keep_recent_records=4,
+            stub_over_chars=300,
+            fold_prose=False,
+        )
+        report = result.report
+        self.assertEqual(report["range_folds"], 0)
+        self.assertFalse(report["fold_prose"])
+        self.assertGreater(report["elided_blocks"], 0)
+        self.assertLess(report["text_chars_after"], report["text_chars_before"])
+        self.assertFalse(report["ceiling_met"])
+        self.assertEqual(report["ceiling_reason"], "tail-exceeds-ceiling")
+        self.assertTrue(result.ok, result.reason)
+        self.assertIsNotNone(result.out_path)
+        self.assertTrue(result.out_path.exists())
+
+    def test_run_boundary_never_splits_a_tool_use_tool_result_pair(self):
+        """F4: a run boundary never splits a tool_use from its tool_result.
+        Here the tool_result sits in the untouchable recent tail, so the
+        tool_use record just before it must not fold either."""
+        rows = []
+        parent = None
+        for index in range(30):
+            role = "user" if index % 2 == 0 else "assistant"
+            rows.append(record(role, role, [{"type": "tool_result", "tool_use_id": "t%d" % index, "content": "out %d " % index + "x" * 200}], parent))
+            parent = rows[-1]["uuid"]
+        rows.append(record("assistant", "assistant", [{"type": "tool_use", "id": "toolu_tail", "name": "Bash", "input": {"command": "make all", "description": "d" * 300}}], parent))
+        use_position = len(rows) - 1
+        parent = rows[-1]["uuid"]
+        rows.append(record("user", "user", [{"type": "tool_result", "tool_use_id": "toolu_tail", "content": "build ok " + "b" * 200}], parent))
+        result_position = len(rows) - 1
+        parent = rows[-1]["uuid"]
+        rows.append(record("user", "user", [{"type": "text", "text": "closing note " + "z" * 400}], parent))
+        result, written = self.run_compact(
+            rows,
+            ceiling_tokens=600,
+            harness={"harness_tokens": 100},
+            keep_recent_records=2,
+            stub_over_chars=10_000,
+            fold_prose=True,
+        )
+        report = result.report
+        self.assertTrue(result.ok, result.reason)
+        self.assertGreater(report["range_folds"], 0)
+        covered = set()
+        for span in report["ranges"]:
+            covered.update(range(span["first_line"] - 1, span["last_line"]))
+        self.assertNotIn(use_position, covered)
+        self.assertNotIn(result_position, covered)
+        # both halves keep their original content verbatim
+        self.assertEqual(written[use_position]["message"]["content"][0]["input"], {"command": "make all", "description": "d" * 300})
+        self.assertIn("build ok", written[result_position]["message"]["content"][0]["content"])
+
+    def test_pair_lying_in_two_runs_neither_half_folds(self):
+        """F4: when a non-foldable record (an attachment-bearing one) sits
+        between a tool_use and its tool_result, the pair lands in two
+        different runs and NEITHER half folds."""
+        rows = []
+        parent = None
+        for index in range(12):
+            role = "user" if index % 2 == 0 else "assistant"
+            rows.append(record(role, role, [{"type": "tool_result", "tool_use_id": "t%d" % index, "content": "out %d " % index + "x" * 200}], parent))
+            parent = rows[-1]["uuid"]
+        rows.append(record("assistant", "assistant", [{"type": "tool_use", "id": "toolu_split", "name": "Bash", "input": {"command": "make", "description": "d" * 300}}], parent))
+        use_position = len(rows) - 1
+        parent = rows[-1]["uuid"]
+        rows.append({"type": "attachment", "uuid": str(uuid.uuid4()), "parentUuid": parent, "attachment": {"type": "file", "content": "a" * 500}})
+        parent = rows[-1]["uuid"]
+        rows.append(record("user", "user", [{"type": "tool_result", "tool_use_id": "toolu_split", "content": "done " + "b" * 200}], parent))
+        result_position = len(rows) - 1
+        parent = rows[-1]["uuid"]
+        for index in range(4):
+            rows.append(record("user", "user", [{"type": "text", "text": "closing %d " % index + "z" * 400}], parent))
+            parent = rows[-1]["uuid"]
+        result, written = self.run_compact(
+            rows,
+            ceiling_tokens=400,
+            harness={"harness_tokens": 50},
+            keep_recent_records=2,
+            stub_over_chars=10_000,
+            fold_prose=True,
+        )
+        report = result.report
+        self.assertTrue(result.ok, result.reason)
+        self.assertGreater(report["range_folds"], 0)
+        covered = set()
+        for span in report["ranges"]:
+            covered.update(range(span["first_line"] - 1, span["last_line"]))
+        self.assertNotIn(use_position, covered)
+        self.assertNotIn(result_position, covered)
+        self.assertEqual(written[use_position]["message"]["content"][0]["input"], {"command": "make", "description": "d" * 300})
+        self.assertIn("done", written[result_position]["message"]["content"][0]["content"])
+
+    def test_text_bearing_boundary_and_carried_summary_are_never_folded(self):
+        """F4: a compact_boundary or an isCompactSummary record that carries
+        text, in the middle of the old history, is never folded -- not even
+        stepped over inside a folded span."""
+        rows = []
+        parent = None
+        for index in range(6):
+            role = "user" if index % 2 == 0 else "assistant"
+            rows.append(record(role, role, [{"type": "tool_result", "tool_use_id": "pre%d" % index, "content": "pre %d " % index + "p" * 100}], parent))
+            parent = rows[-1]["uuid"]
+        boundary = {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "uuid": str(uuid.uuid4()),
+            "parentUuid": parent,
+            "message": {"role": "system", "content": [{"type": "text", "text": "boundary note " + "b" * 300}]},
+        }
+        rows.append(boundary)
+        boundary_position = len(rows) - 1
+        parent = boundary["uuid"]
+        summary = record("user", "user", [{"type": "text", "text": "carried summary words " + "s" * 400}], parent, isCompactSummary=True)
+        rows.append(summary)
+        summary_position = len(rows) - 1
+        parent = summary["uuid"]
+        for index in range(40):
+            role = "user" if index % 2 == 0 else "assistant"
+            rows.append(record(role, role, [{"type": "tool_result", "tool_use_id": "post%d" % index, "content": "post %d " % index + "q" * 200}], parent))
+            parent = rows[-1]["uuid"]
+        result, written = self.run_compact(
+            rows,
+            ceiling_tokens=500,
+            harness={"harness_tokens": 100},
+            keep_recent_records=4,
+            stub_over_chars=10_000,
+            fold_prose=True,
+        )
+        report = result.report
+        self.assertTrue(result.ok, result.reason)
+        self.assertGreater(report["range_folds"], 0)
+        covered = set()
+        for span in report["ranges"]:
+            covered.update(range(span["first_line"] - 1, span["last_line"]))
+        self.assertNotIn(boundary_position, covered)
+        self.assertNotIn(summary_position, covered)
+        by_uuid = {row["uuid"]: row for row in written}
+        self.assertIn("boundary note", json.dumps(by_uuid[boundary["uuid"]]))
+        self.assertIn("carried summary words", json.dumps(by_uuid[summary["uuid"]]))
 
 
 class FleetAcceptanceRegressionTests(unittest.TestCase):

@@ -1107,9 +1107,13 @@ class OfflineCompactModeTests(AlarmLeakGuard):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "source.jsonl"
-            # Human text is never elided: 12 x 40_000 chars is 120K tokens, so
-            # no amount of tool-output elision can reach the 70K ceiling.
-            build_transcript(source, big=12, tail=0, tool_chars=1_000, human_chars=40_000)
+            # Nothing is elidable at all: human text is never folded with
+            # fold_prose off, and the tool output sits below stub_over_chars, so
+            # the result is NOT smaller than the source and the pass refuses.
+            # (A big cut that stays over the ceiling installs instead -- see
+            # test_big_per_block_cut_without_range_fold_installs_and_alarms,
+            # round 10 F2 / R-0069.)
+            build_transcript(source, big=12, tail=0, tool_chars=100, human_chars=40_000)
             result = self.module.compact(
                 source, root / "out.jsonl", root / "archive", keep_recent_records=0
             )
@@ -1180,6 +1184,73 @@ class OfflineCompactModeTests(AlarmLeakGuard):
         self.assertEqual(alarms[0]["reason"], "tail-exceeds-ceiling")
         self.assertIn("offline-compact:over-ceiling", self.warm.OPERATOR_ALERT_EVENTS)
         # the old refusal did NOT fire for this outcome
+        self.assertNotIn(
+            "ceiling-not-met", [f.get("reason") for f in obj.guard.find("offline-compact:failed")]
+        )
+
+    def test_big_per_block_cut_without_range_fold_installs_and_alarms(self):
+        """Round 10 (F2): fold_prose=0 means no range fold runs, but a large
+        per-block cut (tool output over STUB_OVER_CHARS) that still leaves the
+        reload over the ceiling INSTALLS anyway and raises exactly ONE
+        offline-compact:over-ceiling OPERATOR_ALERT -- a big cut never refuses
+        (R-0069)."""
+        harness = self.harness(mode="deterministic", usage_limit_until=time.time() + 600)
+        obj = harness.obj
+        # 40 old records of 5k-char tool output (per-block elidable) plus a
+        # 30-record tail whose 80k-char notes alone blow the 70k ceiling.
+        rows = []
+        previous = None
+        for index in range(70):
+            uid = str(uuid.uuid4())
+            role = "user" if index % 2 == 0 else "assistant"
+            if index < 40:
+                content = [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_%d" % index,
+                        "content": "out %d " % index + "x" * 5_000,
+                    }
+                ]
+            else:
+                content = [{"type": "text", "text": "huge tail %d " % index + "t" * 80_000}]
+            rows.append(
+                {
+                    "type": role,
+                    "uuid": uid,
+                    "parentUuid": previous,
+                    "sessionId": SESSION,
+                    "timestamp": "2026-11-29T09:%02d:00Z" % index,
+                    "message": {"role": role, "content": content},
+                }
+            )
+            previous = uid
+        harness.transcript.write_text(
+            "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+        )
+        harness.rows = rows
+        saved_fold = self.warm.OFFLINE_COMPACT_FOLD_PROSE
+        self.warm.OFFLINE_COMPACT_FOLD_PROSE = 0
+        try:
+            self.assertTrue(obj.attempt(command="/compact", purpose="compact"))
+        finally:
+            self.warm.OFFLINE_COMPACT_FOLD_PROSE = saved_fold
+        self.assertEqual(read_written(harness.read_fd), b"")
+        installed = harness.installed_sessions()
+        self.assertEqual(len(installed), 1, installed)
+        report = self.relocation_report(obj)
+        # no range fold ran (fold_prose=0), but the per-block pass cut a lot
+        self.assertEqual(report["range_folds"], 0)
+        self.assertFalse(report["fold_prose"])
+        self.assertGreater(report["elided_blocks"], 0)
+        self.assertLess(report["text_chars_after"], report["text_chars_before"])
+        self.assertFalse(report["ceiling_met"])
+        self.assertEqual(report["ceiling_reason"], "tail-exceeds-ceiling")
+        self.assertGreater(report["total_reload_tokens"], report["ceiling_tokens"])
+        # exactly one over-ceiling alarm event, and it is an OPERATOR_ALERT event
+        alarms = obj.guard.find("offline-compact:over-ceiling")
+        self.assertEqual(len(alarms), 1, obj.guard.names())
+        self.assertEqual(alarms[0]["reason"], "tail-exceeds-ceiling")
+        self.assertIn("offline-compact:over-ceiling", self.warm.OPERATOR_ALERT_EVENTS)
         self.assertNotIn(
             "ceiling-not-met", [f.get("reason") for f in obj.guard.find("offline-compact:failed")]
         )
