@@ -1623,9 +1623,85 @@ def injection_stranded(receipt: dict | None, now: float) -> bool:
 
 INJECTED_WAKE_STATES = frozenset({"injecting", "injected", "delivery_unknown"})
 
+# Maildir carries the read state in the file name, not the contents: `cur/x:2,S` has
+# been seen, `cur/x:2,` has not, and nothing in `new/` has. Coarser than a parsed
+# `Status:` header, and it is what every Maildir reader on this fleet already agrees on.
+MAILDIR_SEEN_FLAG = "S"
 
-def completion_without_injection(receipt: dict | None) -> bool:
-    """A completion recorded with no wake ever attempted is not evidence of work done.
+
+def maildir_seen(path: Path | None) -> bool:
+    """True when a mail file name carries the Maildir seen flag (`:2,S...`)."""
+    if path is None:
+        return False
+    _stem, sep, flags = Path(path).name.partition(":2,")
+    return bool(sep) and MAILDIR_SEEN_FLAG in flags
+
+
+# The read transition's timestamp, in order of authority: the receipt's own `read_at`,
+# written by `mailcortex read` at the moment the message is seen, then - for receipts
+# written before that field existed - the seen file's inode ctime, which the Maildir
+# rename into `cur/` sets. The seen flag alone is not evidence: it is current state.
+READ_AT_FIELD = "read_at"
+READ_STAMP_RECEIPT = "receipt"
+READ_STAMP_CTIME = "ctime"
+
+
+def maildir_read_stamp(receipt: dict | None,
+                       mail_path: Path | None = None) -> tuple[str | None, float | None]:
+    """(source, epoch) of the read transition, or (None, None) when there is none.
+
+    Rev 3 (2026-11-30, A8, Ecco): a Maildir seen flag is current state, not a
+    timestamp - it shows the message is read NOW, not that it was read before the
+    completion was written - so it cannot order a completion against a read. The
+    ordering needs a read stamp:
+
+    - `read_at` in the receipt is authoritative. `mailcortex read` writes it as the
+      message transitions to seen, and it survives a copy that does not preserve inode
+      metadata, so it is what the predicate trusts when it is present.
+    - Otherwise the seen file's `st_ctime` is the documented backfill. A Maildir read is
+      a rename from `new/` or `cur/` into `cur/x:2,S`, and the rename gives the file a
+      new inode whose ctime is that transition. Valid on this fleet's local filesystems;
+      NOT portable - a mailbox copied by a tool that does not preserve inode metadata
+      carries a ctime that is later than the read, which makes an answered message look
+      premature. It exists so the receipts written before the field did are classifiable
+      at all, and the report counts which rows rest on it.
+    """
+    if isinstance(receipt, dict):
+        explicit = receipt.get(READ_AT_FIELD)
+        if isinstance(explicit, (int, float)) and not isinstance(explicit, bool):
+            return (READ_STAMP_RECEIPT, float(explicit))
+    if not maildir_seen(mail_path):
+        return (None, None)
+    try:
+        return (READ_STAMP_CTIME, float(os.stat(mail_path).st_ctime))
+    except (OSError, ValueError):
+        return (None, None)
+
+
+def read_at_completion(receipt: dict | None, mail_path: Path | None = None) -> bool:
+    """The mail was read, and the completion was written at or after that read.
+
+    Rev 3 (2026-11-30, SPEC 'Revision 3' A3/A8): half of a two-sided reading of a
+    completion that carries no injection. A seat that sweeps its own maildir reads and
+    answers mail it was never woken for, so `wake_attempts=0` alone cannot mean nobody
+    looked. The ordering is against the READ stamp, not `wake_updated_at`: a completion
+    written after the last wake write says nothing about whether the seat had read the
+    mail, and a completion written BEFORE the read is the case this test must catch.
+    """
+    if not isinstance(receipt, dict):
+        return False
+    source, read_at = maildir_read_stamp(receipt, mail_path)
+    if source is None or read_at is None:
+        return False
+    handled = receipt.get("handling_updated_at")
+    if not isinstance(handled, (int, float)) or isinstance(handled, bool):
+        return False
+    return handled >= read_at
+
+
+def completion_without_injection(receipt: dict | None,
+                                 mail_path: Path | None = None) -> bool:
+    """A completion recorded with no wake attempted AND no read is not evidence.
 
     2026-11-30 (wake-lane-defer-orphan): Auryn's urgent relaunch mail was marked
     handling_completed with `wake_attempts=0` and `wake_state=queued`, three minutes
@@ -1633,8 +1709,16 @@ def completion_without_injection(receipt: dict | None) -> bool:
     completion could not describe the seat reading the mail - the relaunch was done by
     hand - yet handling_completed is terminal everywhere, so nothing ever looked again.
 
+    Rev 3 (2026-11-30): the first reading was one-sided, and measuring its own output
+    showed it: 27 of the 29 receipts it called recoverable were already
+    `handling_completed` by seats that sweep their own maildir. Re-opening them would
+    re-inject answered mail at fleet scale. So a completion is not evidence only when
+    nothing could have read the mail - no injection AND no read (see
+    read_at_completion). The caller passes `mail_path` when it knows where the file
+    is; without it, no read can be shown and the receipt stays suspect.
+
     Read-only: the caller decides to reopen. A completion that follows a genuine
-    `injected` wake is evidence and stays terminal.
+    `injected` wake, or a read of the message, is evidence and stays terminal.
     """
     if not isinstance(receipt, dict):
         return False
@@ -1642,11 +1726,33 @@ def completion_without_injection(receipt: dict | None) -> bool:
         return False
     if receipt.get("wake_state") in INJECTED_WAKE_STATES:
         return False
+    if read_at_completion(receipt, mail_path):
+        return False
     attempts = receipt.get("wake_attempts")
     return not isinstance(attempts, int) or attempts == 0
 
 
-def recoverable_deferred_wake(receipt: dict | None, now: float) -> bool:
+def hand_completed_read(receipt: dict | None, mail_path: Path | None = None) -> bool:
+    """A completion that IS evidence because the mail was read, not injected.
+
+    Rev 3 (2026-11-30, A8): the terminal twin of completion_without_injection. Both
+    describe a completion with no injected wake; this one is the case where the read
+    stamp says the seat looked BEFORE it completed. Reported as its own class so a mover
+    can never mistake answered mail for recoverable work - the two differ only in that
+    stamp and its order against the completion, which is exactly the distinction a bulk
+    reader loses.
+    """
+    if not isinstance(receipt, dict):
+        return False
+    if receipt.get("handling_state") != "handling_completed":
+        return False
+    if receipt.get("wake_state") in INJECTED_WAKE_STATES:
+        return False
+    return read_at_completion(receipt, mail_path)
+
+
+def recoverable_deferred_wake(receipt: dict | None, now: float,
+                             mail_path: Path | None = None) -> bool:
     """THE predicate: is this queued wake due for one more offer?
 
     Round 5 (2026-11-30), the single decision the dag expected from five places.
@@ -1656,6 +1762,10 @@ def recoverable_deferred_wake(receipt: dict | None, now: float) -> bool:
     (a completion with no injection excepted: it is not evidence), AND the defer
     window has passed, AND the receipt is inside REQUEUE_MAX_AGE_SECONDS, AND its
     attempt count is below REQUEUE_MAX_ATTEMPTS.
+
+    Rev 3 (2026-11-30): `mail_path` is threaded through to the completion test, so a
+    completion written after the mail was read is terminal here too - the mover and the
+    report call this one function and cannot disagree about which class a receipt is in.
     """
     if not isinstance(receipt, dict) or receipt.get("wake_state") != "queued":
         return False
@@ -1663,7 +1773,7 @@ def recoverable_deferred_wake(receipt: dict | None, now: float) -> bool:
     if not deferred and base not in STALLED_WAKE_REASONS:
         return False
     handled = receipt.get("handling_state") in {"handling_completed", "handling_rejected"}
-    if handled and not completion_without_injection(receipt):
+    if handled and not completion_without_injection(receipt, mail_path):
         return False
     try:
         defer_until = float(receipt.get("wake_defer_until") or 0)
@@ -1786,7 +1896,8 @@ def requeue_stalled(seat: str, mailbox: Path, now: float) -> int:
                 continue
             mid = message_id(path)
             receipt = safe_receipt(seat, mid)
-            if not recoverable_deferred_wake(receipt, now):
+            # Rev 3: the mover holds the file, so it can say whether the mail was read.
+            if not recoverable_deferred_wake(receipt, now, path):
                 continue
             base, deferred = MAILCORTEX.wake_reason(receipt)
             attempts = receipt.get("wake_attempts")
@@ -1794,7 +1905,7 @@ def requeue_stalled(seat: str, mailbox: Path, now: float) -> int:
             destination = target / path.name.split(":2,", 1)[0]
             if destination.exists():
                 continue
-            reopened = completion_without_injection(receipt)
+            reopened = completion_without_injection(receipt, path)
             if reopened:
                 extra = reopened_completion_fields(receipt, now)
             else:
