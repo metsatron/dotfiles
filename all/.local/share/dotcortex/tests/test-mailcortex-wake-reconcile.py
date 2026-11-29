@@ -125,7 +125,9 @@ class RecoverableDeferralTest(WakeFixture):
         receipt = self.read(mid)
         self.assertEqual(receipt["wake_attempts"], 1, "one attempt must be counted")
         self.assertEqual(receipt["reason"], "busy")
-        self.assertFalse(receipt["wake_deferred"])
+        self.assertFalse(receipt["wake_deferred"],
+                         "a re-offered wake is no longer deferred; the stale flag would "
+                         "make the next scan skip it")
 
     def test_legacy_suffixed_reason_is_recoverable(self):
         """The 383 receipts written before the fix carry the suffix, not the flag."""
@@ -144,7 +146,8 @@ class RecoverableDeferralTest(WakeFixture):
         self.deliver(mid, "cur")
         self.receipt(mid, reason="rate_limited", wake_deferred=True, wake_attempts=0,
                      wake_defer_until=NOW + 900, wake_updated_at=NOW - 60)
-        self.assertEqual(self.watcher.requeue_stalled(SEAT, self.mailbox, NOW), 0)
+        self.assertEqual(self.watcher.requeue_stalled(SEAT, self.mailbox, NOW), 0,
+                         "a wake waiting out its cool-off window is not orphaned")
         self.assertEqual(self.read(mid)["wake_attempts"], 0)
         self.assertEqual(self.in_cur(), 1)
 
@@ -262,6 +265,32 @@ class ReconcileIdempotenceTest(WakeFixture):
         self.assertEqual(summary["by_reason"]["transport_unavailable"]["recoverable"], 1)
         self.assertEqual(rows[0]["mail"], "cur")
 
+    def test_recoverable_total_is_what_apply_would_move(self):
+        """A completion with no injection is visible either way, but only one the
+        bounded mover can actually take may be counted as due."""
+        reconciler = self.reconciler()
+        due = "<a4-due@node.helm>"
+        self.deliver(due, "cur")
+        self.receipt(due, reason="mail_no_longer_unread", wake_deferred=True,
+                     wake_attempts=0, wake_updated_at=NOW - 60, filename="a",
+                     handling_state="handling_completed")
+        expired = "<a4-expired@node.helm>"
+        self.deliver(expired, "cur")
+        self.receipt(expired, reason="mail_no_longer_unread", wake_deferred=True,
+                     wake_attempts=0, filename="b",
+                     handling_state="handling_completed",
+                     wake_updated_at=NOW - self.watcher.REQUEUE_MAX_AGE_SECONDS - 60)
+        rows = {row["message_id"]: row for row in reconciler.survey(self.watcher, NOW)}
+        self.assertEqual(rows[due]["bucket"], "recoverable")
+        self.assertTrue(rows[due]["completion_without_injection"])
+        self.assertEqual(rows[expired]["bucket"], "premature_held",
+                         "a completion past the mover's age window is held, not due")
+        self.assertTrue(rows[expired]["completion_without_injection"],
+                        "held is still reported as a completion with no injection")
+        self.assertEqual(reconciler.main(["--apply", "--now", str(NOW)]), 0)
+        self.assertEqual(self.in_new(), 1, "apply moves exactly the one row counted due")
+        self.assertEqual(self.in_cur(), 1, "the held row stays where it was")
+
 
 class ReasonRoundtripTest(WakeFixture):
     """A5 tightened: the consumer inventory, not a round-trip."""
@@ -305,7 +334,8 @@ class ReasonRoundtripTest(WakeFixture):
         write = self.consumer(self.mailcortex, "wake_reason", "the receipt helper")
         self.receipt("<a5-legacy@node.helm>", reason="rate_limited_deferred", wake_attempts=0)
         self.assertEqual(write(self.read("<a5-legacy@node.helm>")), ("rate_limited", True),
-                         "a legacy busy_deferred receipt must read as (base=busy, deferred=True)")
+                         "a legacy rate_limited_deferred receipt must read as "
+                         "(base=rate_limited, deferred=True)")
 
     def test_ambiguous_terminal_suffix_is_not_a_deferral(self):
         write = self.consumer(self.mailcortex, "wake_reason", "the receipt helper")
@@ -315,8 +345,11 @@ class ReasonRoundtripTest(WakeFixture):
                          "a terminal base that ends in _deferred is not a deferral")
 
     def test_transient_set_is_the_helper_legacy_set(self):
-        self.assertEqual(set(self.watcher.TRANSIENT_DEFER_REASONS),
-                         set(self.mailcortex.LEGACY_DEFERRED_BASES),
+        bases = getattr(self.mailcortex, "LEGACY_DEFERRED_BASES", None)
+        if bases is None:
+            self.fail("the receipt helper defines no LEGACY_DEFERRED_BASES; the watcher "
+                      "cannot derive its transient set from one list (SPEC A5)")
+        self.assertEqual(set(self.watcher.TRANSIENT_DEFER_REASONS), set(bases),
                          "one list must drive the writer and the legacy reader")
 
 
@@ -331,7 +364,12 @@ class MoveReceiptAtomicityTest(WakeFixture):
         before = self.read(mid)
         with mock.patch.object(self.mailcortex, "write_wake_receipt",
                                side_effect=OSError("receipt store is not writable")):
-            moved = self.watcher.requeue_stalled(SEAT, self.mailbox, NOW)
+            try:
+                moved = self.watcher.requeue_stalled(SEAT, self.mailbox, NOW)
+            except OSError as exc:
+                self.fail("requeue_stalled let the receipt-write failure escape "
+                          f"({exc}); the message was moved with no receipt and no "
+                          "rollback (SPEC A6)")
         self.assertEqual(moved, 0, "a failed receipt write is not a completed re-offer")
         self.assertEqual(self.in_new(), 0,
                          "the message must never sit in new/ without its receipt write")
