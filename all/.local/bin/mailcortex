@@ -611,7 +611,8 @@ def wake_reason(receipt: dict | None) -> tuple[str | None, bool]:
     return (base, False)
 
 
-def write_handling_receipt(seat: str, message_id: str, state: str) -> None:
+def write_handling_receipt(seat: str, message_id: str, state: str,
+                           *, read_at: float | None = None) -> None:
     if state not in HANDLING_STATES:
         raise MailCortexError(f"unknown handling state: {state}")
     path = receipt_path(seat, message_id)
@@ -620,6 +621,13 @@ def write_handling_receipt(seat: str, message_id: str, state: str) -> None:
         "message_id": message_id, "wake_state": "manual",
     }
     current.update({"handling_state": state, "handling_updated_at": time.time()})
+    # Rev 3 (wake-lane-defer-orphan A8, Ecco): the read transition is stamped as its own
+    # fact, because a Maildir seen flag is current state and can never order a completion
+    # against a read. First read wins: reading IS handling here, so a later re-read must
+    # not drag the stamp past the completion it already explains. Additive field, so the
+    # receipt schema stays v2 and older receipts keep loading.
+    if read_at is not None and not isinstance(current.get("read_at"), (int, float)):
+        current["read_at"] = float(read_at)
     atomic_json(path, current)
 
 
@@ -932,19 +940,22 @@ def locate_message(maildir: Path, name: str) -> tuple[str, Path]:
     raise MailCortexError(f"message not found: {name}")
 
 
-def close_read_receipt(address: str, message: object) -> None:
-    """Mark the message handled for the seat that reads it.
+def close_read_receipt(address: str, message: object,
+                       read_at: float | None = None) -> None:
+    """Mark the message handled for the seat that reads it, and stamp the read.
 
     A mailbox is `consorts/<seat>`; the address local part is the seat name. Failures here
     must never break a read — the mail is already marked seen on disk, which is the real
     state — so every error is swallowed deliberately rather than raised into the reader.
+    `read_at` is the epoch of the seen transition this command performed, or None when the
+    message was already seen (an unseen transition we did not witness must not be invented).
     """
     local = address.split("@", 1)[0]
     message_id = (message.get("Message-ID") or "").strip()
     if not local or not message_id:
         return
     try:
-        write_handling_receipt(local, message_id, "handling_completed")
+        write_handling_receipt(local, message_id, "handling_completed", read_at=read_at)
     except (MailCortexError, OSError, ValueError):
         return
 
@@ -956,9 +967,13 @@ def read_message(args: argparse.Namespace) -> int:
     key, _separator, flags = path.name.partition(":2,")
     seen_name = key + ":2," + "".join(sorted(set(flags) | {"S"}))
     destination = maildir / "cur" / seen_name
+    read_at = None
     if path != destination:
         if destination.exists():
             raise MailCortexError(f"seen-message destination already exists: {seen_name}")
+        # The stamp belongs to the transition, so it is taken as the rename happens
+        # rather than after the receipt write that follows it.
+        read_at = time.time()
         os.replace(path, destination)
         fsync_directory(path.parent)
         if path.parent != destination.parent:
@@ -967,7 +982,7 @@ def read_message(args: argparse.Namespace) -> int:
     # Reading is handling. Without this the wake receipt stays `queued`/`busy` and the
     # watcher re-offers the same message on every scan, because it can only see spool
     # state and its own wake ledger — never the fact that a human-shaped reader took it.
-    close_read_receipt(args.address, message)
+    close_read_receipt(args.address, message, read_at)
 
     for header in ("Date", "From", "To", "Subject", "Message-ID", "In-Reply-To", "References",
                    "X-MailCortex-Permission"):

@@ -1637,24 +1637,66 @@ def maildir_seen(path: Path | None) -> bool:
     return bool(sep) and MAILDIR_SEEN_FLAG in flags
 
 
-def read_at_completion(receipt: dict | None, mail_path: Path | None = None) -> bool:
-    """The mail was read, and the completion was written after that read.
+# The read transition's timestamp, in order of authority: the receipt's own `read_at`,
+# written by `mailcortex read` at the moment the message is seen, then - for receipts
+# written before that field existed - the seen file's inode ctime, which the Maildir
+# rename into `cur/` sets. The seen flag alone is not evidence: it is current state.
+READ_AT_FIELD = "read_at"
+READ_STAMP_RECEIPT = "receipt"
+READ_STAMP_CTIME = "ctime"
 
-    Rev 3 (2026-11-30, SPEC 'Revision 3'): half of a two-sided reading of a completion
-    that carries no injection. A seat that sweeps its own maildir reads and answers
-    mail it was never woken for, so `wake_attempts=0` alone cannot mean nobody looked.
-    Two independent facts settle it and both already exist: the Maildir seen flag is
-    the evidence of the read, and `handling_updated_at > wake_updated_at` is the
-    evidence that the completion followed it rather than preceding it.
+
+def maildir_read_stamp(receipt: dict | None,
+                       mail_path: Path | None = None) -> tuple[str | None, float | None]:
+    """(source, epoch) of the read transition, or (None, None) when there is none.
+
+    Rev 3 (2026-11-30, A8, Ecco): a Maildir seen flag is current state, not a
+    timestamp - it shows the message is read NOW, not that it was read before the
+    completion was written - so it cannot order a completion against a read. The
+    ordering needs a read stamp:
+
+    - `read_at` in the receipt is authoritative. `mailcortex read` writes it as the
+      message transitions to seen, and it survives a copy that does not preserve inode
+      metadata, so it is what the predicate trusts when it is present.
+    - Otherwise the seen file's `st_ctime` is the documented backfill. A Maildir read is
+      a rename from `new/` or `cur/` into `cur/x:2,S`, and the rename gives the file a
+      new inode whose ctime is that transition. Valid on this fleet's local filesystems;
+      NOT portable - a mailbox copied by a tool that does not preserve inode metadata
+      carries a ctime that is later than the read, which makes an answered message look
+      premature. It exists so the receipts written before the field did are classifiable
+      at all, and the report counts which rows rest on it.
     """
-    if not isinstance(receipt, dict) or not maildir_seen(mail_path):
+    if isinstance(receipt, dict):
+        explicit = receipt.get(READ_AT_FIELD)
+        if isinstance(explicit, (int, float)) and not isinstance(explicit, bool):
+            return (READ_STAMP_RECEIPT, float(explicit))
+    if not maildir_seen(mail_path):
+        return (None, None)
+    try:
+        return (READ_STAMP_CTIME, float(os.stat(mail_path).st_ctime))
+    except (OSError, ValueError):
+        return (None, None)
+
+
+def read_at_completion(receipt: dict | None, mail_path: Path | None = None) -> bool:
+    """The mail was read, and the completion was written at or after that read.
+
+    Rev 3 (2026-11-30, SPEC 'Revision 3' A3/A8): half of a two-sided reading of a
+    completion that carries no injection. A seat that sweeps its own maildir reads and
+    answers mail it was never woken for, so `wake_attempts=0` alone cannot mean nobody
+    looked. The ordering is against the READ stamp, not `wake_updated_at`: a completion
+    written after the last wake write says nothing about whether the seat had read the
+    mail, and a completion written BEFORE the read is the case this test must catch.
+    """
+    if not isinstance(receipt, dict):
+        return False
+    source, read_at = maildir_read_stamp(receipt, mail_path)
+    if source is None or read_at is None:
         return False
     handled = receipt.get("handling_updated_at")
-    woken = receipt.get("wake_updated_at")
-    for stamp in (handled, woken):
-        if not isinstance(stamp, (int, float)) or isinstance(stamp, bool):
-            return False
-    return handled > woken
+    if not isinstance(handled, (int, float)) or isinstance(handled, bool):
+        return False
+    return handled >= read_at
 
 
 def completion_without_injection(receipt: dict | None,
@@ -1694,10 +1736,11 @@ def hand_completed_read(receipt: dict | None, mail_path: Path | None = None) -> 
     """A completion that IS evidence because the mail was read, not injected.
 
     Rev 3 (2026-11-30, A8): the terminal twin of completion_without_injection. Both
-    describe a completion with no injected wake; this one is the case where the Maildir
-    says the seat looked. Reported as its own class so a mover can never mistake
-    answered mail for recoverable work - the two differ only in the seen flag and the
-    order of two timestamps, which is exactly the distinction a bulk reader loses.
+    describe a completion with no injected wake; this one is the case where the read
+    stamp says the seat looked BEFORE it completed. Reported as its own class so a mover
+    can never mistake answered mail for recoverable work - the two differ only in that
+    stamp and its order against the completion, which is exactly the distinction a bulk
+    reader loses.
     """
     if not isinstance(receipt, dict):
         return False
