@@ -860,6 +860,14 @@ def offline_compact_due(
     return True, "cache-cold"
 
 
+def compact_deadline(anchor: float, cache_idle_seconds: float) -> float:
+    """R-0070: the idle compaction fires inside the prompt-cache window --
+    about CACHE_WINDOW_COMPACT_SECONDS (55 min, env-overridable) after the
+    seat's last turn ended -- and never later than the measured cache
+    boundary."""
+    return anchor + min(cache_idle_seconds, CACHE_WINDOW_COMPACT_SECONDS)
+
+
 def compaction_mode() -> str:
     """Return the compaction mode; only the deterministic offline engine is allowed.
 
@@ -926,6 +934,10 @@ OFFLINE_BACKGROUND_TASK_COMMAND_CHARS = 200
 # resume, FORBIDDEN for seats -- so the supervisor answers ONLY option 1.
 EXIT_DIALOG_MARKER = "background work is running"
 EXIT_DIALOG_STOP_TASKS_CHOICE = "1"  # "Exit and stop tasks"
+# Round 12 (Bunta T3): the dialog is answered by OPTION NUMBER, so the expected
+# option TEXT is pinned next to the marker; if the menu's text does not match,
+# nothing is sent, one alarm is raised and the seat is left running.
+EXIT_DIALOG_STOP_TASKS_TEXT = "Exit and stop tasks"
 EXIT_DIALOG_NEVER_CHOICE = "2"  # "Move to background and exit" -- never sent
 # The handover record also names the child's task output files under
 # ~/.claude/tasks, each with its path and the last tail lines.
@@ -962,6 +974,23 @@ TRANSCRIPT_QUIESCENCE_SECONDS = env_float(
 )
 TRANSCRIPT_POLL_SECONDS = env_int(
     "CLAUDE_IDLE_COMPACT_TRANSCRIPT_POLL_SECONDS", 2, 1
+)
+# Round 12 (R-0070): a seat whose transcript has had no new TURN record (a
+# user-turn or assistant-output line) for this many minutes cannot report
+# ``active`` -- busy readings must be true (Fable reported active for 13 h on
+# 30 Nov while its last transcript turn was 13 h old).
+TRANSCRIPT_TURN_QUIET_MINUTES = env_float(
+    "CLAUDE_WARM_TRANSCRIPT_TURN_QUIET_MINUTES", 30.0, 1.0
+)
+BUSY_BACKSTOP_CHECK_SECONDS = env_float(
+    "CLAUDE_WARM_BUSY_BACKSTOP_CHECK_SECONDS", 5.0, 0.5
+)
+# R-0070: idle offline compaction fires INSIDE the prompt-cache window, about
+# 55 minutes after the seat's last turn ended (named constant, env-overridable)
+# and never later than the measured cache boundary -- and it never defers for
+# background agents or shells (round 11's handover + /exit path ends those).
+CACHE_WINDOW_COMPACT_SECONDS = env_int(
+    "CLAUDE_WARM_CACHE_WINDOW_COMPACT_SECONDS", 55 * 60, 60
 )
 INPUT_ESCAPE_TIMEOUT_SECONDS = env_float(
     "CLAUDE_IDLE_INPUT_ESCAPE_TIMEOUT_SECONDS", 0.05, 0.01
@@ -1042,6 +1071,10 @@ OPERATOR_ALERT_EVENTS = frozenset({
     # the tail alone still exceeds the ceiling -- the large cut installs anyway
     # and pages the operator exactly once per Stop.
     "offline-compact:over-ceiling",
+    # Round 12 (Bunta T3): the /exit background-work menu showed the marker but
+    # not the pinned option text, so nothing was answered; one alarm, seat left
+    # running.
+    "exit-dialog:text-mismatch",
 })
 
 
@@ -2996,6 +3029,11 @@ class Supervisor:
         self.transcript_offset = 0
         self.transcript_partial = b""
         self.transcript_activity_at: float | None = None
+        # Round 12 (R-0070): wall time of the newest turn record (user-turn /
+        # assistant-output) seen in the transcript; the busy backstop counts
+        # from it, so a quiet transcript can never report ``active``.
+        self.last_transcript_turn_at: float | None = None
+        self.next_busy_backstop_check = 0.0
         self.transcript_quiescence_at: float | None = None
         self.transcript_quiescence_deadline: float | None = None
         self.transcript_gate_blocked = False
@@ -3262,6 +3300,9 @@ class Supervisor:
             "last_rearm_reason": self.last_rearm_reason,
             "idle_anchor": self._idle_anchor(),
             "last_normal_stop": self.last_normal_stop,
+            # Round 12 (R-0070): when the newest transcript turn record was
+            # seen, for the busy backstop.
+            "last_transcript_turn_at": getattr(self, "last_transcript_turn_at", None),
             "transcript_quiescence_at": self.transcript_quiescence_at,
             "transcript_quiescence_deadline": self.transcript_quiescence_deadline,
             "transcript_gate_blocked": self.transcript_gate_blocked,
@@ -3475,7 +3516,10 @@ class Supervisor:
         )
         self.offline_retry_timer = False  # round 9: a normal arm is not a retry
         self.timer_generation += 1
-        self.timer_deadline = self.last_normal_stop + self.cache_idle_seconds
+        # R-0070: the deadline is capped at CACHE_WINDOW_COMPACT_SECONDS (about
+        # 55 min) after the last turn ended, so the pass always fires inside
+        # the prompt-cache window, never later than the measured boundary.
+        self.timer_deadline = compact_deadline(self.last_normal_stop, self.cache_idle_seconds)
         self.timer_kind = "compact"
         self.last_state_transition = "armed"
         self._debug(
@@ -3518,8 +3562,9 @@ class Supervisor:
             self.current_model if snapshot_error is None else None, self.cache_profile
         )
         anchor = self._idle_anchor()
+        # R-0070: same cache-window cap as arm()
         refreshed_deadline = (
-            anchor + self.cache_idle_seconds if anchor is not None else None
+            compact_deadline(anchor, self.cache_idle_seconds) if anchor is not None else None
         )
         fields = {
             "profile": self.cache_profile,
@@ -3596,7 +3641,8 @@ class Supervisor:
         anchor = self._idle_anchor()
         delay = float(COMPACT_RETRY_SECONDS)
         if anchor is not None:
-            delay = max(delay, anchor + self.cache_idle_seconds - now())
+            # R-0070: same cache-window cap as arm()
+            delay = max(delay, compact_deadline(anchor, self.cache_idle_seconds) - now())
         if self.decider_compact_hold_until and self._decider_summary_ready():
             delay = max(delay, self.decider_compact_hold_until - now())
         self.offline_retry_timer = False  # round 9: a rearm is not a retry
@@ -3635,8 +3681,9 @@ class Supervisor:
         ):
             anchor = self._idle_anchor()
             if anchor is not None:
+                # R-0070: same cache-window cap as arm()
                 self.timer_deadline = max(
-                    self.timer_deadline, anchor + self.cache_idle_seconds
+                    self.timer_deadline, compact_deadline(anchor, self.cache_idle_seconds)
                 )
             self._write_state()
             return
@@ -3868,6 +3915,9 @@ class Supervisor:
 
     def _reset_transcript_cursor(self) -> None:
         """Start tailing at the current end, never replaying old prompt data."""
+        # Round 12 (R-0070): everything up to the cursor is accounted turn
+        # history, so the busy backstop counts from the cursor reset.
+        self.last_transcript_turn_at = now()
         if not self.transcript_path:
             self.transcript_baseline = None
             self.transcript_inode = None
@@ -3969,6 +4019,34 @@ class Supervisor:
             self._guard_log("offline-compact:turn-ended", reason=reason)
             self._begin_transcript_quiescence()
             self._write_state()
+
+    def _busy_backstop(self) -> None:
+        """Round 12 (R-0070): transcript quiescence is the last word on busy.
+
+        ``active`` means a turn is genuinely running now.  Every setter has a
+        matching end (Stop, PostCompact, hold-denied, a failed compaction's
+        release), but a turn whose Stop never arrived -- or a stale
+        herdr/telegram/background Notification that set the flag with no turn
+        behind it -- left the seat reporting ``active`` for hours (Fable,
+        30 Nov: 13 h, never compacted).  A seat whose transcript has had no
+        new turn record for TRANSCRIPT_TURN_QUIET_MINUTES cannot be running a
+        turn, so end it here; the normal quiescence path re-arms the timer.
+        """
+        if self.status != "active":
+            return
+        if getattr(self, "compacting", False) or getattr(self, "recovery_awaiting", False):
+            return
+        if not self.transcript_path:
+            return
+        last = getattr(self, "last_transcript_turn_at", None)
+        if last is None or now() - last < TRANSCRIPT_TURN_QUIET_MINUTES * 60:
+            return
+        self._guard_log(
+            "busy-backstop",
+            quiet_minutes=TRANSCRIPT_TURN_QUIET_MINUTES,
+            quiet_seconds=int(now() - last),
+        )
+        self._mark_turn_ended("transcript-turn-quiet")
 
     def _compaction_seat_idle(self) -> bool:
         """Idle for compaction: the Stop boundary plus safety checks, NOT
@@ -4332,6 +4410,10 @@ class Supervisor:
                 record_type=entry.get("type"),
                 record_subtype=entry.get("subtype"),
             )
+            if classification in ("user-turn", "assistant-output"):
+                # Round 12 (R-0070): a turn record proves a turn is running
+                # NOW; the busy backstop counts from the newest one.
+                self.last_transcript_turn_at = now()
             if classification != "user-turn":
                 continue
             self._close_development_channel_acceptance("transcript-user-turn")
@@ -5120,6 +5202,15 @@ class Supervisor:
         Round 11 (queue): compaction ALWAYS runs inside the cache window --
         there is no deferral for background shells or agents (round 7 already
         treats a seat active only by non-turn activity as idle).
+
+        R-0070 (operator ruling, 30 Nov, telegram-auryn 11423): idle offline
+        compaction ALWAYS fires inside the prompt-cache window -- about 55
+        minutes (CACHE_WINDOW_COMPACT_SECONDS, env-overridable) after the
+        seat's last turn ended, capped in arm()/rearm()/_defer_for_activity()
+        -- and it NEVER defers for background agents or shells.  When shells
+        are running, round 11's handover note + the /exit dialog answered
+        with "Exit and stop tasks" (pinned by option TEXT, round 12 T3) is
+        the path that ends them.
         """
         if NATIVE_COMPACTION_FALLBACK:
             # Official per-seat fallback (Telegram 11326-11351): this seat is
@@ -5459,18 +5550,18 @@ class Supervisor:
         except OSError:
             pass
 
-    def _pty_drain(self, seconds: float) -> bytes:
+    def _pty_drain(self, seconds: float, stop_at: bytes | None = None) -> bytes:
         """Bounded drain of the PTY master; returns what arrived (round 11).
 
-        Stops early once the /exit dialog marker shows up, so the dialog is
-        answered as soon as it is painted.  A dead or bogus fd just ends the
-        drain."""
+        Stops early once the /exit dialog marker shows up (or ``stop_at``,
+        round 12), so the dialog is answered as soon as it is painted.  A dead
+        or bogus fd just ends the drain."""
         fd = self.master_fd
         if fd is None:
             return b""
         collected = b""
         deadline = monotonic() + seconds
-        marker = EXIT_DIALOG_MARKER.encode()
+        marker = stop_at if stop_at is not None else EXIT_DIALOG_MARKER.encode()
         while monotonic() < deadline:
             try:
                 ready, _writable, _errored = select.select([fd], [], [], 0.05)
@@ -5500,9 +5591,14 @@ class Supervisor:
         live copy that collides on resume, FORBIDDEN for seats -- so the
         dialog is detected deterministically (case-insensitive marker) and
         answered ONLY with option 1 ("Exit and stop tasks"); choice "2" is
-        never written to the PTY.  Returns a small report dict.
+        never written to the PTY.  Round 12 (Bunta T3): the dialog is answered
+        by OPTION NUMBER, so the expected option TEXT
+        (EXIT_DIALOG_STOP_TASKS_TEXT) is pinned next to the marker -- the menu
+        is drained until the pinned text paints, and only then is option 1
+        written.  If the text never matches, NOTHING is sent.  Returns a small
+        report dict (``text_matched`` says whether the pinned text was seen).
         """
-        report = {"sent": False, "dialog": False, "choice": None}
+        report = {"sent": False, "dialog": False, "choice": None, "text_matched": False}
         fd = self.master_fd
         if fd is None or not child_alive(pid):
             return report
@@ -5513,18 +5609,33 @@ class Supervisor:
             return report
         deadline = monotonic() + OFFLINE_COMPACT_STOP_GRACE_SECONDS
         seen = b""
+        handled = False
         while child_alive(pid) and monotonic() < deadline:
-            seen += self._pty_drain(0.1)
-            if EXIT_DIALOG_MARKER.encode() in seen.lower():
-                report["dialog"] = True
+            seen += self._pty_drain(0.1, stop_at=EXIT_DIALOG_MARKER.encode())
+            if handled or EXIT_DIALOG_MARKER.encode() not in seen.lower():
+                continue
+            handled = True
+            report["dialog"] = True
+            # keep draining while the menu paints, until the pinned option
+            # text is visible (or the grace ends); compared case-insensitively
+            text = EXIT_DIALOG_STOP_TASKS_TEXT.encode().lower()
+            while child_alive(pid) and monotonic() < deadline:
+                seen += self._pty_drain(0.1, stop_at=text)
+                if text in seen.lower():
+                    report["text_matched"] = True
+                    break
+            if report["text_matched"]:
                 # option 1, "Exit and stop tasks" -- never option 2
                 report["choice"] = "exit-and-stop-tasks"
                 try:
                     write_all(fd, EXIT_DIALOG_STOP_TASKS_CHOICE.encode() + b"\r")
                 except OSError:
                     pass
-                seen = b""
-                deadline = min(deadline, monotonic() + OFFLINE_COMPACT_STOP_GRACE_SECONDS)
+            # else (T3): the menu text did not match -- nothing is sent;
+            # _stop_child_for_relaunch raises one alarm and leaves the seat
+            # running.
+            seen = b""
+            deadline = min(deadline, monotonic() + OFFLINE_COMPACT_STOP_GRACE_SECONDS)
         return report
 
     def _stop_child_for_relaunch(self) -> bool:
@@ -5551,7 +5662,17 @@ class Supervisor:
                 sent=True,
                 dialog=exit_report["dialog"],
                 choice=exit_report["choice"],
+                text_matched=exit_report.get("text_matched", False),
             )
+        if exit_report["dialog"] and not exit_report.get("text_matched", False):
+            # Round 12 (Bunta T3): the menu showed the marker but NOT the
+            # pinned "Exit and stop tasks" text, so the option number cannot
+            # be trusted and nothing was sent.  Raise ONE alarm and leave the
+            # seat running -- no signals, no kill.
+            if not getattr(self, "_exit_dialog_text_mismatch_alarmed", False):
+                self._exit_dialog_text_mismatch_alarmed = True
+                self._guard_log("exit-dialog:text-mismatch", marker=EXIT_DIALOG_MARKER)
+            return False
         for signum, wait_for in (
             (signal.SIGHUP, OFFLINE_COMPACT_STOP_GRACE_SECONDS),
             (signal.SIGTERM, OFFLINE_COMPACT_STOP_GRACE_SECONDS),
@@ -6025,6 +6146,9 @@ class Supervisor:
             if self.dialog_timer is not None:
                 self.dialog_timer.clear()
             self.status = "active"
+            # Round 12 (R-0070): a prompt-submit is a turn running NOW, so the
+            # busy backstop counts from this moment too.
+            self.last_transcript_turn_at = current
             # Round 7: a prompt-submit is a genuinely new turn -- it opens the
             # turn (so it blocks compaction) and it cancels any pending
             # refusal re-check of the previous fired timer.
@@ -6114,11 +6238,16 @@ class Supervisor:
                 self.activity_only_active = False
                 self.rearm("stop-failure-retry")
         else:
-            self.status = "active"
-            # Round 7: activity with no prompt behind it (a background task's
-            # Notification hook) must not keep the seat active FOR
-            # COMPACTION -- it does not open a turn.
-            if not getattr(self, "turn_open", False):
+            # Round 12 (R-0070): active means a turn is genuinely running
+            # now.  Activity with no open turn behind it (a background
+            # task's Notification, a stale herdr/telegram signal) is NOT
+            # busy and must not report the seat active -- Fable reported
+            # active for 13 h on 30 Nov from exactly this.  The activity is
+            # still recorded (last_lifecycle_activity slides the idle
+            # window) and still marked activity-only for compaction.
+            if getattr(self, "turn_open", False):
+                self.status = "active"
+            else:
                 self.activity_only_active = True
             self.last_lifecycle_activity = current
             if self.recovery_pending and not self.recovery_expected_stop:
@@ -6635,6 +6764,16 @@ class Supervisor:
                     and now() >= self.transcript_quiescence_deadline
                 ):
                     self._complete_transcript_quiescence()
+                # Round 12 (R-0070): busy readings must be true -- a seat whose
+                # transcript has had no new turn record for
+                # TRANSCRIPT_TURN_QUIET_MINUTES cannot report active.
+                if self.status == "active" and monotonic() >= getattr(
+                    self, "next_busy_backstop_check", 0.0
+                ):
+                    self.next_busy_backstop_check = (
+                        monotonic() + BUSY_BACKSTOP_CHECK_SECONDS
+                    )
+                    self._busy_backstop()
                 # Universal PTY hold-with-timeout: fire the guarded deny when
                 # the recorded permission prompt outlives the deadline. The
                 # deny itself re-validates everything under the owner lock.
@@ -10322,7 +10461,10 @@ def runs_keep_tool_pairs_whole(
     never moves across it, the pair drops instead.  Protected records stay
     out of the ranges: a merge never adds a non-foldable position to a run,
     so an intervening protected record keeps its content verbatim inside the
-    span but is never archived or placeholdered."""
+    span but is never archived or placeholdered.  Round 12 (Bunta T2): the
+    drop CASCADES -- a record dropped because of one pair that also holds the
+    other half of a second pair drops that pair too, so no pair is ever split
+    (one half placeholdered against a verbatim other half)."""
     run_of: dict[int, int] = {}
     for index, run in enumerate(runs):
         for position in run:
@@ -10376,6 +10518,20 @@ def runs_keep_tool_pairs_whole(
                 low_root, high_root = min(root, other), max(root, other)
                 parent[high_root] = low_root
                 root = low_root
+    # Round 12 (Bunta T2): the drop cascades to a fixpoint -- if exactly one
+    # half of any pair is dropped, the other half drops too (a dropped record
+    # may hold the other half of a second pair), so no pair is ever split.
+    cascaded = True
+    while cascaded:
+        cascaded = False
+        for tool_id, use_position in uses.items():
+            result_position = results.get(tool_id)
+            if result_position is None:
+                continue
+            if (use_position in drop) != (result_position in drop):
+                drop.add(use_position)
+                drop.add(result_position)
+                cascaded = True
     if not drop and not merged_any:
         return runs
     groups: dict[int, list[int]] = {}
@@ -12678,6 +12834,101 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(written[use_position]["message"]["content"][0]["input"], {"command": "make", "description": "d" * 300})
         self.assertIn("done", written[result_position]["message"]["content"][0]["content"])
         self.assertIn("boundary note", json.dumps(written[boundary_position]))
+
+    def test_dropped_record_cascades_the_drop_to_its_other_pair(self):
+        """Round 12 (Bunta T2): the tool-pair drop CASCADES.  Record 4 is
+        dropped because pair A's tool_result sits in the untouchable tail;
+        record 4 also holds pair B's tool_result, whose tool_use sits in
+        record 1 of the SAME run -- so pair B drops too.  No pair is ever
+        split (one half folded to a placeholder against a verbatim other
+        half)."""
+        rows = []
+        parent = None
+        rows.append(record("user", "user", [{"type": "text", "text": "note 0 " + "a" * 200}], parent))
+        parent = rows[-1]["uuid"]
+        rows.append(record("assistant", "assistant", [{"type": "tool_use", "id": "toolu_B", "name": "Bash", "input": {"command": "b", "description": "d" * 200}}], parent))
+        b_use = len(rows) - 1
+        parent = rows[-1]["uuid"]
+        rows.append(record("user", "user", [{"type": "text", "text": "note 2 " + "c" * 200}], parent))
+        parent = rows[-1]["uuid"]
+        rows.append(record("user", "user", [{"type": "text", "text": "note 3 " + "e" * 200}], parent))
+        parent = rows[-1]["uuid"]
+        # record 4 holds pair B's tool_result AND pair A's tool_use
+        rows.append(record("user", "user", [
+            {"type": "tool_result", "tool_use_id": "toolu_B", "content": "out B " + "f" * 200},
+            {"type": "tool_use", "id": "toolu_A", "name": "Bash", "input": {"command": "a", "description": "g" * 200}},
+        ], parent))
+        dropped_record = len(rows) - 1
+        parent = rows[-1]["uuid"]
+        # pair A's tool_result is in the untouchable tail (in no run)
+        rows.append(record("user", "user", [{"type": "tool_result", "tool_use_id": "toolu_A", "content": "out A " + "h" * 200}], parent))
+        tail_result = len(rows) - 1
+        merged = oc.runs_keep_tool_pairs_whole(rows, [[0, 1, 2, 3, 4]])
+        folded = [position for run in merged for position in run]
+        # pair A: the in-run half drops because its result is in the tail
+        self.assertNotIn(dropped_record, folded)
+        self.assertNotIn(tail_result, folded)
+        # the cascade: pair B's tool_use drops too, so pair B is not split
+        self.assertNotIn(b_use, folded)
+        # the untouched records still fold
+        self.assertEqual(folded, [0, 2, 3])
+
+    def test_folded_thinking_block_keeps_its_signature_with_placeholder_text(self):
+        """Round 12 (Bunta T1): a folded thinking block KEEPS its signature
+        with the placeholder as the new thinking text -- the shape round 10's
+        live resume probe proved the API accepts (one claude -p resume turn
+        answered RESUME-OK with no API error), re-proven by round 12's probe."""
+        rows = []
+        parent = None
+        for index in range(12):
+            role = "assistant" if index % 2 else "user"
+            content = [
+                {"type": "thinking", "thinking": "ponder %d " % index + "h" * 300, "signature": "sig%d" % index},
+                {"type": "text", "text": "note %d " % index + "a" * 300},
+            ]
+            rows.append(record(role, role, content, parent))
+            parent = rows[-1]["uuid"]
+        for index in range(4):
+            rows.append(record("user", "user", [{"type": "text", "text": "closing %d " % index + "z" * 400}], parent))
+            parent = rows[-1]["uuid"]
+        result, written = self.run_compact(
+            rows,
+            ceiling_tokens=300,
+            harness={"harness_tokens": 50},
+            keep_recent_records=4,
+            stub_over_chars=10_000,
+            fold_prose=True,
+        )
+        self.assertTrue(result.ok, result.reason)
+        self.assertGreater(result.report["range_folds"], 0)
+        covered = set()
+        for span in result.report["ranges"]:
+            covered.update(range(span["first_line"] - 1, span["last_line"]))
+        self.assertTrue(covered)
+        folded_thinking = []
+        for position in sorted(covered):
+            if position >= len(rows) - 4:
+                continue  # the recent tail is never folded
+            content = written[position].get("message", {}).get("content")
+            source_content = rows[position]["message"]["content"]
+            if not isinstance(content, list):
+                continue
+            for part, source in zip(content, source_content):
+                if (
+                    isinstance(part, dict)
+                    and part.get("type") == "thinking"
+                    and part.get("thinking") != source.get("thinking")
+                ):
+                    folded_thinking.append((part, source))
+        self.assertTrue(folded_thinking)
+        for part, source in folded_thinking:
+            # the signature is KEPT, the thinking text is the placeholder
+            self.assertEqual(part["signature"], source["signature"])
+            self.assertTrue(part["thinking"])  # non-empty placeholder (F1)
+            self.assertTrue(
+                part["thinking"].startswith("[in range") or part["thinking"].startswith("[folded"),
+                part["thinking"],
+            )
 
     def test_text_bearing_boundary_and_carried_summary_are_never_folded(self):
         """F4: a compact_boundary or an isCompactSummary record that carries
@@ -16267,6 +16518,296 @@ class Round7IdleNeverSilentlySkippedTests(AlarmLeakGuard):
         obj.offline_stall_due_at = time.time() - 1
         obj._check_offline_stall()
         self.assertEqual(len(obj.guard.find("offline-compact:stalled")), 1)
+
+
+class Round12BusyReadingsAndTimingTests(AlarmLeakGuard):
+    """Round 12 (R-0070, R-0069): busy readings must be true -- a seat whose
+    transcript has had no new turn record for TRANSCRIPT_TURN_QUIET_MINUTES
+    cannot report active (Fable, 30 Nov: active for 13 h, never compacted),
+    and a non-turn lifecycle signal no longer reports active either; idle
+    offline compaction fires inside the cache window (CACHE_WINDOW_COMPACT_SECONDS,
+    55 min default, env-overridable) and never defers for background work;
+    the /exit dialog is answered by option number only when the pinned option
+    TEXT is present (Bunta T3)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "claude_warm_round12_busy")
+        cls.module = cls.warm._offline_compact_module()
+        assert cls.module is not None and cls.module.__file__ == str(MODULE)
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.directory.name)
+        self.harnesses = []
+
+    def tearDown(self):
+        for harness in self.harnesses:
+            harness.close()
+        self.directory.cleanup()
+
+    def harness(self, **kwargs) -> Harness:
+        harness = Harness(self.warm, self.tmp, **kwargs)
+        self.harnesses.append(harness)
+        return harness
+
+    # -- 1. false busy (R-0070) ---------------------------------------------
+
+    def test_stuck_active_clears_on_transcript_turn_quiescence(self):
+        # The measured false busy (Fable, 30 Nov): active set by a signal
+        # whose matching end never arrived; the transcript's last turn record
+        # is far older than TRANSCRIPT_TURN_QUIET_MINUTES.  The backstop must
+        # clear it and re-arm through the normal quiescence path.
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        obj.status = "active"
+        obj.turn_open = True
+        obj.activity_only_active = False
+        obj.transcript_path = harness.transcript
+        obj.last_transcript_turn_at = (
+            time.time() - (self.warm.TRANSCRIPT_TURN_QUIET_MINUTES * 60 + 120)
+        )
+        self.warm.Supervisor._busy_backstop(obj)
+        self.assertEqual(obj.status, "idle")
+        self.assertFalse(obj.turn_open)
+        self.assertFalse(obj.activity_only_active)
+        ended = [f for e, f in obj.guard.events if e == "offline-compact:turn-ended"]
+        self.assertEqual([f["reason"] for f in ended], ["transcript-turn-quiet"])
+        self.assertIn("busy-backstop", obj.guard.names())
+        self.assertIsNotNone(obj.transcript_quiescence_deadline)
+        obj._complete_transcript_quiescence()
+        self.assertIsNotNone(obj.timer_deadline)
+        self.assertEqual(obj.timer_kind, "compact")
+
+    def test_recent_turn_record_keeps_the_seat_active(self):
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        obj.status = "active"
+        obj.turn_open = True
+        obj.transcript_path = harness.transcript
+        obj.last_transcript_turn_at = time.time() - 60  # a turn record a minute ago
+        self.warm.Supervisor._busy_backstop(obj)
+        self.assertEqual(obj.status, "active")
+        self.assertTrue(obj.turn_open)
+        self.assertNotIn("busy-backstop", obj.guard.names())
+
+    def test_backstop_skips_compacting_and_unbound_transcript(self):
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        obj.status = "active"
+        obj.compacting = True  # an in-flight compaction is genuinely running
+        obj.transcript_path = harness.transcript
+        obj.last_transcript_turn_at = time.time() - 10_000
+        self.warm.Supervisor._busy_backstop(obj)
+        self.assertEqual(obj.status, "active")
+        obj.compacting = False
+        obj.transcript_path = None  # no transcript: quiescence unprovable
+        self.warm.Supervisor._busy_backstop(obj)
+        self.assertEqual(obj.status, "active")
+        self.assertNotIn("busy-backstop", obj.guard.names())
+
+    def test_non_turn_lifecycle_signal_does_not_report_active(self):
+        # A background Notification / stale herdr or telegram signal with no
+        # open turn is activity, not a turn: the seat must not report active.
+        warm = self.warm
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        obj.status = "idle"
+        obj.turn_open = False
+        obj._note_lifecycle_event = lambda: None
+        obj._close_development_channel_acceptance = lambda *a: None
+        obj._abort_recovery = lambda *a: None
+        obj._defer_for_activity = lambda *a: None
+        result = warm.Supervisor._handle_event(obj, {
+            "kind": "event", "channel": obj.channel,
+            "event": "session-activity", "session_id": SESSION,
+        })
+        self.assertTrue(result["ok"])
+        self.assertEqual(obj.status, "idle")
+        self.assertTrue(obj.activity_only_active)
+        # with an open turn the same event still means a turn is running
+        with tempfile.TemporaryDirectory() as tmp2:
+            harness2 = Harness(self.warm, Path(tmp2), mode="deterministic", tokens=300_000)
+            self.harnesses.append(harness2)
+            obj2 = harness2.obj
+            obj2.status = "idle"
+            obj2.turn_open = True
+            obj2._note_lifecycle_event = lambda: None
+            obj2._close_development_channel_acceptance = lambda *a: None
+            obj2._abort_recovery = lambda *a: None
+            obj2._defer_for_activity = lambda *a: None
+            result2 = warm.Supervisor._handle_event(obj2, {
+                "kind": "event", "channel": obj2.channel,
+                "event": "session-activity", "session_id": SESSION,
+            })
+            self.assertTrue(result2["ok"])
+            self.assertEqual(obj2.status, "active")
+
+    # -- 2. R-0070 timing ----------------------------------------------------
+
+    def test_idle_deadline_is_capped_at_the_cache_window_constant(self):
+        # R-0070: idle offline compaction fires inside the prompt-cache
+        # window -- about CACHE_WINDOW_COMPACT_SECONDS (55 min default) after
+        # the last turn ended -- even when the measured cache boundary is
+        # later, and a smaller configured cap still wins.
+        warm = self.warm
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        obj.status = "idle"
+        obj.dirty = True
+        obj.compacting = False
+        obj.recovery_pending = False
+        obj.timer_deadline = None
+        obj.transcript_quiescence_deadline = None
+        obj.last_normal_stop = time.time() - 10
+        obj.pid = os.getpid()
+        policy = (10_000, 60_000, {"mode": "test", "reason": "test"})
+        with mock.patch.object(warm, "measured_cache_window", return_value=policy):
+            warm.Supervisor.arm(obj)
+        self.assertEqual(obj.timer_kind, "compact")
+        self.assertEqual(
+            obj.timer_deadline - obj.last_normal_stop,
+            min(10_000, warm.CACHE_WINDOW_COMPACT_SECONDS),
+        )
+        self.assertLessEqual(
+            obj.timer_deadline - obj.last_normal_stop, 55 * 60
+        )
+        # the cap is a named constant: a smaller value wins (env-overridable
+        # at import time, patched here)
+        with mock.patch.object(warm, "CACHE_WINDOW_COMPACT_SECONDS", 120), \
+             mock.patch.object(warm, "measured_cache_window", return_value=policy):
+            obj.timer_deadline = None
+            warm.Supervisor.arm(obj)
+        self.assertEqual(obj.timer_deadline - obj.last_normal_stop, 120)
+
+    # -- 3. T3: the /exit dialog is pinned by option TEXT ---------------------
+
+    def _pane(self):
+        import socket
+        pane, fake = socket.socketpair()
+        self.addCleanup(pane.close)
+        self.addCleanup(fake.close)
+        return pane, fake
+
+    def _pane_owner(self, pane):
+        import types
+        warm = self.warm
+        owner = types.SimpleNamespace(pid=os.getpid(), master_fd=pane.fileno())
+        owner._exit_via_pty = types.MethodType(warm.Supervisor._exit_via_pty, owner)
+        owner._pty_drain = types.MethodType(warm.Supervisor._pty_drain, owner)
+        return owner
+
+    def _read_pane(self, fake) -> bytes:
+        fake.setblocking(False)
+        written = b""
+        try:
+            while True:
+                chunk = fake.recv(4096)
+                if not chunk:
+                    break
+                written += chunk
+        except BlockingIOError:
+            pass
+        return written
+
+    def test_exit_dialog_with_pinned_text_is_answered_by_number(self):
+        import threading
+        warm = self.warm
+        pane, fake = self._pane()
+        owner = self._pane_owner(pane)
+        dialog = (
+            b"Background work is running \xe2\x80\xa6  "
+            b"1. Exit and stop tasks  2. Move to background and exit  3. Stay"
+        )
+
+        def feed():
+            try:
+                fake.sendall(dialog)
+            except OSError:
+                pass
+
+        thread = threading.Thread(target=feed)
+        thread.start()
+        self.addCleanup(thread.join, 2.0)
+        with mock.patch.object(warm, "OFFLINE_COMPACT_STOP_GRACE_SECONDS", 0.6):
+            report = warm.Supervisor._exit_via_pty(owner, os.getpid())
+        written = self._read_pane(fake)
+        self.assertTrue(report["sent"])
+        self.assertTrue(report["dialog"])
+        self.assertTrue(report["text_matched"])
+        self.assertEqual(report["choice"], "exit-and-stop-tasks")
+        self.assertIn(b"/exit\r", written)
+        self.assertIn(b"1\r", written)
+        self.assertNotIn(b"2\r", written)
+
+    def test_exit_dialog_with_unmatched_option_text_sends_nothing(self):
+        # Bunta T3: the menu shows the marker but NOT the pinned
+        # "Exit and stop tasks" text -- the option number cannot be trusted,
+        # so nothing is answered.
+        import threading
+        warm = self.warm
+        pane, fake = self._pane()
+        owner = self._pane_owner(pane)
+        dialog = (
+            b"Background work is running \xe2\x80\xa6  "
+            b"1. Terminate tasks  2. Move to background and exit  3. Stay"
+        )
+
+        def feed():
+            try:
+                fake.sendall(dialog)
+            except OSError:
+                pass
+
+        thread = threading.Thread(target=feed)
+        thread.start()
+        self.addCleanup(thread.join, 2.0)
+        with mock.patch.object(warm, "OFFLINE_COMPACT_STOP_GRACE_SECONDS", 0.6):
+            report = warm.Supervisor._exit_via_pty(owner, os.getpid())
+        written = self._read_pane(fake)
+        self.assertTrue(report["sent"])
+        self.assertTrue(report["dialog"])
+        self.assertFalse(report["text_matched"])
+        self.assertIsNone(report["choice"])
+        self.assertIn(b"/exit\r", written)
+        self.assertNotIn(b"1\r", written)
+        self.assertNotIn(b"2\r", written)
+
+    def test_text_mismatch_leaves_the_seat_running_with_one_alarm(self):
+        # T3: on a text mismatch _stop_child_for_relaunch sends no signal,
+        # leaves the seat running (returns False) and raises exactly ONE
+        # exit-dialog:text-mismatch alarm (registered in OPERATOR_ALERT_EVENTS).
+        import itertools
+        import types
+        warm = self.warm
+        self.assertIn("exit-dialog:text-mismatch", warm.OPERATOR_ALERT_EVENTS)
+        pane, fake = self._pane()
+        events = []
+        owner = types.SimpleNamespace(
+            pid=os.getpid(), master_fd=pane.fileno(), child_status=None,
+            child_tty=None, child_tty_device=None, last_exit_dialog=None,
+            _guard_offline=lambda *a, **k: None,
+            _guard_log=lambda event, **fields: events.append((event, fields)),
+            _detach_master_fd=lambda: None,
+        )
+        owner._exit_via_pty = lambda pid: {
+            "sent": True, "dialog": True, "choice": None, "text_matched": False,
+        }
+        ticks = itertools.count(0, 0.05)
+        for _attempt in range(2):
+            with mock.patch.object(warm, "child_alive", return_value=True), \
+                 mock.patch.object(warm.os, "killpg") as killpg, \
+                 mock.patch.object(warm.os, "waitpid", return_value=(0, 0)), \
+                 mock.patch.object(warm, "monotonic", side_effect=lambda: next(ticks)):
+                ok = warm.Supervisor._stop_child_for_relaunch(owner)
+            self.assertFalse(ok)  # the seat is left running
+            killpg.assert_not_called()
+        mismatches = [f for e, f in events if e == "exit-dialog:text-mismatch"]
+        self.assertEqual(len(mismatches), 1)  # ONE alarm, not one per attempt
+        dialog_events = [f for e, f in events if e == "exit-dialog"]
+        self.assertEqual(len(dialog_events), 2)
+        self.assertFalse(dialog_events[0]["text_matched"])
+        self.assertIsNone(owner.last_exit_dialog["choice"])
 
 
 if __name__ == "__main__":

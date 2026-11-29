@@ -1188,6 +1188,101 @@ class ContextTests(unittest.TestCase):
         self.assertIn("done", written[result_position]["message"]["content"][0]["content"])
         self.assertIn("boundary note", json.dumps(written[boundary_position]))
 
+    def test_dropped_record_cascades_the_drop_to_its_other_pair(self):
+        """Round 12 (Bunta T2): the tool-pair drop CASCADES.  Record 4 is
+        dropped because pair A's tool_result sits in the untouchable tail;
+        record 4 also holds pair B's tool_result, whose tool_use sits in
+        record 1 of the SAME run -- so pair B drops too.  No pair is ever
+        split (one half folded to a placeholder against a verbatim other
+        half)."""
+        rows = []
+        parent = None
+        rows.append(record("user", "user", [{"type": "text", "text": "note 0 " + "a" * 200}], parent))
+        parent = rows[-1]["uuid"]
+        rows.append(record("assistant", "assistant", [{"type": "tool_use", "id": "toolu_B", "name": "Bash", "input": {"command": "b", "description": "d" * 200}}], parent))
+        b_use = len(rows) - 1
+        parent = rows[-1]["uuid"]
+        rows.append(record("user", "user", [{"type": "text", "text": "note 2 " + "c" * 200}], parent))
+        parent = rows[-1]["uuid"]
+        rows.append(record("user", "user", [{"type": "text", "text": "note 3 " + "e" * 200}], parent))
+        parent = rows[-1]["uuid"]
+        # record 4 holds pair B's tool_result AND pair A's tool_use
+        rows.append(record("user", "user", [
+            {"type": "tool_result", "tool_use_id": "toolu_B", "content": "out B " + "f" * 200},
+            {"type": "tool_use", "id": "toolu_A", "name": "Bash", "input": {"command": "a", "description": "g" * 200}},
+        ], parent))
+        dropped_record = len(rows) - 1
+        parent = rows[-1]["uuid"]
+        # pair A's tool_result is in the untouchable tail (in no run)
+        rows.append(record("user", "user", [{"type": "tool_result", "tool_use_id": "toolu_A", "content": "out A " + "h" * 200}], parent))
+        tail_result = len(rows) - 1
+        merged = oc.runs_keep_tool_pairs_whole(rows, [[0, 1, 2, 3, 4]])
+        folded = [position for run in merged for position in run]
+        # pair A: the in-run half drops because its result is in the tail
+        self.assertNotIn(dropped_record, folded)
+        self.assertNotIn(tail_result, folded)
+        # the cascade: pair B's tool_use drops too, so pair B is not split
+        self.assertNotIn(b_use, folded)
+        # the untouched records still fold
+        self.assertEqual(folded, [0, 2, 3])
+
+    def test_folded_thinking_block_keeps_its_signature_with_placeholder_text(self):
+        """Round 12 (Bunta T1): a folded thinking block KEEPS its signature
+        with the placeholder as the new thinking text -- the shape round 10's
+        live resume probe proved the API accepts (one claude -p resume turn
+        answered RESUME-OK with no API error), re-proven by round 12's probe."""
+        rows = []
+        parent = None
+        for index in range(12):
+            role = "assistant" if index % 2 else "user"
+            content = [
+                {"type": "thinking", "thinking": "ponder %d " % index + "h" * 300, "signature": "sig%d" % index},
+                {"type": "text", "text": "note %d " % index + "a" * 300},
+            ]
+            rows.append(record(role, role, content, parent))
+            parent = rows[-1]["uuid"]
+        for index in range(4):
+            rows.append(record("user", "user", [{"type": "text", "text": "closing %d " % index + "z" * 400}], parent))
+            parent = rows[-1]["uuid"]
+        result, written = self.run_compact(
+            rows,
+            ceiling_tokens=300,
+            harness={"harness_tokens": 50},
+            keep_recent_records=4,
+            stub_over_chars=10_000,
+            fold_prose=True,
+        )
+        self.assertTrue(result.ok, result.reason)
+        self.assertGreater(result.report["range_folds"], 0)
+        covered = set()
+        for span in result.report["ranges"]:
+            covered.update(range(span["first_line"] - 1, span["last_line"]))
+        self.assertTrue(covered)
+        folded_thinking = []
+        for position in sorted(covered):
+            if position >= len(rows) - 4:
+                continue  # the recent tail is never folded
+            content = written[position].get("message", {}).get("content")
+            source_content = rows[position]["message"]["content"]
+            if not isinstance(content, list):
+                continue
+            for part, source in zip(content, source_content):
+                if (
+                    isinstance(part, dict)
+                    and part.get("type") == "thinking"
+                    and part.get("thinking") != source.get("thinking")
+                ):
+                    folded_thinking.append((part, source))
+        self.assertTrue(folded_thinking)
+        for part, source in folded_thinking:
+            # the signature is KEPT, the thinking text is the placeholder
+            self.assertEqual(part["signature"], source["signature"])
+            self.assertTrue(part["thinking"])  # non-empty placeholder (F1)
+            self.assertTrue(
+                part["thinking"].startswith("[in range") or part["thinking"].startswith("[folded"),
+                part["thinking"],
+            )
+
     def test_text_bearing_boundary_and_carried_summary_are_never_folded(self):
         """F4: a compact_boundary or an isCompactSummary record that carries
         text, in the middle of the old history, is never folded -- not even
