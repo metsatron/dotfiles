@@ -386,6 +386,7 @@ class MoveReceiptAtomicityTest(WakeFixture):
                      wake_updated_at=NOW - 60)
         receipt = self.home / "state" / "receipts" / SEAT
         before = {p.name: p.read_bytes() for p in sorted(receipt.glob("*.json"))}
+        self.assertEqual(reconciler.main(["--dry-run", "--now", str(NOW)]), 0)
         self.assertEqual(reconciler.main(["--now", str(NOW)]), 0)
         after = {p.name: p.read_bytes() for p in sorted(receipt.glob("*.json"))}
         self.assertEqual(before, after, "--dry-run must not write receipts")
