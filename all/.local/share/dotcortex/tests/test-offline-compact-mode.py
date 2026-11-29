@@ -3498,5 +3498,295 @@ class Round7IdleNeverSilentlySkippedTests(AlarmLeakGuard):
         self.assertEqual(len(obj.guard.find("offline-compact:stalled")), 1)
 
 
+class Round12BusyReadingsAndTimingTests(AlarmLeakGuard):
+    """Round 12 (R-0070, R-0069): busy readings must be true -- a seat whose
+    transcript has had no new turn record for TRANSCRIPT_TURN_QUIET_MINUTES
+    cannot report active (Fable, 30 Nov: active for 13 h, never compacted),
+    and a non-turn lifecycle signal no longer reports active either; idle
+    offline compaction fires inside the cache window (CACHE_WINDOW_COMPACT_SECONDS,
+    55 min default, env-overridable) and never defers for background work;
+    the /exit dialog is answered by option number only when the pinned option
+    TEXT is present (Bunta T3)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "claude_warm_round12_busy")
+        cls.module = cls.warm._offline_compact_module()
+        assert cls.module is not None and cls.module.__file__ == str(MODULE)
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.directory.name)
+        self.harnesses = []
+
+    def tearDown(self):
+        for harness in self.harnesses:
+            harness.close()
+        self.directory.cleanup()
+
+    def harness(self, **kwargs) -> Harness:
+        harness = Harness(self.warm, self.tmp, **kwargs)
+        self.harnesses.append(harness)
+        return harness
+
+    # -- 1. false busy (R-0070) ---------------------------------------------
+
+    def test_stuck_active_clears_on_transcript_turn_quiescence(self):
+        # The measured false busy (Fable, 30 Nov): active set by a signal
+        # whose matching end never arrived; the transcript's last turn record
+        # is far older than TRANSCRIPT_TURN_QUIET_MINUTES.  The backstop must
+        # clear it and re-arm through the normal quiescence path.
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        obj.status = "active"
+        obj.turn_open = True
+        obj.activity_only_active = False
+        obj.transcript_path = harness.transcript
+        obj.last_transcript_turn_at = (
+            time.time() - (self.warm.TRANSCRIPT_TURN_QUIET_MINUTES * 60 + 120)
+        )
+        self.warm.Supervisor._busy_backstop(obj)
+        self.assertEqual(obj.status, "idle")
+        self.assertFalse(obj.turn_open)
+        self.assertFalse(obj.activity_only_active)
+        ended = [f for e, f in obj.guard.events if e == "offline-compact:turn-ended"]
+        self.assertEqual([f["reason"] for f in ended], ["transcript-turn-quiet"])
+        self.assertIn("busy-backstop", obj.guard.names())
+        self.assertIsNotNone(obj.transcript_quiescence_deadline)
+        obj._complete_transcript_quiescence()
+        self.assertIsNotNone(obj.timer_deadline)
+        self.assertEqual(obj.timer_kind, "compact")
+
+    def test_recent_turn_record_keeps_the_seat_active(self):
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        obj.status = "active"
+        obj.turn_open = True
+        obj.transcript_path = harness.transcript
+        obj.last_transcript_turn_at = time.time() - 60  # a turn record a minute ago
+        self.warm.Supervisor._busy_backstop(obj)
+        self.assertEqual(obj.status, "active")
+        self.assertTrue(obj.turn_open)
+        self.assertNotIn("busy-backstop", obj.guard.names())
+
+    def test_backstop_skips_compacting_and_unbound_transcript(self):
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        obj.status = "active"
+        obj.compacting = True  # an in-flight compaction is genuinely running
+        obj.transcript_path = harness.transcript
+        obj.last_transcript_turn_at = time.time() - 10_000
+        self.warm.Supervisor._busy_backstop(obj)
+        self.assertEqual(obj.status, "active")
+        obj.compacting = False
+        obj.transcript_path = None  # no transcript: quiescence unprovable
+        self.warm.Supervisor._busy_backstop(obj)
+        self.assertEqual(obj.status, "active")
+        self.assertNotIn("busy-backstop", obj.guard.names())
+
+    def test_non_turn_lifecycle_signal_does_not_report_active(self):
+        # A background Notification / stale herdr or telegram signal with no
+        # open turn is activity, not a turn: the seat must not report active.
+        warm = self.warm
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        obj.status = "idle"
+        obj.turn_open = False
+        obj._note_lifecycle_event = lambda: None
+        obj._close_development_channel_acceptance = lambda *a: None
+        obj._abort_recovery = lambda *a: None
+        obj._defer_for_activity = lambda *a: None
+        result = warm.Supervisor._handle_event(obj, {
+            "kind": "event", "channel": obj.channel,
+            "event": "session-activity", "session_id": SESSION,
+        })
+        self.assertTrue(result["ok"])
+        self.assertEqual(obj.status, "idle")
+        self.assertTrue(obj.activity_only_active)
+        # with an open turn the same event still means a turn is running
+        with tempfile.TemporaryDirectory() as tmp2:
+            harness2 = Harness(self.warm, Path(tmp2), mode="deterministic", tokens=300_000)
+            self.harnesses.append(harness2)
+            obj2 = harness2.obj
+            obj2.status = "idle"
+            obj2.turn_open = True
+            obj2._note_lifecycle_event = lambda: None
+            obj2._close_development_channel_acceptance = lambda *a: None
+            obj2._abort_recovery = lambda *a: None
+            obj2._defer_for_activity = lambda *a: None
+            result2 = warm.Supervisor._handle_event(obj2, {
+                "kind": "event", "channel": obj2.channel,
+                "event": "session-activity", "session_id": SESSION,
+            })
+            self.assertTrue(result2["ok"])
+            self.assertEqual(obj2.status, "active")
+
+    # -- 2. R-0070 timing ----------------------------------------------------
+
+    def test_idle_deadline_is_capped_at_the_cache_window_constant(self):
+        # R-0070: idle offline compaction fires inside the prompt-cache
+        # window -- about CACHE_WINDOW_COMPACT_SECONDS (55 min default) after
+        # the last turn ended -- even when the measured cache boundary is
+        # later, and a smaller configured cap still wins.
+        warm = self.warm
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        obj.status = "idle"
+        obj.dirty = True
+        obj.compacting = False
+        obj.recovery_pending = False
+        obj.timer_deadline = None
+        obj.transcript_quiescence_deadline = None
+        obj.last_normal_stop = time.time() - 10
+        obj.pid = os.getpid()
+        policy = (10_000, 60_000, {"mode": "test", "reason": "test"})
+        with mock.patch.object(warm, "measured_cache_window", return_value=policy):
+            warm.Supervisor.arm(obj)
+        self.assertEqual(obj.timer_kind, "compact")
+        self.assertEqual(
+            obj.timer_deadline - obj.last_normal_stop,
+            min(10_000, warm.CACHE_WINDOW_COMPACT_SECONDS),
+        )
+        self.assertLessEqual(
+            obj.timer_deadline - obj.last_normal_stop, 55 * 60
+        )
+        # the cap is a named constant: a smaller value wins (env-overridable
+        # at import time, patched here)
+        with mock.patch.object(warm, "CACHE_WINDOW_COMPACT_SECONDS", 120), \
+             mock.patch.object(warm, "measured_cache_window", return_value=policy):
+            obj.timer_deadline = None
+            warm.Supervisor.arm(obj)
+        self.assertEqual(obj.timer_deadline - obj.last_normal_stop, 120)
+
+    # -- 3. T3: the /exit dialog is pinned by option TEXT ---------------------
+
+    def _pane(self):
+        import socket
+        pane, fake = socket.socketpair()
+        self.addCleanup(pane.close)
+        self.addCleanup(fake.close)
+        return pane, fake
+
+    def _pane_owner(self, pane):
+        import types
+        warm = self.warm
+        owner = types.SimpleNamespace(pid=os.getpid(), master_fd=pane.fileno())
+        owner._exit_via_pty = types.MethodType(warm.Supervisor._exit_via_pty, owner)
+        owner._pty_drain = types.MethodType(warm.Supervisor._pty_drain, owner)
+        return owner
+
+    def _read_pane(self, fake) -> bytes:
+        fake.setblocking(False)
+        written = b""
+        try:
+            while True:
+                chunk = fake.recv(4096)
+                if not chunk:
+                    break
+                written += chunk
+        except BlockingIOError:
+            pass
+        return written
+
+    def test_exit_dialog_with_pinned_text_is_answered_by_number(self):
+        import threading
+        warm = self.warm
+        pane, fake = self._pane()
+        owner = self._pane_owner(pane)
+        dialog = (
+            b"Background work is running \xe2\x80\xa6  "
+            b"1. Exit and stop tasks  2. Move to background and exit  3. Stay"
+        )
+
+        def feed():
+            try:
+                fake.sendall(dialog)
+            except OSError:
+                pass
+
+        thread = threading.Thread(target=feed)
+        thread.start()
+        self.addCleanup(thread.join, 2.0)
+        with mock.patch.object(warm, "OFFLINE_COMPACT_STOP_GRACE_SECONDS", 0.6):
+            report = warm.Supervisor._exit_via_pty(owner, os.getpid())
+        written = self._read_pane(fake)
+        self.assertTrue(report["sent"])
+        self.assertTrue(report["dialog"])
+        self.assertTrue(report["text_matched"])
+        self.assertEqual(report["choice"], "exit-and-stop-tasks")
+        self.assertIn(b"/exit\r", written)
+        self.assertIn(b"1\r", written)
+        self.assertNotIn(b"2\r", written)
+
+    def test_exit_dialog_with_unmatched_option_text_sends_nothing(self):
+        # Bunta T3: the menu shows the marker but NOT the pinned
+        # "Exit and stop tasks" text -- the option number cannot be trusted,
+        # so nothing is answered.
+        import threading
+        warm = self.warm
+        pane, fake = self._pane()
+        owner = self._pane_owner(pane)
+        dialog = (
+            b"Background work is running \xe2\x80\xa6  "
+            b"1. Terminate tasks  2. Move to background and exit  3. Stay"
+        )
+
+        def feed():
+            try:
+                fake.sendall(dialog)
+            except OSError:
+                pass
+
+        thread = threading.Thread(target=feed)
+        thread.start()
+        self.addCleanup(thread.join, 2.0)
+        with mock.patch.object(warm, "OFFLINE_COMPACT_STOP_GRACE_SECONDS", 0.6):
+            report = warm.Supervisor._exit_via_pty(owner, os.getpid())
+        written = self._read_pane(fake)
+        self.assertTrue(report["sent"])
+        self.assertTrue(report["dialog"])
+        self.assertFalse(report["text_matched"])
+        self.assertIsNone(report["choice"])
+        self.assertIn(b"/exit\r", written)
+        self.assertNotIn(b"1\r", written)
+        self.assertNotIn(b"2\r", written)
+
+    def test_text_mismatch_leaves_the_seat_running_with_one_alarm(self):
+        # T3: on a text mismatch _stop_child_for_relaunch sends no signal,
+        # leaves the seat running (returns False) and raises exactly ONE
+        # exit-dialog:text-mismatch alarm (registered in OPERATOR_ALERT_EVENTS).
+        import itertools
+        import types
+        warm = self.warm
+        self.assertIn("exit-dialog:text-mismatch", warm.OPERATOR_ALERT_EVENTS)
+        pane, fake = self._pane()
+        events = []
+        owner = types.SimpleNamespace(
+            pid=os.getpid(), master_fd=pane.fileno(), child_status=None,
+            child_tty=None, child_tty_device=None, last_exit_dialog=None,
+            _guard_offline=lambda *a, **k: None,
+            _guard_log=lambda event, **fields: events.append((event, fields)),
+            _detach_master_fd=lambda: None,
+        )
+        owner._exit_via_pty = lambda pid: {
+            "sent": True, "dialog": True, "choice": None, "text_matched": False,
+        }
+        ticks = itertools.count(0, 0.05)
+        for _attempt in range(2):
+            with mock.patch.object(warm, "child_alive", return_value=True), \
+                 mock.patch.object(warm.os, "killpg") as killpg, \
+                 mock.patch.object(warm.os, "waitpid", return_value=(0, 0)), \
+                 mock.patch.object(warm, "monotonic", side_effect=lambda: next(ticks)):
+                ok = warm.Supervisor._stop_child_for_relaunch(owner)
+            self.assertFalse(ok)  # the seat is left running
+            killpg.assert_not_called()
+        mismatches = [f for e, f in events if e == "exit-dialog:text-mismatch"]
+        self.assertEqual(len(mismatches), 1)  # ONE alarm, not one per attempt
+        dialog_events = [f for e, f in events if e == "exit-dialog"]
+        self.assertEqual(len(dialog_events), 2)
+        self.assertFalse(dialog_events[0]["text_matched"])
+        self.assertIsNone(owner.last_exit_dialog["choice"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

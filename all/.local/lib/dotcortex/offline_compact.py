@@ -2078,7 +2078,10 @@ def runs_keep_tool_pairs_whole(
     never moves across it, the pair drops instead.  Protected records stay
     out of the ranges: a merge never adds a non-foldable position to a run,
     so an intervening protected record keeps its content verbatim inside the
-    span but is never archived or placeholdered."""
+    span but is never archived or placeholdered.  Round 12 (Bunta T2): the
+    drop CASCADES -- a record dropped because of one pair that also holds the
+    other half of a second pair drops that pair too, so no pair is ever split
+    (one half placeholdered against a verbatim other half)."""
     run_of: dict[int, int] = {}
     for index, run in enumerate(runs):
         for position in run:
@@ -2132,6 +2135,20 @@ def runs_keep_tool_pairs_whole(
                 low_root, high_root = min(root, other), max(root, other)
                 parent[high_root] = low_root
                 root = low_root
+    # Round 12 (Bunta T2): the drop cascades to a fixpoint -- if exactly one
+    # half of any pair is dropped, the other half drops too (a dropped record
+    # may hold the other half of a second pair), so no pair is ever split.
+    cascaded = True
+    while cascaded:
+        cascaded = False
+        for tool_id, use_position in uses.items():
+            result_position = results.get(tool_id)
+            if result_position is None:
+                continue
+            if (use_position in drop) != (result_position in drop):
+                drop.add(use_position)
+                drop.add(result_position)
+                cascaded = True
     if not drop and not merged_any:
         return runs
     groups: dict[int, list[int]] = {}
