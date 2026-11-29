@@ -74,8 +74,9 @@ class WakeFixture(unittest.TestCase):
                 os.environ[key] = value
 
     # -- fixture helpers -------------------------------------------------
-    def deliver(self, mid: str, folder: str = "cur") -> Path:
-        path = self.mailbox / folder / f"1_{mid.strip('<>').split('@')[0]}.kikin-kushi:2,S"
+    def deliver(self, mid: str, folder: str = "cur", seen: bool = True) -> Path:
+        flags = ":2,S" if seen else ":2,"
+        path = self.mailbox / folder / f"1_{mid.strip('<>').split('@')[0]}.kikin-kushi{flags}"
         path.write_text(mail_file(mid), encoding="utf-8")
         return path
 
@@ -466,6 +467,95 @@ class ReconcileLockTest(WakeFixture):
                          "one attempt increment, not two")
         self.assertEqual(replayed, [],
                          "the reconcile pass must find nothing left to move once the lock frees")
+
+
+class HandCompletedReadTest(WakeFixture):
+    """A8 (rev 3): the two sides of completion evidence, and the mover's silence.
+
+    The one-sided A3 predicate called 29 fleet receipts recoverable, 27 of them already
+    `handling_completed` by seats that sweep their own maildir. Re-opening those would
+    move their mail back to new/ and re-inject mail they had answered. The distinction
+    is entirely in the Maildir and the two timestamps, so both controls are here.
+    """
+
+    def premature_receipt(self, mid: str, **extra):
+        self.receipt(mid, reason="busy", wake_deferred=True, wake_attempts=0,
+                     handling_state="handling_completed", wake_updated_at=NOW - 60, **extra)
+
+    def test_unread_completion_is_not_evidence(self):
+        """Control 1: mail still in cur/ with no seen flag was never read."""
+        mid = "<a8unread@node.helm>"
+        path = self.deliver(mid, "cur", seen=False)
+        self.premature_receipt(mid, handling_updated_at=NOW - 30)
+        receipt = self.read(mid)
+        self.assertFalse(self.watcher.maildir_seen(path), "the fixture must not be marked read")
+        self.assertTrue(
+            self.watcher.completion_without_injection(receipt, path),
+            "a completion with no injection and no read is not evidence of work done")
+        self.assertFalse(self.watcher.hand_completed_read(receipt, path),
+                         "the terminal class must not claim an unread message")
+        self.assertEqual(self.watcher.requeue_stalled(SEAT, self.mailbox, NOW), 1,
+                         "an unread premature completion is exactly what the mover recovers")
+        reopened = self.read(mid)
+        self.assertIsNone(reopened["handling_state"])
+        self.assertEqual(reopened["handling_reopened_from"], "completion_without_injection")
+        self.assertEqual(self.in_new(), 1)
+
+    def test_read_completion_is_terminal(self):
+        """Control 2: seen flag plus a later completion timestamp IS evidence."""
+        mid = "<a8read@node.helm>"
+        path = self.deliver(mid, "cur", seen=True)
+        self.premature_receipt(mid, handling_updated_at=NOW - 30)
+        receipt = self.read(mid)
+        self.assertTrue(self.watcher.hand_completed_read(receipt, path),
+                        "mail read and then completed is evidence, whatever the wake did")
+        self.assertFalse(
+            self.watcher.completion_without_injection(receipt, path),
+            "a completion that follows the read must not be treated as premature")
+        self.assertFalse(
+            self.watcher.recoverable_deferred_wake(receipt, NOW, path),
+            "the mover's own predicate must agree: this receipt is terminal")
+        self.assertEqual(self.watcher.requeue_stalled(SEAT, self.mailbox, NOW), 0,
+                         "answered mail must never be moved back to new/")
+        self.assertEqual(self.in_cur(), 1, "the message must stay exactly where it is")
+        self.assertEqual(self.read(mid)["handling_state"], "handling_completed",
+                         "the completion must stay terminal")
+
+    def test_completion_before_the_wake_change_is_not_evidence(self):
+        """Two-sided in time as well as in state: an older completion came first."""
+        mid = "<a8older@node.helm>"
+        path = self.deliver(mid, "cur", seen=True)
+        self.premature_receipt(mid, handling_updated_at=NOW - 120)
+        receipt = self.read(mid)
+        self.assertFalse(
+            self.watcher.read_at_completion(receipt, path),
+            "a completion stamped before the last wake write cannot describe a later read")
+        self.assertTrue(self.watcher.completion_without_injection(receipt, path))
+
+    def test_report_prints_both_classes(self):
+        """SPEC rev 3: the dry run has to name the two classes separately."""
+        unread = "<a8classunread@node.helm>"
+        read = "<a8classread@node.helm>"
+        self.deliver(unread, "cur", seen=False)
+        self.premature_receipt(unread, handling_updated_at=NOW - 30)
+        self.deliver(read, "cur", seen=True)
+        self.premature_receipt(read, handling_updated_at=NOW - 30)
+        reconciler = self.reconciler()
+        rows = reconciler.survey(self.watcher, NOW)
+        report = reconciler.render(rows, reconciler.counts(rows), {}, NOW)
+        self.assertIn("class completion_without_injection: 1", report,
+                      "the recoverable class must be reported by name and count")
+        self.assertIn("class hand_completed_read: 1", report,
+                      "the terminal class must be reported separately, never merged")
+        buckets = {row["message_id"]: row["bucket"] for row in rows}
+        self.assertEqual(buckets[unread], "recoverable")
+        self.assertEqual(buckets[read], "hand_completed_read",
+                         "the read-then-completed receipt gets its own bucket, not `handled`")
+        applied = reconciler.apply_offers(self.watcher, NOW, None, rows)
+        self.assertEqual(applied["moved"].get(SEAT), 1,
+                         "apply moves the unread one and only the unread one")
+        self.assertEqual(self.in_new(), 1, "exactly one message may be re-offered")
+        self.assertEqual(self.read(read)["handling_state"], "handling_completed")
 
 
 if __name__ == "__main__":
