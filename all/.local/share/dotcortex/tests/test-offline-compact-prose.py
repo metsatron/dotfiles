@@ -206,9 +206,13 @@ class ProseFoldingTests(unittest.TestCase):
 
     def test_prose_folding_is_what_meets_the_ceiling(self):
         # Tool output alone cannot meet this ceiling; the prose is the payload.
+        # Round 10 (F2 / R-0069): that no longer REFUSES -- the big tool-output
+        # cut with fold_prose=0 installs over-ceiling (one OPERATOR_ALERT);
+        # only prose folding actually reaches the ceiling.
         without = self.run_compact(fold_prose=False, ceiling_tokens=12_000)
-        self.assertFalse(without.ok)
-        self.assertEqual(without.reason, "ceiling-not-met")
+        self.assertTrue(without.ok, without.reason)
+        self.assertFalse(without.report["ceiling_met"])
+        self.assertEqual(without.report["ceiling_reason"], "tail-exceeds-ceiling")
         with_prose = self.run_compact(fold_prose=True, ceiling_tokens=12_000)
         self.assertTrue(with_prose.ok, with_prose.reason)
         self.assertLess(
