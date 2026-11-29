@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import contextlib
 import fcntl
 import hashlib
 import ipaddress
@@ -16,6 +17,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 import sys
 import time
 import urllib.error
@@ -1579,8 +1581,13 @@ STALLED_WAKE_REASONS = frozenset({"busy", "rate_limited", "transport_unavailable
 REQUEUE_MAX_AGE_SECONDS = 12 * 60 * 60
 REQUEUE_MAX_ATTEMPTS = 8
 # Transient refusals never retire a mail; they cool off and return with a fresh budget.
-TRANSIENT_DEFER_REASONS = {"busy", "rate_limited", "reply_pending", "transport_unavailable",
-                           "observe_deadline"}
+# The stored form of a deferral is structured (round 5, 2026-11-30): the base reason in
+# `reason` plus `wake_deferred: true`. This set is the helper's legacy base set - the same
+# reasons that the old writer suffixed with `_deferred` - so one list drives both the
+# writer and the legacy reader instead of two that must agree by hand.
+TRANSIENT_DEFER_REASONS = frozenset(getattr(
+    MAILCORTEX, "LEGACY_DEFERRED_BASES",
+    {"busy", "rate_limited", "reply_pending", "transport_unavailable", "observe_deadline"}))
 DEFERRED_RETRY_SECONDS = 15 * 60
 
 # A wake recorded as delivered is only evidence that a prompt entered the pane. When the
@@ -1614,6 +1621,138 @@ def injection_stranded(receipt: dict | None, now: float) -> bool:
     return isinstance(attempts, int) and attempts < INJECTION_MAX_REATTEMPTS
 
 
+INJECTED_WAKE_STATES = frozenset({"injecting", "injected", "delivery_unknown"})
+
+
+def completion_without_injection(receipt: dict | None) -> bool:
+    """A completion recorded with no wake ever attempted is not evidence of work done.
+
+    2026-11-30 (wake-lane-defer-orphan): Auryn's urgent relaunch mail was marked
+    handling_completed with `wake_attempts=0` and `wake_state=queued`, three minutes
+    BEFORE its own defer window expired. No wake had ever been injected, so the
+    completion could not describe the seat reading the mail - the relaunch was done by
+    hand - yet handling_completed is terminal everywhere, so nothing ever looked again.
+
+    Read-only: the caller decides to reopen. A completion that follows a genuine
+    `injected` wake is evidence and stays terminal.
+    """
+    if not isinstance(receipt, dict):
+        return False
+    if receipt.get("handling_state") != "handling_completed":
+        return False
+    if receipt.get("wake_state") in INJECTED_WAKE_STATES:
+        return False
+    attempts = receipt.get("wake_attempts")
+    return not isinstance(attempts, int) or attempts == 0
+
+
+def recoverable_deferred_wake(receipt: dict | None, now: float) -> bool:
+    """THE predicate: is this queued wake due for one more offer?
+
+    Round 5 (2026-11-30), the single decision the dag expected from five places.
+    Recoverable when the reason is a deferral of a transient refusal - structured
+    (`wake_deferred: true`) or a legacy `<base>_deferred` string, both read through
+    MAILCORTEX.wake_reason - or a bare stalled reason, AND the mail is not handled
+    (a completion with no injection excepted: it is not evidence), AND the defer
+    window has passed, AND the receipt is inside REQUEUE_MAX_AGE_SECONDS, AND its
+    attempt count is below REQUEUE_MAX_ATTEMPTS.
+    """
+    if not isinstance(receipt, dict) or receipt.get("wake_state") != "queued":
+        return False
+    base, deferred = MAILCORTEX.wake_reason(receipt)
+    if not deferred and base not in STALLED_WAKE_REASONS:
+        return False
+    handled = receipt.get("handling_state") in {"handling_completed", "handling_rejected"}
+    if handled and not completion_without_injection(receipt):
+        return False
+    try:
+        defer_until = float(receipt.get("wake_defer_until") or 0)
+    except (TypeError, ValueError):
+        defer_until = 0.0
+    if now < defer_until:
+        return False
+    updated = receipt.get("wake_updated_at")
+    if not isinstance(updated, (int, float)) or now - updated > REQUEUE_MAX_AGE_SECONDS:
+        return False
+    attempts = receipt.get("wake_attempts")
+    attempts = attempts if isinstance(attempts, int) else 0
+    return attempts < REQUEUE_MAX_ATTEMPTS
+
+
+def reopened_completion_fields(receipt: dict, now: float) -> dict:
+    """The receipt fields that re-open a completion recorded with no injection.
+
+    One implementation for both movers: the watcher's requeue_stalled (mail still in
+    cur/) and the reconcile tool (mail already in new/, so only the receipt is
+    repaired). Clearing handling_state is what makes the reopen real - the scan's
+    admission skip trusts that field, and leaving it set would file the mail back into
+    terminal silence. The old disposition is kept in `handling_reopened_from`.
+    """
+    base, _deferred = MAILCORTEX.wake_reason(receipt)
+    attempts = receipt.get("wake_attempts")
+    attempts = attempts if isinstance(attempts, int) else 0
+    return {"reason": base, "wake_deferred": False, "wake_attempts": attempts + 1,
+            "wake_defer_until": 0.0, "wake_updated_at": now,
+            "handling_state": None, "handling_reopened_at": now,
+            "handling_reopened_from": "completion_without_injection"}
+
+
+# One seat, one carrier. The watcher and the one-shot reconcile tool both move mail
+# `cur/ -> new/` and rewrite the same receipts. Without a lock they can both read
+# `wake_attempts: 0`, both rename, and write one attempt twice - or one can move a
+# message while the other rewrites its receipt from a stale read. The scan lock
+# (locked_scan) serialises watcher cycles with each other, but a person or an agent
+# running the reconcile tool is outside it, so the lock below is the one that holds.
+#
+# Invariant: anything that moves a message between `cur/` and `new/`, or rewrites a
+# wake receipt for a seat, holds that seat's move lock across the whole move and
+# write. The lock is re-entrant per thread so reconcile -> requeue_stalled nests.
+MOVE_LOCK_TIMEOUT_SECONDS = 30.0
+MOVE_LOCK_POLL_SECONDS = 0.02
+_MOVE_LOCKS = threading.local()
+
+
+def seat_move_lock_path(seat: str) -> Path:
+    return MAILCORTEX.runtime_root() / "locks" / f"{seat}.move.lock"
+
+
+@contextlib.contextmanager
+def seat_move_lock(seat: str, timeout: float = MOVE_LOCK_TIMEOUT_SECONDS):
+    """Hold one seat's move lock for the whole move-and-receipt operation."""
+    held = getattr(_MOVE_LOCKS, "held", None)
+    if held is None:
+        held = _MOVE_LOCKS.held = {}
+    if seat in held:
+        held[seat] += 1
+        try:
+            yield
+        finally:
+            held[seat] -= 1
+        return
+    path = seat_move_lock_path(seat)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise WatcherError(
+                        f"another carrier holds the {seat} move lock") from None
+                time.sleep(MOVE_LOCK_POLL_SECONDS)
+        held[seat] = 1
+        try:
+            yield
+        finally:
+            held.pop(seat, None)
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+    finally:
+        os.close(descriptor)
+
+
 def requeue_stalled(seat: str, mailbox: Path, now: float) -> int:
     """Re-offer queued wakes that were filed to `cur/` while the seat was busy.
 
@@ -1622,40 +1761,64 @@ def requeue_stalled(seat: str, mailbox: Path, now: float) -> int:
     only reads `new/` — so that mail was never offered again and sat unread
     indefinitely. This moves such messages back for one more attempt, bounded by
     age and attempt count so a chatty seat cannot cause an endless wake loop.
+
+    Round 5 (2026-11-30): the recoverability test is one predicate
+    (recoverable_deferred_wake), so the structured deferral `wake_deferred: true`
+    and the legacy `<base>_deferred` string are both re-offered, the defer window
+    is honoured, and a completion recorded with no injection is reopened instead of
+    being read as terminal work.
+
+    Round 6 (2026-11-30, Ecco A6/A7): the move and its receipt write are one
+    operation under the seat's move lock. The message is renamed into `new/` and
+    only then does the receipt describe it; if the receipt cannot be written the
+    rename is rolled back so no message ever sits in `new/` without the receipt
+    that explains its re-offer. The lock is what stops a reconcile pass and a
+    watcher cycle from both moving the same message and counting one attempt twice.
     """
     cur = mailbox / "cur"
     target = mailbox / "new"
     if not cur.is_dir():
         return 0
     moved = 0
-    for path in sorted(cur.iterdir(), key=lambda p: p.name):
-        if not path.is_file() or path.is_symlink() or path.name.startswith("."):
-            continue
-        mid = message_id(path)
-        receipt = safe_receipt(seat, mid)
-        if not receipt or receipt.get("wake_state") != "queued":
-            continue
-        # A handled message is finished, whatever its wake state says. Re-queueing it
-        # because the wake never landed re-delivers work the seat already did: the
-        # operator reads it again, and the same alert arrives on every scan.
-        if receipt.get("handling_state") in {"handling_completed", "handling_rejected"}:
-            continue
-        if receipt.get("reason") not in STALLED_WAKE_REASONS:
-            continue
-        updated = receipt.get("wake_updated_at")
-        if not isinstance(updated, (int, float)) or now - updated > REQUEUE_MAX_AGE_SECONDS:
-            continue
-        attempts = receipt.get("wake_attempts")
-        attempts = attempts if isinstance(attempts, int) else 0
-        if attempts >= REQUEUE_MAX_ATTEMPTS:
-            continue
-        destination = target / path.name.split(":2,", 1)[0]
-        if destination.exists():
-            continue
-        path.rename(destination)
-        MAILCORTEX.write_wake_receipt(seat, mid, "queued",
-            reason=receipt.get("reason"), wake_attempts=attempts + 1, wake_updated_at=now)
-        moved += 1
+    with seat_move_lock(seat):
+        for path in sorted(cur.iterdir(), key=lambda p: p.name):
+            if not path.is_file() or path.is_symlink() or path.name.startswith("."):
+                continue
+            mid = message_id(path)
+            receipt = safe_receipt(seat, mid)
+            if not recoverable_deferred_wake(receipt, now):
+                continue
+            base, deferred = MAILCORTEX.wake_reason(receipt)
+            attempts = receipt.get("wake_attempts")
+            attempts = attempts if isinstance(attempts, int) else 0
+            destination = target / path.name.split(":2,", 1)[0]
+            if destination.exists():
+                continue
+            reopened = completion_without_injection(receipt)
+            if reopened:
+                extra = reopened_completion_fields(receipt, now)
+            else:
+                extra = {"reason": base, "wake_deferred": False,
+                         "wake_attempts": attempts + 1, "wake_defer_until": 0.0,
+                         "wake_updated_at": now}
+            path.rename(destination)
+            try:
+                MAILCORTEX.write_wake_receipt(seat, mid, "queued", **extra)
+            except Exception as error:
+                # A message must never sit in `new/` without the receipt describing
+                # its re-offer: the seat would see mail the ledger calls delivered
+                # when nothing was attempted. Undo the rename, exactly, flags and all.
+                try:
+                    destination.rename(path)
+                    where = "returned to cur/"
+                except OSError as rollback_error:
+                    where = "COULD NOT be returned to cur/: %s" % diagnostic(rollback_error)
+                print("mailcortex-seat-watcher: seat=%s item=%s: receipt write failed "
+                      "after the move; the message was %s" % (seat, path.name, where),
+                      file=sys.stderr)
+                report_error(seat, path.name, error, now=now)
+                continue
+            moved += 1
     return moved
 
 
@@ -1685,7 +1848,7 @@ def requeue_with_attempts(seat: str, mid: str, reason: str, old: dict | None, no
             cycles = (old or {}).get("defer_cycles")
             cycles = (cycles if isinstance(cycles, int) else 0) + 1
             MAILCORTEX.write_wake_receipt(
-                seat, mid, "queued", reason=f"{reason}_deferred",
+                seat, mid, "queued", reason=reason, wake_deferred=True,
                 wake_attempts=0, defer_cycles=cycles,
                 wake_defer_until=now + DEFERRED_RETRY_SECONDS, wake_updated_at=now)
             return 0

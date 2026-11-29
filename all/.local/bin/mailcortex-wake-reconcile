@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""One-shot reconciliation for orphaned MailCortex wake deferrals.
+
+Why this exists (2026-11-30): a wake deferred because a seat was busy was stored as
+`reason="<base>_deferred"` and its mail filed to `cur/`, while the scan reads only
+`new/` and the recovery pass compared bare reason names. 383 receipts on the fleet
+sat in that state - invisible to the seat and skipped by the very function written to
+recover them. The watcher is fixed; this tool reports and, on request, repairs the
+receipts that predate the fix.
+
+Dry run is the DEFAULT. `--apply` moves a message `cur/ -> new/` and writes its
+receipt in the same operation, bounded by the watcher's own caps
+(REQUEUE_MAX_ATTEMPTS, REQUEUE_MAX_AGE_SECONDS) and idempotent: a second pass over the
+same mailbox moves nothing and writes no receipt. It never deletes mail.
+
+    mailcortex-wake-reconcile                  # counts by seat and reason, no changes
+    mailcortex-wake-reconcile --seat hermes    # one seat
+    mailcortex-wake-reconcile --apply          # re-offer what is due
+    mailcortex-wake-reconcile --json           # machine-readable
+    mailcortex-wake-reconcile --now 1795967142 # injected clock (tests, audits)
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+WATCHER = HERE / "mailcortex-seat-watcher"
+APPLY_LOG = "wake-reconcile.log"
+
+# Buckets, in the order an operator reads them.
+BUCKETS = ("recoverable", "waiting_defer_until", "exhausted", "stale", "handled",
+           "premature_held", "other")
+
+
+def load_watcher(path: Path = WATCHER):
+    """The watcher module, for its ONE predicate and its ONE mover.
+
+    Imported rather than copied: the whole defect was two implementations of
+    "is this wake recoverable" that could disagree.
+    """
+    loader = importlib.machinery.SourceFileLoader("mailcortex_seat_watcher_reconcile", str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    if not spec or not spec.loader:
+        raise RuntimeError(f"cannot load {path}")
+    loader.exec_module(module)
+    return module
+
+
+def seat_mailbox(mailcortex, seat: str) -> Path | None:
+    for namespace in ("consorts", "seats"):
+        candidate = mailcortex.mail_root() / namespace / seat
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
+def mailbox_index(watcher, mailbox: Path | None) -> tuple[dict, dict]:
+    """(name -> sub, message-id -> sub) for one seat, from ONE pass over its maildir.
+
+    Built once per seat, never once per receipt. The fleet's largest seat holds 2648
+    receipts over 2644 message files; a per-receipt scan re-reads every header tens
+    of thousands of times, and the tool looks like it has hung when it is only
+    re-deriving the same index over and over. One pass makes the dry run seconds.
+    """
+    by_name: dict[str, str] = {}
+    by_mid: dict[str, str] = {}
+    if mailbox is None:
+        return by_name, by_mid
+    for sub in ("new", "cur"):
+        folder = mailbox / sub
+        if not folder.is_dir():
+            continue
+        for path in folder.iterdir():
+            if not path.is_file() or path.name.startswith("."):
+                continue
+            by_name.setdefault(path.name, sub)
+            try:
+                by_mid.setdefault(watcher.message_id(path), sub)
+            except Exception:
+                continue
+    return by_name, by_mid
+
+
+def carry_mail(watcher, mailbox: Path | None, message_id: str,
+               index: tuple[dict, dict] | None = None) -> str:
+    """Where the message file is: new/, cur/, or missing (read-only).
+
+    Maildir filenames do not carry the Message-ID, so the identity is read the way
+    the watcher reads it - from the header - with the receipt's recorded `filename`
+    as a fast path when it is present and still lands on the same message.
+    """
+    if mailbox is None:
+        return "no-mailbox"
+    by_name, by_mid = index if index is not None else mailbox_index(watcher, mailbox)
+    recorded = None
+    try:
+        receipt = watcher.MAILCORTEX.load_receipt(mailbox.name, message_id) or {}
+        recorded = receipt.get("filename")
+    except Exception:
+        recorded = None
+    if isinstance(recorded, str) and recorded in by_name:
+        return by_name[recorded]
+    return by_mid.get(message_id, "missing")
+
+
+def classify(watcher, receipt: dict, now: float) -> tuple[str, str | None]:
+    """(bucket, base reason) for one receipt - read-only, no side effects.
+
+    `recoverable` is exactly what `--apply` would move or reopen: the branch asks the
+    watcher's own predicate, so the report total and the apply effect cannot disagree.
+    A completion recorded with no injection stays visible either way (the
+    `completion_without_injection` field is on every row), but when it sits outside the
+    mover's bounds - past the age window, or out of attempts - it is bucketed
+    `premature_held` instead of being counted as due. 2087 receipts on this fleet are
+    premature completions; reporting them all as due would promise moves that the
+    bounded mover refuses.
+    """
+    base, deferred = watcher.MAILCORTEX.wake_reason(receipt)
+    if watcher.recoverable_deferred_wake(receipt, now):
+        return ("recoverable", base)
+    if watcher.completion_without_injection(receipt):
+        return ("premature_held", base)
+    if not deferred and base not in watcher.STALLED_WAKE_REASONS:
+        return ("other", base)
+    if receipt.get("handling_state") in {"handling_completed", "handling_rejected"}:
+        return ("handled", base)
+    attempts = receipt.get("wake_attempts")
+    if isinstance(attempts, int) and attempts >= watcher.REQUEUE_MAX_ATTEMPTS:
+        return ("exhausted", base)
+    try:
+        defer_until = float(receipt.get("wake_defer_until") or 0)
+    except (TypeError, ValueError):
+        defer_until = 0.0
+    if now < defer_until:
+        return ("waiting_defer_until", base)
+    return ("stale", base)
+
+
+def survey(watcher, now: float, seats: list[str] | None = None) -> list[dict]:
+    """One row per receipt under the seat's receipt directory, read-only."""
+    mailcortex = watcher.MAILCORTEX
+    runtime = mailcortex.runtime_root() / "receipts"
+    rows: list[dict] = []
+    if not runtime.is_dir():
+        return rows
+    names = sorted(p.name for p in runtime.iterdir() if p.is_dir())
+    for seat in names:
+        if seats and seat not in seats:
+            continue
+        mailbox = seat_mailbox(mailcortex, seat)
+        index = mailbox_index(watcher, mailbox)
+        for path in sorted((runtime / seat).glob("*.json")):
+            try:
+                receipt = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                rows.append({"seat": seat, "message_id": path.stem, "bucket": "unreadable",
+                             "reason": None, "mail": "unknown",
+                             "completion_without_injection": False})
+                continue
+            if not isinstance(receipt, dict):
+                continue
+            message_id = str(receipt.get("message_id") or path.stem)
+            bucket, base = classify(watcher, receipt, now)
+            premature = watcher.completion_without_injection(receipt)
+            row = {"seat": seat, "message_id": message_id, "bucket": bucket,
+                   "reason": base, "mail": carry_mail(watcher, mailbox, message_id, index),
+                   "completion_without_injection": bool(premature)}
+            if bucket == "recoverable" and premature:
+                # requeue_stalled only moves mail out of cur/. A premature completion
+                # whose mail is already in new/ needs only its receipt repaired, and
+                # this is the pass that does it.
+                if row["mail"] == "new":
+                    row["reopen_in_place"] = True
+            rows.append(row)
+    return rows
+
+
+def counts(rows: list[dict]) -> dict:
+    per_seat: dict[str, Counter] = {}
+    per_reason: dict[str, Counter] = {}
+    for row in rows:
+        bucket = row["bucket"]
+        if bucket == "other":
+            continue
+        per_seat.setdefault(row["seat"], Counter())[bucket] += 1
+        if row.get("reason"):
+            per_reason.setdefault(str(row["reason"]), Counter())[bucket] += 1
+    return {"by_seat": {seat: dict(c) for seat, c in sorted(per_seat.items())},
+            "by_reason": {reason: dict(c) for reason, c in sorted(per_reason.items())},
+            "totals": dict(Counter(r["bucket"] for r in rows if r["bucket"] != "other"))}
+
+
+def apply_offers(watcher, now: float, seats: list[str] | None, rows: list[dict]) -> dict:
+    """Re-offer the recoverable rows through the watcher's own movers."""
+    log_path = watcher.MAILCORTEX.runtime_root() / APPLY_LOG
+    moved: dict[str, int] = {}
+    reopened: dict[str, int] = {}
+    for seat in sorted({row["seat"] for row in rows if row["bucket"] == "recoverable"}):
+        if seats and seat not in seats:
+            continue
+        mailbox = seat_mailbox(watcher.MAILCORTEX, seat)
+        if mailbox is None:
+            continue
+        # The same lock the watcher's own mover takes: a one-shot pass and a watcher
+        # cycle can never both move one message or count one attempt twice.
+        with watcher.seat_move_lock(seat):
+            moved[seat] = watcher.requeue_stalled(seat, mailbox, now)
+            for row in rows:
+                if row["seat"] != seat or not row.get("reopen_in_place"):
+                    continue
+                receipt = watcher.MAILCORTEX.load_receipt(seat, row["message_id"])
+                if not receipt or not watcher.completion_without_injection(receipt):
+                    continue
+                watcher.MAILCORTEX.write_wake_receipt(
+                    seat, row["message_id"], "queued",
+                    **watcher.reopened_completion_fields(receipt, now))
+                reopened[seat] = reopened.get(seat, 0) + 1
+        if moved[seat] or reopened.get(seat):
+            line = json.dumps({"at": now, "seat": seat, "moved": moved[seat],
+                               "reopened": reopened.get(seat, 0)}, sort_keys=True)
+            try:
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(log_path, "a", encoding="utf-8") as handle:
+                    handle.write(line + "\n")
+            except OSError as error:
+                print(f"mailcortex-wake-reconcile: could not log: {error}", file=sys.stderr)
+    return {"moved": moved, "reopened": reopened}
+
+
+def render(rows: list[dict], summary: dict, applied: dict, now: float) -> str:
+    lines = [f"mailcortex-wake-reconcile  now={now:.0f}  receipts={len(rows)}"]
+    for seat, buckets in summary["by_seat"].items():
+        parts = ", ".join(f"{name}={count}" for name, count in sorted(buckets.items()))
+        lines.append(f"  {seat}: {parts}")
+    for reason, buckets in summary["by_reason"].items():
+        parts = ", ".join(f"{name}={count}" for name, count in sorted(buckets.items()))
+        lines.append(f"  reason {reason}: {parts}")
+    totals = summary["totals"]
+    lines.append("  totals: " + (", ".join(f"{k}={totals[k]}" for k in BUCKETS if totals.get(k))
+                                 or "nothing stuck"))
+    if applied:
+        for seat, count in sorted(applied.get("moved", {}).items()):
+            lines.append(f"  re-offered {seat}: {count}")
+        for seat, count in sorted(applied.get("reopened", {}).items()):
+            lines.append(f"  reopened {seat}: {count} (completion with no injection)")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Report, and optionally re-offer, orphaned MailCortex wake deferrals.")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="report only, move nothing (the default; accepted so a "
+                             "script or a runbook can say what it means)")
+    parser.add_argument("--apply", action="store_true",
+                        help="move due messages cur/ -> new/ and write their receipts "
+                             "(default: report only)")
+    parser.add_argument("--seat", action="append", default=None,
+                        help="limit to one seat (repeatable)")
+    parser.add_argument("--now", type=float, default=None,
+                        help="injected clock, epoch seconds (default: now)")
+    parser.add_argument("--json", action="store_true", help="machine-readable output")
+    parser.add_argument("--verbose", action="store_true", help="one line per receipt")
+    args = parser.parse_args(argv)
+    now = time.time() if args.now is None else args.now
+    watcher = load_watcher()
+    rows = survey(watcher, now, args.seat)
+    summary = counts(rows)
+    applied: dict[str, int] = {}
+    if args.apply:
+        applied = apply_offers(watcher, now, args.seat, rows)
+    if args.json:
+        print(json.dumps({"now": now, "rows": rows, "summary": summary, "applied": applied},
+                         indent=1, sort_keys=True))
+        return 0
+    if args.verbose:
+        for row in rows:
+            if row["bucket"] == "other":
+                continue
+            print(f"  {row['seat']:16s} {row['bucket']:20s} {str(row.get('reason')):24s} "
+                  f"{row['mail']:8s} {row['message_id']}")
+    print(render(rows, summary, applied, now))
+    if not args.apply and summary["totals"].get("recoverable"):
+        print("  dry run: nothing moved. Re-run with --apply to re-offer these.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
