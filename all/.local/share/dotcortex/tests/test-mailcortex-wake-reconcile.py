@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #!/usr/bin/env python3
-"""A1-A7 of ROOTS/MailCortex/wake-lane-defer-orphan/SPEC.md, revision 2.
+"""A1-A8 of ROOTS/MailCortex/wake-lane-defer-orphan/SPEC.md, revision 3.
 
 The 30 Nov defect: requeue_with_attempts wrote `reason="<base>_deferred"` while
 requeue_stalled compared bare reasons, so a deferred wake was invisible to the seat
@@ -12,12 +12,20 @@ Revision 2 adds Ecco's conditions: A6 the move and its receipt are atomic, A7 th
 one-shot reconcile and the watcher cannot both carry the same message, A5 is a
 consumer inventory (no suffix comparison anywhere) rather than a round-trip, and A3
 asserts the exact report field plus both controls.
+
+Revision 3 adds A8 and amends A3: a completion with no injected wake is evidence when
+the mail was READ before it was completed, and the read is proven by a timestamp -
+`read_at` on the receipt, or the seen transition's ctime where the field is absent.
+A Maildir seen flag on its own is current state and cannot order a completion, which
+is why A8 asserts both directions: completion-before-read recoverable, read-before-
+completion terminal.
 """
 
 from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import inspect
 import json
 import os
 import re
@@ -474,25 +482,78 @@ class HandCompletedReadTest(WakeFixture):
 
     The one-sided A3 predicate called 29 fleet receipts recoverable, 27 of them already
     `handling_completed` by seats that sweep their own maildir. Re-opening those would
-    move their mail back to new/ and re-inject mail they had answered. The distinction
-    is entirely in the Maildir and the two timestamps, so both controls are here.
+    move their mail back to new/ and re-inject mail they had answered. Ecco's rev 3
+    correction: the Maildir seen flag is current state, not a timestamp, so the ordering
+    must come from a READ STAMP - the receipt's `read_at`, or the seen file's ctime for
+    receipts older than the field. Both directions are asserted here, not just the
+    flattering one.
     """
 
     def premature_receipt(self, mid: str, **extra):
         self.receipt(mid, reason="busy", wake_deferred=True, wake_attempts=0,
                      handling_state="handling_completed", wake_updated_at=NOW - 60, **extra)
 
+    def read_stamp(self):
+        """The rev-3 read-stamp reader, or a failure that names what is missing."""
+        return self.consumer(self.watcher, "maildir_read_stamp", "the watcher")
+
+    def two_sided(self, name: str):
+        """A two-sided predicate that takes the located message, or a named failure."""
+        function = self.consumer(self.watcher, name, "the watcher")
+        if "mail_path" not in inspect.signature(function).parameters:
+            self.fail(f"the watcher's {name}() takes no mail_path, so the read stamp cannot "
+                      f"reach it and A8's ordering cannot be decided on this tree")
+        return function
+
+    def stamp_source(self, name: str) -> str:
+        value = getattr(self.watcher, name, None)
+        if not isinstance(value, str):
+            self.fail(f"the watcher has no {name}; the report cannot name where a read "
+                      f"stamp came from")
+        return value
+
+    def test_read_evidence_orders_completion(self):
+        """A8/The pair that settles the mover: read AFTER completion is recoverable,
+        read BEFORE completion is terminal with the message left in cur/."""
+        early = "<a8readafter@node.helm>"
+        late = "<a8readbefore@node.helm>"
+        early_path = self.deliver(early, "cur", seen=True)
+        late_path = self.deliver(late, "cur", seen=True)
+        # Completion written first, the read stamped after it: the completion cannot
+        # describe a read that had not happened yet, so it is not evidence.
+        self.premature_receipt(early, handling_updated_at=NOW - 30, read_at=NOW - 10)
+        # Read stamped first, the completion written after it: evidence, terminal.
+        self.premature_receipt(late, handling_updated_at=NOW - 30, read_at=NOW - 120)
+        premature = self.two_sided("completion_without_injection")
+        ordered = self.two_sided("read_at_completion")
+        self.assertTrue(premature(self.read(early), early_path),
+                        "a completion written before the read is not evidence")
+        self.assertFalse(ordered(self.read(early), early_path),
+                         "the read stamp is later than the completion")
+        self.assertFalse(premature(self.read(late), late_path),
+                         "a completion written after the read is evidence")
+        self.assertTrue(ordered(self.read(late), late_path),
+                        "read-then-complete must satisfy the ordering test")
+        self.assertEqual(self.watcher.requeue_stalled(SEAT, self.mailbox, NOW), 1,
+                         "only the completion-before-read row may be recovered")
+        self.assertEqual(self.in_new(), 1, "exactly one message may be re-offered")
+        self.assertEqual(self.read(late)["handling_state"], "handling_completed",
+                         "the read-then-completed receipt stays terminal")
+
     def test_unread_completion_is_not_evidence(self):
-        """Control 1: mail still in cur/ with no seen flag was never read."""
+        """Control: mail still in cur/ with no seen flag and no read stamp was never read."""
         mid = "<a8unread@node.helm>"
         path = self.deliver(mid, "cur", seen=False)
         self.premature_receipt(mid, handling_updated_at=NOW - 30)
         receipt = self.read(mid)
-        self.assertFalse(self.watcher.maildir_seen(path), "the fixture must not be marked read")
+        self.assertFalse(self.consumer(self.watcher, "maildir_seen", "the watcher")(path),
+                         "the fixture must not be marked read")
+        self.assertEqual(self.read_stamp()(receipt, path), (None, None),
+                         "with no flag and no field there is no read stamp at all")
         self.assertTrue(
-            self.watcher.completion_without_injection(receipt, path),
+            self.two_sided("completion_without_injection")(receipt, path),
             "a completion with no injection and no read is not evidence of work done")
-        self.assertFalse(self.watcher.hand_completed_read(receipt, path),
+        self.assertFalse(self.two_sided("hand_completed_read")(receipt, path),
                          "the terminal class must not claim an unread message")
         self.assertEqual(self.watcher.requeue_stalled(SEAT, self.mailbox, NOW), 1,
                          "an unread premature completion is exactly what the mover recovers")
@@ -501,36 +562,44 @@ class HandCompletedReadTest(WakeFixture):
         self.assertEqual(reopened["handling_reopened_from"], "completion_without_injection")
         self.assertEqual(self.in_new(), 1)
 
-    def test_read_completion_is_terminal(self):
-        """Control 2: seen flag plus a later completion timestamp IS evidence."""
-        mid = "<a8read@node.helm>"
+    def test_read_at_field_beats_the_filesystem(self):
+        """An explicit `read_at` is authoritative, and the seen flag cannot override it.
+
+        This is the case Ecco's refusal was aimed at: the file's ctime here is the real
+        clock (the fixture was written seconds ago) while the receipt's read stamp is on
+        the injected clock. Without the field the filesystem would call an answered
+        message premature and the mover would re-inject it.
+        """
+        mid = "<a8field@node.helm>"
         path = self.deliver(mid, "cur", seen=True)
-        self.premature_receipt(mid, handling_updated_at=NOW - 30)
+        self.premature_receipt(mid, handling_updated_at=NOW - 30, read_at=NOW - 90)
         receipt = self.read(mid)
-        self.assertTrue(self.watcher.hand_completed_read(receipt, path),
-                        "mail read and then completed is evidence, whatever the wake did")
-        self.assertFalse(
-            self.watcher.completion_without_injection(receipt, path),
-            "a completion that follows the read must not be treated as premature")
-        self.assertFalse(
-            self.watcher.recoverable_deferred_wake(receipt, NOW, path),
-            "the mover's own predicate must agree: this receipt is terminal")
+        self.assertEqual(self.read_stamp()(receipt, path),
+                         (self.stamp_source("READ_STAMP_RECEIPT"), NOW - 90),
+                         "the receipt field must be the stamp that is used")
+        self.assertGreater(os.stat(path).st_ctime, NOW,
+                           "the fixture's inode ctime is the real clock, later than the read")
+        self.assertTrue(self.two_sided("hand_completed_read")(receipt, path),
+                        "an explicit earlier read_at outranks a later inode ctime")
+        self.assertFalse(self.two_sided("completion_without_injection")(receipt, path))
         self.assertEqual(self.watcher.requeue_stalled(SEAT, self.mailbox, NOW), 0,
                          "answered mail must never be moved back to new/")
         self.assertEqual(self.in_cur(), 1, "the message must stay exactly where it is")
-        self.assertEqual(self.read(mid)["handling_state"], "handling_completed",
-                         "the completion must stay terminal")
 
-    def test_completion_before_the_wake_change_is_not_evidence(self):
-        """Two-sided in time as well as in state: an older completion came first."""
-        mid = "<a8older@node.helm>"
+    def test_ctime_backfill_orders_receipts_without_the_field(self):
+        """The documented backfill: no `read_at`, seen file, completion after the read."""
+        mid = "<a8ctime@node.helm>"
         path = self.deliver(mid, "cur", seen=True)
-        self.premature_receipt(mid, handling_updated_at=NOW - 120)
+        self.premature_receipt(mid, handling_updated_at=time.time() + 60)
         receipt = self.read(mid)
-        self.assertFalse(
-            self.watcher.read_at_completion(receipt, path),
-            "a completion stamped before the last wake write cannot describe a later read")
-        self.assertTrue(self.watcher.completion_without_injection(receipt, path))
+        self.assertNotIn("read_at", receipt, "the receipt must not carry the field here")
+        source, stamp = self.read_stamp()(receipt, path)
+        self.assertEqual(source, self.stamp_source("READ_STAMP_CTIME"),
+                         "without the field the seen transition's ctime is the stamp")
+        self.assertIsNotNone(stamp)
+        self.assertTrue(self.two_sided("read_at_completion")(receipt, path),
+                        "a completion later than the read transition is evidence")
+        self.assertEqual(self.watcher.requeue_stalled(SEAT, self.mailbox, NOW), 0)
 
     def test_report_prints_both_classes(self):
         """SPEC rev 3: the dry run has to name the two classes separately."""
@@ -539,7 +608,7 @@ class HandCompletedReadTest(WakeFixture):
         self.deliver(unread, "cur", seen=False)
         self.premature_receipt(unread, handling_updated_at=NOW - 30)
         self.deliver(read, "cur", seen=True)
-        self.premature_receipt(read, handling_updated_at=NOW - 30)
+        self.premature_receipt(read, handling_updated_at=NOW - 30, read_at=NOW - 90)
         reconciler = self.reconciler()
         rows = reconciler.survey(self.watcher, NOW)
         report = reconciler.render(rows, reconciler.counts(rows), {}, NOW)
@@ -547,6 +616,8 @@ class HandCompletedReadTest(WakeFixture):
                       "the recoverable class must be reported by name and count")
         self.assertIn("class hand_completed_read: 1", report,
                       "the terminal class must be reported separately, never merged")
+        self.assertIn("read_at=1, ctime backfill=0", report,
+                      "the report must say which read stamps the terminal class rests on")
         buckets = {row["message_id"]: row["bucket"] for row in rows}
         self.assertEqual(buckets[unread], "recoverable")
         self.assertEqual(buckets[read], "hand_completed_read",
