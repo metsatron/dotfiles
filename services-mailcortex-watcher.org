@@ -2324,16 +2324,44 @@ TRANSIENT_DEFER_REASONS = frozenset(getattr(
     {"busy", "rate_limited", "reply_pending", "transport_unavailable", "observe_deadline"}))
 DEFERRED_RETRY_SECONDS = 15 * 60
 
+# Bunta's hard rule (SPEC rev 4, 2026-11-30): a message with ANY terminal handling receipt
+# is never re-injected, whatever its wake state or its read evidence. A completion is the
+# seat's own statement about its turn, and a classifier that cannot see that turn does not
+# get to overrule it. This one rule is what removes 27 of the 29 previously "recoverable"
+# rows: re-opening an answered mail wakes a seat to answer a question it has answered.
+TERMINAL_HANDLING_STATES = frozenset({
+    "handling_completed", "handling_rejected", "handling_failed"})
+
+# The lost-wake bound. SPEC rev 4 requires the number to be STATED rather than buried in
+# code: a wake recorded as delivered is presumed lost only after this long with no
+# terminal receipt and no evidence that a seat turn ran since the delivery.
+LOST_WAKE_SECONDS = 15 * 60
+# The bound's previous name. Rev 4 split one stale-injection case into a LOST wake (re-inject)
+# and a wake whose turn ran (alarm once), so the name changed while the number did not: this
+# alias keeps every older reader measuring the same bound from the same single value.
+INJECTION_STALE_SECONDS = LOST_WAKE_SECONDS
+# Receipt field holding the epoch of the single alarm raised for a lost wake whose turn
+# ran and left the mail unhandled. Its presence is the "at most once per message id" guard.
+LOST_WAKE_ALARM_FIELD = "lost_wake_alarm_at"
+
 # A wake recorded as delivered is only evidence that a prompt entered the pane. When the
 # turn it entered dies - a provider 529, a crash, a supervisor restart - the prompt goes
 # with it, the message stays in new/, and every later scan skips it because the receipt
-# says injected. The seat then looks idle while mail piles up. Age is the only signal that
-# separates a lost wake from work in progress, so this is generous with time and strict
-# with attempts.
-INJECTION_STALE_SECONDS = 15 * 60
+# says injected. The seat then looks idle while mail piles up. Rev 4 splits that case in
+# two: no evidence of a turn means the wake was LOST and is re-injected inside a bounded
+# budget; evidence of a turn that still left the mail unhandled is an ALARM, raised once
+# per message id, and never a re-injection.
 INJECTION_MAX_REATTEMPTS = 2
 INJECTION_MAX_PER_SCAN = 1
-INJECTION_REPLAY_STATES = frozenset({"injected", "delivery_unknown"})
+# `injecting` is in the replay set because of the third crash window (SPEC rev 4): the
+# receipt is written BEFORE the prompt is handed to the pane, so a process killed between
+# the hand-off and the claiming write leaves `injecting` on disk with no `delivered_at`.
+# Left out of this set, that receipt blocks every later scan and the mail is orphaned in
+# new/ - the same defect this lane exists to remove, with a different spelling. Past
+# LOST_WAKE_SECONDS it is treated as a lost wake and re-offered, counted against the
+# reattempt budget; a turn that touched the receipt is still protected by
+# turn_ran_since_delivery.
+INJECTION_REPLAY_STATES = frozenset({"injected", "delivery_unknown", "injecting"})
 
 
 def injection_stranded(receipt: dict | None, now: float) -> bool:
@@ -2346,10 +2374,10 @@ def injection_stranded(receipt: dict | None, now: float) -> bool:
     # and 128 of his receipts carry reply_state delivered with handling_state null.
     if receipt.get("reply_state") == "delivered":
         return False
-    if receipt.get("handling_state") in {"handling_completed", "handling_rejected"}:
+    if receipt.get("handling_state") in TERMINAL_HANDLING_STATES:
         return False
-    updated = receipt.get("wake_updated_at")
-    if not isinstance(updated, (int, float)) or now - updated < INJECTION_STALE_SECONDS:
+    updated = receipt.get("delivered_at", receipt.get("wake_updated_at"))
+    if not isinstance(updated, (int, float)) or now - updated < LOST_WAKE_SECONDS:
         return False
     attempts = receipt.get("reinject_attempts", 0)
     return isinstance(attempts, int) and attempts < INJECTION_MAX_REATTEMPTS
@@ -2384,21 +2412,21 @@ def maildir_read_stamp(receipt: dict | None,
                        mail_path: Path | None = None) -> tuple[str | None, float | None]:
     """(source, epoch) of the read transition, or (None, None) when there is none.
 
-    Rev 3 (2026-11-30, A8, Ecco): a Maildir seen flag is current state, not a
-    timestamp - it shows the message is read NOW, not that it was read before the
-    completion was written - so it cannot order a completion against a read. The
-    ordering needs a read stamp:
+    Rev 4 (2026-11-30, Bunta's hard rule): this is NO LONGER part of classifying a
+    completion. A terminal handling receipt is final on its own. The stamp survives for
+    one purpose only: deciding whether a seat turn ran after a wake was delivered
+    (turn_ran_since_delivery), where it can suppress a re-injection and raise an alarm
+    but can never authorise one.
 
     - `read_at` in the receipt is authoritative. `mailcortex read` writes it as the
       message transitions to seen, and it survives a copy that does not preserve inode
-      metadata, so it is what the predicate trusts when it is present.
+      metadata.
     - Otherwise the seen file's `st_ctime` is the documented backfill. A Maildir read is
-      a rename from `new/` or `cur/` into `cur/x:2,S`, and the rename gives the file a
-      new inode whose ctime is that transition. Valid on this fleet's local filesystems;
-      NOT portable - a mailbox copied by a tool that does not preserve inode metadata
-      carries a ctime that is later than the read, which makes an answered message look
-      premature. It exists so the receipts written before the field did are classifiable
-      at all, and the report counts which rows rest on it.
+      a rename into `cur/x:2,S`, and the rename gives the file a new inode whose ctime is
+      that transition. Valid on this fleet's local filesystems; NOT portable - a mailbox
+      copied without inode metadata carries a later ctime, which can make an alarm fire
+      for a seat that did read the mail. That is the failure direction we accept: an
+      extra alarm is visible and harmless, an extra re-injection is not.
     """
     if isinstance(receipt, dict):
         explicit = receipt.get(READ_AT_FIELD)
@@ -2412,102 +2440,59 @@ def maildir_read_stamp(receipt: dict | None,
         return (None, None)
 
 
-def read_at_completion(receipt: dict | None, mail_path: Path | None = None) -> bool:
-    """The mail was read, and the completion was written at or after that read.
+def turn_ran_since_delivery(receipt: dict | None, mail_path: Path | None,
+                            now: float) -> bool:
+    """Evidence that a seat turn started after the wake was delivered.
 
-    Rev 3 (2026-11-30, SPEC 'Revision 3' A3/A8): half of a two-sided reading of a
-    completion that carries no injection. A seat that sweeps its own maildir reads and
-    answers mail it was never woken for, so `wake_attempts=0` alone cannot mean nobody
-    looked. The ordering is against the READ stamp, not `wake_updated_at`: a completion
-    written after the last wake write says nothing about whether the seat had read the
-    mail, and a completion written BEFORE the read is the case this test must catch.
+    Rev 4 (Bunta, SPEC 'Revision 4'): re-injection is for a LOST wake only. When a turn
+    demonstrably ran and the mail is still unhandled, re-injecting asks the seat a
+    question it has already declined, so the lane raises ONE alarm naming the seat and
+    the message id instead, and leaves the wake alone.
+
+    There is no uniform "turn started" signal across sixteen transports, so the evidence
+    is any of: a reply recorded for this message, any handling transition at all (the
+    seat touched the receipt, even to defer), or a read stamp on the message. Read
+    evidence lives HERE and only here: it can suppress a re-injection and raise an alarm,
+    never authorise one, which is the direction Bunta's rule requires.
     """
     if not isinstance(receipt, dict):
         return False
-    source, read_at = maildir_read_stamp(receipt, mail_path)
-    if source is None or read_at is None:
+    if receipt.get("reply_state") or receipt.get("reply_at"):
+        return True
+    if receipt.get("handling_state"):
+        return True
+    source, stamp = maildir_read_stamp(receipt, mail_path)
+    if source is None or stamp is None:
         return False
-    handled = receipt.get("handling_updated_at")
-    if not isinstance(handled, (int, float)) or isinstance(handled, bool):
-        return False
-    return handled >= read_at
+    delivered = receipt.get("delivered_at")
+    if not isinstance(delivered, (int, float)) or isinstance(delivered, bool):
+        delivered = receipt.get("wake_updated_at")
+    return isinstance(delivered, (int, float)) and stamp >= delivered
 
 
-def completion_without_injection(receipt: dict | None,
-                                 mail_path: Path | None = None) -> bool:
-    """A completion recorded with no wake attempted AND no read is not evidence.
-
-    2026-11-30 (wake-lane-defer-orphan): Auryn's urgent relaunch mail was marked
-    handling_completed with `wake_attempts=0` and `wake_state=queued`, three minutes
-    BEFORE its own defer window expired. No wake had ever been injected, so the
-    completion could not describe the seat reading the mail - the relaunch was done by
-    hand - yet handling_completed is terminal everywhere, so nothing ever looked again.
-
-    Rev 3 (2026-11-30): the first reading was one-sided, and measuring its own output
-    showed it: 27 of the 29 receipts it called recoverable were already
-    `handling_completed` by seats that sweep their own maildir. Re-opening them would
-    re-inject answered mail at fleet scale. So a completion is not evidence only when
-    nothing could have read the mail - no injection AND no read (see
-    read_at_completion). The caller passes `mail_path` when it knows where the file
-    is; without it, no read can be shown and the receipt stays suspect.
-
-    Read-only: the caller decides to reopen. A completion that follows a genuine
-    `injected` wake, or a read of the message, is evidence and stays terminal.
-    """
-    if not isinstance(receipt, dict):
-        return False
-    if receipt.get("handling_state") != "handling_completed":
-        return False
-    if receipt.get("wake_state") in INJECTED_WAKE_STATES:
-        return False
-    if read_at_completion(receipt, mail_path):
-        return False
-    attempts = receipt.get("wake_attempts")
-    return not isinstance(attempts, int) or attempts == 0
-
-
-def hand_completed_read(receipt: dict | None, mail_path: Path | None = None) -> bool:
-    """A completion that IS evidence because the mail was read, not injected.
-
-    Rev 3 (2026-11-30, A8): the terminal twin of completion_without_injection. Both
-    describe a completion with no injected wake; this one is the case where the read
-    stamp says the seat looked BEFORE it completed. Reported as its own class so a mover
-    can never mistake answered mail for recoverable work - the two differ only in that
-    stamp and its order against the completion, which is exactly the distinction a bulk
-    reader loses.
-    """
-    if not isinstance(receipt, dict):
-        return False
-    if receipt.get("handling_state") != "handling_completed":
-        return False
-    if receipt.get("wake_state") in INJECTED_WAKE_STATES:
-        return False
-    return read_at_completion(receipt, mail_path)
-
-
-def recoverable_deferred_wake(receipt: dict | None, now: float,
-                             mail_path: Path | None = None) -> bool:
+def recoverable_deferred_wake(receipt: dict | None, now: float) -> bool:
     """THE predicate: is this queued wake due for one more offer?
 
     Round 5 (2026-11-30), the single decision the dag expected from five places.
     Recoverable when the reason is a deferral of a transient refusal - structured
     (`wake_deferred: true`) or a legacy `<base>_deferred` string, both read through
-    MAILCORTEX.wake_reason - or a bare stalled reason, AND the mail is not handled
-    (a completion with no injection excepted: it is not evidence), AND the defer
-    window has passed, AND the receipt is inside REQUEUE_MAX_AGE_SECONDS, AND its
-    attempt count is below REQUEUE_MAX_ATTEMPTS.
+    MAILCORTEX.wake_reason - or a bare stalled reason, AND the defer window has passed,
+    AND the receipt is inside REQUEUE_MAX_AGE_SECONDS, AND its attempt count is below
+    REQUEUE_MAX_ATTEMPTS.
 
-    Rev 3 (2026-11-30): `mail_path` is threaded through to the completion test, so a
-    completion written after the mail was read is terminal here too - the mover and the
-    report call this one function and cannot disagree about which class a receipt is in.
+    Rev 4 (2026-11-30, Bunta's hard rule): a terminal handling receipt ends the question.
+    `handling_completed`, `handling_rejected` and `handling_failed` are the seat's own
+    statement that its turn is over, and no read evidence, wake state or attempt count
+    reopens it. The receipt test comes FIRST so the answer cannot depend on the rest.
+    Read evidence is not consulted here at all; it belongs to turn_ran_since_delivery,
+    where it can only raise an alarm.
     """
     if not isinstance(receipt, dict) or receipt.get("wake_state") != "queued":
         return False
+    if receipt.get("handling_state") in TERMINAL_HANDLING_STATES:
+        return False
     base, deferred = MAILCORTEX.wake_reason(receipt)
     if not deferred and base not in STALLED_WAKE_REASONS:
-        return False
-    handled = receipt.get("handling_state") in {"handling_completed", "handling_rejected"}
-    if handled and not completion_without_injection(receipt, mail_path):
         return False
     try:
         defer_until = float(receipt.get("wake_defer_until") or 0)
@@ -2523,22 +2508,6 @@ def recoverable_deferred_wake(receipt: dict | None, now: float,
     return attempts < REQUEUE_MAX_ATTEMPTS
 
 
-def reopened_completion_fields(receipt: dict, now: float) -> dict:
-    """The receipt fields that re-open a completion recorded with no injection.
-
-    One implementation for both movers: the watcher's requeue_stalled (mail still in
-    cur/) and the reconcile tool (mail already in new/, so only the receipt is
-    repaired). Clearing handling_state is what makes the reopen real - the scan's
-    admission skip trusts that field, and leaving it set would file the mail back into
-    terminal silence. The old disposition is kept in `handling_reopened_from`.
-    """
-    base, _deferred = MAILCORTEX.wake_reason(receipt)
-    attempts = receipt.get("wake_attempts")
-    attempts = attempts if isinstance(attempts, int) else 0
-    return {"reason": base, "wake_deferred": False, "wake_attempts": attempts + 1,
-            "wake_defer_until": 0.0, "wake_updated_at": now,
-            "handling_state": None, "handling_reopened_at": now,
-            "handling_reopened_from": "completion_without_injection"}
 
 
 # One seat, one carrier. The watcher and the one-shot reconcile tool both move mail
@@ -2608,9 +2577,12 @@ def requeue_stalled(seat: str, mailbox: Path, now: float) -> int:
 
     Round 5 (2026-11-30): the recoverability test is one predicate
     (recoverable_deferred_wake), so the structured deferral `wake_deferred: true`
-    and the legacy `<base>_deferred` string are both re-offered, the defer window
-    is honoured, and a completion recorded with no injection is reopened instead of
-    being read as terminal work.
+    and the legacy `<base>_deferred` string are both re-offered and the defer window
+    is honoured.
+
+    Rev 4 (2026-11-30): the reopen branch is gone. Bunta's hard rule makes any terminal
+    handling receipt final, so the mover never sees one the predicate cleared, and it
+    cannot re-offer answered mail whatever the read evidence says.
 
     Round 6 (2026-11-30, Ecco A6/A7): the move and its receipt write are one
     operation under the seat's move lock. The message is renamed into `new/` and
@@ -2630,8 +2602,7 @@ def requeue_stalled(seat: str, mailbox: Path, now: float) -> int:
                 continue
             mid = message_id(path)
             receipt = safe_receipt(seat, mid)
-            # Rev 3: the mover holds the file, so it can say whether the mail was read.
-            if not recoverable_deferred_wake(receipt, now, path):
+            if not recoverable_deferred_wake(receipt, now):
                 continue
             base, deferred = MAILCORTEX.wake_reason(receipt)
             attempts = receipt.get("wake_attempts")
@@ -2639,13 +2610,12 @@ def requeue_stalled(seat: str, mailbox: Path, now: float) -> int:
             destination = target / path.name.split(":2,", 1)[0]
             if destination.exists():
                 continue
-            reopened = completion_without_injection(receipt, path)
-            if reopened:
-                extra = reopened_completion_fields(receipt, now)
-            else:
-                extra = {"reason": base, "wake_deferred": False,
-                         "wake_attempts": attempts + 1, "wake_defer_until": 0.0,
-                         "wake_updated_at": now}
+            # Rev 4 (Bunta): no branch reopens a terminal receipt. A completion is the
+            # seat's statement and this mover only ever sees receipts the predicate
+            # already cleared, so the fields are one shape.
+            extra = {"reason": base, "wake_deferred": False,
+                     "wake_attempts": attempts + 1, "wake_defer_until": 0.0,
+                     "wake_updated_at": now}
             path.rename(destination)
             try:
                 MAILCORTEX.write_wake_receipt(seat, mid, "queued", **extra)
@@ -2753,7 +2723,7 @@ def scan_seats(registry: dict, adapter: object, now: float | None = None) -> int
             old = safe_receipt(seat, mid)
             # A handling disposition is independent of the last wake attempt.
             # Reconciled queued/manual mail must not reenter transport admission.
-            if old and old.get("handling_state") in {"handling_completed", "handling_rejected"}:
+            if old and old.get("handling_state") in TERMINAL_HANDLING_STATES:
                 continue
             # A deferred transient refusal is a cool-off, not a verdict: skip the mail
             # until its window closes, then offer it again with a fresh budget.
@@ -2777,7 +2747,7 @@ def scan_seats(registry: dict, adapter: object, now: float | None = None) -> int
                     continue
                 MAILCORTEX.write_wake_receipt(seat, mid, "injected", filename=path.name,
                     transport_ack=ack["state"], peer_message_id=ack["message_id"],
-                    native_accepted=False, wake_updated_at=now)
+                    native_accepted=False, wake_updated_at=now, delivered_at=now)
                 count += 1
                 continue
             parsed = BytesParser(policy=policy.default).parsebytes(path.read_bytes())
@@ -2786,6 +2756,13 @@ def scan_seats(registry: dict, adapter: object, now: float | None = None) -> int
             seen.add((seat, mid))
             if old and old["wake_state"] in {"injecting", "injected", "delivery_unknown"}:
                 if not injection_stranded(old, now):
+                    continue
+                # Rev 4 (Bunta): a wake is re-injected only when it was LOST. Evidence
+                # that a turn ran while the mail stayed unhandled is an alarm, raised at
+                # most once per message id, and never a re-injection - re-waking the seat
+                # re-asks a question its own turn declined.
+                if turn_ran_since_delivery(old, path, now):
+                    raise_lost_wake_alarm(seat, record, mid, old, now)
                     continue
                 # One re-offer per seat per scan. A pane accepts one prompt at a time, and a
                 # backlog of stranded mail is a backlog, not eight prompts: the next scan
@@ -2873,7 +2850,8 @@ def scan_seats(registry: dict, adapter: object, now: float | None = None) -> int
                     raise
                 raise WatcherError("transport delivery outcome is unknown") from error
             MAILCORTEX.write_wake_receipt(seat, mid, "injected", filename=path.name,
-                                          pane_id=pane_id, wake_updated_at=now)
+                                          pane_id=pane_id, wake_updated_at=now,
+                                          delivered_at=now)
             count += 1
             if extra.get("reply_context"):
                 pending_reply = True
@@ -2961,7 +2939,7 @@ def stale_mail(seat: str, record: dict, now: float) -> list[tuple[float, str]]:
             # watcher's ACL entry held his lane in failure backoff).
             found.append((mtime, "unreadable:" + path.name[:80]))
             continue
-        if old and (old.get("handling_state") in {"handling_completed", "handling_rejected"}
+        if old and (old.get("handling_state") in TERMINAL_HANDLING_STATES
                     or old.get("wake_state") == "injected"):
             continue
         reason = str((old or {}).get("reason") or "")
@@ -2988,7 +2966,7 @@ def stale_mail(seat: str, record: dict, now: float) -> list[tuple[float, str]]:
             continue
         if not old or old.get("wake_state") != "queued":
             continue
-        if old.get("handling_state") in {"handling_completed", "handling_rejected"}:
+        if old.get("handling_state") in TERMINAL_HANDLING_STATES:
             continue
         updated = old.get("wake_updated_at")
         if not isinstance(updated, (int, float)) or now - updated < STALE_QUEUED_SECONDS:
@@ -3050,6 +3028,71 @@ def herald_notify(event: dict) -> bool:
             os.unlink(name)
         except OSError:
             pass
+
+
+def lost_wake_event(seat: str, record: dict, mid: str, receipt: dict, now: float) -> dict:
+    """One trusted timeark.fleet-incident.v1 record for a lost-then-unhandled wake.
+
+    Rev 4 (Bunta): a wake that was delivered, whose turn ran, and whose mail is still
+    unhandled is not a lost wake - the seat saw it and did not do the work. That is the
+    operator's to know, and it is not something a re-injection fixes.
+    """
+    observed = datetime.fromtimestamp(now, timezone.utc).isoformat()
+    delivered = receipt.get("delivered_at")
+    if not isinstance(delivered, (int, float)) or isinstance(delivered, bool):
+        delivered = receipt.get("wake_updated_at")
+    age_minutes = int((now - float(delivered)) // 60) if isinstance(delivered, (int, float)) else 0
+    condition = hashlib.sha256(json.dumps([seat, mid]).encode()).hexdigest()
+    incident = "mail-wake-" + hashlib.sha256(seat.encode()).hexdigest()[:32]
+    return {
+        "schema": "timeark.fleet-incident.v1",
+        # One id per (seat, message): the receipt field is what stops a second alarm, and
+        # a stable id is what makes a retry of the SAME alarm look like a retry rather
+        # than a new incident.
+        "event_id": f"{incident}-{condition[:16]}",
+        "kind": "mail_wake_lost_unhandled",
+        "occurred_at": observed,
+        "observed_at": observed,
+        "identity": {"host": record["host"], "owner": "metsatron", "agent": seat,
+                     "account": "mailcortex", "provider": record["harness"],
+                     "endpoint": "mailcortex:" + record["mailbox"],
+                     "model": "not-applicable", "auth_scope": "seat"},
+        "incident_id": incident,
+        "state_revision": 1,
+        "evidence": {"basis": "mailbox_receipts",
+                     "source_ref": f"mailcortex:receipt:{mid}", "sha256": condition},
+        "summary": (f"wake delivered {age_minutes} min ago, a turn ran, mail still "
+                    f"unhandled; handling {receipt.get('handling_state') or 'none'}")[:180],
+        "severity": "warning",
+    }
+
+
+def raise_lost_wake_alarm(seat: str, record: dict, mid: str, receipt: dict, now: float,
+                          notify=herald_notify) -> bool:
+    """Name the seat and the message id ONCE; never re-inject and never move mail.
+
+    Rev 4 (Bunta): at most one alarm per message id. `lost_wake_alarm_at` on the receipt
+    is the guard, written only after the notification is accepted, so a Herald failure is
+    retried on the next scan instead of being silenced by a guard that was never sent.
+    The wake state, the reason and the mail are left exactly as they were.
+    """
+    if not isinstance(receipt, dict):
+        return False
+    if isinstance(receipt.get(LOST_WAKE_ALARM_FIELD), (int, float)):
+        return False
+    accepted = False
+    try:
+        accepted = bool(notify(lost_wake_event(seat, record, mid, receipt, now)))
+    except Exception:  # an alarm must never stop the wake loop
+        accepted = False
+    print(f"mailcortex-seat-watcher: seat={seat} id={mid}: wake lost and unhandled after a "
+          f"turn; alarm {'raised' if accepted else 'NOT delivered, will retry'}",
+          file=sys.stderr)
+    if not accepted:
+        return False
+    MAILCORTEX.write_wake_receipt(seat, mid, receipt.get("wake_state") or "injected",
+                                  **{LOST_WAKE_ALARM_FIELD: now})
+    return True
 
 
 def check_stale_lanes(registry: dict, now: float, notify=herald_notify) -> list[str]:
@@ -3413,9 +3456,11 @@ HERE = Path(__file__).resolve().parent
 WATCHER = HERE / "mailcortex-seat-watcher"
 APPLY_LOG = "wake-reconcile.log"
 
-# Buckets, in the order an operator reads them.
+# Buckets, in the order an operator reads them. Rev 4 (Bunta): `terminal_read` replaces
+# `hand_completed_read`; a read stamp is now reporting-only, never a classifier, and the
+# buckets name the two terminal shapes an operator has been watching by name.
 BUCKETS = ("recoverable", "waiting_defer_until", "exhausted", "stale", "handled",
-           "premature_held", "hand_completed_read", "other")
+           "premature_held", "terminal_read", "other")
 
 
 def load_watcher(path: Path = WATCHER):
@@ -3507,31 +3552,29 @@ def classify(watcher, receipt: dict, now: float,
              mail_path: Path | None = None) -> tuple[str, str | None]:
     """(bucket, base reason) for one receipt - read-only, no side effects.
 
-    `recoverable` is exactly what `--apply` would move or reopen: the branch asks the
-    watcher's own predicate, so the report total and the apply effect cannot disagree.
-    A completion recorded with no injection stays visible either way (the
-    `completion_without_injection` field is on every row), but when it sits outside the
-    mover's bounds - past the age window, or out of attempts - it is bucketed
-    `premature_held` instead of being counted as due. 2087 receipts on this fleet are
-    premature completions; reporting them all as due would promise moves that the
-    bounded mover refuses.
+    `recoverable` is exactly what `--apply` would move: the branch asks the watcher's own
+    predicate, so the report total and the apply effect cannot disagree.
 
-    Rev 3 (2026-11-30): `hand_completed_read` is the terminal twin and comes before the
-    generic `handled` bucket, so a completion that is evidence stays named rather than
-    disappearing into a count of settled mail. `mail_path` is the located message file
-    and is what tells the two classes apart; classify, survey and the mover all pass it.
+    Rev 4 (2026-11-30, Bunta's hard rule): a terminal handling receipt ends the question,
+    so every terminal row is reported as settled and none of them is ever moved. Two
+    terminal shapes keep their own names because an operator has been reading them by
+    name for a day: `premature_held` (completed while never injected - his 2,054 rows)
+    and `terminal_read` (any terminal row whose message carries a read stamp). Read
+    evidence changes which name a settled row carries; it can no longer make one
+    reclaimable.
     """
     base, deferred = watcher.MAILCORTEX.wake_reason(receipt)
-    if watcher.recoverable_deferred_wake(receipt, now, mail_path):
+    if watcher.recoverable_deferred_wake(receipt, now):
         return ("recoverable", base)
-    if watcher.completion_without_injection(receipt, mail_path):
-        return ("premature_held", base)
-    if watcher.hand_completed_read(receipt, mail_path):
-        return ("hand_completed_read", base)
+    if receipt.get("handling_state") in watcher.TERMINAL_HANDLING_STATES:
+        if (receipt.get("handling_state") == "handling_completed"
+                and receipt.get("wake_state") not in watcher.INJECTED_WAKE_STATES):
+            return ("premature_held", base)
+        if watcher.maildir_read_stamp(receipt, mail_path)[0] is not None:
+            return ("terminal_read", base)
+        return ("handled", base)
     if not deferred and base not in watcher.STALLED_WAKE_REASONS:
         return ("other", base)
-    if receipt.get("handling_state") in {"handling_completed", "handling_rejected"}:
-        return ("handled", base)
     attempts = receipt.get("wake_attempts")
     if isinstance(attempts, int) and attempts >= watcher.REQUEUE_MAX_ATTEMPTS:
         return ("exhausted", base)
@@ -3563,32 +3606,23 @@ def survey(watcher, now: float, seats: list[str] | None = None) -> list[dict]:
             except (OSError, ValueError):
                 rows.append({"seat": seat, "message_id": path.stem, "bucket": "unreadable",
                              "reason": None, "mail": "unknown",
-                             "completion_without_injection": False,
-                             "hand_completed_read": False})
+                             "read_evidence": None})
                 continue
             if not isinstance(receipt, dict):
                 continue
             message_id = str(receipt.get("message_id") or path.stem)
             mail_path = locate_mail(watcher, mailbox, message_id, index)
             bucket, base = classify(watcher, receipt, now, mail_path)
-            premature = watcher.completion_without_injection(receipt, mail_path)
             read_source, read_at = watcher.maildir_read_stamp(receipt, mail_path)
             row = {"seat": seat, "message_id": message_id, "bucket": bucket,
                    "reason": base,
                    "mail": (mail_path.parent.name if mail_path is not None
                             else ("no-mailbox" if mailbox is None else "missing")),
                    "mail_seen": bool(watcher.maildir_seen(mail_path)),
+                   "handling_state": receipt.get("handling_state"),
+                   "wake_state": receipt.get("wake_state"),
                    "read_evidence": read_source,
-                   "read_at": read_at,
-                   "completion_without_injection": bool(premature),
-                   "hand_completed_read": bool(
-                       watcher.hand_completed_read(receipt, mail_path))}
-            if bucket == "recoverable" and premature:
-                # requeue_stalled only moves mail out of cur/. A premature completion
-                # whose mail is already in new/ needs only its receipt repaired, and
-                # this is the pass that does it.
-                if row["mail"] == "new":
-                    row["reopen_in_place"] = True
+                   "read_at": read_at}
             rows.append(row)
     return rows
 
@@ -3609,10 +3643,14 @@ def counts(rows: list[dict]) -> dict:
 
 
 def apply_offers(watcher, now: float, seats: list[str] | None, rows: list[dict]) -> dict:
-    """Re-offer the recoverable rows through the watcher's own movers."""
+    """Re-offer the recoverable rows through the watcher's own mover.
+
+    Rev 4 (Bunta): there is no reopen path. A terminal receipt is final, so this mover
+    only ever moves mail whose receipt the predicate cleared, and the log records moves
+    alone.
+    """
     log_path = watcher.MAILCORTEX.runtime_root() / APPLY_LOG
     moved: dict[str, int] = {}
-    reopened: dict[str, int] = {}
     for seat in sorted({row["seat"] for row in rows if row["bucket"] == "recoverable"}):
         if seats and seat not in seats:
             continue
@@ -3623,29 +3661,15 @@ def apply_offers(watcher, now: float, seats: list[str] | None, rows: list[dict])
         # cycle can never both move one message or count one attempt twice.
         with watcher.seat_move_lock(seat):
             moved[seat] = watcher.requeue_stalled(seat, mailbox, now)
-            for row in rows:
-                if row["seat"] != seat or not row.get("reopen_in_place"):
-                    continue
-                receipt = watcher.MAILCORTEX.load_receipt(seat, row["message_id"])
-                # No path on the re-check: this branch is reached only for rows whose
-                # mail sits in `new/` (reopen_in_place), and nothing in `new/` carries
-                # the seen flag, so the completion cannot be read evidence.
-                if not receipt or not watcher.completion_without_injection(receipt):
-                    continue
-                watcher.MAILCORTEX.write_wake_receipt(
-                    seat, row["message_id"], "queued",
-                    **watcher.reopened_completion_fields(receipt, now))
-                reopened[seat] = reopened.get(seat, 0) + 1
-        if moved[seat] or reopened.get(seat):
-            line = json.dumps({"at": now, "seat": seat, "moved": moved[seat],
-                               "reopened": reopened.get(seat, 0)}, sort_keys=True)
+        if moved[seat]:
+            line = json.dumps({"at": now, "seat": seat, "moved": moved[seat]}, sort_keys=True)
             try:
                 log_path.parent.mkdir(parents=True, exist_ok=True)
                 with open(log_path, "a", encoding="utf-8") as handle:
                     handle.write(line + "\n")
             except OSError as error:
                 print(f"mailcortex-wake-reconcile: could not log: {error}", file=sys.stderr)
-    return {"moved": moved, "reopened": reopened}
+    return {"moved": moved}
 
 
 def render(rows: list[dict], summary: dict, applied: dict, now: float,
@@ -3663,33 +3687,35 @@ def render(rows: list[dict], summary: dict, applied: dict, now: float,
     totals = summary["totals"]
     lines.append("  totals: " + (", ".join(f"{k}={totals[k]}" for k in BUCKETS if totals.get(k))
                                  or "nothing stuck"))
-    # Rev 3 (SPEC 'Reconcile --apply is HELD'): the two completion classes are printed
-    # by name and never merged. They differ only in the Maildir seen flag and the order
-    # of two timestamps, and a mover that cannot tell them apart re-delivers answered
-    # mail at fleet scale - 27 of the 29 rows the one-sided predicate called recoverable
-    # were completions those seats had read and answered.
-    no_injection = sum(1 for row in rows if row.get("completion_without_injection"))
-    read_first = sum(1 for row in rows if row.get("hand_completed_read"))
-    # Rev 3 (Ecco): a read stamp can come from the receipt's own `read_at` or, for older
-    # receipts, from the seen file's ctime backfill. The split is printed because the
-    # ctime route is not portable across a copy: a mover should see how much of the
-    # terminal class rests on it before anyone authorises --apply.
-    explicit = sum(1 for row in rows if row.get("hand_completed_read")
+    # Rev 4 (Bunta): a terminal receipt ends the question. The report names the two
+    # terminal shapes an operator has been watching by name and says plainly that neither
+    # is movable, and it prints the recovery SET - the ids, not a count - because a count
+    # that matches a rule can hide a wrong member.
+    premature = sum(1 for row in rows if row["bucket"] == "premature_held")
+    terminal_read = sum(1 for row in rows if row["bucket"] == "terminal_read")
+    # The read split Ecco required stays visible even though the stamp no longer classifies
+    # anything: it is how an operator sees how much of the settled mail rests on the
+    # non-portable ctime backfill.
+    explicit = sum(1 for row in rows if row["bucket"] == "terminal_read"
                    and row.get("read_evidence") == watcher.READ_STAMP_RECEIPT)
-    backfilled = sum(1 for row in rows if row.get("hand_completed_read")
+    backfilled = sum(1 for row in rows if row["bucket"] == "terminal_read"
                      and row.get("read_evidence") == watcher.READ_STAMP_CTIME)
-    due_now = sum(1 for row in rows if row.get("completion_without_injection")
-                  and row["bucket"] == "recoverable")
-    lines.append(f"  class completion_without_injection: {no_injection} "
-                 f"(no injection and no read; {due_now} inside the mover's bounds)")
-    lines.append(f"  class hand_completed_read: {read_first} "
+    lines.append(f"  class premature_held: {premature} "
+                 f"(completed while never injected; terminal, never moved)")
+    lines.append(f"  class terminal_read: {terminal_read} "
                  f"(read then completed; terminal, never moved; read stamps: "
                  f"read_at={explicit}, ctime backfill={backfilled})")
+    recovery = [(row["seat"], row["message_id"]) for row in rows
+                if row["bucket"] == "recoverable"]
+    if recovery:
+        shown = ", ".join(f"{seat}:{mid}" for seat, mid in recovery[:20])
+        more = "" if len(recovery) <= 20 else f" (+{len(recovery) - 20} more)"
+        lines.append(f"  recovery set ({len(recovery)}): {shown}{more}")
+    else:
+        lines.append("  recovery set (0): nothing is recoverable")
     if applied:
         for seat, count in sorted(applied.get("moved", {}).items()):
             lines.append(f"  re-offered {seat}: {count}")
-        for seat, count in sorted(applied.get("reopened", {}).items()):
-            lines.append(f"  reopened {seat}: {count} (completion with no injection)")
     return "\n".join(lines)
 
 
@@ -3746,7 +3772,7 @@ than racing it. Throwaway HOME, synthetic mailbox, injected clock, no sleeps.
 
 #+BEGIN_SRC python :tangle all/.local/share/dotcortex/tests/test-mailcortex-wake-reconcile.py :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
 #!/usr/bin/env python3
-"""A1-A8 of ROOTS/MailCortex/wake-lane-defer-orphan/SPEC.md, revision 3.
+"""A1-A9 of ROOTS/MailCortex/wake-lane-defer-orphan/SPEC.md, revision 4.
 
 The 30 Nov defect: requeue_with_attempts wrote `reason="<base>_deferred"` while
 requeue_stalled compared bare reasons, so a deferred wake was invisible to the seat
@@ -3756,22 +3782,25 @@ hand. Every test here fails on that code and passes on the fix.
 
 Revision 2 adds Ecco's conditions: A6 the move and its receipt are atomic, A7 the
 one-shot reconcile and the watcher cannot both carry the same message, A5 is a
-consumer inventory (no suffix comparison anywhere) rather than a round-trip, and A3
-asserts the exact report field plus both controls.
+consumer inventory (no suffix comparison anywhere) rather than a round-trip.
 
-Revision 3 adds A8 and amends A3: a completion with no injected wake is evidence when
-the mail was READ before it was completed, and the read is proven by a timestamp -
-`read_at` on the receipt, or the seen transition's ctime where the field is absent.
-A Maildir seen flag on its own is current state and cannot order a completion, which
-is why A8 asserts both directions: completion-before-read recoverable, read-before-
-completion terminal.
+Revision 3 added A8 and made completion evidence two-sided: a completion with no
+injected wake was evidence when the mail had been READ before it was completed, so
+`read_at` (or the seen transition's ctime) ordered the two. Revision 4 replaces that
+with Bunta's hard rule - ANY terminal receipt is final, and read evidence may only
+suppress a re-injection and raise an alarm, never authorise one - so A3 asserts the
+terminal rule with both controls, A8 asserts the recovery set as a SET of ids, and A9
+asserts that a delivery records a claim instead of filing the seat's mail into cur/.
+The lost-wake alarm and both crash windows of Bunta's ruling are tested here too.
 """
 
 from __future__ import annotations
 
+import contextlib
 import importlib.machinery
 import importlib.util
 import inspect
+import io
 import json
 import os
 import re
@@ -3864,6 +3893,18 @@ class WakeFixture(unittest.TestCase):
         self.reconciler_module = load_module(RECONCILER, f"reconciler_{self.id().rsplit('.', 1)[-1]}")
         return self.reconciler_module
 
+    def scan(self, adapter, now: float) -> int:
+        """One watcher cycle over this seat, through the scan the daemon runs."""
+        return self.watcher.scan_seats({"seats": {SEAT: dict(DELIVERY_RECORD)}}, adapter, now)
+
+    def lost_wake_bound(self) -> float:
+        """The stated lost-wake bound, or a failure that names what is missing."""
+        value = getattr(self.watcher, "LOST_WAKE_SECONDS", None)
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or value <= 0:
+            self.fail("the watcher states no LOST_WAKE_SECONDS; rev 4 requires the bound "
+                      "to be a named constant, not a magic number at the call site")
+        return float(value)
+
 
 class RecoverableDeferralTest(WakeFixture):
     """A1: the deferred form of a transient reason is re-offered."""
@@ -3924,59 +3965,110 @@ class DeferWindowTest(WakeFixture):
         self.assertEqual(self.in_new(), 1)
 
 
-class CompletionWithoutInjectionTest(WakeFixture):
-    """A3: exact report field, plus both controls."""
+class TerminalReceiptTest(WakeFixture):
+    """A3 (Bunta, rev 4): ANY terminal receipt is final, whatever the read says.
 
-    def test_completion_without_injection_is_not_terminal(self):
-        mid = "<a3@node.helm>"
-        self.deliver(mid, "cur")
-        self.receipt(mid, reason="busy", wake_deferred=True, wake_attempts=0,
-                     handling_state="handling_completed", wake_updated_at=NOW - 60)
-        receipt = self.read(mid)
-        predicate = self.consumer(self.watcher, "completion_without_injection", "the watcher")
-        self.assertTrue(predicate(receipt),
-                        "a completion with wake_attempts=0 and no injected wake is not evidence")
-        self.assertEqual(self.watcher.requeue_stalled(SEAT, self.mailbox, NOW), 1,
-                         "a premature completion must be re-offered, not treated as terminal")
-        reopened = self.read(mid)
-        self.assertIsNone(reopened["handling_state"], "a premature completion must clear")
-        self.assertEqual(reopened["handling_reopened_from"], "completion_without_injection")
-        self.assertEqual(self.in_new(), 1)
+    Rev 3 decided completion evidence two-sided - a completion written before the read
+    was not evidence, so the mover re-opened it. Bunta overruled that with the fleet
+    numbers in front of him: 27 of the 29 rows the two-sided predicate called
+    recoverable were already answered, and re-opening them wakes a seat to answer a
+    question it has answered. The receipt is the seat's own statement about its turn,
+    and a classifier that cannot see that turn does not get to overrule it because it
+    cannot see a read stamp.
 
-    def test_report_names_the_field(self):
-        mid = "<a3field@node.helm>"
-        self.deliver(mid, "cur")
+    Read evidence did not vanish; it moved into turn_ran_since_delivery, where it can
+    only suppress a re-injection and raise an alarm - never authorise one.
+    """
+
+    def terminal_states(self) -> frozenset:
+        value = getattr(self.watcher, "TERMINAL_HANDLING_STATES", None)
+        if not isinstance(value, frozenset):
+            self.fail("the watcher has no TERMINAL_HANDLING_STATES; Bunta's hard rule "
+                      "(SPEC rev 4) is not implemented on this tree")
+        return value
+
+    def due(self, mid: str, **extra):
+        """A wake deferred while the seat was busy, with no attempt behind it."""
         self.receipt(mid, reason="busy", wake_deferred=True, wake_attempts=0,
-                     handling_state="handling_completed", wake_updated_at=NOW - 60)
+                     wake_updated_at=NOW - 60, **extra)
+
+    def test_terminal_receipt_is_never_reinjected(self):
+        """A3: completed, rejected and failed are all final, and none of them moves."""
+        self.assertEqual(self.terminal_states(),
+                         {"handling_completed", "handling_rejected", "handling_failed"},
+                         "the terminal set is the schema's terminal handling states")
+        self.assertNotIn("handling_deferred", self.terminal_states(),
+                         "a deferred handling is not terminal: the seat has not finished")
+        predicate = self.consumer(self.watcher, "recoverable_deferred_wake", "the watcher")
+        for state in sorted(self.terminal_states()):
+            mid = f"<a3-{state}@node.helm>"
+            self.deliver(mid, "cur")
+            self.due(mid, handling_state=state, handling_updated_at=NOW - 120,
+                     read_at=NOW - 30)
+            self.assertFalse(predicate(self.read(mid), NOW),
+                             f"{state} must not be recoverable, whatever its read stamp")
+        self.assertEqual(self.watcher.requeue_stalled(SEAT, self.mailbox, NOW), 0,
+                         "the mover must move nothing for a terminal receipt")
+        self.assertEqual(self.in_new(), 0)
+        self.assertEqual(self.in_cur(), 3, "every terminal message stays exactly where it is")
+        for state in sorted(self.terminal_states()):
+            self.assertEqual(self.read(f"<a3-{state}@node.helm>")["handling_state"], state,
+                             "the mover must not rewrite a terminal receipt")
+
+    def test_completion_before_read_is_still_terminal(self):
+        """The exact row rev 3 re-opened: completed, never injected, read afterwards."""
+        mid = "<a3readafter@node.helm>"
+        self.deliver(mid, "cur")
+        self.due(mid, handling_state="handling_completed",
+                 handling_updated_at=NOW - 120, read_at=NOW - 30)
+        predicate = self.consumer(self.watcher, "recoverable_deferred_wake", "the watcher")
+        self.assertFalse(predicate(self.read(mid), NOW),
+                         "rev 4: a read stamp cannot overrule the seat's own completion")
+        self.assertEqual(self.watcher.requeue_stalled(SEAT, self.mailbox, NOW), 0,
+                         "nothing may be re-offered to a seat that answered")
+        reconciler = self.reconciler()
+        rows = {row["message_id"]: row for row in reconciler.survey(self.watcher, NOW)}
+        self.assertEqual(rows[mid]["bucket"], "premature_held",
+                         "the report names it as completed while never injected")
+        self.assertNotEqual(rows[mid]["bucket"], "recoverable",
+                            "and never as a row the mover may take")
+
+    def test_report_names_the_terminal_classes(self):
+        """Rev 4: the dry run still names both settled shapes, and offers nothing."""
+        unread = "<a3terminalunread@node.helm>"
+        read = "<a3terminalread@node.helm>"
+        self.deliver(unread, "cur", seen=False)
+        self.due(unread, handling_state="handling_completed", handling_updated_at=NOW - 30)
+        self.deliver(read, "cur", seen=True)
+        self.receipt(read, wake_state="injected", reason="busy", wake_deferred=True,
+                     wake_attempts=1, handling_state="handling_completed",
+                     wake_updated_at=NOW - 60)
         reconciler = self.reconciler()
         rows = reconciler.survey(self.watcher, NOW)
-        self.assertEqual(len(rows), 1)
-        self.assertIn("completion_without_injection", rows[0],
-                      "the report must carry the exact field completion_without_injection")
-        self.assertIs(rows[0]["completion_without_injection"], True)
-        self.assertEqual(rows[0]["bucket"], "recoverable")
+        report = reconciler.render(rows, reconciler.counts(rows), {}, NOW)
+        self.assertIn("class premature_held: 1", report,
+                      "the completed-never-injected class is reported by name")
+        self.assertIn("class terminal_read: 1", report,
+                      "the read-then-settled class is reported by name, never merged")
+        self.assertIn("recovery set (0): nothing is recoverable", report,
+                      "the report prints the recovery SET, and it is empty")
+        buckets = {row["message_id"]: row["bucket"] for row in rows}
+        self.assertEqual(buckets[unread], "premature_held")
+        self.assertEqual(buckets[read], "terminal_read")
 
-    def test_completion_after_real_injection_stays_terminal(self):
-        mid = "<a3done@node.helm>"
+    def test_unhandled_deferred_wake_is_still_recovered(self):
+        """The control that stops A3 from passing by calling everything terminal."""
+        mid = "<a3control@node.helm>"
         self.deliver(mid, "cur")
-        self.receipt(mid, reason="stale_injection", wake_state="injected", wake_attempts=1,
-                     handling_state="handling_completed", wake_updated_at=NOW - 60)
-        predicate = self.consumer(self.watcher, "completion_without_injection", "the watcher")
-        self.assertFalse(predicate(self.read(mid)))
-        self.assertEqual(self.watcher.requeue_stalled(SEAT, self.mailbox, NOW), 0)
-        self.assertEqual(self.read(mid)["handling_state"], "handling_completed")
-
-    def test_queued_completion_with_zero_attempts_is_reoffered(self):
-        """The second control: a queued completion with no attempt behind it comes back."""
-        mid = "<a3queued@node.helm>"
-        self.deliver(mid, "cur")
-        self.receipt(mid, reason="rate_limited", wake_state="queued", wake_attempts=0,
-                     handling_state="handling_completed", wake_updated_at=NOW - 60)
-        predicate = self.consumer(self.watcher, "completion_without_injection", "the watcher")
-        self.assertTrue(predicate(self.read(mid)))
+        self.receipt(mid, reason="busy", wake_deferred=True, wake_attempts=0,
+                     wake_updated_at=NOW - 60)
+        predicate = self.consumer(self.watcher, "recoverable_deferred_wake", "the watcher")
+        self.assertTrue(predicate(self.read(mid), NOW),
+                        "an unhandled deferred wake is due, terminal rules or none")
         self.assertEqual(self.watcher.requeue_stalled(SEAT, self.mailbox, NOW), 1)
-        self.assertIsNone(self.read(mid)["handling_state"])
         self.assertEqual(self.in_new(), 1)
+        self.assertEqual(self.read(mid)["wake_attempts"], 1,
+                         "the re-offer counts exactly one attempt")
 
 
 class ReconcileIdempotenceTest(WakeFixture):
@@ -4021,30 +4113,34 @@ class ReconcileIdempotenceTest(WakeFixture):
         self.assertEqual(rows[0]["mail"], "cur")
 
     def test_recoverable_total_is_what_apply_would_move(self):
-        """A completion with no injection is visible either way, but only one the
-        bounded mover can actually take may be counted as due."""
+        """Only a row the bounded mover can actually take may be counted as due."""
         reconciler = self.reconciler()
         due = "<a4-due@node.helm>"
         self.deliver(due, "cur")
-        self.receipt(due, reason="mail_no_longer_unread", wake_deferred=True,
-                     wake_attempts=0, wake_updated_at=NOW - 60, filename="a",
-                     handling_state="handling_completed")
+        self.receipt(due, reason="busy", wake_deferred=True,
+                     wake_attempts=0, wake_updated_at=NOW - 60, filename="a")
         expired = "<a4-expired@node.helm>"
         self.deliver(expired, "cur")
-        self.receipt(expired, reason="mail_no_longer_unread", wake_deferred=True,
+        self.receipt(expired, reason="busy", wake_deferred=True,
                      wake_attempts=0, filename="b",
                      handling_state="handling_completed",
                      wake_updated_at=NOW - self.watcher.REQUEUE_MAX_AGE_SECONDS - 60)
+        stale = "<a4-stale@node.helm>"
+        self.deliver(stale, "cur")
+        self.receipt(stale, reason="busy", wake_deferred=True, wake_attempts=0,
+                     filename="c",
+                     wake_updated_at=NOW - self.watcher.REQUEUE_MAX_AGE_SECONDS - 60)
         rows = {row["message_id"]: row for row in reconciler.survey(self.watcher, NOW)}
         self.assertEqual(rows[due]["bucket"], "recoverable")
-        self.assertTrue(rows[due]["completion_without_injection"])
+        self.assertIsNone(rows[due].get("handling_state"),
+                          "the due row is one nothing has answered")
         self.assertEqual(rows[expired]["bucket"], "premature_held",
-                         "a completion past the mover's age window is held, not due")
-        self.assertTrue(rows[expired]["completion_without_injection"],
-                        "held is still reported as a completion with no injection")
+                         "a completion is held by the hard rule, not by the mover's age window")
+        self.assertEqual(rows[stale]["bucket"], "stale",
+                         "an unanswered wake past the mover's age window is reported, not due")
         self.assertEqual(reconciler.main(["--apply", "--now", str(NOW)]), 0)
         self.assertEqual(self.in_new(), 1, "apply moves exactly the one row counted due")
-        self.assertEqual(self.in_cur(), 1, "the held row stays where it was")
+        self.assertEqual(self.in_cur(), 2, "the held and aged-out rows stay where they were")
 
 
 class ReasonRoundtripTest(WakeFixture):
@@ -4223,156 +4319,347 @@ class ReconcileLockTest(WakeFixture):
                          "the reconcile pass must find nothing left to move once the lock frees")
 
 
-class HandCompletedReadTest(WakeFixture):
-    """A8 (rev 3): the two sides of completion evidence, and the mover's silence.
+DELIVERY_RECORD = {
+    "host": "kikin-kushi", "mailbox": "consorts/builder", "harness": "hermes",
+    "transport": "hermes", "rate_limit_seconds": 0,
+    "hermes_url": "http://127.0.0.1:9", "hermes_api_key_file": "/dev/null",
+    "hermes_target": "builder",
+}
 
-    The one-sided A3 predicate called 29 fleet receipts recoverable, 27 of them already
-    `handling_completed` by seats that sweep their own maildir. Re-opening those would
-    move their mail back to new/ and re-inject mail they had answered. Ecco's rev 3
-    correction: the Maildir seen flag is current state, not a timestamp, so the ordering
-    must come from a READ STAMP - the receipt's `read_at`, or the seen file's ctime for
-    receipts older than the field. Both directions are asserted here, not just the
-    flattering one.
+
+class FakeTransport:
+    """A transport that records what it was given, and can be told to fail."""
+
+    def __init__(self, error: Exception | None = None):
+        self.error = error
+        self.prompts: list[str] = []
+
+    def resolve_idle_pane(self, record: dict) -> str:
+        return "pane-1"
+
+    def deliver(self, record: dict, pane_id: str, prompt: str, path=None):
+        if self.error is not None:
+            raise self.error
+        self.prompts.append(prompt)
+        return {"state": "accepted"}
+
+
+class RecoverySetTest(WakeFixture):
+    """A8 (Bunta, rev 4): the recovery set is asserted by id, not by a count.
+
+    A count that matches a rule can hide a wrong member: 29 rows plus a rule that
+    predicts 29 says nothing about WHICH 29. This fixture lays out the classes the live
+    receipts actually contain - completed-never-injected, read-then-completed, rejected,
+    failed, due, cooling off, exhausted, aged out, and a legacy suffixed deferral - and
+    asserts the recovery set as a SET of message ids, then asserts that `--apply` moves
+    exactly that set.
+
+    The live counterpart - the pass run against a COPY of the fleet's receipts dir - is
+    evidence in the handback rather than a fixture here: live receipts carry `pane_id`
+    values that embed chat ids, and this repository is public. The copy is made with
+    `cp -a` and the tool is pointed at it with MAILCORTEX_RUNTIME.
     """
 
-    def premature_receipt(self, mid: str, **extra):
-        self.receipt(mid, reason="busy", wake_deferred=True, wake_attempts=0,
-                     handling_state="handling_completed", wake_updated_at=NOW - 60, **extra)
-
-    def read_stamp(self):
-        """The rev-3 read-stamp reader, or a failure that names what is missing."""
-        return self.consumer(self.watcher, "maildir_read_stamp", "the watcher")
-
-    def two_sided(self, name: str):
-        """A two-sided predicate that takes the located message, or a named failure."""
-        function = self.consumer(self.watcher, name, "the watcher")
-        if "mail_path" not in inspect.signature(function).parameters:
-            self.fail(f"the watcher's {name}() takes no mail_path, so the read stamp cannot "
-                      f"reach it and A8's ordering cannot be decided on this tree")
-        return function
-
-    def stamp_source(self, name: str) -> str:
-        value = getattr(self.watcher, name, None)
-        if not isinstance(value, str):
-            self.fail(f"the watcher has no {name}; the report cannot name where a read "
-                      f"stamp came from")
-        return value
-
-    def test_read_evidence_orders_completion(self):
-        """A8/The pair that settles the mover: read AFTER completion is recoverable,
-        read BEFORE completion is terminal with the message left in cur/."""
-        early = "<a8readafter@node.helm>"
-        late = "<a8readbefore@node.helm>"
-        early_path = self.deliver(early, "cur", seen=True)
-        late_path = self.deliver(late, "cur", seen=True)
-        # Completion written first, the read stamped after it: the completion cannot
-        # describe a read that had not happened yet, so it is not evidence.
-        self.premature_receipt(early, handling_updated_at=NOW - 30, read_at=NOW - 10)
-        # Read stamped first, the completion written after it: evidence, terminal.
-        self.premature_receipt(late, handling_updated_at=NOW - 30, read_at=NOW - 120)
-        premature = self.two_sided("completion_without_injection")
-        ordered = self.two_sided("read_at_completion")
-        self.assertTrue(premature(self.read(early), early_path),
-                        "a completion written before the read is not evidence")
-        self.assertFalse(ordered(self.read(early), early_path),
-                         "the read stamp is later than the completion")
-        self.assertFalse(premature(self.read(late), late_path),
-                         "a completion written after the read is evidence")
-        self.assertTrue(ordered(self.read(late), late_path),
-                        "read-then-complete must satisfy the ordering test")
-        self.assertEqual(self.watcher.requeue_stalled(SEAT, self.mailbox, NOW), 1,
-                         "only the completion-before-read row may be recovered")
-        self.assertEqual(self.in_new(), 1, "exactly one message may be re-offered")
-        self.assertEqual(self.read(late)["handling_state"], "handling_completed",
-                         "the read-then-completed receipt stays terminal")
-
-    def test_unread_completion_is_not_evidence(self):
-        """Control: mail still in cur/ with no seen flag and no read stamp was never read."""
-        mid = "<a8unread@node.helm>"
-        path = self.deliver(mid, "cur", seen=False)
-        self.premature_receipt(mid, handling_updated_at=NOW - 30)
-        receipt = self.read(mid)
-        self.assertFalse(self.consumer(self.watcher, "maildir_seen", "the watcher")(path),
-                         "the fixture must not be marked read")
-        self.assertEqual(self.read_stamp()(receipt, path), (None, None),
-                         "with no flag and no field there is no read stamp at all")
-        self.assertTrue(
-            self.two_sided("completion_without_injection")(receipt, path),
-            "a completion with no injection and no read is not evidence of work done")
-        self.assertFalse(self.two_sided("hand_completed_read")(receipt, path),
-                         "the terminal class must not claim an unread message")
-        self.assertEqual(self.watcher.requeue_stalled(SEAT, self.mailbox, NOW), 1,
-                         "an unread premature completion is exactly what the mover recovers")
-        reopened = self.read(mid)
-        self.assertIsNone(reopened["handling_state"])
-        self.assertEqual(reopened["handling_reopened_from"], "completion_without_injection")
-        self.assertEqual(self.in_new(), 1)
-
-    def test_read_at_field_beats_the_filesystem(self):
-        """An explicit `read_at` is authoritative, and the seen flag cannot override it.
-
-        This is the case Ecco's refusal was aimed at: the file's ctime here is the real
-        clock (the fixture was written seconds ago) while the receipt's read stamp is on
-        the injected clock. Without the field the filesystem would call an answered
-        message premature and the mover would re-inject it.
-        """
-        mid = "<a8field@node.helm>"
-        path = self.deliver(mid, "cur", seen=True)
-        self.premature_receipt(mid, handling_updated_at=NOW - 30, read_at=NOW - 90)
-        receipt = self.read(mid)
-        self.assertEqual(self.read_stamp()(receipt, path),
-                         (self.stamp_source("READ_STAMP_RECEIPT"), NOW - 90),
-                         "the receipt field must be the stamp that is used")
-        self.assertGreater(os.stat(path).st_ctime, NOW,
-                           "the fixture's inode ctime is the real clock, later than the read")
-        self.assertTrue(self.two_sided("hand_completed_read")(receipt, path),
-                        "an explicit earlier read_at outranks a later inode ctime")
-        self.assertFalse(self.two_sided("completion_without_injection")(receipt, path))
-        self.assertEqual(self.watcher.requeue_stalled(SEAT, self.mailbox, NOW), 0,
-                         "answered mail must never be moved back to new/")
-        self.assertEqual(self.in_cur(), 1, "the message must stay exactly where it is")
-
-    def test_ctime_backfill_orders_receipts_without_the_field(self):
-        """The documented backfill: no `read_at`, seen file, completion after the read."""
-        mid = "<a8ctime@node.helm>"
-        path = self.deliver(mid, "cur", seen=True)
-        self.premature_receipt(mid, handling_updated_at=time.time() + 60)
-        receipt = self.read(mid)
-        self.assertNotIn("read_at", receipt, "the receipt must not carry the field here")
-        source, stamp = self.read_stamp()(receipt, path)
-        self.assertEqual(source, self.stamp_source("READ_STAMP_CTIME"),
-                         "without the field the seen transition's ctime is the stamp")
-        self.assertIsNotNone(stamp)
-        self.assertTrue(self.two_sided("read_at_completion")(receipt, path),
-                        "a completion later than the read transition is evidence")
-        self.assertEqual(self.watcher.requeue_stalled(SEAT, self.mailbox, NOW), 0)
-
-    def test_report_prints_both_classes(self):
-        """SPEC rev 3: the dry run has to name the two classes separately."""
-        unread = "<a8classunread@node.helm>"
-        read = "<a8classread@node.helm>"
-        self.deliver(unread, "cur", seen=False)
-        self.premature_receipt(unread, handling_updated_at=NOW - 30)
-        self.deliver(read, "cur", seen=True)
-        self.premature_receipt(read, handling_updated_at=NOW - 30, read_at=NOW - 90)
+    def test_recovery_set_is_exactly_the_unanswered(self):
+        due = "<a8due@node.helm>"
+        legacy = "<a8legacy@node.helm>"
+        cooling = "<a8cooling@node.helm>"
+        exhausted = "<a8exhausted@node.helm>"
+        aged = "<a8aged@node.helm>"
+        completed = "<a8completed@node.helm>"
+        rejected = "<a8rejected@node.helm>"
+        failed = "<a8failed@node.helm>"
+        read_completed = "<a8readcompleted@node.helm>"
+        for mid in (due, legacy, cooling, exhausted, aged, completed, rejected, failed):
+            self.deliver(mid, "cur", seen=False)
+        self.deliver(read_completed, "cur", seen=True)
+        self.receipt(due, reason="busy", wake_deferred=True, wake_attempts=0,
+                     wake_updated_at=NOW - 60, filename="a")
+        self.receipt(legacy, reason="busy_deferred", wake_attempts=1,
+                     wake_updated_at=NOW - 60, filename="b")
+        self.receipt(cooling, reason="busy", wake_deferred=True, wake_attempts=0,
+                     wake_defer_until=NOW + 600, wake_updated_at=NOW - 60, filename="c")
+        self.receipt(exhausted, reason="busy", wake_deferred=True,
+                     wake_attempts=self.watcher.REQUEUE_MAX_ATTEMPTS,
+                     wake_updated_at=NOW - 60, filename="d")
+        self.receipt(aged, reason="busy", wake_deferred=True, wake_attempts=0,
+                     wake_updated_at=NOW - self.watcher.REQUEUE_MAX_AGE_SECONDS - 60,
+                     filename="e")
+        self.receipt(completed, reason="busy", wake_deferred=True, wake_attempts=0,
+                     handling_state="handling_completed", wake_updated_at=NOW - 60,
+                     filename="f")
+        self.receipt(rejected, reason="busy", wake_deferred=True, wake_attempts=0,
+                     handling_state="handling_rejected", wake_updated_at=NOW - 60,
+                     filename="g")
+        self.receipt(failed, reason="busy", wake_deferred=True, wake_attempts=0,
+                     handling_state="handling_failed", wake_updated_at=NOW - 60,
+                     filename="h")
+        self.receipt(read_completed, reason="busy", wake_deferred=True, wake_attempts=1,
+                     wake_state="injected", handling_state="handling_completed",
+                     wake_updated_at=NOW - 60, filename="i")
         reconciler = self.reconciler()
         rows = reconciler.survey(self.watcher, NOW)
+        by_bucket: dict[str, set[str]] = {}
+        for row in rows:
+            by_bucket.setdefault(row["bucket"], set()).add(row["message_id"])
+        self.assertEqual(by_bucket.get("recoverable"), {due, legacy},
+                         "the recovery set is exactly the unanswered deferred wakes")
+        for settled in (completed, rejected, failed, read_completed):
+            self.assertNotIn(settled, by_bucket.get("recoverable", set()),
+                             f"{settled} carries a terminal receipt and is not owed a wake")
+        self.assertEqual(by_bucket.get("waiting_defer_until"), {cooling})
+        self.assertEqual(by_bucket.get("exhausted"), {exhausted})
+        self.assertEqual(by_bucket.get("stale"), {aged})
         report = reconciler.render(rows, reconciler.counts(rows), {}, NOW)
-        self.assertIn("class completion_without_injection: 1", report,
-                      "the recoverable class must be reported by name and count")
-        self.assertIn("class hand_completed_read: 1", report,
-                      "the terminal class must be reported separately, never merged")
-        self.assertIn("read_at=1, ctime backfill=0", report,
-                      "the report must say which read stamps the terminal class rests on")
-        buckets = {row["message_id"]: row["bucket"] for row in rows}
-        self.assertEqual(buckets[unread], "recoverable")
-        self.assertEqual(buckets[read], "hand_completed_read",
-                         "the read-then-completed receipt gets its own bucket, not `handled`")
+        self.assertIn(f"recovery set (2): {SEAT}:{due}, {SEAT}:{legacy}", report,
+                      "the report prints the ids, not a count")
         applied = reconciler.apply_offers(self.watcher, NOW, None, rows)
-        self.assertEqual(applied["moved"].get(SEAT), 1,
-                         "apply moves the unread one and only the unread one")
-        self.assertEqual(self.in_new(), 1, "exactly one message may be re-offered")
-        self.assertEqual(self.read(read)["handling_state"], "handling_completed")
+        self.assertEqual(applied["moved"].get(SEAT), 2, "apply moves exactly the set reported")
+        moved = {path.name.split(":2,", 1)[0] for path in (self.mailbox / "new").iterdir()}
+        self.assertEqual(moved, {"1_a8due.kikin-kushi", "1_a8legacy.kikin-kushi"},
+                         "and it moves exactly those two messages, nothing else")
+        self.assertEqual(len(list((self.mailbox / "cur").iterdir())), 7,
+                         "the settled and not-yet-due messages stay in cur/")
+        for state_mid, state in ((completed, "handling_completed"),
+                                 (rejected, "handling_rejected"),
+                                 (failed, "handling_failed")):
+            self.assertEqual(self.read(state_mid)["handling_state"], state,
+                             "no settled receipt may be rewritten by the mover")
+
+
+class LostWakeAlarmTest(WakeFixture):
+    """Rev 4: a LOST wake is re-injected; a wake that was seen and ignored is an ALARM.
+
+    Bunta split the old single "stale injection" case in two. No evidence that a turn
+    ran means the wake was lost with the turn that carried it: re-inject it, bounded by
+    the reattempt cap. Evidence that a turn ran while the mail stayed unhandled means
+    the seat saw it and did not do the work: raise ONE alarm naming the seat and the
+    id, never re-inject, at most once per message id.
+
+    The bound is a stated number, so it is read from the module rather than restated:
+    `LOST_WAKE_SECONDS` is what SPEC rev 4 asks the spec and the code to name.
+    """
+
+    def bound(self) -> float:
+        return self.lost_wake_bound()
+
+    def alarm_field(self) -> str:
+        value = getattr(self.watcher, "LOST_WAKE_ALARM_FIELD", None)
+        if not isinstance(value, str):
+            self.fail("the watcher has no LOST_WAKE_ALARM_FIELD; the once-per-id alarm "
+                      "guard is not implemented on this tree")
+        return value
+
+    def test_the_stated_bound_is_the_one_enforced(self):
+        mid = "<a9bound@node.helm>"
+        self.deliver(mid, "new", seen=False)
+        bound = self.bound()
+        stranded = self.consumer(self.watcher, "injection_stranded", "the watcher")
+        self.receipt(mid, wake_state="injected", wake_attempts=1,
+                     delivered_at=NOW - bound + 1, wake_updated_at=NOW - bound + 1)
+        self.assertFalse(stranded(self.read(mid), NOW),
+                         "inside the bound a delivered wake is not presumed lost")
+        self.receipt(mid, wake_state="injected", wake_attempts=1,
+                     delivered_at=NOW - bound - 1, wake_updated_at=NOW - bound - 1)
+        self.assertTrue(stranded(self.read(mid), NOW),
+                        "past the bound with no turn behind it the wake is lost")
+
+    def test_no_turn_evidence_means_a_lost_wake(self):
+        mid = "<a9lost@node.helm>"
+        path = self.deliver(mid, "new", seen=False)
+        self.receipt(mid, wake_state="injected", delivered_at=NOW - 3600,
+                     wake_updated_at=NOW - 3600)
+        turn = self.consumer(self.watcher, "turn_ran_since_delivery", "the watcher")
+        self.assertFalse(turn(self.read(mid), path, NOW),
+                         "nothing about this message says a seat turn ever touched it")
+
+    def test_a_handling_transition_is_evidence_a_turn_ran(self):
+        mid = "<a9handling@node.helm>"
+        path = self.deliver(mid, "new", seen=False)
+        self.receipt(mid, wake_state="injected", delivered_at=NOW - 3600,
+                     wake_updated_at=NOW - 3600, handling_state="handling_deferred",
+                     handling_updated_at=NOW - 1800)
+        turn = self.consumer(self.watcher, "turn_ran_since_delivery", "the watcher")
+        self.assertTrue(turn(self.read(mid), path, NOW),
+                        "a deferred handling is the seat touching the receipt: a turn ran")
+        self.assertNotIn("handling_deferred", getattr(self.watcher, "TERMINAL_HANDLING_STATES", ()),
+                         "and it is still not terminal, so the wake stays unhandled")
+
+    def test_a_read_after_delivery_is_evidence_and_a_read_before_is_not(self):
+        """Read evidence is admitted in one direction only: after the wake landed."""
+        after = "<a9readafter@node.helm>"
+        before = "<a9readbefore@node.helm>"
+        after_path = self.deliver(after, "cur", seen=True)
+        before_path = self.deliver(before, "cur", seen=True)
+        self.receipt(after, wake_state="injected", delivered_at=NOW - 3600,
+                     wake_updated_at=NOW - 3600)
+        self.receipt(before, wake_state="injected", delivered_at=NOW,
+                     wake_updated_at=NOW, read_at=NOW - 600)
+        turn = self.consumer(self.watcher, "turn_ran_since_delivery", "the watcher")
+        self.assertTrue(turn(self.read(after), after_path, NOW),
+                        "the seen transition is later than the delivery, so a turn ran")
+        self.assertFalse(turn(self.read(before), before_path, NOW),
+                         "a read stamped before the wake cannot be evidence about the wake")
+
+    def test_one_alarm_per_message_id_and_never_a_reinjection(self):
+        mid = "<a9alarm@node.helm>"
+        self.deliver(mid, "cur", seen=True)
+        self.receipt(mid, wake_state="injected", delivered_at=NOW - 3600,
+                     wake_updated_at=NOW - 3600, handling_state="handling_deferred",
+                     handling_updated_at=NOW - 1800)
+        sent: list[dict] = []
+
+        def notify(event: dict) -> bool:
+            sent.append(event)
+            return True
+
+        alarm = self.consumer(self.watcher, "raise_lost_wake_alarm", "the watcher")
+        field = self.alarm_field()
+        self.assertTrue(alarm(SEAT, DELIVERY_RECORD, mid, self.read(mid), NOW, notify=notify),
+                        "a wake whose turn ran and left the mail unhandled raises an alarm")
+        self.assertEqual(len(sent), 1)
+        event = sent[0]
+        self.assertEqual(event["kind"], "mail_wake_lost_unhandled")
+        self.assertEqual(event["identity"]["agent"], SEAT, "the alarm names the seat")
+        self.assertTrue(event["evidence"]["source_ref"].endswith(mid),
+                        "and it names the message id it is about")
+        self.assertEqual(self.read(mid)[field], NOW,
+                         "the guard is recorded so no second alarm is raised")
+        self.assertFalse(alarm(SEAT, DELIVERY_RECORD, mid, self.read(mid), NOW + 60,
+                               notify=notify),
+                         "at most one alarm per message id")
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(self.in_cur(), 1, "an alarm never moves the mail")
+        self.assertEqual(self.read(mid)["wake_state"], "injected",
+                         "and never changes the wake state")
+
+    def test_an_undelivered_alarm_is_retried_not_silenced(self):
+        mid = "<a9alarmfail@node.helm>"
+        self.deliver(mid, "cur", seen=True)
+        self.receipt(mid, wake_state="injected", delivered_at=NOW - 3600,
+                     wake_updated_at=NOW - 3600, handling_state="handling_deferred",
+                     handling_updated_at=NOW - 1800)
+        alarm = self.consumer(self.watcher, "raise_lost_wake_alarm", "the watcher")
+        field = self.alarm_field()
+        self.assertFalse(alarm(SEAT, DELIVERY_RECORD, mid, self.read(mid), NOW,
+                               notify=lambda event: False),
+                         "a Herald that refuses the alarm has not alarmed anyone")
+        self.assertNotIn(field, self.read(mid),
+                         "the guard is spent only by an accepted alarm, so the next scan retries")
+
+    def test_a_turn_that_ran_is_an_alarm_not_a_reinjection(self):
+        """The whole rule, through the scan: handled-or-touched mail is never re-woken."""
+        mid = "<a9scan@node.helm>"
+        self.deliver(mid, "new", seen=False)
+        self.receipt(mid, wake_state="injected", delivered_at=NOW - 3600,
+                     wake_updated_at=NOW - 3600, handling_state="handling_deferred",
+                     handling_updated_at=NOW - 1800)
+        transport = FakeTransport()
+        with mock.patch.object(self.watcher, "herald_notify", return_value=False), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.scan(transport, NOW), 0,
+                             "a wake whose turn ran must never be re-injected")
+        self.assertEqual(transport.prompts, [], "nothing was delivered to the pane")
+
+
+class DeliveryClaimTest(WakeFixture):
+    """A9 (rev 4, Bunta's SHIP B) and the two crash windows he required tested.
+
+    The watcher used to file a delivered message `new/ -> cur/`, which is the same
+    invisible message by another door: `cur/` means the seat read it, so moving mail for
+    a seat hides mail the model never opened. Rev 4 files nothing and records the claim
+    instead - `delivered_at` plus the message id on the receipt, written temp-file-plus-
+    rename - and the two crash windows are what that claim has to survive.
+    """
+
+    def receipt_dir(self) -> Path:
+        return self.mailcortex.runtime_root() / "receipts" / SEAT
+
+    def test_delivery_records_a_claim_and_moves_no_mail(self):
+        mid = "<a9claim@node.helm>"
+        path = self.deliver(mid, "new", seen=False)
+        transport = FakeTransport()
+        self.assertEqual(self.scan(transport, NOW), 1, "one message, one wake")
+        self.assertEqual(len(transport.prompts), 1)
+        self.assertTrue(path.is_file() and path.parent.name == "new",
+                        "the delivered message stays in new/: the watcher never files it")
+        self.assertEqual(self.in_new(), 1)
+        self.assertEqual(self.in_cur(), 0, "cur/ means the seat read it, and nothing here did")
+        receipt = self.read(mid)
+        self.assertEqual(receipt["wake_state"], "injected")
+        self.assertEqual(receipt["delivered_at"], NOW,
+                         "the claim is delivered_at, on the injected clock")
+        self.assertEqual(receipt["message_id"], mid, "and it carries the id it claims")
+        self.assertEqual([p.name for p in self.receipt_dir().glob(".*.tmp")], [],
+                         "the claim is written temp-file-plus-rename, so no partial receipt is visible")
+        self.assertEqual(self.scan(FakeTransport(), NOW + 1), 0,
+                         "a claimed wake is not offered again")
+
+    def test_delivery_failed_is_retried_and_never_counted_as_delivered(self):
+        mid = "<a9fail@node.helm>"
+        self.deliver(mid, "new", seen=False)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.scan(FakeTransport(error=RuntimeError("provider 529")), NOW), 0)
+        receipt = self.read(mid)
+        self.assertEqual(receipt["wake_state"], "delivery_unknown",
+                         "an unknown outcome is not a delivery")
+        self.assertNotIn("delivered_at", receipt,
+                         "state written with delivery failed never counts as delivered")
+        self.assertEqual(self.in_new(), 1, "and the mail is not touched")
+        self.watcher.clear_failure(SEAT)  # the failure backoff is another test's subject
+        retry_at = NOW + self.lost_wake_bound() + 60
+        self.assertEqual(self.scan(FakeTransport(), NOW + 60), 0,
+                         "inside the bound an unknown delivery is not presumed lost")
+        healthy = FakeTransport()
+        self.assertEqual(self.scan(healthy, retry_at), 1, "the undelivered wake is retried")
+        self.assertEqual(len(healthy.prompts), 1)
+        retried = self.read(mid)
+        self.assertEqual(retried["wake_state"], "injected")
+        self.assertEqual(retried["delivered_at"], retry_at)
+        self.assertEqual(retried["reinject_attempts"], 1,
+                         "the retry is counted against the reattempt budget")
+
+    def test_a_crash_before_the_claim_costs_at_most_one_duplicate(self):
+        """The other window: the prompt landed and the process died before the claim.
+
+        Nothing on disk says the wake was delivered, so the next cycle offers it once
+        more. That duplicate is the crash's cost and it is bounded: the duplicate writes
+        the claim, so the cycle after it offers nothing, and the handler dedupes the
+        second copy by Message-ID.
+        """
+        mid = "<a9crash@node.helm>"
+        self.deliver(mid, "new", seen=False)
+        self.assertEqual(self.scan(FakeTransport(), NOW), 1)
+        self.mailcortex.receipt_path(SEAT, mid).unlink()  # the claim never reached disk
+        duplicate = FakeTransport()
+        self.assertEqual(self.scan(duplicate, NOW + 60), 1, "one duplicate, not a silent orphan")
+        self.assertEqual(len(duplicate.prompts), 1)
+        third = FakeTransport()
+        self.assertEqual(self.scan(third, NOW + 120), 0,
+                         "the duplicate writes the claim, so it happens at most once")
+        self.assertEqual(third.prompts, [])
+
+    def test_a_receipt_stuck_at_injecting_is_presumed_lost(self):
+        """The third crash point: the prompt is sent and the claiming write never runs.
+
+        A receipt frozen at `injecting` names no delivery and blocks every later scan, so
+        left alone it is the same orphan this lane exists to remove. Past the stated
+        bound it is treated as a lost wake: one re-offer, counted.
+        """
+        mid = "<a9injecting@node.helm>"
+        self.deliver(mid, "new", seen=False)
+        self.receipt(mid, wake_state="injecting",
+                     wake_updated_at=NOW - self.lost_wake_bound() - 60)
+        stranded = self.consumer(self.watcher, "injection_stranded", "the watcher")
+        self.assertTrue(stranded(self.read(mid), NOW),
+                        "an `injecting` receipt past the bound is a lost wake, not a live one")
+        transport = FakeTransport()
+        self.assertEqual(self.scan(transport, NOW), 1, "so the next cycle offers it again")
+        receipt = self.read(mid)
+        self.assertEqual(receipt["wake_state"], "injected")
+        self.assertEqual(receipt["delivered_at"], NOW)
+        self.assertEqual(receipt["reinject_attempts"], 1,
+                         "the re-offer is counted, so the budget is finite")
 
 
 if __name__ == "__main__":

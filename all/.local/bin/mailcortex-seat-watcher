@@ -1590,16 +1590,44 @@ TRANSIENT_DEFER_REASONS = frozenset(getattr(
     {"busy", "rate_limited", "reply_pending", "transport_unavailable", "observe_deadline"}))
 DEFERRED_RETRY_SECONDS = 15 * 60
 
+# Bunta's hard rule (SPEC rev 4, 2026-11-30): a message with ANY terminal handling receipt
+# is never re-injected, whatever its wake state or its read evidence. A completion is the
+# seat's own statement about its turn, and a classifier that cannot see that turn does not
+# get to overrule it. This one rule is what removes 27 of the 29 previously "recoverable"
+# rows: re-opening an answered mail wakes a seat to answer a question it has answered.
+TERMINAL_HANDLING_STATES = frozenset({
+    "handling_completed", "handling_rejected", "handling_failed"})
+
+# The lost-wake bound. SPEC rev 4 requires the number to be STATED rather than buried in
+# code: a wake recorded as delivered is presumed lost only after this long with no
+# terminal receipt and no evidence that a seat turn ran since the delivery.
+LOST_WAKE_SECONDS = 15 * 60
+# The bound's previous name. Rev 4 split one stale-injection case into a LOST wake (re-inject)
+# and a wake whose turn ran (alarm once), so the name changed while the number did not: this
+# alias keeps every older reader measuring the same bound from the same single value.
+INJECTION_STALE_SECONDS = LOST_WAKE_SECONDS
+# Receipt field holding the epoch of the single alarm raised for a lost wake whose turn
+# ran and left the mail unhandled. Its presence is the "at most once per message id" guard.
+LOST_WAKE_ALARM_FIELD = "lost_wake_alarm_at"
+
 # A wake recorded as delivered is only evidence that a prompt entered the pane. When the
 # turn it entered dies - a provider 529, a crash, a supervisor restart - the prompt goes
 # with it, the message stays in new/, and every later scan skips it because the receipt
-# says injected. The seat then looks idle while mail piles up. Age is the only signal that
-# separates a lost wake from work in progress, so this is generous with time and strict
-# with attempts.
-INJECTION_STALE_SECONDS = 15 * 60
+# says injected. The seat then looks idle while mail piles up. Rev 4 splits that case in
+# two: no evidence of a turn means the wake was LOST and is re-injected inside a bounded
+# budget; evidence of a turn that still left the mail unhandled is an ALARM, raised once
+# per message id, and never a re-injection.
 INJECTION_MAX_REATTEMPTS = 2
 INJECTION_MAX_PER_SCAN = 1
-INJECTION_REPLAY_STATES = frozenset({"injected", "delivery_unknown"})
+# `injecting` is in the replay set because of the third crash window (SPEC rev 4): the
+# receipt is written BEFORE the prompt is handed to the pane, so a process killed between
+# the hand-off and the claiming write leaves `injecting` on disk with no `delivered_at`.
+# Left out of this set, that receipt blocks every later scan and the mail is orphaned in
+# new/ - the same defect this lane exists to remove, with a different spelling. Past
+# LOST_WAKE_SECONDS it is treated as a lost wake and re-offered, counted against the
+# reattempt budget; a turn that touched the receipt is still protected by
+# turn_ran_since_delivery.
+INJECTION_REPLAY_STATES = frozenset({"injected", "delivery_unknown", "injecting"})
 
 
 def injection_stranded(receipt: dict | None, now: float) -> bool:
@@ -1612,10 +1640,10 @@ def injection_stranded(receipt: dict | None, now: float) -> bool:
     # and 128 of his receipts carry reply_state delivered with handling_state null.
     if receipt.get("reply_state") == "delivered":
         return False
-    if receipt.get("handling_state") in {"handling_completed", "handling_rejected"}:
+    if receipt.get("handling_state") in TERMINAL_HANDLING_STATES:
         return False
-    updated = receipt.get("wake_updated_at")
-    if not isinstance(updated, (int, float)) or now - updated < INJECTION_STALE_SECONDS:
+    updated = receipt.get("delivered_at", receipt.get("wake_updated_at"))
+    if not isinstance(updated, (int, float)) or now - updated < LOST_WAKE_SECONDS:
         return False
     attempts = receipt.get("reinject_attempts", 0)
     return isinstance(attempts, int) and attempts < INJECTION_MAX_REATTEMPTS
@@ -1650,21 +1678,21 @@ def maildir_read_stamp(receipt: dict | None,
                        mail_path: Path | None = None) -> tuple[str | None, float | None]:
     """(source, epoch) of the read transition, or (None, None) when there is none.
 
-    Rev 3 (2026-11-30, A8, Ecco): a Maildir seen flag is current state, not a
-    timestamp - it shows the message is read NOW, not that it was read before the
-    completion was written - so it cannot order a completion against a read. The
-    ordering needs a read stamp:
+    Rev 4 (2026-11-30, Bunta's hard rule): this is NO LONGER part of classifying a
+    completion. A terminal handling receipt is final on its own. The stamp survives for
+    one purpose only: deciding whether a seat turn ran after a wake was delivered
+    (turn_ran_since_delivery), where it can suppress a re-injection and raise an alarm
+    but can never authorise one.
 
     - `read_at` in the receipt is authoritative. `mailcortex read` writes it as the
       message transitions to seen, and it survives a copy that does not preserve inode
-      metadata, so it is what the predicate trusts when it is present.
+      metadata.
     - Otherwise the seen file's `st_ctime` is the documented backfill. A Maildir read is
-      a rename from `new/` or `cur/` into `cur/x:2,S`, and the rename gives the file a
-      new inode whose ctime is that transition. Valid on this fleet's local filesystems;
-      NOT portable - a mailbox copied by a tool that does not preserve inode metadata
-      carries a ctime that is later than the read, which makes an answered message look
-      premature. It exists so the receipts written before the field did are classifiable
-      at all, and the report counts which rows rest on it.
+      a rename into `cur/x:2,S`, and the rename gives the file a new inode whose ctime is
+      that transition. Valid on this fleet's local filesystems; NOT portable - a mailbox
+      copied without inode metadata carries a later ctime, which can make an alarm fire
+      for a seat that did read the mail. That is the failure direction we accept: an
+      extra alarm is visible and harmless, an extra re-injection is not.
     """
     if isinstance(receipt, dict):
         explicit = receipt.get(READ_AT_FIELD)
@@ -1678,102 +1706,59 @@ def maildir_read_stamp(receipt: dict | None,
         return (None, None)
 
 
-def read_at_completion(receipt: dict | None, mail_path: Path | None = None) -> bool:
-    """The mail was read, and the completion was written at or after that read.
+def turn_ran_since_delivery(receipt: dict | None, mail_path: Path | None,
+                            now: float) -> bool:
+    """Evidence that a seat turn started after the wake was delivered.
 
-    Rev 3 (2026-11-30, SPEC 'Revision 3' A3/A8): half of a two-sided reading of a
-    completion that carries no injection. A seat that sweeps its own maildir reads and
-    answers mail it was never woken for, so `wake_attempts=0` alone cannot mean nobody
-    looked. The ordering is against the READ stamp, not `wake_updated_at`: a completion
-    written after the last wake write says nothing about whether the seat had read the
-    mail, and a completion written BEFORE the read is the case this test must catch.
+    Rev 4 (Bunta, SPEC 'Revision 4'): re-injection is for a LOST wake only. When a turn
+    demonstrably ran and the mail is still unhandled, re-injecting asks the seat a
+    question it has already declined, so the lane raises ONE alarm naming the seat and
+    the message id instead, and leaves the wake alone.
+
+    There is no uniform "turn started" signal across sixteen transports, so the evidence
+    is any of: a reply recorded for this message, any handling transition at all (the
+    seat touched the receipt, even to defer), or a read stamp on the message. Read
+    evidence lives HERE and only here: it can suppress a re-injection and raise an alarm,
+    never authorise one, which is the direction Bunta's rule requires.
     """
     if not isinstance(receipt, dict):
         return False
-    source, read_at = maildir_read_stamp(receipt, mail_path)
-    if source is None or read_at is None:
+    if receipt.get("reply_state") or receipt.get("reply_at"):
+        return True
+    if receipt.get("handling_state"):
+        return True
+    source, stamp = maildir_read_stamp(receipt, mail_path)
+    if source is None or stamp is None:
         return False
-    handled = receipt.get("handling_updated_at")
-    if not isinstance(handled, (int, float)) or isinstance(handled, bool):
-        return False
-    return handled >= read_at
+    delivered = receipt.get("delivered_at")
+    if not isinstance(delivered, (int, float)) or isinstance(delivered, bool):
+        delivered = receipt.get("wake_updated_at")
+    return isinstance(delivered, (int, float)) and stamp >= delivered
 
 
-def completion_without_injection(receipt: dict | None,
-                                 mail_path: Path | None = None) -> bool:
-    """A completion recorded with no wake attempted AND no read is not evidence.
-
-    2026-11-30 (wake-lane-defer-orphan): Auryn's urgent relaunch mail was marked
-    handling_completed with `wake_attempts=0` and `wake_state=queued`, three minutes
-    BEFORE its own defer window expired. No wake had ever been injected, so the
-    completion could not describe the seat reading the mail - the relaunch was done by
-    hand - yet handling_completed is terminal everywhere, so nothing ever looked again.
-
-    Rev 3 (2026-11-30): the first reading was one-sided, and measuring its own output
-    showed it: 27 of the 29 receipts it called recoverable were already
-    `handling_completed` by seats that sweep their own maildir. Re-opening them would
-    re-inject answered mail at fleet scale. So a completion is not evidence only when
-    nothing could have read the mail - no injection AND no read (see
-    read_at_completion). The caller passes `mail_path` when it knows where the file
-    is; without it, no read can be shown and the receipt stays suspect.
-
-    Read-only: the caller decides to reopen. A completion that follows a genuine
-    `injected` wake, or a read of the message, is evidence and stays terminal.
-    """
-    if not isinstance(receipt, dict):
-        return False
-    if receipt.get("handling_state") != "handling_completed":
-        return False
-    if receipt.get("wake_state") in INJECTED_WAKE_STATES:
-        return False
-    if read_at_completion(receipt, mail_path):
-        return False
-    attempts = receipt.get("wake_attempts")
-    return not isinstance(attempts, int) or attempts == 0
-
-
-def hand_completed_read(receipt: dict | None, mail_path: Path | None = None) -> bool:
-    """A completion that IS evidence because the mail was read, not injected.
-
-    Rev 3 (2026-11-30, A8): the terminal twin of completion_without_injection. Both
-    describe a completion with no injected wake; this one is the case where the read
-    stamp says the seat looked BEFORE it completed. Reported as its own class so a mover
-    can never mistake answered mail for recoverable work - the two differ only in that
-    stamp and its order against the completion, which is exactly the distinction a bulk
-    reader loses.
-    """
-    if not isinstance(receipt, dict):
-        return False
-    if receipt.get("handling_state") != "handling_completed":
-        return False
-    if receipt.get("wake_state") in INJECTED_WAKE_STATES:
-        return False
-    return read_at_completion(receipt, mail_path)
-
-
-def recoverable_deferred_wake(receipt: dict | None, now: float,
-                             mail_path: Path | None = None) -> bool:
+def recoverable_deferred_wake(receipt: dict | None, now: float) -> bool:
     """THE predicate: is this queued wake due for one more offer?
 
     Round 5 (2026-11-30), the single decision the dag expected from five places.
     Recoverable when the reason is a deferral of a transient refusal - structured
     (`wake_deferred: true`) or a legacy `<base>_deferred` string, both read through
-    MAILCORTEX.wake_reason - or a bare stalled reason, AND the mail is not handled
-    (a completion with no injection excepted: it is not evidence), AND the defer
-    window has passed, AND the receipt is inside REQUEUE_MAX_AGE_SECONDS, AND its
-    attempt count is below REQUEUE_MAX_ATTEMPTS.
+    MAILCORTEX.wake_reason - or a bare stalled reason, AND the defer window has passed,
+    AND the receipt is inside REQUEUE_MAX_AGE_SECONDS, AND its attempt count is below
+    REQUEUE_MAX_ATTEMPTS.
 
-    Rev 3 (2026-11-30): `mail_path` is threaded through to the completion test, so a
-    completion written after the mail was read is terminal here too - the mover and the
-    report call this one function and cannot disagree about which class a receipt is in.
+    Rev 4 (2026-11-30, Bunta's hard rule): a terminal handling receipt ends the question.
+    `handling_completed`, `handling_rejected` and `handling_failed` are the seat's own
+    statement that its turn is over, and no read evidence, wake state or attempt count
+    reopens it. The receipt test comes FIRST so the answer cannot depend on the rest.
+    Read evidence is not consulted here at all; it belongs to turn_ran_since_delivery,
+    where it can only raise an alarm.
     """
     if not isinstance(receipt, dict) or receipt.get("wake_state") != "queued":
         return False
+    if receipt.get("handling_state") in TERMINAL_HANDLING_STATES:
+        return False
     base, deferred = MAILCORTEX.wake_reason(receipt)
     if not deferred and base not in STALLED_WAKE_REASONS:
-        return False
-    handled = receipt.get("handling_state") in {"handling_completed", "handling_rejected"}
-    if handled and not completion_without_injection(receipt, mail_path):
         return False
     try:
         defer_until = float(receipt.get("wake_defer_until") or 0)
@@ -1789,22 +1774,6 @@ def recoverable_deferred_wake(receipt: dict | None, now: float,
     return attempts < REQUEUE_MAX_ATTEMPTS
 
 
-def reopened_completion_fields(receipt: dict, now: float) -> dict:
-    """The receipt fields that re-open a completion recorded with no injection.
-
-    One implementation for both movers: the watcher's requeue_stalled (mail still in
-    cur/) and the reconcile tool (mail already in new/, so only the receipt is
-    repaired). Clearing handling_state is what makes the reopen real - the scan's
-    admission skip trusts that field, and leaving it set would file the mail back into
-    terminal silence. The old disposition is kept in `handling_reopened_from`.
-    """
-    base, _deferred = MAILCORTEX.wake_reason(receipt)
-    attempts = receipt.get("wake_attempts")
-    attempts = attempts if isinstance(attempts, int) else 0
-    return {"reason": base, "wake_deferred": False, "wake_attempts": attempts + 1,
-            "wake_defer_until": 0.0, "wake_updated_at": now,
-            "handling_state": None, "handling_reopened_at": now,
-            "handling_reopened_from": "completion_without_injection"}
 
 
 # One seat, one carrier. The watcher and the one-shot reconcile tool both move mail
@@ -1874,9 +1843,12 @@ def requeue_stalled(seat: str, mailbox: Path, now: float) -> int:
 
     Round 5 (2026-11-30): the recoverability test is one predicate
     (recoverable_deferred_wake), so the structured deferral `wake_deferred: true`
-    and the legacy `<base>_deferred` string are both re-offered, the defer window
-    is honoured, and a completion recorded with no injection is reopened instead of
-    being read as terminal work.
+    and the legacy `<base>_deferred` string are both re-offered and the defer window
+    is honoured.
+
+    Rev 4 (2026-11-30): the reopen branch is gone. Bunta's hard rule makes any terminal
+    handling receipt final, so the mover never sees one the predicate cleared, and it
+    cannot re-offer answered mail whatever the read evidence says.
 
     Round 6 (2026-11-30, Ecco A6/A7): the move and its receipt write are one
     operation under the seat's move lock. The message is renamed into `new/` and
@@ -1896,8 +1868,7 @@ def requeue_stalled(seat: str, mailbox: Path, now: float) -> int:
                 continue
             mid = message_id(path)
             receipt = safe_receipt(seat, mid)
-            # Rev 3: the mover holds the file, so it can say whether the mail was read.
-            if not recoverable_deferred_wake(receipt, now, path):
+            if not recoverable_deferred_wake(receipt, now):
                 continue
             base, deferred = MAILCORTEX.wake_reason(receipt)
             attempts = receipt.get("wake_attempts")
@@ -1905,13 +1876,12 @@ def requeue_stalled(seat: str, mailbox: Path, now: float) -> int:
             destination = target / path.name.split(":2,", 1)[0]
             if destination.exists():
                 continue
-            reopened = completion_without_injection(receipt, path)
-            if reopened:
-                extra = reopened_completion_fields(receipt, now)
-            else:
-                extra = {"reason": base, "wake_deferred": False,
-                         "wake_attempts": attempts + 1, "wake_defer_until": 0.0,
-                         "wake_updated_at": now}
+            # Rev 4 (Bunta): no branch reopens a terminal receipt. A completion is the
+            # seat's statement and this mover only ever sees receipts the predicate
+            # already cleared, so the fields are one shape.
+            extra = {"reason": base, "wake_deferred": False,
+                     "wake_attempts": attempts + 1, "wake_defer_until": 0.0,
+                     "wake_updated_at": now}
             path.rename(destination)
             try:
                 MAILCORTEX.write_wake_receipt(seat, mid, "queued", **extra)
@@ -2019,7 +1989,7 @@ def scan_seats(registry: dict, adapter: object, now: float | None = None) -> int
             old = safe_receipt(seat, mid)
             # A handling disposition is independent of the last wake attempt.
             # Reconciled queued/manual mail must not reenter transport admission.
-            if old and old.get("handling_state") in {"handling_completed", "handling_rejected"}:
+            if old and old.get("handling_state") in TERMINAL_HANDLING_STATES:
                 continue
             # A deferred transient refusal is a cool-off, not a verdict: skip the mail
             # until its window closes, then offer it again with a fresh budget.
@@ -2043,7 +2013,7 @@ def scan_seats(registry: dict, adapter: object, now: float | None = None) -> int
                     continue
                 MAILCORTEX.write_wake_receipt(seat, mid, "injected", filename=path.name,
                     transport_ack=ack["state"], peer_message_id=ack["message_id"],
-                    native_accepted=False, wake_updated_at=now)
+                    native_accepted=False, wake_updated_at=now, delivered_at=now)
                 count += 1
                 continue
             parsed = BytesParser(policy=policy.default).parsebytes(path.read_bytes())
@@ -2052,6 +2022,13 @@ def scan_seats(registry: dict, adapter: object, now: float | None = None) -> int
             seen.add((seat, mid))
             if old and old["wake_state"] in {"injecting", "injected", "delivery_unknown"}:
                 if not injection_stranded(old, now):
+                    continue
+                # Rev 4 (Bunta): a wake is re-injected only when it was LOST. Evidence
+                # that a turn ran while the mail stayed unhandled is an alarm, raised at
+                # most once per message id, and never a re-injection - re-waking the seat
+                # re-asks a question its own turn declined.
+                if turn_ran_since_delivery(old, path, now):
+                    raise_lost_wake_alarm(seat, record, mid, old, now)
                     continue
                 # One re-offer per seat per scan. A pane accepts one prompt at a time, and a
                 # backlog of stranded mail is a backlog, not eight prompts: the next scan
@@ -2139,7 +2116,8 @@ def scan_seats(registry: dict, adapter: object, now: float | None = None) -> int
                     raise
                 raise WatcherError("transport delivery outcome is unknown") from error
             MAILCORTEX.write_wake_receipt(seat, mid, "injected", filename=path.name,
-                                          pane_id=pane_id, wake_updated_at=now)
+                                          pane_id=pane_id, wake_updated_at=now,
+                                          delivered_at=now)
             count += 1
             if extra.get("reply_context"):
                 pending_reply = True
@@ -2227,7 +2205,7 @@ def stale_mail(seat: str, record: dict, now: float) -> list[tuple[float, str]]:
             # watcher's ACL entry held his lane in failure backoff).
             found.append((mtime, "unreadable:" + path.name[:80]))
             continue
-        if old and (old.get("handling_state") in {"handling_completed", "handling_rejected"}
+        if old and (old.get("handling_state") in TERMINAL_HANDLING_STATES
                     or old.get("wake_state") == "injected"):
             continue
         reason = str((old or {}).get("reason") or "")
@@ -2254,7 +2232,7 @@ def stale_mail(seat: str, record: dict, now: float) -> list[tuple[float, str]]:
             continue
         if not old or old.get("wake_state") != "queued":
             continue
-        if old.get("handling_state") in {"handling_completed", "handling_rejected"}:
+        if old.get("handling_state") in TERMINAL_HANDLING_STATES:
             continue
         updated = old.get("wake_updated_at")
         if not isinstance(updated, (int, float)) or now - updated < STALE_QUEUED_SECONDS:
@@ -2316,6 +2294,71 @@ def herald_notify(event: dict) -> bool:
             os.unlink(name)
         except OSError:
             pass
+
+
+def lost_wake_event(seat: str, record: dict, mid: str, receipt: dict, now: float) -> dict:
+    """One trusted timeark.fleet-incident.v1 record for a lost-then-unhandled wake.
+
+    Rev 4 (Bunta): a wake that was delivered, whose turn ran, and whose mail is still
+    unhandled is not a lost wake - the seat saw it and did not do the work. That is the
+    operator's to know, and it is not something a re-injection fixes.
+    """
+    observed = datetime.fromtimestamp(now, timezone.utc).isoformat()
+    delivered = receipt.get("delivered_at")
+    if not isinstance(delivered, (int, float)) or isinstance(delivered, bool):
+        delivered = receipt.get("wake_updated_at")
+    age_minutes = int((now - float(delivered)) // 60) if isinstance(delivered, (int, float)) else 0
+    condition = hashlib.sha256(json.dumps([seat, mid]).encode()).hexdigest()
+    incident = "mail-wake-" + hashlib.sha256(seat.encode()).hexdigest()[:32]
+    return {
+        "schema": "timeark.fleet-incident.v1",
+        # One id per (seat, message): the receipt field is what stops a second alarm, and
+        # a stable id is what makes a retry of the SAME alarm look like a retry rather
+        # than a new incident.
+        "event_id": f"{incident}-{condition[:16]}",
+        "kind": "mail_wake_lost_unhandled",
+        "occurred_at": observed,
+        "observed_at": observed,
+        "identity": {"host": record["host"], "owner": "metsatron", "agent": seat,
+                     "account": "mailcortex", "provider": record["harness"],
+                     "endpoint": "mailcortex:" + record["mailbox"],
+                     "model": "not-applicable", "auth_scope": "seat"},
+        "incident_id": incident,
+        "state_revision": 1,
+        "evidence": {"basis": "mailbox_receipts",
+                     "source_ref": f"mailcortex:receipt:{mid}", "sha256": condition},
+        "summary": (f"wake delivered {age_minutes} min ago, a turn ran, mail still "
+                    f"unhandled; handling {receipt.get('handling_state') or 'none'}")[:180],
+        "severity": "warning",
+    }
+
+
+def raise_lost_wake_alarm(seat: str, record: dict, mid: str, receipt: dict, now: float,
+                          notify=herald_notify) -> bool:
+    """Name the seat and the message id ONCE; never re-inject and never move mail.
+
+    Rev 4 (Bunta): at most one alarm per message id. `lost_wake_alarm_at` on the receipt
+    is the guard, written only after the notification is accepted, so a Herald failure is
+    retried on the next scan instead of being silenced by a guard that was never sent.
+    The wake state, the reason and the mail are left exactly as they were.
+    """
+    if not isinstance(receipt, dict):
+        return False
+    if isinstance(receipt.get(LOST_WAKE_ALARM_FIELD), (int, float)):
+        return False
+    accepted = False
+    try:
+        accepted = bool(notify(lost_wake_event(seat, record, mid, receipt, now)))
+    except Exception:  # an alarm must never stop the wake loop
+        accepted = False
+    print(f"mailcortex-seat-watcher: seat={seat} id={mid}: wake lost and unhandled after a "
+          f"turn; alarm {'raised' if accepted else 'NOT delivered, will retry'}",
+          file=sys.stderr)
+    if not accepted:
+        return False
+    MAILCORTEX.write_wake_receipt(seat, mid, receipt.get("wake_state") or "injected",
+                                  **{LOST_WAKE_ALARM_FIELD: now})
+    return True
 
 
 def check_stale_lanes(registry: dict, now: float, notify=herald_notify) -> list[str]:
