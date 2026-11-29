@@ -529,7 +529,7 @@ def _child_alive(pid) -> bool:
 
 
 def schedule_offline_retry(owner, delays) -> bool:
-    """D4a: arm the next bounded retry of a FAILED deterministic pass.
+    """D4a + round 9 (R-0069): arm the next bounded retry of a FAILED pass.
 
     Re-arm once after delays[0] (60 s), then once after delays[1] (600 s), then
     stop: the count is never above len(delays) until a new Stop resets
@@ -537,7 +537,15 @@ def schedule_offline_retry(owner, delays) -> bool:
     through the supervisor's attempt(purpose="compact"), i.e. the deterministic
     pass only.  Every failure has already logged offline-compact:failed before
     this runs.  Returns True when a retry was armed.
+
+    Round 9 (R-0069, Telegram 11257): the armed retry is NOT a fixed clock.  It
+    may fire only after CONTINUOUS idle since it was armed -- the arming context
+    (wall time, completed-turn epoch) is recorded here and the fire path asks
+    offline_retry_continuous_idle() before running anything.  Any activity
+    cancels the armed timer (cancel() clears owner.offline_retry_timer); the
+    next Stop re-arms the normal idle timer and resets the budget.
     """
+    owner.offline_retry_timer = False
     count = int(getattr(owner, "offline_compact_retry_count", 0))
     if count >= len(delays):
         return False
@@ -555,6 +563,14 @@ def schedule_offline_retry(owner, delays) -> bool:
         return False
     delay = float(delays[count])
     owner.offline_compact_retry_count = count + 1
+    # Round 9 (R-0069): the fire path re-checks continuous idle against this
+    # arming context; a retry never runs on the delay alone.
+    owner.offline_retry_armed_at = time.time()
+    owner.offline_retry_armed_epoch = (
+        getattr(owner, "session_id", None),
+        getattr(owner, "completed_turn_epoch", None),
+    )
+    owner.offline_retry_timer = True
     reason = f"offline-compact-retry:{count + 1}"
     owner.timer_generation = int(getattr(owner, "timer_generation", 0)) + 1
     owner.timer_deadline = time.time() + delay
@@ -574,6 +590,70 @@ def schedule_offline_retry(owner, delays) -> bool:
     )
     owner._write_state()
     return True
+
+
+def _retry_activity_anchor(owner) -> float | None:
+    """The most recent activity of any kind that moves the idle window.
+
+    Same four anchors the supervisor's own _idle_anchor() uses, recomputed here
+    so a plain owner (a test fixture) needs no supervisor method.
+    """
+    values = []
+    for name in (
+        "last_normal_stop",
+        "last_local_input",
+        "last_lifecycle_activity",
+        "transcript_activity_at",
+    ):
+        value = getattr(owner, name, None)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            values.append(float(value))
+    return max(values) if values else None
+
+
+def offline_retry_continuous_idle(owner) -> tuple[bool, str]:
+    """Round 9 (R-0069, Telegram 11257): may the armed failure retry fire NOW?
+
+    A failure retry runs only after continuous idle since it was armed:
+
+    * the completed-turn epoch is unchanged (no new Stop, no prompt-submit
+      since arming) -- "epoch-changed";
+    * no turn is open, and no session/lifecycle, transcript or terminal input
+      activity happened after the arming instant -- "turn-open" /
+      "activity-<anchor>";
+    * the FULL idle window has elapsed at fire time, the same window a fresh
+      idle trigger waits for -- "idle-window-open" (or "window-unmeasured"
+      when the window cannot be proven, failing closed).
+
+    Returns (True, "continuous-idle") only when all three hold.
+    """
+    armed_at = getattr(owner, "offline_retry_armed_at", None)
+    armed_epoch = getattr(owner, "offline_retry_armed_epoch", None)
+    if not isinstance(armed_at, (int, float)) or isinstance(armed_at, bool) or armed_epoch is None:
+        return False, "not-armed"
+    if armed_epoch != (
+        getattr(owner, "session_id", None),
+        getattr(owner, "completed_turn_epoch", None),
+    ):
+        return False, "epoch-changed"
+    if getattr(owner, "turn_open", False):
+        return False, "turn-open"
+    for name in (
+        "last_lifecycle_activity",
+        "last_local_input",
+        "transcript_activity_at",
+        "last_normal_stop",
+    ):
+        value = getattr(owner, name, None)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > armed_at:
+            return False, "activity-" + name
+    window = getattr(owner, "cache_idle_seconds", None)
+    if not isinstance(window, (int, float)) or isinstance(window, bool) or window <= 0:
+        return False, "window-unmeasured"
+    anchor = _retry_activity_anchor(owner)
+    if anchor is None or time.time() - anchor < float(window):
+        return False, "idle-window-open"
+    return True, "continuous-idle"
 
 
 REFUSAL_RECHECK_SECONDS_ENV = "CLAUDE_IDLE_COMPACT_REFUSAL_RECHECK_SECONDS"

@@ -2812,6 +2812,15 @@ class Supervisor:
         # until it runs or a new turn starts; each reason is logged once.
         self.offline_refusal_recheck_count = 0
         self.offline_refusal_reasons: list[str] = []
+        # D4a + round 9 (R-0069): a FAILED pass arms a bounded retry that may
+        # fire only after continuous idle since it was armed (the fire path
+        # asks compaction_settings.offline_retry_continuous_idle); any activity
+        # cancels it (cancel() clears the flag) and the next Stop re-arms the
+        # normal idle timer and resets the budget.
+        self.offline_compact_retry_count = 0
+        self.offline_retry_timer = False
+        self.offline_retry_armed_at: float | None = None
+        self.offline_retry_armed_epoch: tuple | None = None
         # Round 7 stall alarm: the timer deadline of a fired compact timer that
         # has not run yet (cleared when the pass lands or is not due).
         self.offline_stall_due_at: float | None = None
@@ -2945,6 +2954,8 @@ class Supervisor:
             "timer_deadline": self.timer_deadline,
             "timer_kind": self.timer_kind,
             "timer_generation": self.timer_generation,
+            "offline_retry_timer": getattr(self, "offline_retry_timer", False),
+            "offline_compact_retry_count": getattr(self, "offline_compact_retry_count", 0),
             "last_cancellation_reason": self.last_cancellation_reason,
             "last_gate_rejection_reason": self.last_gate_rejection_reason,
             "last_injection_result": self.last_injection_result,
@@ -3112,6 +3123,9 @@ class Supervisor:
         self.timer_deadline = None
         self.timer_kind = None
         self.transcript_quiescence_deadline = None
+        # Round 9 (R-0069): any activity cancels a pending failure retry too;
+        # the next Stop re-arms the normal idle timer.
+        self.offline_retry_timer = False
         self.timer_generation += 1
         self.last_cancellation_reason = reason
         self.last_state_transition = f"cancelled:{reason}"
@@ -3137,6 +3151,7 @@ class Supervisor:
         self.cache_idle_seconds, self.cache_ttl_seconds, self.cache_policy = measured_cache_window(
             self.current_model if snapshot_error is None else None, self.cache_profile
         )
+        self.offline_retry_timer = False  # round 9: a normal arm is not a retry
         self.timer_generation += 1
         self.timer_deadline = self.last_normal_stop + self.cache_idle_seconds
         self.timer_kind = "compact"
@@ -3262,6 +3277,7 @@ class Supervisor:
             delay = max(delay, anchor + self.cache_idle_seconds - now())
         if self.decider_compact_hold_until and self._decider_summary_ready():
             delay = max(delay, self.decider_compact_hold_until - now())
+        self.offline_retry_timer = False  # round 9: a rearm is not a retry
         self.timer_generation += 1
         self.timer_deadline = now() + delay
         self.timer_kind = "compact"
@@ -3917,6 +3933,27 @@ class Supervisor:
                 self.last_channel_event = "transcript"
                 self._abort_recovery("transcript-activity")
                 self.rearm("transcript-activity")
+                # Round 9 (R-0069): a channel-delivered prompt -- a user record
+                # carrying an inbound channel tag -- is a prompt turn even when
+                # no UserPromptSubmit hook fires for it.  Without this the
+                # gate saw the seat as NOT active mid-conversation (30 Nov
+                # ~00:00) and a failure retry ran under a live channel turn.
+                # The tag is a bounded label, never message content.
+                entry_channel = entry.get("channel")
+                if (
+                    isinstance(entry_channel, str)
+                    and entry_channel.strip()
+                    and entry_channel.strip() != self.channel
+                    and re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", entry_channel.strip())
+                ):
+                    self.status = "active"
+                    self.turn_open = True
+                    self.activity_only_active = False
+                    self._guard_log(
+                        "channel-prompt-turn-open",
+                        channel=entry_channel.strip()[:64],
+                        completed_turn_epoch=self.completed_turn_epoch,
+                    )
 
     def _record_transcript_activity(self) -> None:
         """Tail the transcript after inotify or fallback-poll notification."""
@@ -5026,6 +5063,30 @@ class Supervisor:
             self.last_gate_rejection_reason = "stale-timer"
             self._guard_log("gate-refused", purpose=purpose, reason="stale-timer")
             return False
+        # Round 9 (R-0069, Telegram 11257): a FAILURE retry never runs on its
+        # fixed 60 s/600 s clock alone.  It must have been continuously idle
+        # since it was armed -- same completed-turn epoch, no prompt-submit,
+        # session, transcript or terminal activity since arming -- AND the
+        # full idle window must have elapsed at fire time.  Any activity
+        # already cancelled the armed timer; this gate also catches what no
+        # event reported (a channel-delivered prompt, 30 Nov ~00:00) and
+        # refuses instead of running.  The next Stop re-arms the normal idle
+        # timer, which already waits for the full idle window.
+        if expected_generation is not None and getattr(self, "offline_retry_timer", False):
+            self.offline_retry_timer = False
+            _rs = _compaction_settings_module()
+            if _rs is None:
+                retry_ok, retry_reason = False, "settings-lib-missing"
+            else:
+                retry_ok, retry_reason = _rs.offline_retry_continuous_idle(self)
+            if not retry_ok:
+                reason = f"retry-{retry_reason}"
+                self.last_gate_rejection_reason = reason
+                self.last_state_transition = f"gate-refused:{reason}"
+                self._guard_log("gate-refused", purpose=purpose, reason=reason)
+                self._debug(f"retry-refused:{reason} channel={short_id(self.channel)}")
+                self._write_state()
+                return False
         if (purpose == "compact" and expected_generation is not None
                 and not self._refresh_cache_policy_for_action()):
             return False

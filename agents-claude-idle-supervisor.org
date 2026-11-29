@@ -3032,6 +3032,15 @@ class Supervisor:
         # until it runs or a new turn starts; each reason is logged once.
         self.offline_refusal_recheck_count = 0
         self.offline_refusal_reasons: list[str] = []
+        # D4a + round 9 (R-0069): a FAILED pass arms a bounded retry that may
+        # fire only after continuous idle since it was armed (the fire path
+        # asks compaction_settings.offline_retry_continuous_idle); any activity
+        # cancels it (cancel() clears the flag) and the next Stop re-arms the
+        # normal idle timer and resets the budget.
+        self.offline_compact_retry_count = 0
+        self.offline_retry_timer = False
+        self.offline_retry_armed_at: float | None = None
+        self.offline_retry_armed_epoch: tuple | None = None
         # Round 7 stall alarm: the timer deadline of a fired compact timer that
         # has not run yet (cleared when the pass lands or is not due).
         self.offline_stall_due_at: float | None = None
@@ -3165,6 +3174,8 @@ class Supervisor:
             "timer_deadline": self.timer_deadline,
             "timer_kind": self.timer_kind,
             "timer_generation": self.timer_generation,
+            "offline_retry_timer": getattr(self, "offline_retry_timer", False),
+            "offline_compact_retry_count": getattr(self, "offline_compact_retry_count", 0),
             "last_cancellation_reason": self.last_cancellation_reason,
             "last_gate_rejection_reason": self.last_gate_rejection_reason,
             "last_injection_result": self.last_injection_result,
@@ -3332,6 +3343,9 @@ class Supervisor:
         self.timer_deadline = None
         self.timer_kind = None
         self.transcript_quiescence_deadline = None
+        # Round 9 (R-0069): any activity cancels a pending failure retry too;
+        # the next Stop re-arms the normal idle timer.
+        self.offline_retry_timer = False
         self.timer_generation += 1
         self.last_cancellation_reason = reason
         self.last_state_transition = f"cancelled:{reason}"
@@ -3357,6 +3371,7 @@ class Supervisor:
         self.cache_idle_seconds, self.cache_ttl_seconds, self.cache_policy = measured_cache_window(
             self.current_model if snapshot_error is None else None, self.cache_profile
         )
+        self.offline_retry_timer = False  # round 9: a normal arm is not a retry
         self.timer_generation += 1
         self.timer_deadline = self.last_normal_stop + self.cache_idle_seconds
         self.timer_kind = "compact"
@@ -3482,6 +3497,7 @@ class Supervisor:
             delay = max(delay, anchor + self.cache_idle_seconds - now())
         if self.decider_compact_hold_until and self._decider_summary_ready():
             delay = max(delay, self.decider_compact_hold_until - now())
+        self.offline_retry_timer = False  # round 9: a rearm is not a retry
         self.timer_generation += 1
         self.timer_deadline = now() + delay
         self.timer_kind = "compact"
@@ -4140,6 +4156,27 @@ class Supervisor:
                 self.last_channel_event = "transcript"
                 self._abort_recovery("transcript-activity")
                 self.rearm("transcript-activity")
+                # Round 9 (R-0069): a channel-delivered prompt -- a user record
+                # carrying an inbound channel tag -- is a prompt turn even when
+                # no UserPromptSubmit hook fires for it.  Without this the
+                # gate saw the seat as NOT active mid-conversation (30 Nov
+                # ~00:00) and a failure retry ran under a live channel turn.
+                # The tag is a bounded label, never message content.
+                entry_channel = entry.get("channel")
+                if (
+                    isinstance(entry_channel, str)
+                    and entry_channel.strip()
+                    and entry_channel.strip() != self.channel
+                    and re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", entry_channel.strip())
+                ):
+                    self.status = "active"
+                    self.turn_open = True
+                    self.activity_only_active = False
+                    self._guard_log(
+                        "channel-prompt-turn-open",
+                        channel=entry_channel.strip()[:64],
+                        completed_turn_epoch=self.completed_turn_epoch,
+                    )
 
     def _record_transcript_activity(self) -> None:
         """Tail the transcript after inotify or fallback-poll notification."""
@@ -5252,6 +5289,30 @@ class Supervisor:
             self.last_gate_rejection_reason = "stale-timer"
             self._guard_log("gate-refused", purpose=purpose, reason="stale-timer")
             return False
+        # Round 9 (R-0069, Telegram 11257): a FAILURE retry never runs on its
+        # fixed 60 s/600 s clock alone.  It must have been continuously idle
+        # since it was armed -- same completed-turn epoch, no prompt-submit,
+        # session, transcript or terminal activity since arming -- AND the
+        # full idle window must have elapsed at fire time.  Any activity
+        # already cancelled the armed timer; this gate also catches what no
+        # event reported (a channel-delivered prompt, 30 Nov ~00:00) and
+        # refuses instead of running.  The next Stop re-arms the normal idle
+        # timer, which already waits for the full idle window.
+        if expected_generation is not None and getattr(self, "offline_retry_timer", False):
+            self.offline_retry_timer = False
+            _rs = _compaction_settings_module()
+            if _rs is None:
+                retry_ok, retry_reason = False, "settings-lib-missing"
+            else:
+                retry_ok, retry_reason = _rs.offline_retry_continuous_idle(self)
+            if not retry_ok:
+                reason = f"retry-{retry_reason}"
+                self.last_gate_rejection_reason = reason
+                self.last_state_transition = f"gate-refused:{reason}"
+                self._guard_log("gate-refused", purpose=purpose, reason=reason)
+                self._debug(f"retry-refused:{reason} channel={short_id(self.channel)}")
+                self._write_state()
+                return False
         if (purpose == "compact" and expected_generation is not None
                 and not self._refresh_cache_policy_for_action()):
             return False
@@ -9571,8 +9632,12 @@ def _group_summary(count: int, chars: int, members: list[Candidate], texts: dict
     """A deterministic summary of what a group contains: no model, no guessing.
 
     What a reader needs from a summary is what the blocks WERE: which files they
-    touched and how they began.  Both are read off the text itself, so the summary
-    cannot drift from the content it describes.
+    touched.  That is read off the text itself, so the summary cannot drift from
+    the content it describes.  Round 9 (Telegram 11253): the summary carries NO
+    per-block preview text -- no verbatim first lines of member blocks.  The
+    index is the store and keeps the full block bodies byte-exact; the pointer
+    stub that travels in the transcript stays minimal (counts and file paths
+    only), so no block content rides in a pointer.
     """
     paths: list[str] = []
     for candidate in members:
@@ -9581,21 +9646,9 @@ def _group_summary(count: int, chars: int, members: list[Candidate], texts: dict
                 paths.append(match)
         if len(paths) >= 4:
             break
-    heads: list[str] = []
-    seen: set[str] = set()
-    for candidate in members:
-        first = next((line.strip() for line in texts.get(candidate.key, "").splitlines() if line.strip()), "")
-        first = " ".join(first.split())[:60]
-        if first and first not in seen:
-            seen.add(first)
-            heads.append(first)
-        if len(heads) >= 2:
-            break
     parts = ["{} blocks, {:,} chars".format(count, chars)]
     if paths:
         parts.append("files: " + ", ".join(paths[:4]))
-    if heads:
-        parts.append('begins: "' + '" / "'.join(heads) + '"')
     summary = "; ".join(parts)
     return summary[:POINTER_GROUP_MAX_SUMMARY_CHARS]
 
@@ -13667,6 +13720,7 @@ class OfflineCompactModeTests(AlarmLeakGuard):
         self.assertIsNotNone(obj.timer_deadline)
         self.assertEqual(obj.timer_kind, "compact")
 
+
     # -- D3c: settings env blocks that re-enable a native knob ---------------
 
     def test_native_compaction_env_conflicts_are_named_by_file_and_key_only(self):
@@ -14142,6 +14196,283 @@ class OfflineCompactModeTests(AlarmLeakGuard):
             [item["role"] for item in report["harness_files"]], ["global", "scope"]
         )
         self.assertEqual(obj.current_tokens, report["total_reload_tokens"])
+
+
+class FailureRetryIdleGateTests(AlarmLeakGuard):
+    """Round 9 (R-0069, Telegram 11257): a failure retry never runs while the
+    seat has been busy.
+
+    A retry armed by schedule_offline_retry fires only after CONTINUOUS idle
+    since it was armed -- same completed-turn epoch, no prompt-submit, session,
+    transcript or terminal activity since arming -- and only once the full idle
+    window has elapsed at fire time.  Any activity cancels the pending retry;
+    the next Stop re-arms the normal idle timer.  A channel-delivered prompt
+    (a transcript user record with an inbound channel tag, no UserPromptSubmit
+    hook) marks the seat active so the gate never sees it idle mid-conversation
+    (the 30 Nov ~00:00 retry that alarmed under a live channel turn).
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "claude_warm_retry_idle_gate")
+        cls.module = cls.warm._offline_compact_module()
+        assert cls.module is not None and cls.module.__file__ == str(MODULE)
+        cls.settings = cls.warm._compaction_settings_module()
+        assert cls.settings is not None
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.directory.name)
+        self.harnesses = []
+
+    def tearDown(self):
+        for harness in self.harnesses:
+            harness.close()
+        self.directory.cleanup()
+
+    def harness(self, **kwargs) -> Harness:
+        harness = Harness(self.warm, self.tmp / ("h%d" % len(self.harnesses)), **kwargs)
+        self.harnesses.append(harness)
+        return harness
+
+    def failing_harness(self, **kwargs) -> Harness:
+        """A harness whose deterministic pass always fails (compactor error)."""
+        harness = self.harness(mode="deterministic", **kwargs)
+        real_compact = self.module.compact
+
+        def boom(*args, **kw):
+            raise RuntimeError("compactor exploded")
+
+        self.module.compact = boom
+        self.addCleanup(setattr, self.module, "compact", real_compact)
+        return harness
+
+    def armed_retry(self):
+        """Fail once so retry 1 is armed; return (harness, obj, generation)."""
+        harness = self.failing_harness()
+        obj = harness.obj
+        self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+        self.assertEqual(obj.offline_compact_retry_count, 1)
+        self.assertIsNotNone(obj.timer_deadline)
+        self.assertTrue(obj.offline_retry_timer)
+        self.assertIsNotNone(obj.offline_retry_armed_at)
+        self.assertEqual(
+            obj.offline_retry_armed_epoch, (obj.session_id, obj.completed_turn_epoch)
+        )
+        return harness, obj, obj.timer_generation
+
+    def fire(self, obj, gen):
+        """Fire the armed timer the way the run loop does: consume the deadline,
+        then call attempt with the armed generation."""
+        obj.timer_deadline = None
+        obj.timer_kind = None
+        return obj.attempt(expected_generation=gen, command="/compact", purpose="compact")
+
+    def test_retry_armed_then_prompt_submit_cancels_it(self):
+        harness, obj, _gen = self.armed_retry()
+        obj.hold_timer = None
+        obj.dialog_timer = None
+        reply = obj._handle_event(
+            {
+                "kind": "event",
+                "channel": obj.channel,
+                "event": "user-prompt-submit",
+                "session_id": obj.session_id,
+            }
+        )
+        self.assertTrue(reply.get("ok"))
+        self.assertEqual(obj.status, "active")
+        self.assertTrue(obj.turn_open)
+        # the pending retry is cancelled: no timer, no retry flag
+        self.assertIsNone(obj.timer_deadline)
+        self.assertFalse(obj.offline_retry_timer)
+        # and the next Stop resets the budget and re-arms the normal idle timer
+        reply = obj._handle_event(
+            {
+                "kind": "event",
+                "channel": obj.channel,
+                "event": "stop",
+                "session_id": obj.session_id,
+                "stop_hook_active": False,
+            }
+        )
+        self.assertTrue(reply.get("ok"))
+        self.assertEqual(obj.offline_compact_retry_count, 0)
+        self.assertEqual(obj.status, "idle")
+        self.assertFalse(obj.turn_open)
+
+    def test_retry_with_activity_in_between_never_fires(self):
+        for field, reason in [
+            ("last_lifecycle_activity", "retry-activity-last_lifecycle_activity"),
+            ("last_local_input", "retry-activity-last_local_input"),
+            ("transcript_activity_at", "retry-activity-transcript_activity_at"),
+            ("last_normal_stop", "retry-activity-last_normal_stop"),
+        ]:
+            harness, obj, gen = self.armed_retry()
+            setattr(obj, field, time.time())  # activity AFTER it was armed
+            failures = len(obj.guard.find("offline-compact:failed"))
+            self.assertFalse(self.fire(obj, gen), field)
+            self.assertEqual(obj.last_gate_rejection_reason, reason, field)
+            # the pass did NOT run again: no new failure, nothing injected
+            self.assertEqual(len(obj.guard.find("offline-compact:failed")), failures, field)
+            self.assertEqual(read_written(harness.read_fd), b"", field)
+
+    def test_retry_refused_on_epoch_change_open_turn_or_open_window(self):
+        harness, obj, gen = self.armed_retry()
+        obj.completed_turn_epoch += 1  # a new Stop happened since arming
+        self.assertFalse(self.fire(obj, gen))
+        self.assertEqual(obj.last_gate_rejection_reason, "retry-epoch-changed")
+
+        harness, obj, gen = self.armed_retry()
+        obj.turn_open = True  # a prompt turn is open
+        self.assertFalse(self.fire(obj, gen))
+        self.assertEqual(obj.last_gate_rejection_reason, "retry-turn-open")
+
+        harness, obj, gen = self.armed_retry()
+        # no activity since arming, but the anchors are still inside the idle
+        # window at fire time: the full window has NOT elapsed
+        obj.last_normal_stop = obj.offline_retry_armed_at - 1.0
+        obj.last_lifecycle_activity = None
+        self.assertFalse(self.fire(obj, gen))
+        self.assertEqual(obj.last_gate_rejection_reason, "retry-idle-window-open")
+
+    def test_retry_after_an_uninterrupted_idle_stretch_fires(self):
+        harness, obj, gen = self.armed_retry()
+        # continuous idle since arming, and the full window elapsed at fire time
+        window = obj.cache_idle_seconds
+        old = time.time() - window - 30
+        obj.last_normal_stop = old
+        obj.last_lifecycle_activity = old
+        obj.last_local_input = None
+        obj.transcript_activity_at = None
+        self.assertTrue(obj.offline_retry_timer)
+        failures = len(obj.guard.find("offline-compact:failed"))
+        # the retry FIRED: the deterministic pass ran again (and failed again)
+        self.assertFalse(self.fire(obj, gen))
+        self.assertEqual(len(obj.guard.find("offline-compact:failed")), failures + 1)
+        self.assertEqual(obj.offline_compact_retry_count, 2)
+        self.assertTrue(obj.offline_retry_timer)  # retry 2 armed by the new failure
+
+    def test_channel_delivered_prompt_marks_the_seat_active_and_cancels_the_retry(self):
+        harness = self.failing_harness()
+        obj = harness.obj
+        obj.hold_timer = None
+        obj.dialog_timer = None
+        # a normal Stop boundary first (resets the transcript cursor to the end)
+        reply = obj._handle_event(
+            {
+                "kind": "event",
+                "channel": obj.channel,
+                "event": "stop",
+                "session_id": obj.session_id,
+                "stop_hook_active": False,
+            }
+        )
+        self.assertTrue(reply.get("ok"))
+        obj.transcript_quiescence_deadline = None
+        # a failure arms the retry (cache made cold, as the Stop boundary left it)
+        obj.last_normal_stop = time.time() - 100
+        obj.last_lifecycle_activity = time.time() - 100
+        self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+        self.assertTrue(obj.offline_retry_timer)
+        self.assertIsNotNone(obj.timer_deadline)
+        # a channel-delivered prompt arrives as a transcript user record with an
+        # inbound channel tag -- no UserPromptSubmit hook fires for it
+        with harness.transcript.open("a", encoding="utf-8") as stream:
+            stream.write(
+                json.dumps(
+                    {
+                        "type": "user",
+                        "uuid": str(uuid.uuid4()),
+                        "channel": "telegram",
+                        "message": {"role": "user", "content": "operator ping"},
+                    }
+                )
+                + "\n"
+            )
+        obj._tail_transcript()
+        # the seat is now ACTIVE with an open turn: the gate can no longer see
+        # it as idle mid-conversation (the 30 Nov ~00:00 shape)
+        self.assertEqual(obj.status, "active")
+        self.assertTrue(obj.turn_open)
+        self.assertFalse(obj.activity_only_active)
+        self.assertIn("channel-prompt-turn-open", obj.guard.names())
+        # the pending retry was cancelled by the activity
+        self.assertIsNone(obj.timer_deadline)
+        self.assertFalse(obj.offline_retry_timer)
+        # and even a fired generation is refused as session-active, not run
+        failures = len(obj.guard.find("offline-compact:failed"))
+        self.assertFalse(self.fire(obj, obj.timer_generation))
+        self.assertEqual(obj.last_gate_rejection_reason, "session-active")
+        self.assertEqual(len(obj.guard.find("offline-compact:failed")), failures)
+        self.assertEqual(read_written(harness.read_fd), b"")
+
+    def test_offline_retry_continuous_idle_gate_reasons(self):
+        import types
+        from unittest import mock
+
+        mod = self.settings
+        base = dict(
+            session_id="s",
+            completed_turn_epoch=3,
+            turn_open=False,
+            last_normal_stop=1000.0,
+            last_local_input=None,
+            last_lifecycle_activity=1000.0,
+            transcript_activity_at=None,
+            cache_idle_seconds=60.0,
+            offline_retry_armed_at=1010.0,
+            offline_retry_armed_epoch=("s", 3),
+        )
+
+        def owner(**overrides):
+            return types.SimpleNamespace(**{**base, **overrides})
+
+        with mock.patch.object(mod, "time") as clock:
+            clock.time.return_value = 1070.0  # full 60 s window elapsed
+            self.assertEqual(mod.offline_retry_continuous_idle(owner()), (True, "continuous-idle"))
+            clock.time.return_value = 1030.0  # window still open at fire time
+            self.assertEqual(
+                mod.offline_retry_continuous_idle(owner()), (False, "idle-window-open")
+            )
+        self.assertEqual(
+            mod.offline_retry_continuous_idle(owner(offline_retry_armed_at=None)),
+            (False, "not-armed"),
+        )
+        self.assertEqual(
+            mod.offline_retry_continuous_idle(owner(offline_retry_armed_epoch=("s", 4))),
+            (False, "epoch-changed"),
+        )
+        self.assertEqual(
+            mod.offline_retry_continuous_idle(owner(completed_turn_epoch=4)),
+            (False, "epoch-changed"),
+        )
+        self.assertEqual(
+            mod.offline_retry_continuous_idle(owner(turn_open=True)), (False, "turn-open")
+        )
+        self.assertEqual(
+            mod.offline_retry_continuous_idle(owner(last_lifecycle_activity=1020.0)),
+            (False, "activity-last_lifecycle_activity"),
+        )
+        self.assertEqual(
+            mod.offline_retry_continuous_idle(owner(last_local_input=1020.0)),
+            (False, "activity-last_local_input"),
+        )
+        self.assertEqual(
+            mod.offline_retry_continuous_idle(owner(transcript_activity_at=1020.0)),
+            (False, "activity-transcript_activity_at"),
+        )
+        self.assertEqual(
+            mod.offline_retry_continuous_idle(owner(last_normal_stop=1020.0)),
+            (False, "activity-last_normal_stop"),
+        )
+        self.assertEqual(
+            mod.offline_retry_continuous_idle(owner(cache_idle_seconds=None)),
+            (False, "window-unmeasured"),
+        )
+
+
+
 
 
 class StubRanker:
@@ -16023,7 +16354,7 @@ def _child_alive(pid) -> bool:
 
 
 def schedule_offline_retry(owner, delays) -> bool:
-    """D4a: arm the next bounded retry of a FAILED deterministic pass.
+    """D4a + round 9 (R-0069): arm the next bounded retry of a FAILED pass.
 
     Re-arm once after delays[0] (60 s), then once after delays[1] (600 s), then
     stop: the count is never above len(delays) until a new Stop resets
@@ -16031,7 +16362,15 @@ def schedule_offline_retry(owner, delays) -> bool:
     through the supervisor's attempt(purpose="compact"), i.e. the deterministic
     pass only.  Every failure has already logged offline-compact:failed before
     this runs.  Returns True when a retry was armed.
+
+    Round 9 (R-0069, Telegram 11257): the armed retry is NOT a fixed clock.  It
+    may fire only after CONTINUOUS idle since it was armed -- the arming context
+    (wall time, completed-turn epoch) is recorded here and the fire path asks
+    offline_retry_continuous_idle() before running anything.  Any activity
+    cancels the armed timer (cancel() clears owner.offline_retry_timer); the
+    next Stop re-arms the normal idle timer and resets the budget.
     """
+    owner.offline_retry_timer = False
     count = int(getattr(owner, "offline_compact_retry_count", 0))
     if count >= len(delays):
         return False
@@ -16049,6 +16388,14 @@ def schedule_offline_retry(owner, delays) -> bool:
         return False
     delay = float(delays[count])
     owner.offline_compact_retry_count = count + 1
+    # Round 9 (R-0069): the fire path re-checks continuous idle against this
+    # arming context; a retry never runs on the delay alone.
+    owner.offline_retry_armed_at = time.time()
+    owner.offline_retry_armed_epoch = (
+        getattr(owner, "session_id", None),
+        getattr(owner, "completed_turn_epoch", None),
+    )
+    owner.offline_retry_timer = True
     reason = f"offline-compact-retry:{count + 1}"
     owner.timer_generation = int(getattr(owner, "timer_generation", 0)) + 1
     owner.timer_deadline = time.time() + delay
@@ -16068,6 +16415,70 @@ def schedule_offline_retry(owner, delays) -> bool:
     )
     owner._write_state()
     return True
+
+
+def _retry_activity_anchor(owner) -> float | None:
+    """The most recent activity of any kind that moves the idle window.
+
+    Same four anchors the supervisor's own _idle_anchor() uses, recomputed here
+    so a plain owner (a test fixture) needs no supervisor method.
+    """
+    values = []
+    for name in (
+        "last_normal_stop",
+        "last_local_input",
+        "last_lifecycle_activity",
+        "transcript_activity_at",
+    ):
+        value = getattr(owner, name, None)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            values.append(float(value))
+    return max(values) if values else None
+
+
+def offline_retry_continuous_idle(owner) -> tuple[bool, str]:
+    """Round 9 (R-0069, Telegram 11257): may the armed failure retry fire NOW?
+
+    A failure retry runs only after continuous idle since it was armed:
+
+    * the completed-turn epoch is unchanged (no new Stop, no prompt-submit
+      since arming) -- "epoch-changed";
+    * no turn is open, and no session/lifecycle, transcript or terminal input
+      activity happened after the arming instant -- "turn-open" /
+      "activity-<anchor>";
+    * the FULL idle window has elapsed at fire time, the same window a fresh
+      idle trigger waits for -- "idle-window-open" (or "window-unmeasured"
+      when the window cannot be proven, failing closed).
+
+    Returns (True, "continuous-idle") only when all three hold.
+    """
+    armed_at = getattr(owner, "offline_retry_armed_at", None)
+    armed_epoch = getattr(owner, "offline_retry_armed_epoch", None)
+    if not isinstance(armed_at, (int, float)) or isinstance(armed_at, bool) or armed_epoch is None:
+        return False, "not-armed"
+    if armed_epoch != (
+        getattr(owner, "session_id", None),
+        getattr(owner, "completed_turn_epoch", None),
+    ):
+        return False, "epoch-changed"
+    if getattr(owner, "turn_open", False):
+        return False, "turn-open"
+    for name in (
+        "last_lifecycle_activity",
+        "last_local_input",
+        "transcript_activity_at",
+        "last_normal_stop",
+    ):
+        value = getattr(owner, name, None)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > armed_at:
+            return False, "activity-" + name
+    window = getattr(owner, "cache_idle_seconds", None)
+    if not isinstance(window, (int, float)) or isinstance(window, bool) or window <= 0:
+        return False, "window-unmeasured"
+    anchor = _retry_activity_anchor(owner)
+    if anchor is None or time.time() - anchor < float(window):
+        return False, "idle-window-open"
+    return True, "continuous-idle"
 
 
 REFUSAL_RECHECK_SECONDS_ENV = "CLAUDE_IDLE_COMPACT_REFUSAL_RECHECK_SECONDS"
