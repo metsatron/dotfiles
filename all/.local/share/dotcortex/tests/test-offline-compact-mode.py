@@ -18,6 +18,7 @@ import os
 import re
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -203,6 +204,14 @@ class Harness:
         obj.state_root = self.state_dir  # D3a: a --settings FILE is verified, never copied here
         obj.rearm_count = 0
         obj.offline_compact_retry_count = 0  # D4a
+        # Round 7 fixture fields, mirroring Supervisor.__init__.
+        obj.turn_open = False
+        obj.activity_only_active = False
+        obj.offline_refusal_recheck_count = 0
+        obj.offline_refusal_reasons = []
+        obj.offline_stall_due_at = None
+        obj.cache_profile = "long"
+        obj.current_context_window_tokens = None
         obj.lifecycle_health = "wired"
         obj.completed_turn_epoch = 0
         obj.argv = ["claude", "--resume", SESSION]
@@ -2543,6 +2552,174 @@ class CapacityTriggerTests(AlarmLeakGuard):
                 outcome,reason=self.warm.Supervisor._offline_compact_attempt(owner)
             self.assertEqual((outcome,reason),("refused","pending-input-or-pty"),patch)
             self.assertNotIn("start",events,patch)
+
+
+class Round7IdleNeverSilentlySkippedTests(AlarmLeakGuard):
+    """Round 7 (Telegram 11235): a refused idle compaction re-checks until it
+    runs; hold-denied and background work never wedge the seat active; a seat
+    armed and due but unrun past OFFLINE_STALL_SECONDS raises one alert."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "claude_warm_round7")
+        cls.module = cls.warm._offline_compact_module()
+        assert cls.module is not None and cls.module.__file__ == str(MODULE)
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.directory.name)
+        self.harnesses = []
+
+    def tearDown(self):
+        for harness in self.harnesses:
+            harness.close()
+        self.directory.cleanup()
+
+    def harness(self, **kwargs) -> Harness:
+        harness = Harness(self.warm, self.tmp, **kwargs)
+        self.harnesses.append(harness)
+        return harness
+
+    def test_hold_denied_turn_end_leaves_status_idle_and_arms_the_next_timer(self):
+        # The measured failure (Auryn, 29 Nov): a turn ended by a timed-out
+        # approval fires no Stop; the seat must still return to idle and arm.
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        obj.status = "active"
+        obj.turn_open = True  # the denied turn's prompt-submit
+        obj.cache_idle_seconds = 60
+        obj.last_normal_stop = time.time() - 100
+        obj._mark_turn_ended("hold-denied")
+        self.assertEqual(obj.status, "idle")
+        self.assertFalse(obj.turn_open)
+        self.assertFalse(obj.activity_only_active)
+        self.assertIn("offline-compact:turn-ended", obj.guard.names())
+        self.assertIsNotNone(obj.transcript_quiescence_deadline)
+        # the normal quiescence path arms the next timer
+        obj._complete_transcript_quiescence()
+        self.assertIsNotNone(obj.timer_deadline)
+        self.assertEqual(obj.timer_kind, "compact")
+        self.assertIn("armed", obj.guard.names())
+
+    def test_live_background_bash_child_does_not_block_the_run(self):
+        # A background shell in the child's process tree (and the Notification
+        # that reports it) must not keep the seat active for compaction; the
+        # relaunch records it in the guard log and the handover note.
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        child = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        try:
+            obj.pid = os.getpid()  # the sleep runs as a descendant of it
+            obj.status = "active"
+            obj.activity_only_active = True  # only a background Notification
+            obj.turn_open = False
+            obj.cache_idle_seconds = 60
+            obj.last_normal_stop = time.time() - 100  # cold cache: due
+            self.assertTrue(obj.attempt(obj.timer_generation))
+            tasks = obj.guard.find("offline-compact:background-tasks")
+            self.assertEqual(len(tasks), 1, obj.guard.events)
+            named = tasks[0]["tasks"]
+            self.assertTrue(any("sleep" in item["command"] for item in named), named)
+            self.assertEqual(tasks[0]["count"], len(named))
+            relaunched = obj.guard.find("offline-compact:relaunched")
+            self.assertEqual(len(relaunched), 1)
+            self.assertEqual(relaunched[0]["background_tasks"], named)
+            notes = list((self.tmp / "state").rglob("handover.json"))
+            self.assertEqual(len(notes), 1)
+            note = json.loads(notes[0].read_text(encoding="utf-8"))
+            self.assertEqual(note["ended_by"], "offline-compaction-relaunch")
+            self.assertEqual(note["tasks"], named)
+            self.assertEqual(len(obj.launches), 1)
+            self.assertEqual(read_written(harness.read_fd), b"")
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+
+    def test_session_active_refusal_rechecks_and_runs_once_idle(self):
+        # A fired timer refused with session-active is never terminal: it
+        # re-checks (each reason logged once) and runs once the turn ends.
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        obj.status = "active"
+        obj.turn_open = True  # a genuinely open turn
+        obj.cache_idle_seconds = 60
+        obj.last_normal_stop = time.time() - 100  # cold: due
+        self.assertFalse(obj.attempt(obj.timer_generation))
+        refused = obj.guard.find("offline-compact:refused")
+        self.assertEqual([r["reason"] for r in refused], ["session-active"])
+        self.assertEqual(obj.offline_refusal_recheck_count, 1)
+        self.assertIsNotNone(obj.timer_deadline)
+        self.assertEqual(obj.timer_kind, "compact")
+        rearmed = [f for e, f in obj.guard.events if e == "rearmed"]
+        self.assertTrue(rearmed and rearmed[-1]["reason"].startswith("offline-compact-recheck:"))
+        # the re-check fires (the run loop clears the one-shot timer first) and
+        # is refused again: the same reason is NOT logged twice
+        obj.timer_deadline = None
+        obj.timer_kind = None
+        self.assertFalse(obj.attempt(obj.timer_generation))
+        refused = obj.guard.find("offline-compact:refused")
+        self.assertEqual([r["reason"] for r in refused], ["session-active"])
+        self.assertEqual(obj.offline_refusal_recheck_count, 2)
+        # the turn ends (Stop boundary / hold-denied): the re-check now runs
+        obj.status = "idle"
+        obj.turn_open = False
+        obj.timer_deadline = None
+        obj.timer_kind = None
+        self.assertTrue(obj.attempt(obj.timer_generation))
+        self.assertIn("offline-compact:relaunched", obj.guard.names())
+        self.assertEqual(len(harness.installed_sessions()), 1)
+        self.assertEqual(read_written(harness.read_fd), b"")
+
+    def test_size_trigger_at_eighty_percent_refused_once_then_runs_on_recheck(self):
+        # The 80% size trigger gets the same rule: refused once (pending
+        # input), then it runs on the re-check.
+        harness = self.harness(mode="deterministic", tokens=170_000)
+        obj = harness.obj
+        obj.current_context_window_tokens = 200_000  # 80% = 160_000
+        obj.cache_idle_seconds = 3300  # warm cache: only the size trigger is due
+        obj.last_normal_stop = time.time() - 30
+        obj.mailcortex_input_dirty = True  # queued input refuses the pass
+        self.assertFalse(obj.attempt(obj.timer_generation))
+        refused = obj.guard.find("offline-compact:refused")
+        self.assertEqual([r["reason"] for r in refused], ["pending-input-or-pty"])
+        self.assertEqual(obj.offline_refusal_recheck_count, 1)
+        self.assertIsNotNone(obj.timer_deadline)
+        self.assertEqual(obj.timer_kind, "compact")
+        # the re-check fires with the input gone: the size trigger runs
+        obj.mailcortex_input_dirty = False
+        obj.timer_deadline = None
+        obj.timer_kind = None
+        self.assertTrue(obj.attempt(obj.timer_generation))
+        trigger = obj.guard.find("offline-compact:trigger")[-1]
+        self.assertTrue(trigger["due"])
+        self.assertEqual(trigger["trigger"], "size-trigger")
+        self.assertEqual(len(harness.installed_sessions()), 1)
+        self.assertEqual(read_written(harness.read_fd), b"")
+
+    def test_stalled_alarm_fires_once(self):
+        # Armed and due but unrun past OFFLINE_STALL_SECONDS: exactly one
+        # offline-compact:stalled operator alert, with the last refusal reason.
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        self.assertIn("offline-compact:stalled", self.warm.OPERATOR_ALERT_EVENTS)
+        obj.offline_stall_due_at = time.time() - self.warm.OFFLINE_STALL_SECONDS - 30
+        obj.last_gate_rejection_reason = "session-active"
+        obj.offline_refusal_recheck_count = 3
+        obj._check_offline_stall()
+        stalled = obj.guard.find("offline-compact:stalled")
+        self.assertEqual(len(stalled), 1)
+        self.assertEqual(stalled[0]["reason"], "session-active")
+        self.assertEqual(stalled[0]["rechecks"], 3)
+        self.assertGreater(stalled[0]["stalled_seconds"], self.warm.OFFLINE_STALL_SECONDS)
+        # a second tick does not raise a second alarm
+        obj._check_offline_stall()
+        self.assertEqual(len(obj.guard.find("offline-compact:stalled")), 1)
+        # a not-yet-stalled timer stays quiet
+        obj.offline_stall_due_at = time.time() - 1
+        obj._check_offline_stall()
+        self.assertEqual(len(obj.guard.find("offline-compact:stalled")), 1)
 
 
 if __name__ == "__main__":

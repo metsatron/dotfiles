@@ -619,6 +619,18 @@ COMPACT_RETRY_SECONDS = env_int("CLAUDE_IDLE_COMPACT_RETRY_SECONDS", 5 * 60, 1)
 COMPACT_TIMEOUT_SECONDS = env_int("CLAUDE_IDLE_COMPACT_TIMEOUT_SECONDS", 15 * 60, 1)
 # D4a: a failed pass retries once after 60 s, then once after 600 s.
 OFFLINE_COMPACT_RETRY_DELAYS = (60.0, 600.0)
+# Round 7: a REFUSED fired trigger (idle or size) is never terminal either --
+# it re-checks every OFFLINE_REFUSAL_RECHECK_SECONDS until it runs or a
+# genuinely new turn starts (prompt-submit).  A seat armed and due but unrun
+# for OFFLINE_STALL_SECONDS past its timer raises one OPERATOR_ALERT.
+OFFLINE_REFUSAL_RECHECK_SECONDS = env_float(
+    "CLAUDE_IDLE_COMPACT_REFUSAL_RECHECK_SECONDS", 60.0, 0.05
+)
+OFFLINE_STALL_SECONDS = env_float("CLAUDE_IDLE_COMPACT_STALL_SECONDS", 15 * 60, 1.0)
+# Round 7: how many live descendant processes are named in the guard log and
+# the compaction handover note when the run relaunches the child.
+OFFLINE_BACKGROUND_TASK_LIMIT = 16
+OFFLINE_BACKGROUND_TASK_COMMAND_CHARS = 200
 PTY_CHECK_ATTEMPTS = 3
 PTY_CHECK_RETRY_SECONDS = 0.05
 # Gate refusals that cannot clear without a new Stop, a control command, or
@@ -721,6 +733,9 @@ OPERATOR_ALERT_EVENTS = frozenset({
     "decider-compact-backoff", "channel-attach-failed",
     "idle-compaction-settings-unreadable", "idle-compaction-settings-missing",
     "native-compaction-env-conflict",
+    # Round 7 (Telegram 11235): an armed-and-due compaction that stays unrun
+    # past OFFLINE_STALL_SECONDS pages the operator; it must never be silent.
+    "offline-compact:stalled",
 })
 
 
@@ -2781,6 +2796,21 @@ class Supervisor:
         self.offline_compact_chars_per_token = OFFLINE_COMPACT_CHARS_PER_TOKEN
         self.session_override: str | None = None
         self.offline_compact_stage: str | None = None
+        # Round 7 turn-end bookkeeping.  turn_open is True while a genuine
+        # prompt turn runs (user-prompt-submit / an admitted mail wake); it
+        # ends at every turn end, including the ones that fire no Stop.
+        # activity_only_active is True while the seat is marked active only
+        # by non-turn activity (a background task's Notification hook): such
+        # activity must never block the idle compaction.
+        self.turn_open = False
+        self.activity_only_active = False
+        # Round 7 refusal-retry state: a fired trigger that is refused re-checks
+        # until it runs or a new turn starts; each reason is logged once.
+        self.offline_refusal_recheck_count = 0
+        self.offline_refusal_reasons: list[str] = []
+        # Round 7 stall alarm: the timer deadline of a fired compact timer that
+        # has not run yet (cleared when the pass lands or is not due).
+        self.offline_stall_due_at: float | None = None
         # Measured once per process and cached on the instance; None means "not
         # measured yet", never "zero harness".
         self.harness_baseline_cache: dict | None = None
@@ -3571,6 +3601,116 @@ class Supervisor:
                 reason=reason,
             )
         self.compaction_purpose = None
+
+    def _mark_turn_ended(self, reason: str) -> None:
+        """Record a turn end that fired no Stop hook (round 7, Telegram 11235).
+
+        Every path that marks the seat ``active`` must have a matching end.
+        A normal Stop ends the turn in the event handler, but an interrupted
+        turn -- above all a turn ended by a timed-out or denied approval
+        (hold-denied) -- fires no Stop, so without this the seat stayed
+        ``active`` forever and every later idle timer refused
+        session-active (Auryn's seat, 29 Nov: 2 h 11 min uncompacted at
+        ~735k tokens).  The seat goes idle here and the normal quiescence
+        path arms the next timer, so the fired trigger is retried.
+        """
+        self.turn_open = False
+        self.activity_only_active = False
+        if getattr(self, "compacting", False) or getattr(self, "recovery_awaiting", False):
+            return
+        if self.status in {"active", "idle"}:
+            self.status = "idle"
+            self.last_state_transition = f"turn-ended:{reason}"
+            self._guard_log("offline-compact:turn-ended", reason=reason)
+            self._begin_transcript_quiescence()
+            self._write_state()
+
+    def _compaction_seat_idle(self) -> bool:
+        """Idle for compaction: the Stop boundary plus safety checks, NOT
+        background work (round 7).  A seat marked active only by non-turn
+        activity -- a background Bash shell's, Monitor task's or background
+        agent's Notification -- is idle for compaction; a genuinely open
+        turn is not."""
+        if self.status == "idle":
+            return True
+        return (self.status == "active"
+                and getattr(self, "activity_only_active", False)
+                and not getattr(self, "turn_open", False))
+
+    def _background_tasks(self) -> list[dict]:
+        """Live descendant processes of the agent child, as known (round 7).
+
+        Background Bash shells, Monitor tasks and background agents survive
+        in the child's process tree; the relaunch ends them, so they are
+        recorded (pid plus a sanitized command line) rather than blocking
+        the run."""
+        if not self.pid:
+            return []
+        pending = proc_children(self.pid)
+        seen: set[int] = set()
+        tasks: list[dict] = []
+        while pending and len(tasks) < OFFLINE_BACKGROUND_TASK_LIMIT:
+            candidate = pending.pop()
+            if candidate in seen:
+                continue
+            seen.add(candidate)
+            command = process_command_line(candidate)
+            if command.strip():
+                printable = "".join(
+                    ch if 32 <= ord(ch) < 127 else " " for ch in command
+                ).strip()
+                tasks.append({
+                    "pid": candidate,
+                    "command": printable[:OFFLINE_BACKGROUND_TASK_COMMAND_CHARS],
+                })
+            pending.extend(proc_children(candidate))
+        return tasks
+
+    def _write_handover_note(self, workdir: object, tasks: list[dict]) -> None:
+        """Write the compaction handover note naming the ended background tasks.
+
+        The resumed session reads this note and knows the relaunch ended
+        them; the same list is recorded in the guard log."""
+        note = {
+            "schema": "dotcortex.compaction-handover.v1",
+            "session": short_id(self.session_id or ""),
+            "ended_by": "offline-compaction-relaunch",
+            "tasks": tasks,
+        }
+        try:
+            directory = pathlib.Path(workdir)
+            path = directory / "handover.json"
+            temporary = directory / ".handover.json.tmp"
+            temporary.write_text(
+                json.dumps(note, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            os.replace(temporary, path)
+        except OSError as error:
+            self._guard_offline("handover-note-failed", detail=type(error).__name__)
+
+    def _check_offline_stall(self) -> None:
+        """Raise ONE operator alert when a fired compaction stays unrun (round 7).
+
+        A seat armed and due but unrun for OFFLINE_STALL_SECONDS past its
+        timer logs ``offline-compact:stalled`` with the last refusal reason;
+        that event is in OPERATOR_ALERT_EVENTS, so it pages the operator.
+        This must never happen silently again (Telegram 11235)."""
+        due_at = getattr(self, "offline_stall_due_at", None)
+        if due_at is None:
+            return
+        elapsed = now() - due_at
+        if elapsed <= OFFLINE_STALL_SECONDS:
+            return
+        self.offline_stall_due_at = None  # one alarm per fired timer
+        reason = self.last_gate_rejection_reason or "unrun"
+        self.last_state_transition = f"offline-compact:stalled:{reason}"
+        self._guard_log(
+            "offline-compact:stalled",
+            reason=reason,
+            stalled_seconds=int(elapsed),
+            rechecks=getattr(self, "offline_refusal_recheck_count", 0),
+        )
+        self._write_state()
 
     def _is_failed_compaction_entry(self, entry: dict) -> bool:
         """Recognize Claude's fixed markers for a rejected or skipped /compact."""
@@ -4409,8 +4549,11 @@ class Supervisor:
             except Exception:
                 cache_idle = None
         usage_limited = bool(self.usage_limit_until and now() < self.usage_limit_until)
+        # Round 7: background activity does not make the seat active for the
+        # due decision either -- idle is the Stop boundary plus safety checks.
+        status = "idle" if self._compaction_seat_idle() else self.status
         return offline_compact_due(
-            status=self.status,
+            status=status,
             idle_age=self._offline_idle_age(),
             cache_idle_seconds=cache_idle,
             usage_limited=usage_limited,
@@ -4495,8 +4638,14 @@ class Supervisor:
             return "refused", "already-running"
         if not self.enabled:
             return "refused", "session-disabled"
-        if self.status == "active":
+        # Round 7: idle is the Stop boundary plus the safety checks, NOT
+        # background work.  A seat marked active only by non-turn activity
+        # (a background task's Notification) is still idle here; a genuinely
+        # open turn (turn_open) still refuses.
+        if self.status == "active" and not getattr(self, "activity_only_active", False):
             return "refused", "session-active"
+        if self.status not in {"idle", "active"}:
+            return "refused", "session-not-running"
         if self.compacting:
             return "refused", "already-compacting"
         if not self.dirty:
@@ -4695,6 +4844,15 @@ class Supervisor:
                 self, source, source_digest, source_epoch):
             self._guard_offline("failed", reason="source-or-input-changed-before-stop")
             return "failed", "source-or-input-changed-before-stop"
+        # Round 7: a live background Bash child / Monitor task / background
+        # agent never blocks the run; the relaunch ends it, so record it in
+        # the guard log and in the compaction handover note.
+        background_tasks = self._background_tasks()
+        if background_tasks:
+            self._guard_offline(
+                "background-tasks", count=len(background_tasks), tasks=background_tasks
+            )
+            self._write_handover_note(workdir, background_tasks)
         if not self._stop_child_for_relaunch():
             try:
                 installed.unlink()
@@ -4763,7 +4921,9 @@ class Supervisor:
             child_pid=self.pid,
             est_tokens_after=after,
             ceiling_tokens=self.offline_compact_ceiling,
+            background_tasks=background_tasks,
         )
+        self.offline_stall_due_at = None
         return "landed", None
 
     def _detach_master_fd(self) -> None:
@@ -4872,6 +5032,7 @@ class Supervisor:
                 self.last_gate_rejection_reason = None
                 self.last_state_transition = f"offline-compact:not-due:{offline_reason}"
                 self._guard_log("offline-compact:not-due", reason=offline_reason)
+                self.offline_stall_due_at = None  # nothing was due: no stall alarm
                 self._write_state()
                 return False
             if outcome == "refused":
@@ -4879,8 +5040,29 @@ class Supervisor:
                     self.offline_compact_stage = None
                 self.last_gate_rejection_reason = offline_reason
                 self.last_state_transition = f"offline-compact:refused:{offline_reason}"
-                self._guard_log("offline-compact:refused", reason=offline_reason)
+                # Round 7: log each refusal reason ONCE per fired timer
+                # (deduped); the re-check cadence itself is logged by the
+                # rearm event that schedule_offline_refusal_recheck writes.
+                reasons = getattr(self, "offline_refusal_reasons", None)
+                if reasons is None:
+                    reasons = []
+                    self.offline_refusal_reasons = reasons
+                if offline_reason not in reasons:
+                    reasons.append(offline_reason)
+                    self._guard_log("offline-compact:refused", reason=offline_reason)
                 self._write_state()
+                # Round 7 (Telegram 11235): a refusal from a FIRED timer is
+                # never terminal.  Re-check until it runs or a genuinely new
+                # turn starts (prompt-submit cancels this timer and resets
+                # the budget); the loop is bounded to the cache window plus
+                # one size check, and a seat still unrun past
+                # OFFLINE_STALL_SECONDS raises one OPERATOR_ALERT.
+                if expected_generation is not None:
+                    self.offline_stall_due_at = getattr(self, "offline_stall_due_at", None) or now()
+                    _s = _compaction_settings_module()
+                    if _s is not None:
+                        _s.schedule_offline_refusal_recheck(self)
+                    self._write_state()
                 return False
             # outcome == "failed": the deterministic pass is the ONLY compaction
             # path on every seat, so there is nothing to fall back to.
@@ -4891,6 +5073,9 @@ class Supervisor:
             # D4a: bounded retries (60 s, 600 s) via the same branch.
             self.last_gate_rejection_reason = offline_reason
             self.last_state_transition = f"offline-compact:failed:{offline_reason}"
+            # Round 7: the failure already alarmed (offline-compact:failed is
+            # in OPERATOR_ALERT_EVENTS); it must not also raise the stall alarm.
+            self.offline_stall_due_at = None
             _s = _compaction_settings_module()
             if _s is not None:
                 _s.schedule_offline_retry(self, OFFLINE_COMPACT_RETRY_DELAYS)
@@ -4953,6 +5138,7 @@ class Supervisor:
             return False
         queued_behind_turn = self.status == "active"
         self.status = "active"
+        self.activity_only_active = False  # an injection is not background work
         self.last_gate_rejection_reason = None
         self.last_injection_result = "pending"
         self.last_state_transition = "injection-attempted"
@@ -5101,6 +5287,8 @@ class Supervisor:
             if new_session:
                 self._load_latest_compaction_baseline(require_recent=False)
             self.status = "starting"
+            self.turn_open = False
+            self.activity_only_active = False
             if self.hold_timer is not None:
                 self.hold_timer.clear()
             if self.dialog_timer is not None:
@@ -5132,12 +5320,16 @@ class Supervisor:
             if self.recovery_ignore_next_stop:
                 self.recovery_ignore_next_stop = False
                 self.status = "idle"
+                self.turn_open = False
+                self.activity_only_active = False
                 self.last_lifecycle_activity = current
                 self.cancel("recovery-command-stop")
                 self._guard_log("recovery-command-stop")
                 return {"ok": True, "ignored": "recovery-command-stop"}
             if self.recovery_awaiting and self.recovery_expected_stop:
                 self.status = "idle"
+                self.turn_open = False
+                self.activity_only_active = False
                 self.recovery_command_inflight = False
                 self.recovery_expected_stop = False
                 self._guard_log("recovery-command-stopped")
@@ -5146,11 +5338,15 @@ class Supervisor:
             if self.compaction_ignore_next_stop:
                 self.compaction_ignore_next_stop = False
                 self.status = "idle"
+                self.turn_open = False
+                self.activity_only_active = False
                 self.last_lifecycle_activity = current
                 self.cancel("compaction-failed-stop")
                 return {"ok": True, "ignored": "compaction-failed-stop"}
             if self.compacting:
                 self.status = "idle"
+                self.turn_open = False
+                self.activity_only_active = False
                 self.cancel("compaction-stop")
                 return {"ok": True, "ignored": "compaction-stop"}
             if (
@@ -5162,6 +5358,8 @@ class Supervisor:
                 self._guard_log("duplicate-stop")
                 return {"ok": True, "ignored": "duplicate-stop"}
             self.status = "idle"
+            self.turn_open = False
+            self.activity_only_active = False
             self.dirty = True
             self.completed_turn_epoch += 1
             self.status_snapshot_epoch = None
@@ -5171,6 +5369,12 @@ class Supervisor:
             self.last_local_input = None
             self.transcript_activity_at = None
             self.offline_compact_retry_count = 0  # D4a: new Stop, fresh budget
+            # Round 7: a new Stop also resets the refusal re-check budget and
+            # the stall marker; the fired trigger that was refused gets a
+            # fresh chance from this boundary.
+            self.offline_refusal_recheck_count = 0
+            self.offline_refusal_reasons = []
+            self.offline_stall_due_at = None
             if self.preservation_state == "requested":
                 self._guard_log(
                     "preservation-safe-boundary",
@@ -5191,6 +5395,14 @@ class Supervisor:
             if self.dialog_timer is not None:
                 self.dialog_timer.clear()
             self.status = "active"
+            # Round 7: a prompt-submit is a genuinely new turn -- it opens the
+            # turn (so it blocks compaction) and it cancels any pending
+            # refusal re-check of the previous fired timer.
+            self.turn_open = True
+            self.activity_only_active = False
+            self.offline_refusal_recheck_count = 0
+            self.offline_refusal_reasons = []
+            self.offline_stall_due_at = None
             self.last_lifecycle_activity = current
             self.compaction_ignore_next_stop = False
             if self.compacting:
@@ -5208,6 +5420,8 @@ class Supervisor:
                 self.cancel("prompt-submit")
         elif event == "post-compact":
             self.status = "idle"
+            self.turn_open = False
+            self.activity_only_active = False
             self.dirty = False
             self.compacting = False
             self.compaction_requested_at = None
@@ -5266,9 +5480,16 @@ class Supervisor:
             # refused by rearm()'s child_alive gate regardless.
             if child_alive(self.pid):
                 self.status = "idle"
+                self.turn_open = False
+                self.activity_only_active = False
                 self.rearm("stop-failure-retry")
         else:
             self.status = "active"
+            # Round 7: activity with no prompt behind it (a background task's
+            # Notification hook) must not keep the seat active FOR
+            # COMPACTION -- it does not open a turn.
+            if not getattr(self, "turn_open", False):
+                self.activity_only_active = True
             self.last_lifecycle_activity = current
             if self.recovery_pending and not self.recovery_expected_stop:
                 self._abort_recovery("session-activity")
@@ -5649,7 +5870,13 @@ class Supervisor:
 
     def _hold_denied(self, queue_id) -> None:
         """A hold-timeout deny landed. The plain owner cannot admit text, so
-        it only records the fact; the mail-wake owner explains the refusal."""
+        it only records the fact; the mail-wake owner explains the refusal.
+
+        Round 7 (Telegram 11235): the deny ends the turn -- the interrupted
+        turn fires no Stop hook -- so the seat is marked idle here (the
+        matching end of the prompt-submit that marked it active) and the
+        next timer is armed through the normal quiescence path."""
+        self._mark_turn_ended("hold-denied")
         self._guard_log("pty-hold-denied-unexplained")
 
     def _hold_notice_tick(self) -> None:
@@ -5823,14 +6050,22 @@ class Supervisor:
                 if self.timer_deadline is not None and now() >= self.timer_deadline:
                     generation = self.timer_generation
                     kind = self.timer_kind
+                    due_at = self.timer_deadline
                     self.timer_deadline = None
                     self.timer_kind = None
                     if kind == "compact":
+                        # Round 7: remember when this armed-and-due timer fired;
+                        # if the pass does not run, _check_offline_stall raises
+                        # one OPERATOR_ALERT past OFFLINE_STALL_SECONDS.
+                        self.offline_stall_due_at = due_at
                         self.attempt(generation)
                     elif kind == "channel-recovery":
                         self._recovery_step(generation)
                     elif kind == "channel-recovery-confirm":
                         self._recovery_confirmation(generation)
+                # Round 7 (Telegram 11235): an armed-and-due compaction that
+                # stays unrun must never be silent.
+                self._check_offline_stall()
                 # inotify is the fast path; this low-frequency reconciliation
                 # poll also covers editor-style atomic replacement and dropped
                 # queue notifications without becoming a busy scanner.
