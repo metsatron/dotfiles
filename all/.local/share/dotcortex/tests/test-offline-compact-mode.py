@@ -1119,6 +1119,71 @@ class OfflineCompactModeTests(AlarmLeakGuard):
             self.assertFalse(result.report["ceiling_met"])
             self.assertIsNone(result.out_path)
 
+    # -- 6a. round 8: a large cut always installs and alarms over-ceiling ----
+
+    def test_tail_exceeds_ceiling_installs_anyway_and_alarms_once(self):
+        """Telegram 11246: the converging fold cut as deep as it could, the
+        recent tail alone still exceeds the ceiling -- the smallest result
+        installs anyway and claude-warm raises ONE offline-compact:over-ceiling
+        OPERATOR_ALERT instead of refusing."""
+        harness = self.harness(mode="deterministic", usage_limit_until=time.time() + 600)
+        obj = harness.obj
+        # 40 old records of short tool output (below STUB_OVER_CHARS=150, so
+        # the per-block pass elides nothing) plus a 30-record tail whose 80k-char
+        # notes alone blow the 70k ceiling even after the tail shrinks to 4.
+        rows = []
+        previous = None
+        for index in range(70):
+            uid = str(uuid.uuid4())
+            role = "user" if index % 2 == 0 else "assistant"
+            if index < 40:
+                content = [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_%d" % index,
+                        "content": "out %d " % index + "x" * 100,
+                    }
+                ]
+            else:
+                content = [{"type": "text", "text": "huge tail %d " % index + "t" * 80_000}]
+            rows.append(
+                {
+                    "type": role,
+                    "uuid": uid,
+                    "parentUuid": previous,
+                    "sessionId": SESSION,
+                    "timestamp": "2026-11-29T09:%02d:00Z" % index,
+                    "message": {"role": role, "content": content},
+                }
+            )
+            previous = uid
+        harness.transcript.write_text(
+            "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+        )
+        harness.rows = rows
+        self.assertTrue(obj.attempt(command="/compact", purpose="compact"))
+        installed = harness.installed_sessions()
+        self.assertEqual(len(installed), 1, installed)
+        report = json.loads(
+            next(
+                iter(Path(obj.offline_compact_root).glob("*/*/archive/compaction-report.json"))
+            ).read_text()
+        )
+        self.assertGreater(report["range_folds"], 0)
+        self.assertFalse(report["ceiling_met"])
+        self.assertEqual(report["ceiling_reason"], "tail-exceeds-ceiling")
+        self.assertEqual(report["tail_records_final"], 4)
+        self.assertGreater(report["total_reload_tokens"], report["ceiling_tokens"])
+        # exactly one over-ceiling alarm event, and it is an OPERATOR_ALERT event
+        alarms = obj.guard.find("offline-compact:over-ceiling")
+        self.assertEqual(len(alarms), 1, obj.guard.names())
+        self.assertEqual(alarms[0]["reason"], "tail-exceeds-ceiling")
+        self.assertIn("offline-compact:over-ceiling", self.warm.OPERATOR_ALERT_EVENTS)
+        # the old refusal did NOT fire for this outcome
+        self.assertNotIn(
+            "ceiling-not-met", [f.get("reason") for f in obj.guard.find("offline-compact:failed")]
+        )
+
     # -- 7. Decider unavailable -> deterministic fallback, labelled -------
 
     def test_decider_unavailable_runs_deterministic_fallback_labelled(self):
