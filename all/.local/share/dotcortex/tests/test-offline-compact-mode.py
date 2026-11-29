@@ -2702,11 +2702,373 @@ class StopFailureOwnershipTests(AlarmLeakGuard):
             child_tty="pty", child_tty_device=1, _guard_offline=lambda *a, **k:None,
             _detach_master_fd=lambda:self.fail("failed stop detached a live PTY"))
         ticks = itertools.count(0, 100)
+        owner._exit_via_pty = lambda pid: {"sent": False, "dialog": False, "choice": None}
         with patch.object(warm, "child_alive", return_value=True), \
              patch.object(warm.os, "killpg"), patch.object(warm.os, "waitpid", return_value=(0,0)), \
              patch.object(warm, "monotonic", side_effect=lambda:next(ticks)):
             self.assertFalse(warm.Supervisor._stop_child_for_relaunch(owner))
         self.assertEqual((owner.pid, owner.master_fd, owner.child_tty), (42, 8, "pty"))
+
+
+class Round11QueuedItemsTests(AlarmLeakGuard):
+    """Round 11 queue (Telegram 11314 / 11351, ruling R-0069): the relaunch
+    enumerates the child's background shells (processes plus the task output
+    files) into the handover note and the guard log, sends /exit and answers
+    the background-work dialog ONLY with 'Exit and stop tasks'; compaction
+    always runs inside the cache window (no deferral for background shells or
+    agents); the official per-seat native-compaction fallback refuses quietly
+    as 'native-fallback', exempt from the recheck, the stalled alarm and the
+    compact_boundary tripwire, with a launch guard line and a names listing."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "claude_warm_round11_queue")
+        cls.module = cls.warm._offline_compact_module()
+        assert cls.module is not None and cls.module.__file__ == str(MODULE)
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.directory.name)
+        self.harnesses = []
+
+    def tearDown(self):
+        for harness in self.harnesses:
+            harness.close()
+        self.directory.cleanup()
+
+    def harness(self, **kwargs) -> Harness:
+        harness = Harness(self.warm, self.tmp, **kwargs)
+        self.harnesses.append(harness)
+        return harness
+
+    # -- the /exit dialog (fake pane) ---------------------------------------
+
+    def _pane(self):
+        import socket
+        pane, fake = socket.socketpair()
+        self.addCleanup(pane.close)
+        self.addCleanup(fake.close)
+        return pane, fake
+
+    def _pane_owner(self, pane):
+        """A SimpleNamespace owner with the real _exit_via_pty/_pty_drain bound."""
+        import types
+        warm = self.warm
+        owner = types.SimpleNamespace(pid=os.getpid(), master_fd=pane.fileno())
+        owner._exit_via_pty = types.MethodType(warm.Supervisor._exit_via_pty, owner)
+        owner._pty_drain = types.MethodType(warm.Supervisor._pty_drain, owner)
+        return owner
+
+    def _read_pane(self, fake) -> bytes:
+        fake.setblocking(False)
+        written = b""
+        try:
+            while True:
+                chunk = fake.recv(4096)
+                if not chunk:
+                    break
+                written += chunk
+        except BlockingIOError:
+            pass
+        return written
+
+    def test_exit_dialog_is_answered_exit_and_stop_tasks_never_background(self):
+        import threading
+        warm = self.warm
+        pane, fake = self._pane()
+        owner = self._pane_owner(pane)
+        dialog = (
+            b"Background work is running \xe2\x80\xa6  "
+            b"1. Exit and stop tasks  2. Move to background and exit  3. Stay"
+        )
+
+        def feed():
+            try:
+                fake.sendall(dialog)
+            except OSError:
+                pass
+
+        thread = threading.Thread(target=feed)
+        thread.start()
+        self.addCleanup(thread.join, 2.0)
+        with mock.patch.object(warm, "OFFLINE_COMPACT_STOP_GRACE_SECONDS", 0.6):
+            report = warm.Supervisor._exit_via_pty(owner, os.getpid())
+        written = self._read_pane(fake)
+        self.assertTrue(report["sent"])
+        self.assertTrue(report["dialog"])
+        self.assertEqual(report["choice"], "exit-and-stop-tasks")
+        self.assertIn(b"/exit\r", written)
+        self.assertIn(b"1\r", written)       # "Exit and stop tasks"
+        self.assertNotIn(b"2\r", written)    # never "Move to background"
+
+    def test_exit_without_dialog_sends_only_the_exit_command(self):
+        warm = self.warm
+        pane, fake = self._pane()
+        owner = self._pane_owner(pane)
+        with mock.patch.object(warm, "OFFLINE_COMPACT_STOP_GRACE_SECONDS", 0.2):
+            report = warm.Supervisor._exit_via_pty(owner, os.getpid())
+        written = self._read_pane(fake)
+        self.assertEqual(written, b"/exit\r")
+        self.assertTrue(report["sent"])
+        self.assertFalse(report["dialog"])
+        self.assertIsNone(report["choice"])
+
+    def test_relaunch_asks_exit_and_logs_the_dialog_choice_never_background(self):
+        import itertools
+        import threading
+        import types
+        warm = self.warm
+        pane, fake = self._pane()
+        events = []
+        state = {"alive": True}
+
+        def fake_alive(pid):
+            return state["alive"]
+
+        received = []
+
+        dialog = (
+            b"Background work is running \xe2\x80\xa6  "
+            b"1. Exit and stop tasks  2. Move to background and exit  3. Stay"
+        )
+
+        def feed():
+            # the fake pane paints the dialog, then "exits" once the
+            # supervisor answers option 1
+            data = b""
+            fake.settimeout(2.0)
+            try:
+                fake.sendall(dialog)
+                while b"1\r" not in data:
+                    chunk = fake.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                    received.append(chunk)
+            except OSError:
+                pass
+            state["alive"] = False
+
+        thread = threading.Thread(target=feed)
+        thread.start()
+        self.addCleanup(thread.join, 3.0)
+        owner = types.SimpleNamespace(
+            pid=os.getpid(), master_fd=pane.fileno(), child_status=None,
+            child_tty=None, child_tty_device=None, last_exit_dialog=None,
+            _guard_offline=lambda *a, **k: None,
+            _guard_log=lambda event, **fields: events.append((event, fields)),
+            _detach_master_fd=lambda: None,
+        )
+        owner._exit_via_pty = types.MethodType(warm.Supervisor._exit_via_pty, owner)
+        owner._pty_drain = types.MethodType(warm.Supervisor._pty_drain, owner)
+        ticks = itertools.count(0, 0.05)
+        with mock.patch.object(warm, "child_alive", fake_alive), \
+             mock.patch.object(warm.os, "killpg"), \
+             mock.patch.object(warm.os, "waitpid", return_value=(0, 0)), \
+             mock.patch.object(warm, "monotonic", side_effect=lambda: next(ticks)), \
+             mock.patch.object(warm, "OFFLINE_COMPACT_STOP_GRACE_SECONDS", 2.0):
+            ok = warm.Supervisor._stop_child_for_relaunch(owner)
+        written = b"".join(received)
+        self.assertTrue(ok)
+        self.assertIn(b"/exit\r", written)
+        self.assertIn(b"1\r", written)
+        self.assertNotIn(b"2\r", written)
+        dialog_events = [fields for event, fields in events if event == "exit-dialog"]
+        self.assertEqual(len(dialog_events), 1)
+        self.assertTrue(dialog_events[0]["dialog"])
+        self.assertEqual(dialog_events[0]["choice"], "exit-and-stop-tasks")
+        self.assertEqual(owner.last_exit_dialog["choice"], "exit-and-stop-tasks")
+
+    # -- the background-shell handover record --------------------------------
+
+    def test_background_handover_records_alive_state_and_task_output_files(self):
+        import types
+        warm = self.warm
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        child = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        try:
+            obj.pid = os.getpid()  # the sleep runs as a descendant of it
+            obj.status = "active"
+            obj.activity_only_active = True  # only a background Notification
+            obj.turn_open = False
+            obj.cache_idle_seconds = 60
+            obj.last_normal_stop = time.time() - 100  # cold cache: due
+            # hermetic task output files under a fake home
+            home = self.tmp / "home"
+            task = home / ".claude" / "tasks" / "task-xyz"
+            task.mkdir(parents=True)
+            (task / "1.json").write_text(
+                "\n".join("output line %d" % index for index in range(30)) + "\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(warm.pathlib.Path, "home", return_value=home):
+                self.assertTrue(obj.attempt(obj.timer_generation))
+            tasks = obj.guard.find("offline-compact:background-tasks")[0]["tasks"]
+            processes = [item for item in tasks if item.get("kind") == "process"]
+            self.assertTrue(any(
+                item["alive"] and "sleep" in item["command"]
+                and item["output_path"] is None and item["tail"] == []
+                for item in processes
+            ), tasks)
+            outputs = [item for item in tasks if item.get("kind") == "task-output"]
+            self.assertEqual(len(outputs), 1)
+            self.assertTrue(outputs[0]["output_path"].endswith("task-xyz/1.json"))
+            self.assertEqual(outputs[0]["command"], "task-xyz")
+            self.assertEqual(len(outputs[0]["tail"]), 20)  # the last 20 lines
+            self.assertEqual(outputs[0]["tail"][-1], "output line 29")
+            notes = list((self.tmp / "state").rglob("handover.json"))
+            self.assertEqual(len(notes), 1)
+            note = json.loads(notes[0].read_text(encoding="utf-8"))
+            self.assertEqual(note["schema"], "dotcortex.compaction-handover.v2")
+            self.assertEqual(note["exit_dialog"], "exit-and-stop-tasks")
+            self.assertEqual(note["tasks"], tasks)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+
+    def test_compaction_runs_inside_the_cache_window_despite_background_work(self):
+        # No deferral for background shells or agents: a seat active only via
+        # a background task still compacts when the cache window went cold.
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        child = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        try:
+            obj.pid = os.getpid()
+            obj.status = "active"
+            obj.activity_only_active = True
+            obj.turn_open = False
+            obj.cache_idle_seconds = 60
+            obj.last_normal_stop = time.time() - 100  # cold: due inside the window
+            self.assertTrue(obj.attempt(obj.timer_generation))
+            trigger = obj.guard.find("offline-compact:trigger")[-1]
+            self.assertTrue(trigger["due"])
+            self.assertEqual(trigger["trigger"], "cache-cold")
+            self.assertIn("offline-compact:relaunched", obj.guard.names())
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+
+    # -- the official per-seat native-compaction fallback --------------------
+
+    def test_native_fallback_names_env_and_state_listing(self):
+        warm = self.warm
+        with tempfile.TemporaryDirectory() as directory:
+            names = Path(directory) / "native-compaction-fallback"
+            names.write_text("Auryn\nFable\n\n", encoding="utf-8")
+            with mock.patch.object(warm, "NATIVE_COMPACTION_FALLBACK_FILE", names):
+                self.assertEqual(warm.native_compaction_fallback_names(), ["auryn", "fable"])
+                with mock.patch.dict(os.environ, {"CLAUDE_WARM_HERDR_AGENT": "Auryn"}):
+                    self.assertTrue(warm._native_compaction_fallback())
+                with mock.patch.dict(os.environ, {"CLAUDE_WARM_HERDR_AGENT": "opus"}):
+                    self.assertFalse(warm._native_compaction_fallback())
+            with mock.patch.dict(os.environ, {"CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK": "1"}):
+                self.assertTrue(warm._native_compaction_fallback())
+        # the status/daily pass reads these keys from the supervisor state
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        obj.socket_path = self.tmp / "control.sock"
+        obj.guard_log_path = self.tmp / "guard.jsonl"
+        obj.debug_log_path = None
+        obj.herdr = type("Herdr", (), {"state": lambda self: {}, "agent": ""})()
+        obj.preservation_federation = type("Fed", (), {"state": lambda self: {}})()
+        for name, value in (
+            ("channel_specs", ()), ("channel_health", {}), ("channel_marker_seen", False),
+            ("channel_turn_seen", False), ("channel_attach_checked", None),
+            ("channel_attach_deadline", None), ("accepted_development_channels", ()),
+            ("development_channel_accept_deadline", None),
+            ("development_channel_accepted_at", None), ("last_channel_activity", None),
+            ("last_channel_death", None), ("last_channel_event", None),
+            ("last_local_input_classification", None), ("last_rearm_reason", None),
+            ("preservation_expected_epoch", None), ("preservation_failure", None),
+            ("preservation_reservation_id", None),
+            ("recovery_attempts", 0), ("recovery_reload_attempted", False),
+            ("screen_state", None), ("status_timestamp", None),
+            ("status_snapshot_epoch", None), ("status_snapshot_error_epoch", None),
+            ("cache_profile_requested", None), ("transcript_quiescence_at", None),
+        ):
+            if not hasattr(obj, name):
+                setattr(obj, name, value)
+        for _attempt in range(40):
+            try:
+                state = obj.state()
+                break
+            except AttributeError as error:
+                # the Harness fakes __init__; fill whatever state() still names
+                setattr(obj, str(error).split("'")[-2], None)
+        else:
+            self.fail("state() kept missing attributes")
+        self.assertIn("native_compaction_fallback", state)
+        self.assertIn("native_compaction_fallback_seats", state)
+        self.assertIsInstance(state["native_compaction_fallback_seats"], list)
+
+    def test_native_fallback_launch_guard_line_and_byte_exact_argv(self):
+        warm = self.warm
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        # off by default: no guard line
+        obj._log_native_fallback_launch()
+        self.assertEqual(obj.guard.find("native-fallback:on"), [])
+        with mock.patch.object(warm, "NATIVE_COMPACTION_FALLBACK", True):
+            obj._log_native_fallback_launch()
+            events = obj.guard.find("native-fallback:on")
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["seat"], obj.channel)
+            # the child keeps the launcher's argv byte for byte (no forced
+            # compaction-keys --settings)
+            self.assertEqual(obj._child_argv(), ["claude", "--resume", SESSION])
+
+    def test_native_fallback_refusal_is_exempt_and_never_injects_compact(self):
+        warm = self.warm
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        obj.cache_idle_seconds = 60
+        obj.last_normal_stop = time.time() - 100  # cold: due
+        with mock.patch.object(warm, "NATIVE_COMPACTION_FALLBACK", True):
+            self.assertFalse(obj.attempt(obj.timer_generation))
+            refused = obj.guard.find("offline-compact:refused")
+            self.assertEqual([item["reason"] for item in refused], ["native-fallback"])
+            # exempt from the 60 s refusal recheck and from the stall marker
+            self.assertEqual(obj.offline_refusal_recheck_count, 0)
+            self.assertIsNone(obj.timer_deadline)
+            self.assertIsNone(obj.offline_stall_due_at)
+            # no path answers it with a supervisor-issued /compact
+            self.assertEqual(read_written(harness.read_fd), b"")
+            # the stalled alarm stays silent for this reason
+            obj.last_gate_rejection_reason = "native-fallback"
+            obj.offline_stall_due_at = time.time() - warm.OFFLINE_STALL_SECONDS - 30
+            obj._check_offline_stall()
+            self.assertEqual(obj.guard.find("offline-compact:stalled"), [])
+            self.assertIsNone(obj.offline_stall_due_at)
+        self.assertIn("native-fallback", warm.OFFLINE_COMPACT_REFUSALS)
+
+    def test_native_fallback_compact_boundary_is_never_a_tripwire(self):
+        warm = self.warm
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        size_before = harness.transcript.stat().st_size
+        boundary = {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "uuid": str(uuid.uuid4()),
+            "parentUuid": None,
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
+            "compactMetadata": {"postTokens": 4321},
+        }
+        with harness.transcript.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(boundary) + "\n")
+        obj.transcript_inode = harness.transcript.stat().st_ino
+        obj.transcript_offset = size_before
+        with mock.patch.object(warm, "NATIVE_COMPACTION_FALLBACK", True):
+            obj._tail_transcript()
+        # expected on a fallback seat: logged once, never gate-blocking
+        self.assertEqual(len(obj.guard.find("native-fallback:compact-boundary")), 1)
+        self.assertFalse(obj.transcript_gate_blocked)
+        self.assertEqual(obj.post_compact_baseline_tokens, 4321)
 
 
 class CapacityTriggerTests(AlarmLeakGuard):

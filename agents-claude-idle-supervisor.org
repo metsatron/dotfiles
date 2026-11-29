@@ -75,6 +75,47 @@ keystroke at 22:33 with the same dormancy.
 
 Last-session record (sealed 2026-08-21, the Claudeificus revive): the runtime dir under `$XDG_RUNTIME_DIR/claude-idle-compaction/<channel>/` is removed on exit, which left a bot that had just quit with no recoverable session id — and the operator sad. The supervisor now writes `~/.local/state/claude-idle-compaction/<channel>.last-session.json` and, when `CLAUDE_WARM_HERDR_AGENT` names the bot, `last-session.<Label>.json`, on every session bind and again at exit. `pokedex nurse` and `nurse-joy revive` read the label file as the resume source for a down bot; it is the record of the last truth, never a guess.
 
+Background work and the relaunch (sealed 30 Nov 2026, measured on throwaway
+Claude Code 2.1.332 sessions; operator approval Telegram 11314). Compaction
+ALWAYS runs inside the cache window: there is no deferral for background
+shells or agents — a seat active only through a background task's
+Notification is idle for compaction. When the pass relaunches the child it
+first enumerates the child's background shells (the descendants of the
+Claude process and the task output files under `~/.claude/tasks/`) and
+writes each one's command, pid, alive state, output path and last 20 lines
+into the compaction handover note (`handover.json`, schema
+`dotcortex.compaction-handover.v2`) and the guard log (`offline-compact:
+background-tasks`). It then sends `/exit` and, if the dialog
+"Background work is running … 1. Exit and stop tasks / 2. Move to background
+and exit / 3. Stay" appears, answers ONLY option 1 ("Exit and stop tasks") —
+option 2 keeps the session alive in a `claude bg-pty-host` daemon, a second
+live copy that collides on resume, and is never chosen (the guard log's
+`exit-dialog` event records the choice). Detached-work convention (the
+harness convention, for operator approval): long-running background work is
+launched DETACHED — `setsid nohup <command> > <output>.log 2>&1 & disown` —
+so it is not a Claude task at all, never triggers the /exit dialog, and
+survives the compaction relaunch untouched. Only Claude tasks
+(`run_in_background`) are ended by the relaunch, and they are recorded in
+the handover note.
+
+Official per-seat native-compaction fallback (Telegram 11326–11351, 30 Nov
+2026; see commit 43a67f6dc). A seat named (one per line, case-insensitive,
+matched against `CLAUDE_WARM_HERDR_AGENT`) in
+`~/.config/dotcortex/native-compaction-fallback` — or with
+`CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK=1` — launches without
+`DISABLE_AUTO_COMPACT`/`DISABLE_COMPACT` and without the forced
+compaction-keys `--settings`, and its offline attempts refuse quietly as
+`native-fallback` (in `OFFLINE_COMPACT_REFUSALS`; no path answers it with a
+supervisor-issued `/compact`). That refusal is exempt from the 60 s refusal
+re-check, from the `offline-compact:stalled` alarm and from the
+`compact_boundary` tripwire. At launch the supervisor logs the guard line
+`native-fallback:on` (`native-fallback ON for <seat>`), and the daily and
+status passes list the names from the file (the supervisor state carries
+`native_compaction_fallback` and `native_compaction_fallback_seats`). The
+operator's one-click toggle is the nurse-joy (or Caddy) control, which adds
+or removes the seat's name in that file; removing the name returns the seat
+to the offline engine. Off by default on every seat.
+
 
 Resolver output is untrusted: only exact endpoint/model identity, supported
 confidence and positive ordered integer windows select measured timing.
@@ -225,6 +266,7 @@ import pathlib
 import pty
 import queue
 import re
+import select
 import selectors
 import shutil
 import signal
@@ -699,9 +741,44 @@ MIN_TOKENS = env_int("CLAUDE_IDLE_COMPACT_MIN_TOKENS", 70000)
 # prose summary over the engine's stubs-and-pointers index, so a configured
 # "native" -- or any unrecognised value -- is refused, never selected.
 OFFLINE_COMPACT_MODES = frozenset({"deterministic"})
+# Official per-seat native-compaction fallback (Mètsàtron, Telegram 11326-11351,
+# 30 Nov 2026; see 43a67f6dc): a seat named (CLAUDE_WARM_HERDR_AGENT, one name
+# per line, case-insensitive) in ~/.config/dotcortex/native-compaction-fallback
+# -- or with CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK=1 -- launches WITHOUT the
+# native-compaction blockers and its offline attempts refuse quietly as
+# "native-fallback".  Off by default; the nurse-joy (or Caddy) one-click
+# toggles the name in that file, and the daily and status passes list the
+# names.  Every other seat keeps the deterministic engine as the only
+# compaction.
+NATIVE_COMPACTION_FALLBACK_FILE = (
+    pathlib.Path.home() / ".config/dotcortex/native-compaction-fallback"
+)
+
+
+def native_compaction_fallback_names() -> list[str]:
+    """The seat names listed in the fallback file (daily/status passes)."""
+    try:
+        text = NATIVE_COMPACTION_FALLBACK_FILE.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    return sorted({name.strip().lower() for name in text.split() if name.strip()})
+
+
+def _native_compaction_fallback() -> bool:
+    if os.environ.get("CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK", "") == "1":
+        return True
+    agent = os.environ.get("CLAUDE_WARM_HERDR_AGENT", "").strip().lower()
+    if not agent:
+        return False
+    return agent in set(native_compaction_fallback_names())
+
+
+NATIVE_COMPACTION_FALLBACK = _native_compaction_fallback()
 # Compactor verdicts that mean "nothing to do", not "the pass broke": they must
 # never be answered with a paid /compact on a session that is already small.
-OFFLINE_COMPACT_REFUSALS = frozenset({"no-elision-needed"})
+# "native-fallback" is the official per-seat fallback refusal: no path may
+# answer it with a supervisor-issued /compact either.
+OFFLINE_COMPACT_REFUSALS = frozenset({"no-elision-needed", "native-fallback"})
 OFFLINE_COMPACT_CEILING_TOKENS = env_int(
     "CLAUDE_IDLE_COMPACT_CEILING_TOKENS", 70_000, 1_000
 )
@@ -840,6 +917,22 @@ OFFLINE_STALL_SECONDS = env_float("CLAUDE_IDLE_COMPACT_STALL_SECONDS", 15 * 60, 
 # the compaction handover note when the run relaunches the child.
 OFFLINE_BACKGROUND_TASK_LIMIT = 16
 OFFLINE_BACKGROUND_TASK_COMMAND_CHARS = 200
+# Round 11 (queue, measured 30 Nov 2026 on throwaway Claude Code 2.1.332
+# sessions): the relaunch asks the child to /exit first.  With a
+# run_in_background shell alive, /exit shows
+# "Background work is running … 1. Exit and stop tasks / 2. Move to background
+# and exit / 3. Stay".  Option 2 keeps the shell alive AND keeps the session
+# alive in a "claude bg-pty-host" daemon -- a second live copy that collides on
+# resume, FORBIDDEN for seats -- so the supervisor answers ONLY option 1.
+EXIT_DIALOG_MARKER = "background work is running"
+EXIT_DIALOG_STOP_TASKS_CHOICE = "1"  # "Exit and stop tasks"
+EXIT_DIALOG_NEVER_CHOICE = "2"  # "Move to background and exit" -- never sent
+# The handover record also names the child's task output files under
+# ~/.claude/tasks, each with its path and the last tail lines.
+OFFLINE_BACKGROUND_TASK_TAIL_LINES = 20
+OFFLINE_BACKGROUND_TASK_TAIL_LINE_CHARS = 200
+OFFLINE_BACKGROUND_TASK_TAIL_CHARS = 8_000
+CLAUDE_TASKS_DIRNAME = ".claude/tasks"
 PTY_CHECK_ATTEMPTS = 3
 PTY_CHECK_RETRY_SECONDS = 0.05
 # Gate refusals that cannot clear without a new Stop, a control command, or
@@ -3138,6 +3231,15 @@ class Supervisor:
             "channel_guard_log": str(self.guard_log_path),
             "channel_debug_log": str(self.debug_log_path) if self.watched_servers else None,
             "status": self.status,
+            # Round 11 (queue): the status pass (claude-warmctl list/show) and
+            # the daily pass that reads these state files list the official
+            # per-seat native-compaction fallback names.
+            "native_compaction_fallback": (
+                (os.environ.get("CLAUDE_WARM_HERDR_AGENT", "").strip().lower() or None)
+                if NATIVE_COMPACTION_FALLBACK
+                else None
+            ),
+            "native_compaction_fallback_seats": native_compaction_fallback_names(),
             "current_input_context_tokens": self.current_tokens,
             "context_window_tokens": getattr(self, "current_context_window_tokens", None),
             "offline_size_trigger_fraction": 0.8,
@@ -3881,43 +3983,106 @@ class Supervisor:
                 and not getattr(self, "turn_open", False))
 
     def _background_tasks(self) -> list[dict]:
-        """Live descendant processes of the agent child, as known (round 7).
-
-        Background Bash shells, Monitor tasks and background agents survive
-        in the child's process tree; the relaunch ends them, so they are
-        recorded (pid plus a sanitized command line) rather than blocking
-        the run."""
-        if not self.pid:
-            return []
-        pending = proc_children(self.pid)
-        seen: set[int] = set()
+        """Live background shells of the agent child, as known (round 7,
+        extended round 11): every descendant process of the child (command,
+        pid, alive state) plus the task output files under ~/.claude/tasks
+        (output path and the last tail lines).  The relaunch ends the
+        processes -- the /exit dialog is answered with "Exit and stop tasks"
+        -- so they are recorded in the guard log and the compaction handover
+        note rather than blocking the run."""
         tasks: list[dict] = []
-        while pending and len(tasks) < OFFLINE_BACKGROUND_TASK_LIMIT:
-            candidate = pending.pop()
-            if candidate in seen:
+        if self.pid:
+            pending = proc_children(self.pid)
+            seen: set[int] = set()
+            while pending and len(tasks) < OFFLINE_BACKGROUND_TASK_LIMIT:
+                candidate = pending.pop()
+                if candidate in seen:
+                    continue
+                seen.add(candidate)
+                command = process_command_line(candidate)
+                if command.strip():
+                    printable = "".join(
+                        ch if 32 <= ord(ch) < 127 else " " for ch in command
+                    ).strip()
+                    tasks.append({
+                        "kind": "process",
+                        "pid": candidate,
+                        "alive": child_alive(candidate),
+                        "command": printable[:OFFLINE_BACKGROUND_TASK_COMMAND_CHARS],
+                        "output_path": None,
+                        "tail": [],
+                    })
+                pending.extend(proc_children(candidate))
+        tasks.extend(self._task_output_files(OFFLINE_BACKGROUND_TASK_LIMIT - len(tasks)))
+        return tasks[:OFFLINE_BACKGROUND_TASK_LIMIT]
+
+    def _task_output_files(self, limit: int) -> list[dict]:
+        """The child's task output files under ~/.claude/tasks (round 11).
+
+        Each entry names the output path, its size and the last
+        OFFLINE_BACKGROUND_TASK_TAIL_LINES lines (each line truncated), so the
+        handover note and the guard log say what the ended background shells
+        were doing.  Bounded, newest first; unreadable entries are skipped."""
+        if limit <= 0:
+            return []
+        root = pathlib.Path.home() / CLAUDE_TASKS_DIRNAME
+        entries: list[dict] = []
+        try:
+            directories = sorted(
+                (item for item in root.iterdir() if item.is_dir()),
+                key=lambda item: item.stat().st_mtime,
+                reverse=True,
+            )
+        except OSError:
+            return []
+        for directory in directories:
+            if len(entries) >= limit:
+                break
+            try:
+                files = sorted(
+                    (
+                        item for item in directory.iterdir()
+                        if item.is_file() and not item.name.startswith(".")
+                    ),
+                    key=lambda item: item.stat().st_mtime,
+                    reverse=True,
+                )
+            except OSError:
                 continue
-            seen.add(candidate)
-            command = process_command_line(candidate)
-            if command.strip():
-                printable = "".join(
-                    ch if 32 <= ord(ch) < 127 else " " for ch in command
-                ).strip()
-                tasks.append({
-                    "pid": candidate,
-                    "command": printable[:OFFLINE_BACKGROUND_TASK_COMMAND_CHARS],
+            for path in files:
+                if len(entries) >= limit:
+                    break
+                try:
+                    stat = path.stat()
+                    raw = path.read_bytes()[-OFFLINE_BACKGROUND_TASK_TAIL_CHARS:]
+                    lines = raw.decode("utf-8", errors="replace").splitlines()
+                except OSError:
+                    continue
+                entries.append({
+                    "kind": "task-output",
+                    "pid": None,
+                    "alive": None,
+                    "command": directory.name[:OFFLINE_BACKGROUND_TASK_COMMAND_CHARS],
+                    "output_path": str(path),
+                    "bytes": stat.st_size,
+                    "tail": [
+                        line[:OFFLINE_BACKGROUND_TASK_TAIL_LINE_CHARS]
+                        for line in lines[-OFFLINE_BACKGROUND_TASK_TAIL_LINES:]
+                    ],
                 })
-            pending.extend(proc_children(candidate))
-        return tasks
+        return entries
 
     def _write_handover_note(self, workdir: object, tasks: list[dict]) -> None:
         """Write the compaction handover note naming the ended background tasks.
 
         The resumed session reads this note and knows the relaunch ended
-        them; the same list is recorded in the guard log."""
+        them (the /exit dialog was answered with "Exit and stop tasks", never
+        "Move to background"); the same list is recorded in the guard log."""
         note = {
-            "schema": "dotcortex.compaction-handover.v1",
+            "schema": "dotcortex.compaction-handover.v2",
             "session": short_id(self.session_id or ""),
             "ended_by": "offline-compaction-relaunch",
+            "exit_dialog": "exit-and-stop-tasks",
             "tasks": tasks,
         }
         try:
@@ -3946,6 +4111,12 @@ class Supervisor:
             return
         self.offline_stall_due_at = None  # one alarm per fired timer
         reason = self.last_gate_rejection_reason or "unrun"
+        if reason == "native-fallback":
+            # Round 11 (queue): the official per-seat native-compaction
+            # fallback is exempt from the stalled alarm -- the seat is on
+            # Claude's own compaction on purpose, so an unrun offline pass is
+            # not a stall.
+            return
         self.last_state_transition = f"offline-compact:stalled:{reason}"
         self._guard_log(
             "offline-compact:stalled",
@@ -4118,6 +4289,23 @@ class Supervisor:
                 self._handle_attachment_delta(entry["attachment"])
                 self._record_transcript_observation("internal-attachment")
                 continue
+            # Round 11 (queue): on a native-fallback seat a
+            # system/compact_boundary record is written by Claude's OWN
+            # compaction.  It is expected, never a tripwire: it never
+            # gate-blocks the seat, it refreshes the PostCompact baseline, and
+            # it is logged once per process.
+            if (
+                NATIVE_COMPACTION_FALLBACK
+                and not self.compacting
+                and entry.get("type") == "system"
+                and entry.get("subtype") == "compact_boundary"
+            ):
+                if not getattr(self, "_native_fallback_boundary_logged", False):
+                    self._native_fallback_boundary_logged = True
+                    self._guard_log("native-fallback:compact-boundary", seat=self.channel)
+                self._load_latest_compaction_baseline(require_recent=True)
+                self._record_transcript_observation("native-fallback-boundary")
+                continue
             # A compacting session is expected to append system/boundary lines.
             # PostCompact clears the governor state; these lines must not look
             # like a remote Telegram turn in the meantime.
@@ -4282,10 +4470,16 @@ class Supervisor:
                 "DISABLE_COMPACT": "1",
             }
         )
+        if NATIVE_COMPACTION_FALLBACK:
+            # Official per-seat fallback (Telegram 11326-11351): this seat is
+            # handed back to Claude's own compaction on purpose.
+            environment.pop("DISABLE_AUTO_COMPACT", None)
+            environment.pop("DISABLE_COMPACT", None)
         # A per-seat native token window would let Claude compact behind the
         # engine's back and overwrite the stubs-and-pointers index with a prose
         # summary, so it is removed from the child env when inherited.
         environment.pop("CLAUDE_CODE_AUTO_COMPACT_WINDOW", None)
+        self._log_native_fallback_launch()
         child_argv = self._child_argv()  # before the fork: D3a may raise here
         pid, master_fd = pty.fork()
         if pid == 0:
@@ -4311,6 +4505,24 @@ class Supervisor:
         self.herdr.child_pid = pid
         self._register_herdr()
         self._write_state()
+
+    def _log_native_fallback_launch(self) -> None:
+        """Round 11 (queue): the launch guard line -- "native-fallback ON for
+        <seat>" -- so a fallback seat is visible in the guard log and every
+        listing.  Emitted once per launch, only on a fallback seat."""
+        if not NATIVE_COMPACTION_FALLBACK:
+            return
+        herdr = getattr(self, "herdr", None)
+        agent = (getattr(herdr, "agent", "") or "") if herdr is not None else ""
+        self._guard_log(
+            "native-fallback:on",
+            seat=self.channel,
+            agent=agent,
+            source=(
+                "env" if os.environ.get("CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK", "") == "1"
+                else "names-file"
+            ),
+        )
 
     def _read_child_tty(self) -> str | None:
         """Return the child stdin terminal path from the live process table."""
@@ -4495,6 +4707,10 @@ class Supervisor:
         # D3a: verify the --settings (never skip it): inline JSON is merged in
         # place, a FILE is only read and verified -- never copied -- and an
         # unreadable or non-compliant source raises and refuses the launch.
+        if NATIVE_COMPACTION_FALLBACK:
+            # Official per-seat fallback: the child keeps the launcher's argv
+            # byte for byte, no forced compaction-keys settings.
+            return argv
         mod = _compaction_settings_module()
         if mod is None:
             raise RuntimeError("compaction_settings lib missing; refusing to launch")
@@ -4900,7 +5116,19 @@ class Supervisor:
         timer and the preservation path use -- so the trigger is that event, and
         ``offline_compact_due`` then decides whether the event means the cache
         boundary was crossed.  The token count is only a floor.
+
+        Round 11 (queue): compaction ALWAYS runs inside the cache window --
+        there is no deferral for background shells or agents (round 7 already
+        treats a seat active only by non-turn activity as idle).
         """
+        if NATIVE_COMPACTION_FALLBACK:
+            # Official per-seat fallback (Telegram 11326-11351): this seat is
+            # handed to Claude's own compaction on purpose; the offline pass
+            # refuses quietly.  "native-fallback" is in OFFLINE_COMPACT_REFUSALS,
+            # so no path answers it with a supervisor-issued /compact, and it
+            # is exempt from the refusal recheck, the stalled alarm and the
+            # compact_boundary tripwire.
+            return "refused", "native-fallback"
         if self.offline_compact_stage not in (None, "failed", "relaunched", "waiting"):
             return "refused", "already-running"
         if not self.enabled:
@@ -5127,9 +5355,13 @@ class Supervisor:
                 self, source, source_digest, source_epoch):
             self._guard_offline("failed", reason="source-or-input-changed-before-stop")
             return "failed", "source-or-input-changed-before-stop"
-        # Round 7: a live background Bash child / Monitor task / background
-        # agent never blocks the run; the relaunch ends it, so record it in
-        # the guard log and in the compaction handover note.
+        # Round 7 + round 11: a live background Bash child / Monitor task /
+        # background agent never blocks the run (compaction ALWAYS runs inside
+        # the cache window -- there is no deferral for background shells or
+        # agents); the relaunch ends them via /exit answered with "Exit and
+        # stop tasks", so record them -- command, pid, alive state, output
+        # path, last 20 lines -- in the guard log and the compaction handover
+        # note BEFORE the /exit.
         background_tasks = self._background_tasks()
         if background_tasks:
             self._guard_offline(
@@ -5200,6 +5432,9 @@ class Supervisor:
             return "failed", "relaunch-failed"
         self._guard_offline(
             "relaunched",
+            # round 11: which /exit dialog choice the relaunch used (never
+            # "move-to-background")
+            _exit_dialog=getattr(self, "last_exit_dialog", None),
             session=new_session,
             child_pid=self.pid,
             est_tokens_after=after,
@@ -5224,19 +5459,99 @@ class Supervisor:
         except OSError:
             pass
 
+    def _pty_drain(self, seconds: float) -> bytes:
+        """Bounded drain of the PTY master; returns what arrived (round 11).
+
+        Stops early once the /exit dialog marker shows up, so the dialog is
+        answered as soon as it is painted.  A dead or bogus fd just ends the
+        drain."""
+        fd = self.master_fd
+        if fd is None:
+            return b""
+        collected = b""
+        deadline = monotonic() + seconds
+        marker = EXIT_DIALOG_MARKER.encode()
+        while monotonic() < deadline:
+            try:
+                ready, _writable, _errored = select.select([fd], [], [], 0.05)
+            except (OSError, ValueError):
+                break
+            if not ready:
+                continue
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            collected += chunk
+            if marker in collected.lower():
+                break
+        return collected
+
+    def _exit_via_pty(self, pid: int) -> dict:
+        """Ask the child to /exit and handle the background-work dialog (round 11).
+
+        Measured 30 Nov 2026 on throwaway Claude Code 2.1.332 sessions: /exit
+        with a run_in_background shell alive paints
+        "Background work is running … 1. Exit and stop tasks / 2. Move to
+        background and exit / 3. Stay".  Option 2 keeps the shell alive AND
+        keeps the session alive in a "claude bg-pty-host" daemon -- a second
+        live copy that collides on resume, FORBIDDEN for seats -- so the
+        dialog is detected deterministically (case-insensitive marker) and
+        answered ONLY with option 1 ("Exit and stop tasks"); choice "2" is
+        never written to the PTY.  Returns a small report dict.
+        """
+        report = {"sent": False, "dialog": False, "choice": None}
+        fd = self.master_fd
+        if fd is None or not child_alive(pid):
+            return report
+        try:
+            write_all(fd, b"/exit\r")
+            report["sent"] = True
+        except OSError:
+            return report
+        deadline = monotonic() + OFFLINE_COMPACT_STOP_GRACE_SECONDS
+        seen = b""
+        while child_alive(pid) and monotonic() < deadline:
+            seen += self._pty_drain(0.1)
+            if EXIT_DIALOG_MARKER.encode() in seen.lower():
+                report["dialog"] = True
+                # option 1, "Exit and stop tasks" -- never option 2
+                report["choice"] = "exit-and-stop-tasks"
+                try:
+                    write_all(fd, EXIT_DIALOG_STOP_TASKS_CHOICE.encode() + b"\r")
+                except OSError:
+                    pass
+                seen = b""
+                deadline = min(deadline, monotonic() + OFFLINE_COMPACT_STOP_GRACE_SECONDS)
+        return report
+
     def _stop_child_for_relaunch(self) -> bool:
         """Stop the agent child gracefully, reap it and detach its PTY.
 
-        SIGHUP is what the supervisor forwards for a normal terminal shutdown;
-        SIGTERM and SIGKILL are bounded escalations.  Every wait is capped so a
-        wedged child cannot hold the supervisor forever, and a zombie is reaped
-        explicitly (a zombie still answers ``kill(pid, 0)``).  Returns True only
-        when the child is gone.
+        Round 11: the child is asked to /exit through the PTY FIRST; when the
+        background-work dialog appears it is answered with "Exit and stop
+        tasks" only (see ``_exit_via_pty`` -- "Move to background" is never
+        chosen).  SIGHUP is what the supervisor forwards for a normal terminal
+        shutdown; SIGTERM and SIGKILL are bounded escalations.  Every wait is
+        capped so a wedged child cannot hold the supervisor forever, and a
+        zombie is reaped explicitly (a zombie still answers ``kill(pid, 0)``).
+        Returns True only when the child is gone.
         """
         pid = self.pid
         if not pid:
             self._detach_master_fd()
             return True
+        exit_report = self._exit_via_pty(pid)
+        self.last_exit_dialog = exit_report
+        if exit_report["sent"]:
+            self._guard_log(
+                "exit-dialog",
+                sent=True,
+                dialog=exit_report["dialog"],
+                choice=exit_report["choice"],
+            )
         for signum, wait_for in (
             (signal.SIGHUP, OFFLINE_COMPACT_STOP_GRACE_SECONDS),
             (signal.SIGTERM, OFFLINE_COMPACT_STOP_GRACE_SECONDS),
@@ -5365,10 +5680,18 @@ class Supervisor:
                 # one size check, and a seat still unrun past
                 # OFFLINE_STALL_SECONDS raises one OPERATOR_ALERT.
                 if expected_generation is not None:
-                    self.offline_stall_due_at = getattr(self, "offline_stall_due_at", None) or now()
-                    _s = _compaction_settings_module()
-                    if _s is not None:
-                        _s.schedule_offline_refusal_recheck(self)
+                    if offline_reason == "native-fallback":
+                        # Round 11 (queue): the official per-seat fallback is
+                        # EXEMPT from the 60 s refusal recheck and from the
+                        # offline-compact:stalled alarm -- the seat is on
+                        # Claude's own compaction on purpose; re-checking or
+                        # paging about it would be noise.
+                        self.offline_stall_due_at = None
+                    else:
+                        self.offline_stall_due_at = getattr(self, "offline_stall_due_at", None) or now()
+                        _s = _compaction_settings_module()
+                        if _s is not None:
+                            _s.schedule_offline_refusal_recheck(self)
                     self._write_state()
                 return False
             # outcome == "failed": the deterministic pass is the ONLY compaction
@@ -6593,7 +6916,13 @@ def main(argv: list[str]) -> int:
         print("a FILE is only read and verified, never copied); an unreadable or")
         print("non-compliant --settings refuses the launch, a native-knob env block logs a conflict)")
         print("  due at the COLD CACHE BOUNDARY or when usage-limited -- never merely because")
-        print("  the transcript is large; MIN_TOKENS is only a floor)")
+        print("  the transcript is large; MIN_TOKENS is only a floor; compaction always runs inside")
+        print("  the cache window -- no deferral for background shells or agents.  Long-running work")
+        print("  goes detached (setsid nohup ... > out.log 2>&1 & disown) so it survives the relaunch;")
+        print("  the relaunch's /exit dialog is always answered 'Exit and stop tasks', never background")
+        print("CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK=1 or a name in ~/.config/dotcortex/native-compaction-fallback")
+        print("  = the official per-seat native-compaction fallback (nurse-joy/Caddy one-click toggles")
+        print("  the name there); it logs native-fallback:on at launch and refuses offline passes quietly)")
         print("CLAUDE_IDLE_COMPACT_CEILING_TOKENS (total cold reload), CLAUDE_IDLE_COMPACT_CHARS_PER_TOKEN,")
         print("CLAUDE_IDLE_COMPACT_KEEP_RECENT_RECORDS, CLAUDE_IDLE_COMPACT_STUB_OVER_CHARS,")
         print("CLAUDE_IDLE_COMPACT_GROUP_POINTERS=1|0 (group elisions by task into one")
@@ -9923,25 +10252,35 @@ def foldable_positions(
         # Round 10 (F4): a compact_boundary or a carried summary
         # (isCompactSummary) that still carries text is resume semantics, not
         # bulk -- it is never folded, wherever in the old history it sits.
-        if (
-            record.get("subtype") == "compact_boundary"
-            or record.get("type") == "compact_boundary"
-            or record.get("isCompactSummary")
-        ):
-            message = record.get("message")
-            content = message.get("content") if isinstance(message, dict) else None
-            if (isinstance(content, str) and content) or (
-                isinstance(content, list)
-                and any(
-                    isinstance(part, dict) and (part.get("text") or text_of_part(part))
-                    for part in content
-                )
-            ):
-                continue
+        if _carries_resume_text(record):
+            continue
         if not fold_prose and prose_chars(record) > 0:
             continue
         found.append(position)
     return found
+
+
+def _carries_resume_text(record: dict) -> bool:
+    """True for a compact_boundary / carried-summary record that still carries
+    text: resume semantics, never bulk (round 10, F4).  Used both to keep such
+    records out of the foldable set and as the hard barrier a range edge never
+    moves across (round 11)."""
+    if (
+        record.get("subtype") == "compact_boundary"
+        or record.get("type") == "compact_boundary"
+        or record.get("isCompactSummary")
+    ):
+        message = record.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if (isinstance(content, str) and content) or (
+            isinstance(content, list)
+            and any(
+                isinstance(part, dict) and (part.get("text") or text_of_part(part))
+                for part in content
+            )
+        ):
+            return True
+    return False
 
 
 def tool_use_positions(records: list[dict]) -> tuple[dict[str, int], dict[str, int]]:
@@ -9965,28 +10304,90 @@ def tool_use_positions(records: list[dict]) -> tuple[dict[str, int], dict[str, i
     return uses, results
 
 
-def runs_keep_tool_pairs_whole(records: list[dict], runs: list[list[int]]) -> list[list[int]]:
-    """Round 10 (F4): a run boundary never splits a tool_use from its
-    tool_result.  When the pair would land in two different runs -- or one
-    half is not foldable at all -- NEITHER half folds: one side folded to a
+def runs_keep_tool_pairs_whole(
+    records: list[dict],
+    runs: list[list[int]],
+    *,
+    pinned_summary: int | None = None,
+) -> list[list[int]]:
+    """Round 11 (R-0069): a tool_use and its tool_result are always folded
+    into the SAME range.  When the pair would straddle a range edge, the edge
+    MOVES -- every run between the two halves merges into one -- so the pair
+    is never split (round 10 folded neither half, which is why a live session
+    kept hundreds of unfolded tool blocks).  When one half is not foldable at
+    all (recent tail, protected), NEITHER half folds: one side folded to a
     placeholder against a verbatim other side is a pair the resume cannot
-    read."""
+    read.  A text-bearing compact_boundary / carried summary (or the pinned
+    summary) between the halves is a HARD barrier (round 10, F4): the edge
+    never moves across it, the pair drops instead.  Protected records stay
+    out of the ranges: a merge never adds a non-foldable position to a run,
+    so an intervening protected record keeps its content verbatim inside the
+    span but is never archived or placeholdered."""
     run_of: dict[int, int] = {}
     for index, run in enumerate(runs):
         for position in run:
             run_of[position] = index
     uses, results = tool_use_positions(records)
+    barriers: set[int] = {
+        position
+        for position, record in enumerate(records)
+        if _carries_resume_text(record)
+    }
+    if pinned_summary is not None:
+        barriers.add(pinned_summary)
+    parent = list(range(len(runs)))
+
+    def find(node: int) -> int:
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
     drop: set[int] = set()
+    merged_any = False
     for tool_id, use_position in uses.items():
         result_position = results.get(tool_id)
         if result_position is None:
             continue
-        if run_of.get(use_position) != run_of.get(result_position):
+        use_run = run_of.get(use_position)
+        result_run = run_of.get(result_position)
+        if use_run is None or result_run is None:
+            # one half is not foldable at all: never split the pair
+            if use_run is not None:
+                drop.add(use_position)
+            if result_run is not None:
+                drop.add(result_position)
+            continue
+        if use_run == result_run:
+            continue
+        low, high = min(use_position, result_position), max(use_position, result_position)
+        if any(low < barrier < high for barrier in barriers):
+            # resume semantics between the halves: the edge never moves
+            # across it, so the pair is not folded at all
             drop.add(use_position)
             drop.add(result_position)
-    if not drop:
+            continue
+        # move the edge: merge every run from use_run to result_run into one
+        merged_any = True
+        root = find(use_run)
+        for index in range(min(use_run, result_run), max(use_run, result_run) + 1):
+            other = find(index)
+            if other != root:
+                low_root, high_root = min(root, other), max(root, other)
+                parent[high_root] = low_root
+                root = low_root
+    if not drop and not merged_any:
         return runs
-    return [[position for position in run if position not in drop] for run in runs]
+    groups: dict[int, list[int]] = {}
+    for index, run in enumerate(runs):
+        groups.setdefault(find(index), []).extend(run)
+    merged: list[list[int]] = []
+    for positions in groups.values():
+        run = sorted(set(positions) - drop)
+        if run:
+            merged.append(run)
+    merged.sort(key=lambda run: run[0])
+    return merged
 
 
 def contiguous_runs(ordered, foldable) -> list[list[int]]:
@@ -10703,8 +11104,13 @@ def compact(
                 )
                 if position not in folded_positions
             ]
+            # Round 11 (R-0069): tool_use/tool_result PAIRS fold together --
+            # a pair straddling a range edge moves the edge (the runs merge)
+            # instead of losing both halves.
             runs = runs_keep_tool_pairs_whole(
-                records, contiguous_runs(sorted(visible), foldable)
+                records,
+                contiguous_runs(sorted(visible), foldable),
+                pinned_summary=pinned_summary,
             )
             # the oldest stretch that still carries text, folded whole --
             # repeated until the reload is under the ceiling or only the
@@ -12157,10 +12563,14 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(written[use_position]["message"]["content"][0]["input"], {"command": "make all", "description": "d" * 300})
         self.assertIn("build ok", written[result_position]["message"]["content"][0]["content"])
 
-    def test_pair_lying_in_two_runs_neither_half_folds(self):
-        """F4: when a non-foldable record (an attachment-bearing one) sits
-        between a tool_use and its tool_result, the pair lands in two
-        different runs and NEITHER half folds."""
+    def test_pair_straddling_a_range_edge_moves_the_edge(self):
+        """Round 11 (R-0069): when a non-foldable record (an attachment-bearing
+        one) sits between a tool_use and its tool_result, the pair lands in two
+        different runs -- the EDGE MOVES: the runs merge and BOTH halves fold
+        into the SAME range.  The attachment record between them stays out of
+        the range (never archived, never placeholdered): it keeps its payload
+        verbatim.  The tool_use keeps its id and name with input {}, the
+        tool_result keeps its tool_use_id with content "[in range gNN]"."""
         rows = []
         parent = None
         for index in range(12):
@@ -12170,8 +12580,10 @@ class ContextTests(unittest.TestCase):
         rows.append(record("assistant", "assistant", [{"type": "tool_use", "id": "toolu_split", "name": "Bash", "input": {"command": "make", "description": "d" * 300}}], parent))
         use_position = len(rows) - 1
         parent = rows[-1]["uuid"]
-        rows.append({"type": "attachment", "uuid": str(uuid.uuid4()), "parentUuid": parent, "attachment": {"type": "file", "content": "a" * 500}})
-        parent = rows[-1]["uuid"]
+        attachment = {"type": "attachment", "uuid": str(uuid.uuid4()), "parentUuid": parent, "attachment": {"type": "file", "content": "a" * 500}}
+        attachment_position = len(rows)
+        rows.append(attachment)
+        parent = attachment["uuid"]
         rows.append(record("user", "user", [{"type": "tool_result", "tool_use_id": "toolu_split", "content": "done " + "b" * 200}], parent))
         result_position = len(rows) - 1
         parent = rows[-1]["uuid"]
@@ -12189,13 +12601,83 @@ class ContextTests(unittest.TestCase):
         report = result.report
         self.assertTrue(result.ok, result.reason)
         self.assertGreater(report["range_folds"], 0)
+        spans = [span for span in report["ranges"]]
+        pair_spans = [
+            span for span in spans
+            if span["first_line"] - 1 <= use_position < span["last_line"]
+            and span["first_line"] - 1 <= result_position < span["last_line"]
+        ]
+        # both halves folded into ONE range: the edge moved, the pair is whole
+        self.assertEqual(len(pair_spans), 1)
+        placeholder = "[in range {}]".format(pair_spans[0]["gid"])
+        # the tool_use keeps its id and name, input {} (R-0069 placeholder)
+        use_block = written[use_position]["message"]["content"][0]
+        self.assertEqual(use_block["type"], "tool_use")
+        self.assertEqual(use_block["id"], "toolu_split")
+        self.assertEqual(use_block["name"], "Bash")
+        self.assertEqual(use_block["input"], {})
+        # the tool_result keeps its tool_use_id, content "[in range gNN]"
+        result_block = written[result_position]["message"]["content"][0]
+        self.assertEqual(result_block["type"], "tool_result")
+        self.assertEqual(result_block["tool_use_id"], "toolu_split")
+        self.assertEqual(result_block["content"], placeholder)
+        # the attachment record between the halves is NOT folded: it stays
+        # byte-identical to the source record (never archived, never a
+        # placeholder) even though the range span steps over its line
+        self.assertEqual(
+            json.dumps(written[attachment_position], sort_keys=True),
+            json.dumps(attachment, sort_keys=True),
+        )
+        self.assertEqual(written[attachment_position]["attachment"], {"type": "file", "content": "a" * 500})
+
+    def test_pair_straddling_a_text_bearing_boundary_drops_instead(self):
+        """Round 11 (R-0069) with F4: a text-bearing compact_boundary between
+        the halves is a HARD barrier -- the edge never moves across it, so
+        NEITHER half folds (the boundary keeps resume semantics verbatim)."""
+        rows = []
+        parent = None
+        for index in range(8):
+            role = "user" if index % 2 == 0 else "assistant"
+            rows.append(record(role, role, [{"type": "tool_result", "tool_use_id": "t%d" % index, "content": "out %d " % index + "x" * 200}], parent))
+            parent = rows[-1]["uuid"]
+        rows.append(record("assistant", "assistant", [{"type": "tool_use", "id": "toolu_barrier", "name": "Bash", "input": {"command": "make", "description": "d" * 300}}], parent))
+        use_position = len(rows) - 1
+        parent = rows[-1]["uuid"]
+        boundary = {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "uuid": str(uuid.uuid4()),
+            "parentUuid": parent,
+            "message": {"role": "system", "content": [{"type": "text", "text": "boundary note " + "b" * 300}]},
+        }
+        rows.append(boundary)
+        boundary_position = len(rows) - 1
+        parent = boundary["uuid"]
+        rows.append(record("user", "user", [{"type": "tool_result", "tool_use_id": "toolu_barrier", "content": "done " + "b" * 200}], parent))
+        result_position = len(rows) - 1
+        parent = rows[-1]["uuid"]
+        for index in range(4):
+            rows.append(record("user", "user", [{"type": "text", "text": "closing %d " % index + "z" * 400}], parent))
+            parent = rows[-1]["uuid"]
+        result, written = self.run_compact(
+            rows,
+            ceiling_tokens=400,
+            harness={"harness_tokens": 50},
+            keep_recent_records=2,
+            stub_over_chars=10_000,
+            fold_prose=True,
+        )
+        report = result.report
+        self.assertTrue(result.ok, result.reason)
         covered = set()
         for span in report["ranges"]:
             covered.update(range(span["first_line"] - 1, span["last_line"]))
         self.assertNotIn(use_position, covered)
         self.assertNotIn(result_position, covered)
+        self.assertNotIn(boundary_position, covered)
         self.assertEqual(written[use_position]["message"]["content"][0]["input"], {"command": "make", "description": "d" * 300})
         self.assertIn("done", written[result_position]["message"]["content"][0]["content"])
+        self.assertIn("boundary note", json.dumps(written[boundary_position]))
 
     def test_text_bearing_boundary_and_carried_summary_are_never_folded(self):
         """F4: a compact_boundary or an isCompactSummary record that carries
@@ -14991,11 +15473,373 @@ class StopFailureOwnershipTests(AlarmLeakGuard):
             child_tty="pty", child_tty_device=1, _guard_offline=lambda *a, **k:None,
             _detach_master_fd=lambda:self.fail("failed stop detached a live PTY"))
         ticks = itertools.count(0, 100)
+        owner._exit_via_pty = lambda pid: {"sent": False, "dialog": False, "choice": None}
         with patch.object(warm, "child_alive", return_value=True), \
              patch.object(warm.os, "killpg"), patch.object(warm.os, "waitpid", return_value=(0,0)), \
              patch.object(warm, "monotonic", side_effect=lambda:next(ticks)):
             self.assertFalse(warm.Supervisor._stop_child_for_relaunch(owner))
         self.assertEqual((owner.pid, owner.master_fd, owner.child_tty), (42, 8, "pty"))
+
+
+class Round11QueuedItemsTests(AlarmLeakGuard):
+    """Round 11 queue (Telegram 11314 / 11351, ruling R-0069): the relaunch
+    enumerates the child's background shells (processes plus the task output
+    files) into the handover note and the guard log, sends /exit and answers
+    the background-work dialog ONLY with 'Exit and stop tasks'; compaction
+    always runs inside the cache window (no deferral for background shells or
+    agents); the official per-seat native-compaction fallback refuses quietly
+    as 'native-fallback', exempt from the recheck, the stalled alarm and the
+    compact_boundary tripwire, with a launch guard line and a names listing."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "claude_warm_round11_queue")
+        cls.module = cls.warm._offline_compact_module()
+        assert cls.module is not None and cls.module.__file__ == str(MODULE)
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.directory.name)
+        self.harnesses = []
+
+    def tearDown(self):
+        for harness in self.harnesses:
+            harness.close()
+        self.directory.cleanup()
+
+    def harness(self, **kwargs) -> Harness:
+        harness = Harness(self.warm, self.tmp, **kwargs)
+        self.harnesses.append(harness)
+        return harness
+
+    # -- the /exit dialog (fake pane) ---------------------------------------
+
+    def _pane(self):
+        import socket
+        pane, fake = socket.socketpair()
+        self.addCleanup(pane.close)
+        self.addCleanup(fake.close)
+        return pane, fake
+
+    def _pane_owner(self, pane):
+        """A SimpleNamespace owner with the real _exit_via_pty/_pty_drain bound."""
+        import types
+        warm = self.warm
+        owner = types.SimpleNamespace(pid=os.getpid(), master_fd=pane.fileno())
+        owner._exit_via_pty = types.MethodType(warm.Supervisor._exit_via_pty, owner)
+        owner._pty_drain = types.MethodType(warm.Supervisor._pty_drain, owner)
+        return owner
+
+    def _read_pane(self, fake) -> bytes:
+        fake.setblocking(False)
+        written = b""
+        try:
+            while True:
+                chunk = fake.recv(4096)
+                if not chunk:
+                    break
+                written += chunk
+        except BlockingIOError:
+            pass
+        return written
+
+    def test_exit_dialog_is_answered_exit_and_stop_tasks_never_background(self):
+        import threading
+        warm = self.warm
+        pane, fake = self._pane()
+        owner = self._pane_owner(pane)
+        dialog = (
+            b"Background work is running \xe2\x80\xa6  "
+            b"1. Exit and stop tasks  2. Move to background and exit  3. Stay"
+        )
+
+        def feed():
+            try:
+                fake.sendall(dialog)
+            except OSError:
+                pass
+
+        thread = threading.Thread(target=feed)
+        thread.start()
+        self.addCleanup(thread.join, 2.0)
+        with mock.patch.object(warm, "OFFLINE_COMPACT_STOP_GRACE_SECONDS", 0.6):
+            report = warm.Supervisor._exit_via_pty(owner, os.getpid())
+        written = self._read_pane(fake)
+        self.assertTrue(report["sent"])
+        self.assertTrue(report["dialog"])
+        self.assertEqual(report["choice"], "exit-and-stop-tasks")
+        self.assertIn(b"/exit\r", written)
+        self.assertIn(b"1\r", written)       # "Exit and stop tasks"
+        self.assertNotIn(b"2\r", written)    # never "Move to background"
+
+    def test_exit_without_dialog_sends_only_the_exit_command(self):
+        warm = self.warm
+        pane, fake = self._pane()
+        owner = self._pane_owner(pane)
+        with mock.patch.object(warm, "OFFLINE_COMPACT_STOP_GRACE_SECONDS", 0.2):
+            report = warm.Supervisor._exit_via_pty(owner, os.getpid())
+        written = self._read_pane(fake)
+        self.assertEqual(written, b"/exit\r")
+        self.assertTrue(report["sent"])
+        self.assertFalse(report["dialog"])
+        self.assertIsNone(report["choice"])
+
+    def test_relaunch_asks_exit_and_logs_the_dialog_choice_never_background(self):
+        import itertools
+        import threading
+        import types
+        warm = self.warm
+        pane, fake = self._pane()
+        events = []
+        state = {"alive": True}
+
+        def fake_alive(pid):
+            return state["alive"]
+
+        received = []
+
+        dialog = (
+            b"Background work is running \xe2\x80\xa6  "
+            b"1. Exit and stop tasks  2. Move to background and exit  3. Stay"
+        )
+
+        def feed():
+            # the fake pane paints the dialog, then "exits" once the
+            # supervisor answers option 1
+            data = b""
+            fake.settimeout(2.0)
+            try:
+                fake.sendall(dialog)
+                while b"1\r" not in data:
+                    chunk = fake.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                    received.append(chunk)
+            except OSError:
+                pass
+            state["alive"] = False
+
+        thread = threading.Thread(target=feed)
+        thread.start()
+        self.addCleanup(thread.join, 3.0)
+        owner = types.SimpleNamespace(
+            pid=os.getpid(), master_fd=pane.fileno(), child_status=None,
+            child_tty=None, child_tty_device=None, last_exit_dialog=None,
+            _guard_offline=lambda *a, **k: None,
+            _guard_log=lambda event, **fields: events.append((event, fields)),
+            _detach_master_fd=lambda: None,
+        )
+        owner._exit_via_pty = types.MethodType(warm.Supervisor._exit_via_pty, owner)
+        owner._pty_drain = types.MethodType(warm.Supervisor._pty_drain, owner)
+        ticks = itertools.count(0, 0.05)
+        with mock.patch.object(warm, "child_alive", fake_alive), \
+             mock.patch.object(warm.os, "killpg"), \
+             mock.patch.object(warm.os, "waitpid", return_value=(0, 0)), \
+             mock.patch.object(warm, "monotonic", side_effect=lambda: next(ticks)), \
+             mock.patch.object(warm, "OFFLINE_COMPACT_STOP_GRACE_SECONDS", 2.0):
+            ok = warm.Supervisor._stop_child_for_relaunch(owner)
+        written = b"".join(received)
+        self.assertTrue(ok)
+        self.assertIn(b"/exit\r", written)
+        self.assertIn(b"1\r", written)
+        self.assertNotIn(b"2\r", written)
+        dialog_events = [fields for event, fields in events if event == "exit-dialog"]
+        self.assertEqual(len(dialog_events), 1)
+        self.assertTrue(dialog_events[0]["dialog"])
+        self.assertEqual(dialog_events[0]["choice"], "exit-and-stop-tasks")
+        self.assertEqual(owner.last_exit_dialog["choice"], "exit-and-stop-tasks")
+
+    # -- the background-shell handover record --------------------------------
+
+    def test_background_handover_records_alive_state_and_task_output_files(self):
+        import types
+        warm = self.warm
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        child = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        try:
+            obj.pid = os.getpid()  # the sleep runs as a descendant of it
+            obj.status = "active"
+            obj.activity_only_active = True  # only a background Notification
+            obj.turn_open = False
+            obj.cache_idle_seconds = 60
+            obj.last_normal_stop = time.time() - 100  # cold cache: due
+            # hermetic task output files under a fake home
+            home = self.tmp / "home"
+            task = home / ".claude" / "tasks" / "task-xyz"
+            task.mkdir(parents=True)
+            (task / "1.json").write_text(
+                "\n".join("output line %d" % index for index in range(30)) + "\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(warm.pathlib.Path, "home", return_value=home):
+                self.assertTrue(obj.attempt(obj.timer_generation))
+            tasks = obj.guard.find("offline-compact:background-tasks")[0]["tasks"]
+            processes = [item for item in tasks if item.get("kind") == "process"]
+            self.assertTrue(any(
+                item["alive"] and "sleep" in item["command"]
+                and item["output_path"] is None and item["tail"] == []
+                for item in processes
+            ), tasks)
+            outputs = [item for item in tasks if item.get("kind") == "task-output"]
+            self.assertEqual(len(outputs), 1)
+            self.assertTrue(outputs[0]["output_path"].endswith("task-xyz/1.json"))
+            self.assertEqual(outputs[0]["command"], "task-xyz")
+            self.assertEqual(len(outputs[0]["tail"]), 20)  # the last 20 lines
+            self.assertEqual(outputs[0]["tail"][-1], "output line 29")
+            notes = list((self.tmp / "state").rglob("handover.json"))
+            self.assertEqual(len(notes), 1)
+            note = json.loads(notes[0].read_text(encoding="utf-8"))
+            self.assertEqual(note["schema"], "dotcortex.compaction-handover.v2")
+            self.assertEqual(note["exit_dialog"], "exit-and-stop-tasks")
+            self.assertEqual(note["tasks"], tasks)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+
+    def test_compaction_runs_inside_the_cache_window_despite_background_work(self):
+        # No deferral for background shells or agents: a seat active only via
+        # a background task still compacts when the cache window went cold.
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        child = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        try:
+            obj.pid = os.getpid()
+            obj.status = "active"
+            obj.activity_only_active = True
+            obj.turn_open = False
+            obj.cache_idle_seconds = 60
+            obj.last_normal_stop = time.time() - 100  # cold: due inside the window
+            self.assertTrue(obj.attempt(obj.timer_generation))
+            trigger = obj.guard.find("offline-compact:trigger")[-1]
+            self.assertTrue(trigger["due"])
+            self.assertEqual(trigger["trigger"], "cache-cold")
+            self.assertIn("offline-compact:relaunched", obj.guard.names())
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+
+    # -- the official per-seat native-compaction fallback --------------------
+
+    def test_native_fallback_names_env_and_state_listing(self):
+        warm = self.warm
+        with tempfile.TemporaryDirectory() as directory:
+            names = Path(directory) / "native-compaction-fallback"
+            names.write_text("Auryn\nFable\n\n", encoding="utf-8")
+            with mock.patch.object(warm, "NATIVE_COMPACTION_FALLBACK_FILE", names):
+                self.assertEqual(warm.native_compaction_fallback_names(), ["auryn", "fable"])
+                with mock.patch.dict(os.environ, {"CLAUDE_WARM_HERDR_AGENT": "Auryn"}):
+                    self.assertTrue(warm._native_compaction_fallback())
+                with mock.patch.dict(os.environ, {"CLAUDE_WARM_HERDR_AGENT": "opus"}):
+                    self.assertFalse(warm._native_compaction_fallback())
+            with mock.patch.dict(os.environ, {"CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK": "1"}):
+                self.assertTrue(warm._native_compaction_fallback())
+        # the status/daily pass reads these keys from the supervisor state
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        obj.socket_path = self.tmp / "control.sock"
+        obj.guard_log_path = self.tmp / "guard.jsonl"
+        obj.debug_log_path = None
+        obj.herdr = type("Herdr", (), {"state": lambda self: {}, "agent": ""})()
+        obj.preservation_federation = type("Fed", (), {"state": lambda self: {}})()
+        for name, value in (
+            ("channel_specs", ()), ("channel_health", {}), ("channel_marker_seen", False),
+            ("channel_turn_seen", False), ("channel_attach_checked", None),
+            ("channel_attach_deadline", None), ("accepted_development_channels", ()),
+            ("development_channel_accept_deadline", None),
+            ("development_channel_accepted_at", None), ("last_channel_activity", None),
+            ("last_channel_death", None), ("last_channel_event", None),
+            ("last_local_input_classification", None), ("last_rearm_reason", None),
+            ("preservation_expected_epoch", None), ("preservation_failure", None),
+            ("preservation_reservation_id", None),
+            ("recovery_attempts", 0), ("recovery_reload_attempted", False),
+            ("screen_state", None), ("status_timestamp", None),
+            ("status_snapshot_epoch", None), ("status_snapshot_error_epoch", None),
+            ("cache_profile_requested", None), ("transcript_quiescence_at", None),
+        ):
+            if not hasattr(obj, name):
+                setattr(obj, name, value)
+        for _attempt in range(40):
+            try:
+                state = obj.state()
+                break
+            except AttributeError as error:
+                # the Harness fakes __init__; fill whatever state() still names
+                setattr(obj, str(error).split("'")[-2], None)
+        else:
+            self.fail("state() kept missing attributes")
+        self.assertIn("native_compaction_fallback", state)
+        self.assertIn("native_compaction_fallback_seats", state)
+        self.assertIsInstance(state["native_compaction_fallback_seats"], list)
+
+    def test_native_fallback_launch_guard_line_and_byte_exact_argv(self):
+        warm = self.warm
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        # off by default: no guard line
+        obj._log_native_fallback_launch()
+        self.assertEqual(obj.guard.find("native-fallback:on"), [])
+        with mock.patch.object(warm, "NATIVE_COMPACTION_FALLBACK", True):
+            obj._log_native_fallback_launch()
+            events = obj.guard.find("native-fallback:on")
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["seat"], obj.channel)
+            # the child keeps the launcher's argv byte for byte (no forced
+            # compaction-keys --settings)
+            self.assertEqual(obj._child_argv(), ["claude", "--resume", SESSION])
+
+    def test_native_fallback_refusal_is_exempt_and_never_injects_compact(self):
+        warm = self.warm
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        obj.cache_idle_seconds = 60
+        obj.last_normal_stop = time.time() - 100  # cold: due
+        with mock.patch.object(warm, "NATIVE_COMPACTION_FALLBACK", True):
+            self.assertFalse(obj.attempt(obj.timer_generation))
+            refused = obj.guard.find("offline-compact:refused")
+            self.assertEqual([item["reason"] for item in refused], ["native-fallback"])
+            # exempt from the 60 s refusal recheck and from the stall marker
+            self.assertEqual(obj.offline_refusal_recheck_count, 0)
+            self.assertIsNone(obj.timer_deadline)
+            self.assertIsNone(obj.offline_stall_due_at)
+            # no path answers it with a supervisor-issued /compact
+            self.assertEqual(read_written(harness.read_fd), b"")
+            # the stalled alarm stays silent for this reason
+            obj.last_gate_rejection_reason = "native-fallback"
+            obj.offline_stall_due_at = time.time() - warm.OFFLINE_STALL_SECONDS - 30
+            obj._check_offline_stall()
+            self.assertEqual(obj.guard.find("offline-compact:stalled"), [])
+            self.assertIsNone(obj.offline_stall_due_at)
+        self.assertIn("native-fallback", warm.OFFLINE_COMPACT_REFUSALS)
+
+    def test_native_fallback_compact_boundary_is_never_a_tripwire(self):
+        warm = self.warm
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        size_before = harness.transcript.stat().st_size
+        boundary = {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "uuid": str(uuid.uuid4()),
+            "parentUuid": None,
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
+            "compactMetadata": {"postTokens": 4321},
+        }
+        with harness.transcript.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(boundary) + "\n")
+        obj.transcript_inode = harness.transcript.stat().st_ino
+        obj.transcript_offset = size_before
+        with mock.patch.object(warm, "NATIVE_COMPACTION_FALLBACK", True):
+            obj._tail_transcript()
+        # expected on a fallback seat: logged once, never gate-blocking
+        self.assertEqual(len(obj.guard.find("native-fallback:compact-boundary")), 1)
+        self.assertFalse(obj.transcript_gate_blocked)
+        self.assertEqual(obj.post_compact_baseline_tokens, 4321)
 
 
 class CapacityTriggerTests(AlarmLeakGuard):
