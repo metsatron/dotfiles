@@ -16,6 +16,7 @@ import pathlib
 import pty
 import queue
 import re
+import select
 import selectors
 import shutil
 import signal
@@ -490,28 +491,44 @@ MIN_TOKENS = env_int("CLAUDE_IDLE_COMPACT_MIN_TOKENS", 70000)
 # prose summary over the engine's stubs-and-pointers index, so a configured
 # "native" -- or any unrecognised value -- is refused, never selected.
 OFFLINE_COMPACT_MODES = frozenset({"deterministic"})
-# Temporary per-seat escape hatch (Mètsàtron, Telegram 11326-11332, 30 Nov 2026):
-# CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK=1 hands the seat back to Claude Code's own
-# idle/auto compaction while the offline engine is being fixed. Off by default.
-# Also on for a seat named (CLAUDE_WARM_HERDR_AGENT, one per line, case-insensitive) in
-# ~/.config/dotcortex/native-compaction-fallback, so a relaunch picks it up with no env plumbing.
+# Official per-seat native-compaction fallback (Mètsàtron, Telegram 11326-11351,
+# 30 Nov 2026; see 43a67f6dc): a seat named (CLAUDE_WARM_HERDR_AGENT, one name
+# per line, case-insensitive) in ~/.config/dotcortex/native-compaction-fallback
+# -- or with CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK=1 -- launches WITHOUT the
+# native-compaction blockers and its offline attempts refuse quietly as
+# "native-fallback".  Off by default; the nurse-joy (or Caddy) one-click
+# toggles the name in that file, and the daily and status passes list the
+# names.  Every other seat keeps the deterministic engine as the only
+# compaction.
+NATIVE_COMPACTION_FALLBACK_FILE = (
+    pathlib.Path.home() / ".config/dotcortex/native-compaction-fallback"
+)
+
+
+def native_compaction_fallback_names() -> list[str]:
+    """The seat names listed in the fallback file (daily/status passes)."""
+    try:
+        text = NATIVE_COMPACTION_FALLBACK_FILE.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    return sorted({name.strip().lower() for name in text.split() if name.strip()})
+
+
 def _native_compaction_fallback() -> bool:
     if os.environ.get("CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK", "") == "1":
         return True
     agent = os.environ.get("CLAUDE_WARM_HERDR_AGENT", "").strip().lower()
     if not agent:
         return False
-    try:
-        names = (pathlib.Path.home() / ".config/dotcortex/native-compaction-fallback").read_text().split()
-    except OSError:
-        return False
-    return agent in {name.strip().lower() for name in names}
+    return agent in set(native_compaction_fallback_names())
 
 
 NATIVE_COMPACTION_FALLBACK = _native_compaction_fallback()
 # Compactor verdicts that mean "nothing to do", not "the pass broke": they must
 # never be answered with a paid /compact on a session that is already small.
-OFFLINE_COMPACT_REFUSALS = frozenset({"no-elision-needed"})
+# "native-fallback" is the official per-seat fallback refusal: no path may
+# answer it with a supervisor-issued /compact either.
+OFFLINE_COMPACT_REFUSALS = frozenset({"no-elision-needed", "native-fallback"})
 OFFLINE_COMPACT_CEILING_TOKENS = env_int(
     "CLAUDE_IDLE_COMPACT_CEILING_TOKENS", 70_000, 1_000
 )
@@ -638,6 +655,34 @@ COMPACT_RETRY_SECONDS = env_int("CLAUDE_IDLE_COMPACT_RETRY_SECONDS", 5 * 60, 1)
 COMPACT_TIMEOUT_SECONDS = env_int("CLAUDE_IDLE_COMPACT_TIMEOUT_SECONDS", 15 * 60, 1)
 # D4a: a failed pass retries once after 60 s, then once after 600 s.
 OFFLINE_COMPACT_RETRY_DELAYS = (60.0, 600.0)
+# Round 7: a REFUSED fired trigger (idle or size) is never terminal either --
+# it re-checks every OFFLINE_REFUSAL_RECHECK_SECONDS until it runs or a
+# genuinely new turn starts (prompt-submit).  A seat armed and due but unrun
+# for OFFLINE_STALL_SECONDS past its timer raises one OPERATOR_ALERT.
+OFFLINE_REFUSAL_RECHECK_SECONDS = env_float(
+    "CLAUDE_IDLE_COMPACT_REFUSAL_RECHECK_SECONDS", 60.0, 0.05
+)
+OFFLINE_STALL_SECONDS = env_float("CLAUDE_IDLE_COMPACT_STALL_SECONDS", 15 * 60, 1.0)
+# Round 7: how many live descendant processes are named in the guard log and
+# the compaction handover note when the run relaunches the child.
+OFFLINE_BACKGROUND_TASK_LIMIT = 16
+OFFLINE_BACKGROUND_TASK_COMMAND_CHARS = 200
+# Round 11 (queue, measured 30 Nov 2026 on throwaway Claude Code 2.1.332
+# sessions): the relaunch asks the child to /exit first.  With a
+# run_in_background shell alive, /exit shows
+# "Background work is running … 1. Exit and stop tasks / 2. Move to background
+# and exit / 3. Stay".  Option 2 keeps the shell alive AND keeps the session
+# alive in a "claude bg-pty-host" daemon -- a second live copy that collides on
+# resume, FORBIDDEN for seats -- so the supervisor answers ONLY option 1.
+EXIT_DIALOG_MARKER = "background work is running"
+EXIT_DIALOG_STOP_TASKS_CHOICE = "1"  # "Exit and stop tasks"
+EXIT_DIALOG_NEVER_CHOICE = "2"  # "Move to background and exit" -- never sent
+# The handover record also names the child's task output files under
+# ~/.claude/tasks, each with its path and the last tail lines.
+OFFLINE_BACKGROUND_TASK_TAIL_LINES = 20
+OFFLINE_BACKGROUND_TASK_TAIL_LINE_CHARS = 200
+OFFLINE_BACKGROUND_TASK_TAIL_CHARS = 8_000
+CLAUDE_TASKS_DIRNAME = ".claude/tasks"
 PTY_CHECK_ATTEMPTS = 3
 PTY_CHECK_RETRY_SECONDS = 0.05
 # Gate refusals that cannot clear without a new Stop, a control command, or
@@ -740,6 +785,13 @@ OPERATOR_ALERT_EVENTS = frozenset({
     "decider-compact-backoff", "channel-attach-failed",
     "idle-compaction-settings-unreadable", "idle-compaction-settings-missing",
     "native-compaction-env-conflict",
+    # Round 7 (Telegram 11235): an armed-and-due compaction that stays unrun
+    # past OFFLINE_STALL_SECONDS pages the operator; it must never be silent.
+    "offline-compact:stalled",
+    # Round 8 (Telegram 11246): the converging fold cut as deep as it could and
+    # the tail alone still exceeds the ceiling -- the large cut installs anyway
+    # and pages the operator exactly once per Stop.
+    "offline-compact:over-ceiling",
 })
 
 
@@ -2800,6 +2852,30 @@ class Supervisor:
         self.offline_compact_chars_per_token = OFFLINE_COMPACT_CHARS_PER_TOKEN
         self.session_override: str | None = None
         self.offline_compact_stage: str | None = None
+        # Round 7 turn-end bookkeeping.  turn_open is True while a genuine
+        # prompt turn runs (user-prompt-submit / an admitted mail wake); it
+        # ends at every turn end, including the ones that fire no Stop.
+        # activity_only_active is True while the seat is marked active only
+        # by non-turn activity (a background task's Notification hook): such
+        # activity must never block the idle compaction.
+        self.turn_open = False
+        self.activity_only_active = False
+        # Round 7 refusal-retry state: a fired trigger that is refused re-checks
+        # until it runs or a new turn starts; each reason is logged once.
+        self.offline_refusal_recheck_count = 0
+        self.offline_refusal_reasons: list[str] = []
+        # D4a + round 9 (R-0069): a FAILED pass arms a bounded retry that may
+        # fire only after continuous idle since it was armed (the fire path
+        # asks compaction_settings.offline_retry_continuous_idle); any activity
+        # cancels it (cancel() clears the flag) and the next Stop re-arms the
+        # normal idle timer and resets the budget.
+        self.offline_compact_retry_count = 0
+        self.offline_retry_timer = False
+        self.offline_retry_armed_at: float | None = None
+        self.offline_retry_armed_epoch: tuple | None = None
+        # Round 7 stall alarm: the timer deadline of a fired compact timer that
+        # has not run yet (cleared when the pass lands or is not due).
+        self.offline_stall_due_at: float | None = None
         # Measured once per process and cached on the instance; None means "not
         # measured yet", never "zero harness".
         self.harness_baseline_cache: dict | None = None
@@ -2894,6 +2970,15 @@ class Supervisor:
             "channel_guard_log": str(self.guard_log_path),
             "channel_debug_log": str(self.debug_log_path) if self.watched_servers else None,
             "status": self.status,
+            # Round 11 (queue): the status pass (claude-warmctl list/show) and
+            # the daily pass that reads these state files list the official
+            # per-seat native-compaction fallback names.
+            "native_compaction_fallback": (
+                (os.environ.get("CLAUDE_WARM_HERDR_AGENT", "").strip().lower() or None)
+                if NATIVE_COMPACTION_FALLBACK
+                else None
+            ),
+            "native_compaction_fallback_seats": native_compaction_fallback_names(),
             "current_input_context_tokens": self.current_tokens,
             "context_window_tokens": getattr(self, "current_context_window_tokens", None),
             "offline_size_trigger_fraction": 0.8,
@@ -2930,6 +3015,8 @@ class Supervisor:
             "timer_deadline": self.timer_deadline,
             "timer_kind": self.timer_kind,
             "timer_generation": self.timer_generation,
+            "offline_retry_timer": getattr(self, "offline_retry_timer", False),
+            "offline_compact_retry_count": getattr(self, "offline_compact_retry_count", 0),
             "last_cancellation_reason": self.last_cancellation_reason,
             "last_gate_rejection_reason": self.last_gate_rejection_reason,
             "last_injection_result": self.last_injection_result,
@@ -3097,6 +3184,9 @@ class Supervisor:
         self.timer_deadline = None
         self.timer_kind = None
         self.transcript_quiescence_deadline = None
+        # Round 9 (R-0069): any activity cancels a pending failure retry too;
+        # the next Stop re-arms the normal idle timer.
+        self.offline_retry_timer = False
         self.timer_generation += 1
         self.last_cancellation_reason = reason
         self.last_state_transition = f"cancelled:{reason}"
@@ -3122,6 +3212,7 @@ class Supervisor:
         self.cache_idle_seconds, self.cache_ttl_seconds, self.cache_policy = measured_cache_window(
             self.current_model if snapshot_error is None else None, self.cache_profile
         )
+        self.offline_retry_timer = False  # round 9: a normal arm is not a retry
         self.timer_generation += 1
         self.timer_deadline = self.last_normal_stop + self.cache_idle_seconds
         self.timer_kind = "compact"
@@ -3247,6 +3338,7 @@ class Supervisor:
             delay = max(delay, anchor + self.cache_idle_seconds - now())
         if self.decider_compact_hold_until and self._decider_summary_ready():
             delay = max(delay, self.decider_compact_hold_until - now())
+        self.offline_retry_timer = False  # round 9: a rearm is not a retry
         self.timer_generation += 1
         self.timer_deadline = now() + delay
         self.timer_kind = "compact"
@@ -3591,6 +3683,185 @@ class Supervisor:
             )
         self.compaction_purpose = None
 
+    def _mark_turn_ended(self, reason: str) -> None:
+        """Record a turn end that fired no Stop hook (round 7, Telegram 11235).
+
+        Every path that marks the seat ``active`` must have a matching end.
+        A normal Stop ends the turn in the event handler, but an interrupted
+        turn -- above all a turn ended by a timed-out or denied approval
+        (hold-denied) -- fires no Stop, so without this the seat stayed
+        ``active`` forever and every later idle timer refused
+        session-active (Auryn's seat, 29 Nov: 2 h 11 min uncompacted at
+        ~735k tokens).  The seat goes idle here and the normal quiescence
+        path arms the next timer, so the fired trigger is retried.
+        """
+        self.turn_open = False
+        self.activity_only_active = False
+        if getattr(self, "compacting", False) or getattr(self, "recovery_awaiting", False):
+            return
+        if self.status in {"active", "idle"}:
+            self.status = "idle"
+            self.last_state_transition = f"turn-ended:{reason}"
+            self._guard_log("offline-compact:turn-ended", reason=reason)
+            self._begin_transcript_quiescence()
+            self._write_state()
+
+    def _compaction_seat_idle(self) -> bool:
+        """Idle for compaction: the Stop boundary plus safety checks, NOT
+        background work (round 7).  A seat marked active only by non-turn
+        activity -- a background Bash shell's, Monitor task's or background
+        agent's Notification -- is idle for compaction; a genuinely open
+        turn is not."""
+        if self.status == "idle":
+            return True
+        return (self.status == "active"
+                and getattr(self, "activity_only_active", False)
+                and not getattr(self, "turn_open", False))
+
+    def _background_tasks(self) -> list[dict]:
+        """Live background shells of the agent child, as known (round 7,
+        extended round 11): every descendant process of the child (command,
+        pid, alive state) plus the task output files under ~/.claude/tasks
+        (output path and the last tail lines).  The relaunch ends the
+        processes -- the /exit dialog is answered with "Exit and stop tasks"
+        -- so they are recorded in the guard log and the compaction handover
+        note rather than blocking the run."""
+        tasks: list[dict] = []
+        if self.pid:
+            pending = proc_children(self.pid)
+            seen: set[int] = set()
+            while pending and len(tasks) < OFFLINE_BACKGROUND_TASK_LIMIT:
+                candidate = pending.pop()
+                if candidate in seen:
+                    continue
+                seen.add(candidate)
+                command = process_command_line(candidate)
+                if command.strip():
+                    printable = "".join(
+                        ch if 32 <= ord(ch) < 127 else " " for ch in command
+                    ).strip()
+                    tasks.append({
+                        "kind": "process",
+                        "pid": candidate,
+                        "alive": child_alive(candidate),
+                        "command": printable[:OFFLINE_BACKGROUND_TASK_COMMAND_CHARS],
+                        "output_path": None,
+                        "tail": [],
+                    })
+                pending.extend(proc_children(candidate))
+        tasks.extend(self._task_output_files(OFFLINE_BACKGROUND_TASK_LIMIT - len(tasks)))
+        return tasks[:OFFLINE_BACKGROUND_TASK_LIMIT]
+
+    def _task_output_files(self, limit: int) -> list[dict]:
+        """The child's task output files under ~/.claude/tasks (round 11).
+
+        Each entry names the output path, its size and the last
+        OFFLINE_BACKGROUND_TASK_TAIL_LINES lines (each line truncated), so the
+        handover note and the guard log say what the ended background shells
+        were doing.  Bounded, newest first; unreadable entries are skipped."""
+        if limit <= 0:
+            return []
+        root = pathlib.Path.home() / CLAUDE_TASKS_DIRNAME
+        entries: list[dict] = []
+        try:
+            directories = sorted(
+                (item for item in root.iterdir() if item.is_dir()),
+                key=lambda item: item.stat().st_mtime,
+                reverse=True,
+            )
+        except OSError:
+            return []
+        for directory in directories:
+            if len(entries) >= limit:
+                break
+            try:
+                files = sorted(
+                    (
+                        item for item in directory.iterdir()
+                        if item.is_file() and not item.name.startswith(".")
+                    ),
+                    key=lambda item: item.stat().st_mtime,
+                    reverse=True,
+                )
+            except OSError:
+                continue
+            for path in files:
+                if len(entries) >= limit:
+                    break
+                try:
+                    stat = path.stat()
+                    raw = path.read_bytes()[-OFFLINE_BACKGROUND_TASK_TAIL_CHARS:]
+                    lines = raw.decode("utf-8", errors="replace").splitlines()
+                except OSError:
+                    continue
+                entries.append({
+                    "kind": "task-output",
+                    "pid": None,
+                    "alive": None,
+                    "command": directory.name[:OFFLINE_BACKGROUND_TASK_COMMAND_CHARS],
+                    "output_path": str(path),
+                    "bytes": stat.st_size,
+                    "tail": [
+                        line[:OFFLINE_BACKGROUND_TASK_TAIL_LINE_CHARS]
+                        for line in lines[-OFFLINE_BACKGROUND_TASK_TAIL_LINES:]
+                    ],
+                })
+        return entries
+
+    def _write_handover_note(self, workdir: object, tasks: list[dict]) -> None:
+        """Write the compaction handover note naming the ended background tasks.
+
+        The resumed session reads this note and knows the relaunch ended
+        them (the /exit dialog was answered with "Exit and stop tasks", never
+        "Move to background"); the same list is recorded in the guard log."""
+        note = {
+            "schema": "dotcortex.compaction-handover.v2",
+            "session": short_id(self.session_id or ""),
+            "ended_by": "offline-compaction-relaunch",
+            "exit_dialog": "exit-and-stop-tasks",
+            "tasks": tasks,
+        }
+        try:
+            directory = pathlib.Path(workdir)
+            path = directory / "handover.json"
+            temporary = directory / ".handover.json.tmp"
+            temporary.write_text(
+                json.dumps(note, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            os.replace(temporary, path)
+        except OSError as error:
+            self._guard_offline("handover-note-failed", detail=type(error).__name__)
+
+    def _check_offline_stall(self) -> None:
+        """Raise ONE operator alert when a fired compaction stays unrun (round 7).
+
+        A seat armed and due but unrun for OFFLINE_STALL_SECONDS past its
+        timer logs ``offline-compact:stalled`` with the last refusal reason;
+        that event is in OPERATOR_ALERT_EVENTS, so it pages the operator.
+        This must never happen silently again (Telegram 11235)."""
+        due_at = getattr(self, "offline_stall_due_at", None)
+        if due_at is None:
+            return
+        elapsed = now() - due_at
+        if elapsed <= OFFLINE_STALL_SECONDS:
+            return
+        self.offline_stall_due_at = None  # one alarm per fired timer
+        reason = self.last_gate_rejection_reason or "unrun"
+        if reason == "native-fallback":
+            # Round 11 (queue): the official per-seat native-compaction
+            # fallback is exempt from the stalled alarm -- the seat is on
+            # Claude's own compaction on purpose, so an unrun offline pass is
+            # not a stall.
+            return
+        self.last_state_transition = f"offline-compact:stalled:{reason}"
+        self._guard_log(
+            "offline-compact:stalled",
+            reason=reason,
+            stalled_seconds=int(elapsed),
+            rechecks=getattr(self, "offline_refusal_recheck_count", 0),
+        )
+        self._write_state()
+
     def _is_failed_compaction_entry(self, entry: dict) -> bool:
         """Recognize Claude's fixed markers for a rejected or skipped /compact."""
         if not self.compacting:
@@ -3754,6 +4025,23 @@ class Supervisor:
                 self._handle_attachment_delta(entry["attachment"])
                 self._record_transcript_observation("internal-attachment")
                 continue
+            # Round 11 (queue): on a native-fallback seat a
+            # system/compact_boundary record is written by Claude's OWN
+            # compaction.  It is expected, never a tripwire: it never
+            # gate-blocks the seat, it refreshes the PostCompact baseline, and
+            # it is logged once per process.
+            if (
+                NATIVE_COMPACTION_FALLBACK
+                and not self.compacting
+                and entry.get("type") == "system"
+                and entry.get("subtype") == "compact_boundary"
+            ):
+                if not getattr(self, "_native_fallback_boundary_logged", False):
+                    self._native_fallback_boundary_logged = True
+                    self._guard_log("native-fallback:compact-boundary", seat=self.channel)
+                self._load_latest_compaction_baseline(require_recent=True)
+                self._record_transcript_observation("native-fallback-boundary")
+                continue
             # A compacting session is expected to append system/boundary lines.
             # PostCompact clears the governor state; these lines must not look
             # like a remote Telegram turn in the meantime.
@@ -3792,6 +4080,27 @@ class Supervisor:
                 self.last_channel_event = "transcript"
                 self._abort_recovery("transcript-activity")
                 self.rearm("transcript-activity")
+                # Round 9 (R-0069): a channel-delivered prompt -- a user record
+                # carrying an inbound channel tag -- is a prompt turn even when
+                # no UserPromptSubmit hook fires for it.  Without this the
+                # gate saw the seat as NOT active mid-conversation (30 Nov
+                # ~00:00) and a failure retry ran under a live channel turn.
+                # The tag is a bounded label, never message content.
+                entry_channel = entry.get("channel")
+                if (
+                    isinstance(entry_channel, str)
+                    and entry_channel.strip()
+                    and entry_channel.strip() != self.channel
+                    and re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", entry_channel.strip())
+                ):
+                    self.status = "active"
+                    self.turn_open = True
+                    self.activity_only_active = False
+                    self._guard_log(
+                        "channel-prompt-turn-open",
+                        channel=entry_channel.strip()[:64],
+                        completed_turn_epoch=self.completed_turn_epoch,
+                    )
 
     def _record_transcript_activity(self) -> None:
         """Tail the transcript after inotify or fallback-poll notification."""
@@ -3898,13 +4207,15 @@ class Supervisor:
             }
         )
         if NATIVE_COMPACTION_FALLBACK:
-            # Fallback seat: Claude's own compaction is allowed again.
+            # Official per-seat fallback (Telegram 11326-11351): this seat is
+            # handed back to Claude's own compaction on purpose.
             environment.pop("DISABLE_AUTO_COMPACT", None)
             environment.pop("DISABLE_COMPACT", None)
         # A per-seat native token window would let Claude compact behind the
         # engine's back and overwrite the stubs-and-pointers index with a prose
         # summary, so it is removed from the child env when inherited.
         environment.pop("CLAUDE_CODE_AUTO_COMPACT_WINDOW", None)
+        self._log_native_fallback_launch()
         child_argv = self._child_argv()  # before the fork: D3a may raise here
         pid, master_fd = pty.fork()
         if pid == 0:
@@ -3930,6 +4241,24 @@ class Supervisor:
         self.herdr.child_pid = pid
         self._register_herdr()
         self._write_state()
+
+    def _log_native_fallback_launch(self) -> None:
+        """Round 11 (queue): the launch guard line -- "native-fallback ON for
+        <seat>" -- so a fallback seat is visible in the guard log and every
+        listing.  Emitted once per launch, only on a fallback seat."""
+        if not NATIVE_COMPACTION_FALLBACK:
+            return
+        herdr = getattr(self, "herdr", None)
+        agent = (getattr(herdr, "agent", "") or "") if herdr is not None else ""
+        self._guard_log(
+            "native-fallback:on",
+            seat=self.channel,
+            agent=agent,
+            source=(
+                "env" if os.environ.get("CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK", "") == "1"
+                else "names-file"
+            ),
+        )
 
     def _read_child_tty(self) -> str | None:
         """Return the child stdin terminal path from the live process table."""
@@ -4115,6 +4444,8 @@ class Supervisor:
         # place, a FILE is only read and verified -- never copied -- and an
         # unreadable or non-compliant source raises and refuses the launch.
         if NATIVE_COMPACTION_FALLBACK:
+            # Official per-seat fallback: the child keeps the launcher's argv
+            # byte for byte, no forced compaction-keys settings.
             return argv
         mod = _compaction_settings_module()
         if mod is None:
@@ -4434,8 +4765,11 @@ class Supervisor:
             except Exception:
                 cache_idle = None
         usage_limited = bool(self.usage_limit_until and now() < self.usage_limit_until)
+        # Round 7: background activity does not make the seat active for the
+        # due decision either -- idle is the Stop boundary plus safety checks.
+        status = "idle" if self._compaction_seat_idle() else self.status
         return offline_compact_due(
-            status=self.status,
+            status=status,
             idle_age=self._offline_idle_age(),
             cache_idle_seconds=cache_idle,
             usage_limited=usage_limited,
@@ -4515,15 +4849,31 @@ class Supervisor:
         timer and the preservation path use -- so the trigger is that event, and
         ``offline_compact_due`` then decides whether the event means the cache
         boundary was crossed.  The token count is only a floor.
+
+        Round 11 (queue): compaction ALWAYS runs inside the cache window --
+        there is no deferral for background shells or agents (round 7 already
+        treats a seat active only by non-turn activity as idle).
         """
         if NATIVE_COMPACTION_FALLBACK:
+            # Official per-seat fallback (Telegram 11326-11351): this seat is
+            # handed to Claude's own compaction on purpose; the offline pass
+            # refuses quietly.  "native-fallback" is in OFFLINE_COMPACT_REFUSALS,
+            # so no path answers it with a supervisor-issued /compact, and it
+            # is exempt from the refusal recheck, the stalled alarm and the
+            # compact_boundary tripwire.
             return "refused", "native-fallback"
         if self.offline_compact_stage not in (None, "failed", "relaunched", "waiting"):
             return "refused", "already-running"
         if not self.enabled:
             return "refused", "session-disabled"
-        if self.status == "active":
+        # Round 7: idle is the Stop boundary plus the safety checks, NOT
+        # background work.  A seat marked active only by non-turn activity
+        # (a background task's Notification) is still idle here; a genuinely
+        # open turn (turn_open) still refuses.
+        if self.status == "active" and not getattr(self, "activity_only_active", False):
             return "refused", "session-active"
+        if self.status not in {"idle", "active"}:
+            return "refused", "session-not-running"
         if self.compacting:
             return "refused", "already-compacting"
         if not self.dirty:
@@ -4652,22 +5002,38 @@ class Supervisor:
             return "failed", "identity-not-preserved"
         after = report.get("est_tokens_after")
         total = report.get("total_reload_tokens")
-        if (
+        over_ceiling = (
             not report.get("ceiling_met")
             or not isinstance(after, int)
             or not isinstance(total, int)
             or after > self.offline_compact_ceiling
             or total > self.offline_compact_ceiling
-        ):
-            self._guard_offline(
-                "failed",
-                reason="ceiling-not-met",
-                est_tokens_after=after,
-                harness_tokens=report.get("harness_tokens"),
-                total_reload_tokens=total,
-                ceiling_tokens=self.offline_compact_ceiling,
-            )
-            return "failed", "ceiling-not-met"
+        )
+        if over_ceiling:
+            if report.get("ceiling_reason") == "tail-exceeds-ceiling":
+                # Round 8: a large cut always installs.  The fold ran out of
+                # levers with the tail at its floor, so the smallest result
+                # ships and ONE operator alarm is raised (deduped per Stop).
+                self._guard_log(
+                    "offline-compact:over-ceiling",
+                    reason="tail-exceeds-ceiling",
+                    est_tokens_after=after,
+                    harness_tokens=report.get("harness_tokens"),
+                    total_reload_tokens=total,
+                    ceiling_tokens=self.offline_compact_ceiling,
+                    range_folds=report.get("range_folds"),
+                    tail_records_final=report.get("tail_records_final"),
+                )
+            else:
+                self._guard_offline(
+                    "failed",
+                    reason="ceiling-not-met",
+                    est_tokens_after=after,
+                    harness_tokens=report.get("harness_tokens"),
+                    total_reload_tokens=total,
+                    ceiling_tokens=self.offline_compact_ceiling,
+                )
+                return "failed", "ceiling-not-met"
         if not _compaction_settings_module().source_still_current(
                 self, source, source_digest, source_epoch):
             self._guard_offline("failed", reason="source-or-input-changed")
@@ -4722,6 +5088,19 @@ class Supervisor:
                 self, source, source_digest, source_epoch):
             self._guard_offline("failed", reason="source-or-input-changed-before-stop")
             return "failed", "source-or-input-changed-before-stop"
+        # Round 7 + round 11: a live background Bash child / Monitor task /
+        # background agent never blocks the run (compaction ALWAYS runs inside
+        # the cache window -- there is no deferral for background shells or
+        # agents); the relaunch ends them via /exit answered with "Exit and
+        # stop tasks", so record them -- command, pid, alive state, output
+        # path, last 20 lines -- in the guard log and the compaction handover
+        # note BEFORE the /exit.
+        background_tasks = self._background_tasks()
+        if background_tasks:
+            self._guard_offline(
+                "background-tasks", count=len(background_tasks), tasks=background_tasks
+            )
+            self._write_handover_note(workdir, background_tasks)
         if not self._stop_child_for_relaunch():
             try:
                 installed.unlink()
@@ -4786,11 +5165,16 @@ class Supervisor:
             return "failed", "relaunch-failed"
         self._guard_offline(
             "relaunched",
+            # round 11: which /exit dialog choice the relaunch used (never
+            # "move-to-background")
+            _exit_dialog=getattr(self, "last_exit_dialog", None),
             session=new_session,
             child_pid=self.pid,
             est_tokens_after=after,
             ceiling_tokens=self.offline_compact_ceiling,
+            background_tasks=background_tasks,
         )
+        self.offline_stall_due_at = None
         return "landed", None
 
     def _detach_master_fd(self) -> None:
@@ -4808,19 +5192,99 @@ class Supervisor:
         except OSError:
             pass
 
+    def _pty_drain(self, seconds: float) -> bytes:
+        """Bounded drain of the PTY master; returns what arrived (round 11).
+
+        Stops early once the /exit dialog marker shows up, so the dialog is
+        answered as soon as it is painted.  A dead or bogus fd just ends the
+        drain."""
+        fd = self.master_fd
+        if fd is None:
+            return b""
+        collected = b""
+        deadline = monotonic() + seconds
+        marker = EXIT_DIALOG_MARKER.encode()
+        while monotonic() < deadline:
+            try:
+                ready, _writable, _errored = select.select([fd], [], [], 0.05)
+            except (OSError, ValueError):
+                break
+            if not ready:
+                continue
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            collected += chunk
+            if marker in collected.lower():
+                break
+        return collected
+
+    def _exit_via_pty(self, pid: int) -> dict:
+        """Ask the child to /exit and handle the background-work dialog (round 11).
+
+        Measured 30 Nov 2026 on throwaway Claude Code 2.1.332 sessions: /exit
+        with a run_in_background shell alive paints
+        "Background work is running … 1. Exit and stop tasks / 2. Move to
+        background and exit / 3. Stay".  Option 2 keeps the shell alive AND
+        keeps the session alive in a "claude bg-pty-host" daemon -- a second
+        live copy that collides on resume, FORBIDDEN for seats -- so the
+        dialog is detected deterministically (case-insensitive marker) and
+        answered ONLY with option 1 ("Exit and stop tasks"); choice "2" is
+        never written to the PTY.  Returns a small report dict.
+        """
+        report = {"sent": False, "dialog": False, "choice": None}
+        fd = self.master_fd
+        if fd is None or not child_alive(pid):
+            return report
+        try:
+            write_all(fd, b"/exit\r")
+            report["sent"] = True
+        except OSError:
+            return report
+        deadline = monotonic() + OFFLINE_COMPACT_STOP_GRACE_SECONDS
+        seen = b""
+        while child_alive(pid) and monotonic() < deadline:
+            seen += self._pty_drain(0.1)
+            if EXIT_DIALOG_MARKER.encode() in seen.lower():
+                report["dialog"] = True
+                # option 1, "Exit and stop tasks" -- never option 2
+                report["choice"] = "exit-and-stop-tasks"
+                try:
+                    write_all(fd, EXIT_DIALOG_STOP_TASKS_CHOICE.encode() + b"\r")
+                except OSError:
+                    pass
+                seen = b""
+                deadline = min(deadline, monotonic() + OFFLINE_COMPACT_STOP_GRACE_SECONDS)
+        return report
+
     def _stop_child_for_relaunch(self) -> bool:
         """Stop the agent child gracefully, reap it and detach its PTY.
 
-        SIGHUP is what the supervisor forwards for a normal terminal shutdown;
-        SIGTERM and SIGKILL are bounded escalations.  Every wait is capped so a
-        wedged child cannot hold the supervisor forever, and a zombie is reaped
-        explicitly (a zombie still answers ``kill(pid, 0)``).  Returns True only
-        when the child is gone.
+        Round 11: the child is asked to /exit through the PTY FIRST; when the
+        background-work dialog appears it is answered with "Exit and stop
+        tasks" only (see ``_exit_via_pty`` -- "Move to background" is never
+        chosen).  SIGHUP is what the supervisor forwards for a normal terminal
+        shutdown; SIGTERM and SIGKILL are bounded escalations.  Every wait is
+        capped so a wedged child cannot hold the supervisor forever, and a
+        zombie is reaped explicitly (a zombie still answers ``kill(pid, 0)``).
+        Returns True only when the child is gone.
         """
         pid = self.pid
         if not pid:
             self._detach_master_fd()
             return True
+        exit_report = self._exit_via_pty(pid)
+        self.last_exit_dialog = exit_report
+        if exit_report["sent"]:
+            self._guard_log(
+                "exit-dialog",
+                sent=True,
+                dialog=exit_report["dialog"],
+                choice=exit_report["choice"],
+            )
         for signum, wait_for in (
             (signal.SIGHUP, OFFLINE_COMPACT_STOP_GRACE_SECONDS),
             (signal.SIGTERM, OFFLINE_COMPACT_STOP_GRACE_SECONDS),
@@ -4873,6 +5337,30 @@ class Supervisor:
             self.last_gate_rejection_reason = "stale-timer"
             self._guard_log("gate-refused", purpose=purpose, reason="stale-timer")
             return False
+        # Round 9 (R-0069, Telegram 11257): a FAILURE retry never runs on its
+        # fixed 60 s/600 s clock alone.  It must have been continuously idle
+        # since it was armed -- same completed-turn epoch, no prompt-submit,
+        # session, transcript or terminal activity since arming -- AND the
+        # full idle window must have elapsed at fire time.  Any activity
+        # already cancelled the armed timer; this gate also catches what no
+        # event reported (a channel-delivered prompt, 30 Nov ~00:00) and
+        # refuses instead of running.  The next Stop re-arms the normal idle
+        # timer, which already waits for the full idle window.
+        if expected_generation is not None and getattr(self, "offline_retry_timer", False):
+            self.offline_retry_timer = False
+            _rs = _compaction_settings_module()
+            if _rs is None:
+                retry_ok, retry_reason = False, "settings-lib-missing"
+            else:
+                retry_ok, retry_reason = _rs.offline_retry_continuous_idle(self)
+            if not retry_ok:
+                reason = f"retry-{retry_reason}"
+                self.last_gate_rejection_reason = reason
+                self.last_state_transition = f"gate-refused:{reason}"
+                self._guard_log("gate-refused", purpose=purpose, reason=reason)
+                self._debug(f"retry-refused:{reason} channel={short_id(self.channel)}")
+                self._write_state()
+                return False
         if (purpose == "compact" and expected_generation is not None
                 and not self._refresh_cache_policy_for_action()):
             return False
@@ -4899,6 +5387,7 @@ class Supervisor:
                 self.last_gate_rejection_reason = None
                 self.last_state_transition = f"offline-compact:not-due:{offline_reason}"
                 self._guard_log("offline-compact:not-due", reason=offline_reason)
+                self.offline_stall_due_at = None  # nothing was due: no stall alarm
                 self._write_state()
                 return False
             if outcome == "refused":
@@ -4906,8 +5395,37 @@ class Supervisor:
                     self.offline_compact_stage = None
                 self.last_gate_rejection_reason = offline_reason
                 self.last_state_transition = f"offline-compact:refused:{offline_reason}"
-                self._guard_log("offline-compact:refused", reason=offline_reason)
+                # Round 7: log each refusal reason ONCE per fired timer
+                # (deduped); the re-check cadence itself is logged by the
+                # rearm event that schedule_offline_refusal_recheck writes.
+                reasons = getattr(self, "offline_refusal_reasons", None)
+                if reasons is None:
+                    reasons = []
+                    self.offline_refusal_reasons = reasons
+                if offline_reason not in reasons:
+                    reasons.append(offline_reason)
+                    self._guard_log("offline-compact:refused", reason=offline_reason)
                 self._write_state()
+                # Round 7 (Telegram 11235): a refusal from a FIRED timer is
+                # never terminal.  Re-check until it runs or a genuinely new
+                # turn starts (prompt-submit cancels this timer and resets
+                # the budget); the loop is bounded to the cache window plus
+                # one size check, and a seat still unrun past
+                # OFFLINE_STALL_SECONDS raises one OPERATOR_ALERT.
+                if expected_generation is not None:
+                    if offline_reason == "native-fallback":
+                        # Round 11 (queue): the official per-seat fallback is
+                        # EXEMPT from the 60 s refusal recheck and from the
+                        # offline-compact:stalled alarm -- the seat is on
+                        # Claude's own compaction on purpose; re-checking or
+                        # paging about it would be noise.
+                        self.offline_stall_due_at = None
+                    else:
+                        self.offline_stall_due_at = getattr(self, "offline_stall_due_at", None) or now()
+                        _s = _compaction_settings_module()
+                        if _s is not None:
+                            _s.schedule_offline_refusal_recheck(self)
+                    self._write_state()
                 return False
             # outcome == "failed": the deterministic pass is the ONLY compaction
             # path on every seat, so there is nothing to fall back to.
@@ -4918,6 +5436,9 @@ class Supervisor:
             # D4a: bounded retries (60 s, 600 s) via the same branch.
             self.last_gate_rejection_reason = offline_reason
             self.last_state_transition = f"offline-compact:failed:{offline_reason}"
+            # Round 7: the failure already alarmed (offline-compact:failed is
+            # in OPERATOR_ALERT_EVENTS); it must not also raise the stall alarm.
+            self.offline_stall_due_at = None
             _s = _compaction_settings_module()
             if _s is not None:
                 _s.schedule_offline_retry(self, OFFLINE_COMPACT_RETRY_DELAYS)
@@ -4980,6 +5501,7 @@ class Supervisor:
             return False
         queued_behind_turn = self.status == "active"
         self.status = "active"
+        self.activity_only_active = False  # an injection is not background work
         self.last_gate_rejection_reason = None
         self.last_injection_result = "pending"
         self.last_state_transition = "injection-attempted"
@@ -5128,6 +5650,8 @@ class Supervisor:
             if new_session:
                 self._load_latest_compaction_baseline(require_recent=False)
             self.status = "starting"
+            self.turn_open = False
+            self.activity_only_active = False
             if self.hold_timer is not None:
                 self.hold_timer.clear()
             if self.dialog_timer is not None:
@@ -5159,12 +5683,16 @@ class Supervisor:
             if self.recovery_ignore_next_stop:
                 self.recovery_ignore_next_stop = False
                 self.status = "idle"
+                self.turn_open = False
+                self.activity_only_active = False
                 self.last_lifecycle_activity = current
                 self.cancel("recovery-command-stop")
                 self._guard_log("recovery-command-stop")
                 return {"ok": True, "ignored": "recovery-command-stop"}
             if self.recovery_awaiting and self.recovery_expected_stop:
                 self.status = "idle"
+                self.turn_open = False
+                self.activity_only_active = False
                 self.recovery_command_inflight = False
                 self.recovery_expected_stop = False
                 self._guard_log("recovery-command-stopped")
@@ -5173,11 +5701,15 @@ class Supervisor:
             if self.compaction_ignore_next_stop:
                 self.compaction_ignore_next_stop = False
                 self.status = "idle"
+                self.turn_open = False
+                self.activity_only_active = False
                 self.last_lifecycle_activity = current
                 self.cancel("compaction-failed-stop")
                 return {"ok": True, "ignored": "compaction-failed-stop"}
             if self.compacting:
                 self.status = "idle"
+                self.turn_open = False
+                self.activity_only_active = False
                 self.cancel("compaction-stop")
                 return {"ok": True, "ignored": "compaction-stop"}
             if (
@@ -5189,6 +5721,8 @@ class Supervisor:
                 self._guard_log("duplicate-stop")
                 return {"ok": True, "ignored": "duplicate-stop"}
             self.status = "idle"
+            self.turn_open = False
+            self.activity_only_active = False
             self.dirty = True
             self.completed_turn_epoch += 1
             self.status_snapshot_epoch = None
@@ -5198,6 +5732,12 @@ class Supervisor:
             self.last_local_input = None
             self.transcript_activity_at = None
             self.offline_compact_retry_count = 0  # D4a: new Stop, fresh budget
+            # Round 7: a new Stop also resets the refusal re-check budget and
+            # the stall marker; the fired trigger that was refused gets a
+            # fresh chance from this boundary.
+            self.offline_refusal_recheck_count = 0
+            self.offline_refusal_reasons = []
+            self.offline_stall_due_at = None
             if self.preservation_state == "requested":
                 self._guard_log(
                     "preservation-safe-boundary",
@@ -5218,6 +5758,14 @@ class Supervisor:
             if self.dialog_timer is not None:
                 self.dialog_timer.clear()
             self.status = "active"
+            # Round 7: a prompt-submit is a genuinely new turn -- it opens the
+            # turn (so it blocks compaction) and it cancels any pending
+            # refusal re-check of the previous fired timer.
+            self.turn_open = True
+            self.activity_only_active = False
+            self.offline_refusal_recheck_count = 0
+            self.offline_refusal_reasons = []
+            self.offline_stall_due_at = None
             self.last_lifecycle_activity = current
             self.compaction_ignore_next_stop = False
             if self.compacting:
@@ -5235,6 +5783,8 @@ class Supervisor:
                 self.cancel("prompt-submit")
         elif event == "post-compact":
             self.status = "idle"
+            self.turn_open = False
+            self.activity_only_active = False
             self.dirty = False
             self.compacting = False
             self.compaction_requested_at = None
@@ -5293,9 +5843,16 @@ class Supervisor:
             # refused by rearm()'s child_alive gate regardless.
             if child_alive(self.pid):
                 self.status = "idle"
+                self.turn_open = False
+                self.activity_only_active = False
                 self.rearm("stop-failure-retry")
         else:
             self.status = "active"
+            # Round 7: activity with no prompt behind it (a background task's
+            # Notification hook) must not keep the seat active FOR
+            # COMPACTION -- it does not open a turn.
+            if not getattr(self, "turn_open", False):
+                self.activity_only_active = True
             self.last_lifecycle_activity = current
             if self.recovery_pending and not self.recovery_expected_stop:
                 self._abort_recovery("session-activity")
@@ -5676,7 +6233,13 @@ class Supervisor:
 
     def _hold_denied(self, queue_id) -> None:
         """A hold-timeout deny landed. The plain owner cannot admit text, so
-        it only records the fact; the mail-wake owner explains the refusal."""
+        it only records the fact; the mail-wake owner explains the refusal.
+
+        Round 7 (Telegram 11235): the deny ends the turn -- the interrupted
+        turn fires no Stop hook -- so the seat is marked idle here (the
+        matching end of the prompt-submit that marked it active) and the
+        next timer is armed through the normal quiescence path."""
+        self._mark_turn_ended("hold-denied")
         self._guard_log("pty-hold-denied-unexplained")
 
     def _hold_notice_tick(self) -> None:
@@ -5850,14 +6413,22 @@ class Supervisor:
                 if self.timer_deadline is not None and now() >= self.timer_deadline:
                     generation = self.timer_generation
                     kind = self.timer_kind
+                    due_at = self.timer_deadline
                     self.timer_deadline = None
                     self.timer_kind = None
                     if kind == "compact":
+                        # Round 7: remember when this armed-and-due timer fired;
+                        # if the pass does not run, _check_offline_stall raises
+                        # one OPERATOR_ALERT past OFFLINE_STALL_SECONDS.
+                        self.offline_stall_due_at = due_at
                         self.attempt(generation)
                     elif kind == "channel-recovery":
                         self._recovery_step(generation)
                     elif kind == "channel-recovery-confirm":
                         self._recovery_confirmation(generation)
+                # Round 7 (Telegram 11235): an armed-and-due compaction that
+                # stays unrun must never be silent.
+                self._check_offline_stall()
                 # inotify is the fast path; this low-frequency reconciliation
                 # poll also covers editor-style atomic replacement and dropped
                 # queue notifications without becoming a busy scanner.
@@ -6075,7 +6646,13 @@ def main(argv: list[str]) -> int:
         print("a FILE is only read and verified, never copied); an unreadable or")
         print("non-compliant --settings refuses the launch, a native-knob env block logs a conflict)")
         print("  due at the COLD CACHE BOUNDARY or when usage-limited -- never merely because")
-        print("  the transcript is large; MIN_TOKENS is only a floor)")
+        print("  the transcript is large; MIN_TOKENS is only a floor; compaction always runs inside")
+        print("  the cache window -- no deferral for background shells or agents.  Long-running work")
+        print("  goes detached (setsid nohup ... > out.log 2>&1 & disown) so it survives the relaunch;")
+        print("  the relaunch's /exit dialog is always answered 'Exit and stop tasks', never background")
+        print("CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK=1 or a name in ~/.config/dotcortex/native-compaction-fallback")
+        print("  = the official per-seat native-compaction fallback (nurse-joy/Caddy one-click toggles")
+        print("  the name there); it logs native-fallback:on at launch and refuses offline passes quietly)")
         print("CLAUDE_IDLE_COMPACT_CEILING_TOKENS (total cold reload), CLAUDE_IDLE_COMPACT_CHARS_PER_TOKEN,")
         print("CLAUDE_IDLE_COMPACT_KEEP_RECENT_RECORDS, CLAUDE_IDLE_COMPACT_STUB_OVER_CHARS,")
         print("CLAUDE_IDLE_COMPACT_GROUP_POINTERS=1|0 (group elisions by task into one")

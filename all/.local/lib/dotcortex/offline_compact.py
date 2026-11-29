@@ -198,6 +198,50 @@ def staged_stub(part: dict, stub: str) -> dict:
     return out
 
 
+RANGE_PLACEHOLDER_TEMPLATE = "[in range {gid}]"
+
+
+def range_placeholder(gid: str) -> str:
+    """The minimal NON-EMPTY stand-in a folded range member keeps (R-0069).
+
+    Measured on a real resumed session (round 10, F1): a folded member emptied
+    to ``""`` or ``[]`` makes ``claude --resume`` fail its first turn with
+    API 400 "user messages must have non-empty content", so no folded member
+    may ever be empty.  The budget loop measures these placeholders like any
+    other text.
+    """
+    return RANGE_PLACEHOLDER_TEMPLATE.format(gid=gid)
+
+
+def placeholder_part(part: object, placeholder: str) -> object:
+    """One folded block's minimal non-empty stand-in, keeping the block KIND
+    valid for the loader and the API: a text block keeps ``text``, a tool call
+    keeps its id and name with ``input`` {}, a tool result keeps its
+    ``tool_use_id`` with the placeholder as ``content``, thinking keeps its
+    signature with the placeholder as ``thinking``; any other block collapses
+    to a single text placeholder block."""
+    if not isinstance(part, dict):
+        return {"type": "text", "text": placeholder}
+    kind = part.get("type")
+    if kind == "tool_use":
+        out = {key: value for key, value in part.items() if key != "input"}
+        out["input"] = {}
+        return out
+    if kind == "tool_result":
+        out = {key: value for key, value in part.items() if key != "content"}
+        out["content"] = placeholder
+        return out
+    if kind == "text":
+        out = dict(part)
+        out["text"] = placeholder
+        return out
+    if kind == "thinking":
+        out = dict(part)
+        out["thinking"] = placeholder
+        return out
+    return {"type": "text", "text": placeholder}
+
+
 def text_of_part(part: dict) -> str:
     content = part.get("content")
     if isinstance(content, str):
@@ -1717,8 +1761,12 @@ def _group_summary(count: int, chars: int, members: list[Candidate], texts: dict
     """A deterministic summary of what a group contains: no model, no guessing.
 
     What a reader needs from a summary is what the blocks WERE: which files they
-    touched and how they began.  Both are read off the text itself, so the summary
-    cannot drift from the content it describes.
+    touched.  That is read off the text itself, so the summary cannot drift from
+    the content it describes.  Round 9 (Telegram 11253): the summary carries NO
+    per-block preview text -- no verbatim first lines of member blocks.  The
+    index is the store and keeps the full block bodies byte-exact; the pointer
+    stub that travels in the transcript stays minimal (counts and file paths
+    only), so no block content rides in a pointer.
     """
     paths: list[str] = []
     for candidate in members:
@@ -1727,21 +1775,9 @@ def _group_summary(count: int, chars: int, members: list[Candidate], texts: dict
                 paths.append(match)
         if len(paths) >= 4:
             break
-    heads: list[str] = []
-    seen: set[str] = set()
-    for candidate in members:
-        first = next((line.strip() for line in texts.get(candidate.key, "").splitlines() if line.strip()), "")
-        first = " ".join(first.split())[:60]
-        if first and first not in seen:
-            seen.add(first)
-            heads.append(first)
-        if len(heads) >= 2:
-            break
     parts = ["{} blocks, {:,} chars".format(count, chars)]
     if paths:
         parts.append("files: " + ", ".join(paths[:4]))
-    if heads:
-        parts.append('begins: "' + '" / "'.join(heads) + '"')
     summary = "; ".join(parts)
     return summary[:POINTER_GROUP_MAX_SUMMARY_CHARS]
 
@@ -1882,6 +1918,479 @@ def verify_groups(index: "ElisionIndex", groups: list[dict]) -> list[dict]:
                 }
             )
     return mismatches
+
+
+# --------------------------------------------------------------------------
+# round 8: the converging fold -- whole stretches become one range pointer
+# --------------------------------------------------------------------------
+#
+# Per-block elision cannot always reach the ceiling: the stubs themselves, the
+# prose kept verbatim and the un-elidable records hold the remainder.  So after
+# the per-block pass, whole STRETCHES of older loader-visible records are folded
+# into ONE range pointer each.  A range pointer is a single stub record naming
+# the source line range, the block count, the human-message count and the group
+# id in the index; every original block of the range is archived in the index
+# first, so it stays retrievable byte-exact.  Stretches fold oldest first until
+# the reload is under the ceiling; protected records split a range, and the
+# recent tail is never folded -- it shrinks only step by step, down to a floor
+# of RANGE_TAIL_FLOOR records.  A result that still exceeds the ceiling after
+# that installs anyway (a large cut always installs) and alarms the operator.
+
+RANGE_POINTER_TEMPLATE = (
+    "[folded {records} records ({blocks} blocks, {humans} human messages), "
+    "{chars:,} chars at line {first:,} of {name} through line {last:,}; "
+    "group {gid} of {index}]"
+)
+RANGE_TAIL_FLOOR = 4
+
+
+def prose_chars(record: dict) -> int:
+    """Characters carried by prose blocks (text / tool_use) or whole-string content.
+
+    With ``fold_prose`` off the per-block pass never folds prose, so a range
+    must not swallow a record that carries any either: human words leave the
+    working copy only as proven byte-exact relocations, never under a prose
+    folding the operator turned off.
+    """
+    message = record.get("message")
+    if not isinstance(message, dict):
+        return 0
+    content = message.get("content")
+    if isinstance(content, str):
+        return len(content)
+    if isinstance(content, list):
+        return sum(
+            len(block_text(part))
+            for part in content
+            if isinstance(part, dict) and part.get("type") in PROSE_BLOCK_TYPES
+        )
+    return 0
+
+
+def record_text_chars(record: dict) -> int:
+    return all_text(record) + attachment_chars(record)
+
+
+def visible_text_chars(records: list[dict], visible) -> int:
+    return sum(record_text_chars(records[p]) for p in visible if p < len(records))
+
+
+def foldable_positions(
+    records: list[dict],
+    *,
+    visible,
+    protected,
+    pinned_summary,
+    tail_start: int,
+    fold_prose: bool,
+) -> list[int]:
+    """Positions a range fold may swallow, oldest first.
+
+    Loader-visible only (a record the resume does not load saves nothing),
+    never protected (preserved, anchor, dependencies -- a range splits around
+    them), never the pinned summary, never inside the recent tail, and -- with
+    prose folding off -- never a record that carries prose.  A record whose
+    attachment payload would survive the fold still splits the range.  Every
+    other record is INCLUDED even when it holds no message text at all (system
+    bookkeeping, empty turns): letting a range step over such pass-through
+    records merges what would otherwise be hundreds of one-record stretches,
+    and each stretch costs one stub.
+    """
+    found: list[int] = []
+    for position in sorted(visible):
+        if position in protected or position == pinned_summary or position >= tail_start:
+            continue
+        if position >= len(records):
+            continue
+        record = records[position]
+        if attachment_chars(record) > 0:
+            continue
+        # Round 10 (F4): a compact_boundary or a carried summary
+        # (isCompactSummary) that still carries text is resume semantics, not
+        # bulk -- it is never folded, wherever in the old history it sits.
+        if _carries_resume_text(record):
+            continue
+        if not fold_prose and prose_chars(record) > 0:
+            continue
+        found.append(position)
+    return found
+
+
+def _carries_resume_text(record: dict) -> bool:
+    """True for a compact_boundary / carried-summary record that still carries
+    text: resume semantics, never bulk (round 10, F4).  Used both to keep such
+    records out of the foldable set and as the hard barrier a range edge never
+    moves across (round 11)."""
+    if (
+        record.get("subtype") == "compact_boundary"
+        or record.get("type") == "compact_boundary"
+        or record.get("isCompactSummary")
+    ):
+        message = record.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if (isinstance(content, str) and content) or (
+            isinstance(content, list)
+            and any(
+                isinstance(part, dict) and (part.get("text") or text_of_part(part))
+                for part in content
+            )
+        ):
+            return True
+    return False
+
+
+def tool_use_positions(records: list[dict]) -> tuple[dict[str, int], dict[str, int]]:
+    """tool_use_id -> position of the tool_use record and of its tool_result."""
+    uses: dict[str, int] = {}
+    results: dict[str, int] = {}
+    for position, record in enumerate(records):
+        message = record.get("message")
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "tool_use" and isinstance(part.get("id"), str):
+                uses[part["id"]] = position
+            elif part.get("type") == "tool_result" and isinstance(part.get("tool_use_id"), str):
+                results[part["tool_use_id"]] = position
+    return uses, results
+
+
+def runs_keep_tool_pairs_whole(
+    records: list[dict],
+    runs: list[list[int]],
+    *,
+    pinned_summary: int | None = None,
+) -> list[list[int]]:
+    """Round 11 (R-0069): a tool_use and its tool_result are always folded
+    into the SAME range.  When the pair would straddle a range edge, the edge
+    MOVES -- every run between the two halves merges into one -- so the pair
+    is never split (round 10 folded neither half, which is why a live session
+    kept hundreds of unfolded tool blocks).  When one half is not foldable at
+    all (recent tail, protected), NEITHER half folds: one side folded to a
+    placeholder against a verbatim other side is a pair the resume cannot
+    read.  A text-bearing compact_boundary / carried summary (or the pinned
+    summary) between the halves is a HARD barrier (round 10, F4): the edge
+    never moves across it, the pair drops instead.  Protected records stay
+    out of the ranges: a merge never adds a non-foldable position to a run,
+    so an intervening protected record keeps its content verbatim inside the
+    span but is never archived or placeholdered."""
+    run_of: dict[int, int] = {}
+    for index, run in enumerate(runs):
+        for position in run:
+            run_of[position] = index
+    uses, results = tool_use_positions(records)
+    barriers: set[int] = {
+        position
+        for position, record in enumerate(records)
+        if _carries_resume_text(record)
+    }
+    if pinned_summary is not None:
+        barriers.add(pinned_summary)
+    parent = list(range(len(runs)))
+
+    def find(node: int) -> int:
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    drop: set[int] = set()
+    merged_any = False
+    for tool_id, use_position in uses.items():
+        result_position = results.get(tool_id)
+        if result_position is None:
+            continue
+        use_run = run_of.get(use_position)
+        result_run = run_of.get(result_position)
+        if use_run is None or result_run is None:
+            # one half is not foldable at all: never split the pair
+            if use_run is not None:
+                drop.add(use_position)
+            if result_run is not None:
+                drop.add(result_position)
+            continue
+        if use_run == result_run:
+            continue
+        low, high = min(use_position, result_position), max(use_position, result_position)
+        if any(low < barrier < high for barrier in barriers):
+            # resume semantics between the halves: the edge never moves
+            # across it, so the pair is not folded at all
+            drop.add(use_position)
+            drop.add(result_position)
+            continue
+        # move the edge: merge every run from use_run to result_run into one
+        merged_any = True
+        root = find(use_run)
+        for index in range(min(use_run, result_run), max(use_run, result_run) + 1):
+            other = find(index)
+            if other != root:
+                low_root, high_root = min(root, other), max(root, other)
+                parent[high_root] = low_root
+                root = low_root
+    if not drop and not merged_any:
+        return runs
+    groups: dict[int, list[int]] = {}
+    for index, run in enumerate(runs):
+        groups.setdefault(find(index), []).extend(run)
+    merged: list[list[int]] = []
+    for positions in groups.values():
+        run = sorted(set(positions) - drop)
+        if run:
+            merged.append(run)
+    merged.sort(key=lambda run: run[0])
+    return merged
+
+
+def contiguous_runs(ordered, foldable) -> list[list[int]]:
+    """Maximal stretches of foldable positions IN RESUME ORDER.
+
+    ``ordered`` is the loader-visible positions sorted; a stretch breaks at
+    every visible record that may not be folded (protected, pinned, tail,
+    attachment-bearing, prose with folding off).  Records the resume never
+    loads (logging blobs interleaved between chain records) do NOT break a
+    stretch: they carry nothing and the range simply steps over their lines.
+    """
+    foldable = set(foldable)
+    runs: list[list[int]] = []
+    current: list[int] = []
+    for position in ordered:
+        if position in foldable:
+            current.append(position)
+        elif current:
+            runs.append(current)
+            current = []
+    if current:
+        runs.append(current)
+    return runs
+
+
+def fold_range(
+    index: "ElisionIndex",
+    records: list[dict],
+    rows: list[tuple[int, dict]],
+    run: list[int],
+    *,
+    chosen_keys: dict,
+    relocated_human: list[dict],
+    pointers: list[dict],
+    gid: str,
+    pointer_name: str,
+    project: str,
+    label: str,
+) -> tuple[dict, dict]:
+    """Fold one stretch into one range pointer; returns (report row, group).
+
+    Every block of every record in the range is archived in the index BEFORE
+    the record loses it (the same ordering rule as the per-block pass).  The
+    head record then carries the single range stub; the other records keep a
+    NON-EMPTY placeholder OF THE SAME SHAPE (round 10, F1/R-0069: an emptied
+    member breaks resume with API 400 "user messages must have non-empty
+    content"), so the changed-key bookkeeping keeps its block indexes stable
+    and every relocated human word stays provable.
+    """
+    placeholder = range_placeholder(gid)
+    def processable(position: int) -> bool:
+        """A member the fold actually rewrites: it has message text to archive."""
+        record = records[position]
+        message = record.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        return isinstance(content, (str, list)) and record_text_chars(record) > 0
+
+    # The stub rides in the first member that has text; leading pass-through
+    # records (no message text) are simply stepped over by the range's span.
+    head = next((position for position in run if processable(position)), run[0])
+    first_line = int(rows[head][0])
+    last_line = int(rows[run[-1]][0])
+    head_record = records[head]
+    head_message = head_record.get("message")
+    head_content = head_message.get("content") if isinstance(head_message, dict) else None
+    head_was_list = isinstance(head_content, list)
+    head_pointer = {"block_index": -1, "chars": 0, "uuid": head_record.get("uuid")}
+    members: list[dict] = []
+    texts: dict[str, str] = {}
+    block_count = 0
+    human_count = 0
+    total_chars = 0
+    for position in run:
+        record = records[position]
+        message = record.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, (str, list)) or record_text_chars(record) <= 0:
+            # pass-through member: nothing to archive, nothing to empty; the
+            # range steps over it and it keeps the chain whole, untouched
+            continue
+        line_number = int(rows[position][0])
+        uuid = record.get("uuid") if isinstance(record.get("uuid"), str) else None
+        role = message.get("role") if isinstance(message, dict) else None
+        if isinstance(content, str):
+            key = "r{}-s".format(position)
+            if key in chosen_keys:
+                text = index.body(key) or ""
+            else:
+                text = content
+                index.add(key, text, line_number)
+                if role == "user":
+                    relocated_human.append(
+                        {
+                            "key": key,
+                            "hkey": "{}:-1".format(uuid),
+                            "chars": len(text),
+                            "kind": "text",
+                            "text": text,
+                        }
+                    )
+            members.append({"key": key, "line": line_number, "uuid": uuid, "chars": len(text)})
+            texts[key] = text
+            block_count += 1
+            total_chars += len(text)
+            if role == "user":
+                human_count += 1
+            if position == head:
+                head_pointer = {"block_index": -1, "chars": len(text), "uuid": uuid}
+            # keep the content SHAPE (str stays str, list stays list) so the
+            # changed-key bookkeeping keeps its block indexes stable; the
+            # placeholder is non-empty, so the record still resumes
+            message["content"] = placeholder
+        elif isinstance(content, list):
+            for block_index, part in enumerate(content):
+                key = "r{}-{}".format(position, block_index)
+                if isinstance(part, dict):
+                    if part.get("type") == "text" and isinstance(part.get("text"), str):
+                        text = part["text"]
+                    else:
+                        # Round 10 (F3): every NON-TEXT block is archived WHOLE
+                        # (sorted json.dumps) so it reads back byte-exact --
+                        # block_text is lossy for tool_use (id/name) and
+                        # tool_result (tool_use_id/is_error) blocks.
+                        text = json.dumps(part, ensure_ascii=False, sort_keys=True)
+                else:
+                    text = json.dumps(part, ensure_ascii=False)
+                if key in chosen_keys:
+                    original = index.body(key)
+                    if original is not None:
+                        text = original
+                else:
+                    index.add(key, text, line_number)
+                    if (
+                        isinstance(part, dict)
+                        and part.get("type") == "text"
+                        and role == "user"
+                    ):
+                        relocated_human.append(
+                            {
+                                "key": key,
+                                "hkey": "{}:{}".format(uuid, block_index),
+                                "chars": len(block_text(part)),
+                                "kind": "text",
+                                "text": block_text(part),
+                            }
+                        )
+                members.append({"key": key, "line": line_number, "uuid": uuid, "chars": len(text)})
+                texts[key] = text
+                block_count += 1
+                total_chars += len(text)
+                if position == head and head_pointer["block_index"] == -1 and isinstance(part, dict):
+                    # the pointer names the first block of the head record;
+                    # verification measures that block in the SOURCE file
+                    head_pointer = {
+                        "block_index": block_index,
+                        "chars": len(block_text(part)) if key not in chosen_keys else len(text),
+                        "uuid": uuid,
+                    }
+            if role == "user":
+                human_count += 1
+            # same shape, one non-empty placeholder per original block
+            message["content"] = [placeholder_part(part, placeholder) for part in content]
+    stub = RANGE_POINTER_TEMPLATE.format(
+        records=len(run),
+        blocks=block_count,
+        humans=human_count,
+        chars=total_chars,
+        first=first_line,
+        name=pointer_name,
+        last=last_line,
+        gid=gid,
+        index="index",
+    )
+    if head_was_list:
+        # Keep every block index stable: the range stub rides in the head's
+        # first text part (or its first part), the other parts are emptied IN
+        # PLACE, so the changed-key bookkeeping still names the same indexes.
+        placed = False
+        new_content = []
+        for part in head_content:
+            if isinstance(part, dict) and part.get("type") == "text" and not placed:
+                new_content.append({"type": "text", "text": stub})
+                placed = True
+            elif isinstance(part, dict):
+                # non-empty placeholder, same block kind (round 10, F1)
+                new_content.append(placeholder_part(part, placeholder))
+            else:
+                new_content.append(part)
+        if not placed:
+            if new_content and isinstance(new_content[0], dict):
+                new_content[0] = staged_stub(new_content[0], stub)
+            else:
+                new_content = [{"type": "text", "text": stub}]
+        head_message["content"] = new_content
+    else:
+        head_message["content"] = stub
+    summary = _group_summary(
+        block_count,
+        total_chars,
+        [
+            Candidate(key=m["key"], position=-1, block_index=-1, chars=m["chars"], uuid=m["uuid"], excerpt="")
+            for m in members
+        ],
+        texts,
+    )
+    group = {
+        "gid": gid,
+        "label": label or "folded range",
+        "project": project,
+        "summary": summary,
+        "chars": total_chars,
+        "blocks": block_count,
+        "first_line": first_line,
+        "last_line": last_line,
+        "members": members,
+        "stub": stub,
+        "individual_cost": 0,
+        "collapsed_cost": len(stub),
+        "range": True,
+        "records": len(run),
+        "human_messages": human_count,
+    }
+    index.add_group(group)
+    claimed_line = pointer_line(stub)
+    pointers.append(
+        {
+            "line": first_line if claimed_line is None else claimed_line,
+            "names_line": claimed_line is not None,
+            "record_line": first_line,
+            "uuid": head_pointer["uuid"],
+            "block_index": head_pointer["block_index"],
+            "chars": head_pointer["chars"],
+            "key": members[0]["key"] if members else "range:{}".format(gid),
+            "group": gid,
+        }
+    )
+    row = {
+        "gid": gid,
+        "first_line": first_line,
+        "last_line": last_line,
+        "records": len(run),
+        "blocks": block_count,
+        "human_messages": human_count,
+        "chars": total_chars,
+        "stub_chars": len(stub),
+    }
+    return row, group
 
 
 # --------------------------------------------------------------------------
@@ -2166,6 +2675,10 @@ def compact(
         groups_by_id = {group["gid"]: group for group in groups}
     report["pointer_groups_offered"] = len(groups)
 
+    # Round 8: task labels for the range folds are read off the records BEFORE
+    # the write loop stubs anything (a stubbed record no longer names its task).
+    range_labels = task_labels(records)
+
     index_dir = archive_dir / "index"
     try:
         index = ElisionIndex(index_dir)
@@ -2181,6 +2694,13 @@ def compact(
     pointers: list[dict] = []
     relocated_human: list[dict] = []
     folded_prose = 0
+    # Round 8: the converging fold state (planned and applied after the
+    # per-block write loop, while the records are already stubbed in memory).
+    range_rows: list[dict] = []
+    range_groups: list[dict] = []
+    folded_positions: set[int] = set()
+    convergence_steps = 0
+    tail_records_final = int(keep_recent_records)
     try:
         # The group summaries exist before any block may point at them.
         for group in groups:
@@ -2308,7 +2828,98 @@ def compact(
                         rewritten_positions.add(position)
                 handle.write(json.dumps(record) + "\n")
                 handle.flush()
+        # Round 8 -- the converging fold.  Per-block elision alone cannot always
+        # reach the ceiling (the stubs themselves, the verbatim prose and the
+        # un-elidable records hold the remainder), so whole stretches of older
+        # loader-visible records become ONE range pointer each, oldest first,
+        # until the reload is under the ceiling.  Protected records split a
+        # range; the recent tail shrinks only step by step, down to the floor.
+        budget_chars = conversation_budget_tokens * float(chars_per_token)
+        chars_now = visible_text_chars(records, visible)
+        # The range stub names the source file by its BASENAME: with hundreds of
+        # small stretches (protected records split the chain) the full path in
+        # every stub would itself become the payload.  Verification still runs
+        # against the full pointer_source path.
+        range_name = Path(pointer_name).name if pointer_name else "source.jsonl"
+        # The fold runs only with prose folding on: its payload is the prose-
+        # bearing stretches, and with fold_prose=0 the operator has forbidden
+        # exactly that relocation, so no range folds.  Round 10 (F2): that no
+        # longer means refusal -- a big per-block cut with no range fold still
+        # installs over-ceiling (one OPERATOR_ALERT); only a result that is
+        # NOT smaller than the source refuses with ceiling-not-met.
+        while bool(fold_prose) and chars_now > budget_chars:
+            foldable = [
+                position
+                for position in foldable_positions(
+                    records,
+                    visible=visible,
+                    protected=view.protected,
+                    pinned_summary=pinned_summary,
+                    tail_start=len(records) - tail_records_final,
+                    fold_prose=bool(fold_prose),
+                )
+                if position not in folded_positions
+            ]
+            # Round 11 (R-0069): tool_use/tool_result PAIRS fold together --
+            # a pair straddling a range edge moves the edge (the runs merge)
+            # instead of losing both halves.
+            runs = runs_keep_tool_pairs_whole(
+                records,
+                contiguous_runs(sorted(visible), foldable),
+                pinned_summary=pinned_summary,
+            )
+            # the oldest stretch that still carries text, folded whole --
+            # repeated until the reload is under the ceiling or only the
+            # recent tail remains; stretches of empty records are stepped
+            # over (they merge runs) but never folded on their own
+            run = next(
+                (
+                    candidate
+                    for candidate in runs
+                    if sum(record_text_chars(records[p]) for p in candidate) > 0
+                ),
+                None,
+            )
+            if run is not None:
+                gid = "g{:02d}".format(len(groups) + len(range_groups) + 1)
+                label = range_labels[run[0]] if run[0] < len(range_labels) else ""
+                row, group = fold_range(
+                    index,
+                    records,
+                    rows,
+                    run,
+                    chosen_keys=chosen_keys,
+                    relocated_human=relocated_human,
+                    pointers=pointers,
+                    gid=gid,
+                    pointer_name=range_name,
+                    project=project,
+                    label=label,
+                )
+                range_rows.append(row)
+                range_groups.append(group)
+                folded_positions.update(run)
+                rewritten_positions.update(run)
+                convergence_steps += 1
+                chars_now = visible_text_chars(records, visible)
+                continue
+            if tail_records_final > RANGE_TAIL_FLOOR:
+                tail_records_final -= 1
+                convergence_steps += 1
+                continue
+            break
+        if folded_positions:
+            # The working copy was written in its pre-fold shape; rewrite it once
+            # so out carries the range stubs and the empty member contents.
+            with out.open("w", encoding="utf-8") as handle:
+                for position, (_line_number, record) in enumerate(rows):
+                    if position in excluded_positions or position in ledger_positions:
+                        continue
+                    handle.write(json.dumps(record) + "\n")
+                    handle.flush()
         group_mismatches = verify_groups(index, groups) if groups else []
+        if range_groups:
+            group_mismatches = group_mismatches + verify_groups(index, range_groups)
         relocated_missing = [
             item["key"] for item in relocated_human if index.body(item["key"]) is None
         ]
@@ -2436,6 +3047,14 @@ def compact(
         and tokens_after <= conversation_budget_tokens
         and chars_after <= conversation_budget_tokens * float(chars_per_token)
     )
+    # Round 8 + round 10 (F2): a large cut always installs.  When the result IS
+    # smaller than the source but the ceiling is still not met -- every older
+    # stretch folded and the tail at its floor, or a big per-block cut with no
+    # range fold at all (fold_prose off) -- the smallest result ships anyway
+    # and claude-warm raises one OPERATOR_ALERT.
+    report["ceiling_reason"] = None
+    if not ceiling_met and chars_after < chars_before:
+        report["ceiling_reason"] = "tail-exceeds-ceiling"
     report.update(
         {
             "elided_blocks": elided,
@@ -2469,6 +3088,11 @@ def compact(
             "human_relocation_missing": relocated_missing[:10],
             "human_relocation_mismatch": relocated_mismatch[:10],
             "pointer_groups": len(groups),
+            "range_folds": len(range_rows),
+            "ranges": range_rows,
+            "tail_records_final": tail_records_final,
+            "convergence_steps": convergence_steps,
+            "range_blocks_archived": sum(int(row.get("blocks") or 0) for row in range_rows),
             "pointer_group_blocks": sum(len(group.get("members") or []) for group in groups),
             "pointer_group_stub_chars": sum(len(str(group.get("stub", ""))) for group in groups),
             "pointer_group_saved_chars": sum(
@@ -2550,8 +3174,14 @@ def compact(
         except OSError:
             pass
     elif not ceiling_met:
-        reason = "ceiling-not-met"
-    elif elided == 0:
+        if report.get("ceiling_reason") == "tail-exceeds-ceiling":
+            # Round 8: the fold cut, but the tail alone still exceeds the
+            # ceiling -- install anyway (the caller alarms over-ceiling).
+            reason = None
+        else:
+            # the folded result is not smaller than the source: refuse
+            reason = "ceiling-not-met"
+    elif elided == 0 and not range_rows:
         reason = "no-elision-needed"
     return CompactResult(
         reason is None,
