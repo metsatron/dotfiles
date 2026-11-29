@@ -258,9 +258,13 @@ def size_due(owner) -> bool:
 
 
 def schedule_size_compaction(owner):
-    """Shorten the existing timer at a genuine idle Stop; retain retry bounds."""
+    """Shorten the existing timer at a genuine idle Stop; retain retry bounds.
+
+    Round 7: the seat must be idle for compaction (Stop boundary + safety
+    checks), not merely ``status == "idle"`` -- background activity alone does
+    not block the size trigger either."""
     if not (getattr(owner, "enabled", False) and getattr(owner, "dirty", False)
-            and getattr(owner, "status", None) == "idle"
+            and seat_idle_for_compaction(owner)
             and getattr(owner, "last_normal_stop", None)
             and getattr(owner, "completed_turn_epoch", 0) > 0
             and getattr(owner, "offline_size_attempt_epoch", None) != (owner.session_id, owner.completed_turn_epoch)
@@ -397,6 +401,26 @@ def _input_veto(owner, condition: str) -> None:
             pass
 
 
+def seat_idle_for_compaction(owner) -> bool:
+    """Round 7 (Telegram 11235): idle for compaction is the Stop boundary plus
+    the safety checks -- NOT background work.
+
+    A seat whose ``active`` status comes only from non-turn activity (a
+    background Bash shell's, Monitor task's or background agent's
+    Notification hook) counts as idle; a genuinely open turn
+    (``turn_open``) does not.  Unknown owners fail closed: an ``active``
+    status without the activity-only marker is treated as a live turn.
+    """
+    status = getattr(owner, "status", None)
+    if status == "idle":
+        return True
+    if status != "active":
+        return False
+    return bool(getattr(owner, "activity_only_active", False)) and not bool(
+        getattr(owner, "turn_open", False)
+    )
+
+
 def owner_input_quiet(owner):
     """Check draft and pending input before synchronous paging work starts.
 
@@ -405,10 +429,14 @@ def owner_input_quiet(owner):
     ``no-classifier``, ``draft`` (the prompt box is not empty),
     ``pty-not-owned``, ``pty-readable`` (select(0) saw PTY output) or
     ``error:<TypeName>``.
+
+    Round 7: ``status-not-idle`` fires only when the seat is not idle for
+    compaction (see seat_idle_for_compaction); background work alone does
+    not veto.
     """
     try:
         classifier = getattr(owner, "screen_classifier", None)
-        if getattr(owner, "status", None) != "idle":
+        if not seat_idle_for_compaction(owner):
             _input_veto(owner, "status-not-idle")
             return False
         if getattr(owner, "mailcortex_input_dirty", False):
@@ -447,7 +475,10 @@ def source_still_current(owner, source, digest, epoch):
     try:
         if epoch != (owner.session_id, owner.pid, owner.timer_generation, owner._idle_anchor()):
             return False
-        if (owner.status == "active" or getattr(owner, "mailcortex_input_dirty", False)
+        # Round 7: only a genuinely open turn (not background activity) vetoes
+        # adoption here.
+        if (not seat_idle_for_compaction(owner)
+                or getattr(owner, "mailcortex_input_dirty", False)
                 or hashlib.sha256(source.read_bytes()).digest() != digest):
             return False
         classifier = getattr(owner, "screen_classifier", None)
@@ -498,7 +529,7 @@ def _child_alive(pid) -> bool:
 
 
 def schedule_offline_retry(owner, delays) -> bool:
-    """D4a: arm the next bounded retry of a FAILED deterministic pass.
+    """D4a + round 9 (R-0069): arm the next bounded retry of a FAILED pass.
 
     Re-arm once after delays[0] (60 s), then once after delays[1] (600 s), then
     stop: the count is never above len(delays) until a new Stop resets
@@ -506,7 +537,15 @@ def schedule_offline_retry(owner, delays) -> bool:
     through the supervisor's attempt(purpose="compact"), i.e. the deterministic
     pass only.  Every failure has already logged offline-compact:failed before
     this runs.  Returns True when a retry was armed.
+
+    Round 9 (R-0069, Telegram 11257): the armed retry is NOT a fixed clock.  It
+    may fire only after CONTINUOUS idle since it was armed -- the arming context
+    (wall time, completed-turn epoch) is recorded here and the fire path asks
+    offline_retry_continuous_idle() before running anything.  Any activity
+    cancels the armed timer (cancel() clears owner.offline_retry_timer); the
+    next Stop re-arms the normal idle timer and resets the budget.
     """
+    owner.offline_retry_timer = False
     count = int(getattr(owner, "offline_compact_retry_count", 0))
     if count >= len(delays):
         return False
@@ -524,6 +563,14 @@ def schedule_offline_retry(owner, delays) -> bool:
         return False
     delay = float(delays[count])
     owner.offline_compact_retry_count = count + 1
+    # Round 9 (R-0069): the fire path re-checks continuous idle against this
+    # arming context; a retry never runs on the delay alone.
+    owner.offline_retry_armed_at = time.time()
+    owner.offline_retry_armed_epoch = (
+        getattr(owner, "session_id", None),
+        getattr(owner, "completed_turn_epoch", None),
+    )
+    owner.offline_retry_timer = True
     reason = f"offline-compact-retry:{count + 1}"
     owner.timer_generation = int(getattr(owner, "timer_generation", 0)) + 1
     owner.timer_deadline = time.time() + delay
@@ -539,6 +586,140 @@ def schedule_offline_retry(owner, delays) -> bool:
         delay=int(delay),
         retry=count + 1,
         max_retries=len(delays),
+        rearm_count=owner.rearm_count,
+    )
+    owner._write_state()
+    return True
+
+
+def _retry_activity_anchor(owner) -> float | None:
+    """The most recent activity of any kind that moves the idle window.
+
+    Same four anchors the supervisor's own _idle_anchor() uses, recomputed here
+    so a plain owner (a test fixture) needs no supervisor method.
+    """
+    values = []
+    for name in (
+        "last_normal_stop",
+        "last_local_input",
+        "last_lifecycle_activity",
+        "transcript_activity_at",
+    ):
+        value = getattr(owner, name, None)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            values.append(float(value))
+    return max(values) if values else None
+
+
+def offline_retry_continuous_idle(owner) -> tuple[bool, str]:
+    """Round 9 (R-0069, Telegram 11257): may the armed failure retry fire NOW?
+
+    A failure retry runs only after continuous idle since it was armed:
+
+    * the completed-turn epoch is unchanged (no new Stop, no prompt-submit
+      since arming) -- "epoch-changed";
+    * no turn is open, and no session/lifecycle, transcript or terminal input
+      activity happened after the arming instant -- "turn-open" /
+      "activity-<anchor>";
+    * the FULL idle window has elapsed at fire time, the same window a fresh
+      idle trigger waits for -- "idle-window-open" (or "window-unmeasured"
+      when the window cannot be proven, failing closed).
+
+    Returns (True, "continuous-idle") only when all three hold.
+    """
+    armed_at = getattr(owner, "offline_retry_armed_at", None)
+    armed_epoch = getattr(owner, "offline_retry_armed_epoch", None)
+    if not isinstance(armed_at, (int, float)) or isinstance(armed_at, bool) or armed_epoch is None:
+        return False, "not-armed"
+    if armed_epoch != (
+        getattr(owner, "session_id", None),
+        getattr(owner, "completed_turn_epoch", None),
+    ):
+        return False, "epoch-changed"
+    if getattr(owner, "turn_open", False):
+        return False, "turn-open"
+    for name in (
+        "last_lifecycle_activity",
+        "last_local_input",
+        "transcript_activity_at",
+        "last_normal_stop",
+    ):
+        value = getattr(owner, name, None)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > armed_at:
+            return False, "activity-" + name
+    window = getattr(owner, "cache_idle_seconds", None)
+    if not isinstance(window, (int, float)) or isinstance(window, bool) or window <= 0:
+        return False, "window-unmeasured"
+    anchor = _retry_activity_anchor(owner)
+    if anchor is None or time.time() - anchor < float(window):
+        return False, "idle-window-open"
+    return True, "continuous-idle"
+
+
+REFUSAL_RECHECK_SECONDS_ENV = "CLAUDE_IDLE_COMPACT_REFUSAL_RECHECK_SECONDS"
+
+
+def refusal_recheck_seconds() -> float:
+    """Round 7: how often a refused fired trigger re-checks (default 60 s)."""
+    raw = os.environ.get(REFUSAL_RECHECK_SECONDS_ENV, "").strip()
+    try:
+        value = float(raw) if raw else 60.0
+    except ValueError:
+        value = 60.0
+    return max(0.05, value)
+
+
+def schedule_offline_refusal_recheck(owner) -> bool:
+    """Round 7 (Telegram 11235): arm the next re-check of a REFUSED fired pass.
+
+    A refusal is never terminal.  When an idle or size timer fires and the
+    pass is refused (session-active, already-compacting, no-normal-stop,
+    pending input, ...), the same one-shot compact timer is re-armed after
+    refusal_recheck_seconds() until the pass runs or a genuinely new turn
+    starts (prompt-submit cancels the timer and resets the budget; a new
+    Stop resets it too).  The loop is BOUNDED to the cache window plus one
+    size check: at most ceil(cache_idle_seconds / delay) + 1 re-checks, so a
+    wedged seat cannot loop forever -- OFFLINE_STALL_SECONDS past the fired
+    timer raises one OPERATOR_ALERT instead.  Returns True when armed.
+    """
+    delay = refusal_recheck_seconds()
+    cache_window = float(getattr(owner, "cache_idle_seconds", 0) or 0)
+    if cache_window > 0:
+        max_rechecks = int(cache_window // delay) + 2  # cache window + one size check
+    else:
+        max_rechecks = 2
+    count = int(getattr(owner, "offline_refusal_recheck_count", 0))
+    if count >= max_rechecks:
+        return False
+    pid = getattr(owner, "pid", None)
+    if not (
+        getattr(owner, "enabled", False)
+        and getattr(owner, "dirty", False)
+        and getattr(owner, "status", "") in {"idle", "active"}
+        and not getattr(owner, "compacting", False)
+        and pid
+        and _child_alive(pid)
+        and getattr(owner, "timer_deadline", None) is None
+        and not getattr(owner, "recovery_pending", False)
+    ):
+        return False
+    owner.offline_refusal_recheck_count = count + 1
+    reason = f"offline-compact-recheck:{count + 1}"
+    owner.timer_generation = int(getattr(owner, "timer_generation", 0)) + 1
+    owner.timer_deadline = time.time() + delay
+    owner.timer_kind = "compact"
+    owner.rearm_count = int(getattr(owner, "rearm_count", 0)) + 1
+    owner.last_rearm_reason = reason
+    owner.last_state_transition = f"rearmed:{reason}"
+    owner._debug(f"rearmed channel={reason} delay={delay}")
+    owner._guard_log(
+        "rearmed",
+        kind="compact",
+        reason=reason,
+        delay=round(delay, 3),
+        recheck=count + 1,
+        max_rechecks=max_rechecks,
+        refusal=getattr(owner, "last_gate_rejection_reason", None),
         rearm_count=owner.rearm_count,
     )
     owner._write_state()

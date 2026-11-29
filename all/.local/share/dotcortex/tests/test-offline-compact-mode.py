@@ -18,6 +18,7 @@ import os
 import re
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -203,6 +204,14 @@ class Harness:
         obj.state_root = self.state_dir  # D3a: a --settings FILE is verified, never copied here
         obj.rearm_count = 0
         obj.offline_compact_retry_count = 0  # D4a
+        # Round 7 fixture fields, mirroring Supervisor.__init__.
+        obj.turn_open = False
+        obj.activity_only_active = False
+        obj.offline_refusal_recheck_count = 0
+        obj.offline_refusal_reasons = []
+        obj.offline_stall_due_at = None
+        obj.cache_profile = "long"
+        obj.current_context_window_tokens = None
         obj.lifecycle_health = "wired"
         obj.completed_turn_epoch = 0
         obj.argv = ["claude", "--resume", SESSION]
@@ -1098,9 +1107,13 @@ class OfflineCompactModeTests(AlarmLeakGuard):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "source.jsonl"
-            # Human text is never elided: 12 x 40_000 chars is 120K tokens, so
-            # no amount of tool-output elision can reach the 70K ceiling.
-            build_transcript(source, big=12, tail=0, tool_chars=1_000, human_chars=40_000)
+            # Nothing is elidable at all: human text is never folded with
+            # fold_prose off, and the tool output sits below stub_over_chars, so
+            # the result is NOT smaller than the source and the pass refuses.
+            # (A big cut that stays over the ceiling installs instead -- see
+            # test_big_per_block_cut_without_range_fold_installs_and_alarms,
+            # round 10 F2 / R-0069.)
+            build_transcript(source, big=12, tail=0, tool_chars=100, human_chars=40_000)
             result = self.module.compact(
                 source, root / "out.jsonl", root / "archive", keep_recent_records=0
             )
@@ -1109,6 +1122,138 @@ class OfflineCompactModeTests(AlarmLeakGuard):
             self.assertGreater(result.report["est_tokens_after"], 70_000)
             self.assertFalse(result.report["ceiling_met"])
             self.assertIsNone(result.out_path)
+
+    # -- 6a. round 8: a large cut always installs and alarms over-ceiling ----
+
+    def test_tail_exceeds_ceiling_installs_anyway_and_alarms_once(self):
+        """Telegram 11246: the converging fold cut as deep as it could, the
+        recent tail alone still exceeds the ceiling -- the smallest result
+        installs anyway and claude-warm raises ONE offline-compact:over-ceiling
+        OPERATOR_ALERT instead of refusing."""
+        harness = self.harness(mode="deterministic", usage_limit_until=time.time() + 600)
+        obj = harness.obj
+        # 40 old records of short tool output (below STUB_OVER_CHARS=150, so
+        # the per-block pass elides nothing) plus a 30-record tail whose 80k-char
+        # notes alone blow the 70k ceiling even after the tail shrinks to 4.
+        rows = []
+        previous = None
+        for index in range(70):
+            uid = str(uuid.uuid4())
+            role = "user" if index % 2 == 0 else "assistant"
+            if index < 40:
+                content = [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_%d" % index,
+                        "content": "out %d " % index + "x" * 100,
+                    }
+                ]
+            else:
+                content = [{"type": "text", "text": "huge tail %d " % index + "t" * 80_000}]
+            rows.append(
+                {
+                    "type": role,
+                    "uuid": uid,
+                    "parentUuid": previous,
+                    "sessionId": SESSION,
+                    "timestamp": "2026-11-29T09:%02d:00Z" % index,
+                    "message": {"role": role, "content": content},
+                }
+            )
+            previous = uid
+        harness.transcript.write_text(
+            "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+        )
+        harness.rows = rows
+        self.assertTrue(obj.attempt(command="/compact", purpose="compact"))
+        installed = harness.installed_sessions()
+        self.assertEqual(len(installed), 1, installed)
+        report = json.loads(
+            next(
+                iter(Path(obj.offline_compact_root).glob("*/*/archive/compaction-report.json"))
+            ).read_text()
+        )
+        self.assertGreater(report["range_folds"], 0)
+        self.assertFalse(report["ceiling_met"])
+        self.assertEqual(report["ceiling_reason"], "tail-exceeds-ceiling")
+        self.assertEqual(report["tail_records_final"], 4)
+        self.assertGreater(report["total_reload_tokens"], report["ceiling_tokens"])
+        # exactly one over-ceiling alarm event, and it is an OPERATOR_ALERT event
+        alarms = obj.guard.find("offline-compact:over-ceiling")
+        self.assertEqual(len(alarms), 1, obj.guard.names())
+        self.assertEqual(alarms[0]["reason"], "tail-exceeds-ceiling")
+        self.assertIn("offline-compact:over-ceiling", self.warm.OPERATOR_ALERT_EVENTS)
+        # the old refusal did NOT fire for this outcome
+        self.assertNotIn(
+            "ceiling-not-met", [f.get("reason") for f in obj.guard.find("offline-compact:failed")]
+        )
+
+    def test_big_per_block_cut_without_range_fold_installs_and_alarms(self):
+        """Round 10 (F2): fold_prose=0 means no range fold runs, but a large
+        per-block cut (tool output over STUB_OVER_CHARS) that still leaves the
+        reload over the ceiling INSTALLS anyway and raises exactly ONE
+        offline-compact:over-ceiling OPERATOR_ALERT -- a big cut never refuses
+        (R-0069)."""
+        harness = self.harness(mode="deterministic", usage_limit_until=time.time() + 600)
+        obj = harness.obj
+        # 40 old records of 5k-char tool output (per-block elidable) plus a
+        # 30-record tail whose 80k-char notes alone blow the 70k ceiling.
+        rows = []
+        previous = None
+        for index in range(70):
+            uid = str(uuid.uuid4())
+            role = "user" if index % 2 == 0 else "assistant"
+            if index < 40:
+                content = [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_%d" % index,
+                        "content": "out %d " % index + "x" * 5_000,
+                    }
+                ]
+            else:
+                content = [{"type": "text", "text": "huge tail %d " % index + "t" * 80_000}]
+            rows.append(
+                {
+                    "type": role,
+                    "uuid": uid,
+                    "parentUuid": previous,
+                    "sessionId": SESSION,
+                    "timestamp": "2026-11-29T09:%02d:00Z" % index,
+                    "message": {"role": role, "content": content},
+                }
+            )
+            previous = uid
+        harness.transcript.write_text(
+            "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+        )
+        harness.rows = rows
+        saved_fold = self.warm.OFFLINE_COMPACT_FOLD_PROSE
+        self.warm.OFFLINE_COMPACT_FOLD_PROSE = 0
+        try:
+            self.assertTrue(obj.attempt(command="/compact", purpose="compact"))
+        finally:
+            self.warm.OFFLINE_COMPACT_FOLD_PROSE = saved_fold
+        self.assertEqual(read_written(harness.read_fd), b"")
+        installed = harness.installed_sessions()
+        self.assertEqual(len(installed), 1, installed)
+        report = self.relocation_report(obj)
+        # no range fold ran (fold_prose=0), but the per-block pass cut a lot
+        self.assertEqual(report["range_folds"], 0)
+        self.assertFalse(report["fold_prose"])
+        self.assertGreater(report["elided_blocks"], 0)
+        self.assertLess(report["text_chars_after"], report["text_chars_before"])
+        self.assertFalse(report["ceiling_met"])
+        self.assertEqual(report["ceiling_reason"], "tail-exceeds-ceiling")
+        self.assertGreater(report["total_reload_tokens"], report["ceiling_tokens"])
+        # exactly one over-ceiling alarm event, and it is an OPERATOR_ALERT event
+        alarms = obj.guard.find("offline-compact:over-ceiling")
+        self.assertEqual(len(alarms), 1, obj.guard.names())
+        self.assertEqual(alarms[0]["reason"], "tail-exceeds-ceiling")
+        self.assertIn("offline-compact:over-ceiling", self.warm.OPERATOR_ALERT_EVENTS)
+        self.assertNotIn(
+            "ceiling-not-met", [f.get("reason") for f in obj.guard.find("offline-compact:failed")]
+        )
 
     # -- 7. Decider unavailable -> deterministic fallback, labelled -------
 
@@ -1757,6 +1902,7 @@ class OfflineCompactModeTests(AlarmLeakGuard):
         self.assertIsNotNone(obj.timer_deadline)
         self.assertEqual(obj.timer_kind, "compact")
 
+
     # -- D3c: settings env blocks that re-enable a native knob ---------------
 
     def test_native_compaction_env_conflicts_are_named_by_file_and_key_only(self):
@@ -2234,6 +2380,283 @@ class OfflineCompactModeTests(AlarmLeakGuard):
         self.assertEqual(obj.current_tokens, report["total_reload_tokens"])
 
 
+class FailureRetryIdleGateTests(AlarmLeakGuard):
+    """Round 9 (R-0069, Telegram 11257): a failure retry never runs while the
+    seat has been busy.
+
+    A retry armed by schedule_offline_retry fires only after CONTINUOUS idle
+    since it was armed -- same completed-turn epoch, no prompt-submit, session,
+    transcript or terminal activity since arming -- and only once the full idle
+    window has elapsed at fire time.  Any activity cancels the pending retry;
+    the next Stop re-arms the normal idle timer.  A channel-delivered prompt
+    (a transcript user record with an inbound channel tag, no UserPromptSubmit
+    hook) marks the seat active so the gate never sees it idle mid-conversation
+    (the 30 Nov ~00:00 retry that alarmed under a live channel turn).
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "claude_warm_retry_idle_gate")
+        cls.module = cls.warm._offline_compact_module()
+        assert cls.module is not None and cls.module.__file__ == str(MODULE)
+        cls.settings = cls.warm._compaction_settings_module()
+        assert cls.settings is not None
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.directory.name)
+        self.harnesses = []
+
+    def tearDown(self):
+        for harness in self.harnesses:
+            harness.close()
+        self.directory.cleanup()
+
+    def harness(self, **kwargs) -> Harness:
+        harness = Harness(self.warm, self.tmp / ("h%d" % len(self.harnesses)), **kwargs)
+        self.harnesses.append(harness)
+        return harness
+
+    def failing_harness(self, **kwargs) -> Harness:
+        """A harness whose deterministic pass always fails (compactor error)."""
+        harness = self.harness(mode="deterministic", **kwargs)
+        real_compact = self.module.compact
+
+        def boom(*args, **kw):
+            raise RuntimeError("compactor exploded")
+
+        self.module.compact = boom
+        self.addCleanup(setattr, self.module, "compact", real_compact)
+        return harness
+
+    def armed_retry(self):
+        """Fail once so retry 1 is armed; return (harness, obj, generation)."""
+        harness = self.failing_harness()
+        obj = harness.obj
+        self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+        self.assertEqual(obj.offline_compact_retry_count, 1)
+        self.assertIsNotNone(obj.timer_deadline)
+        self.assertTrue(obj.offline_retry_timer)
+        self.assertIsNotNone(obj.offline_retry_armed_at)
+        self.assertEqual(
+            obj.offline_retry_armed_epoch, (obj.session_id, obj.completed_turn_epoch)
+        )
+        return harness, obj, obj.timer_generation
+
+    def fire(self, obj, gen):
+        """Fire the armed timer the way the run loop does: consume the deadline,
+        then call attempt with the armed generation."""
+        obj.timer_deadline = None
+        obj.timer_kind = None
+        return obj.attempt(expected_generation=gen, command="/compact", purpose="compact")
+
+    def test_retry_armed_then_prompt_submit_cancels_it(self):
+        harness, obj, _gen = self.armed_retry()
+        obj.hold_timer = None
+        obj.dialog_timer = None
+        reply = obj._handle_event(
+            {
+                "kind": "event",
+                "channel": obj.channel,
+                "event": "user-prompt-submit",
+                "session_id": obj.session_id,
+            }
+        )
+        self.assertTrue(reply.get("ok"))
+        self.assertEqual(obj.status, "active")
+        self.assertTrue(obj.turn_open)
+        # the pending retry is cancelled: no timer, no retry flag
+        self.assertIsNone(obj.timer_deadline)
+        self.assertFalse(obj.offline_retry_timer)
+        # and the next Stop resets the budget and re-arms the normal idle timer
+        reply = obj._handle_event(
+            {
+                "kind": "event",
+                "channel": obj.channel,
+                "event": "stop",
+                "session_id": obj.session_id,
+                "stop_hook_active": False,
+            }
+        )
+        self.assertTrue(reply.get("ok"))
+        self.assertEqual(obj.offline_compact_retry_count, 0)
+        self.assertEqual(obj.status, "idle")
+        self.assertFalse(obj.turn_open)
+
+    def test_retry_with_activity_in_between_never_fires(self):
+        for field, reason in [
+            ("last_lifecycle_activity", "retry-activity-last_lifecycle_activity"),
+            ("last_local_input", "retry-activity-last_local_input"),
+            ("transcript_activity_at", "retry-activity-transcript_activity_at"),
+            ("last_normal_stop", "retry-activity-last_normal_stop"),
+        ]:
+            harness, obj, gen = self.armed_retry()
+            setattr(obj, field, time.time())  # activity AFTER it was armed
+            failures = len(obj.guard.find("offline-compact:failed"))
+            self.assertFalse(self.fire(obj, gen), field)
+            self.assertEqual(obj.last_gate_rejection_reason, reason, field)
+            # the pass did NOT run again: no new failure, nothing injected
+            self.assertEqual(len(obj.guard.find("offline-compact:failed")), failures, field)
+            self.assertEqual(read_written(harness.read_fd), b"", field)
+
+    def test_retry_refused_on_epoch_change_open_turn_or_open_window(self):
+        harness, obj, gen = self.armed_retry()
+        obj.completed_turn_epoch += 1  # a new Stop happened since arming
+        self.assertFalse(self.fire(obj, gen))
+        self.assertEqual(obj.last_gate_rejection_reason, "retry-epoch-changed")
+
+        harness, obj, gen = self.armed_retry()
+        obj.turn_open = True  # a prompt turn is open
+        self.assertFalse(self.fire(obj, gen))
+        self.assertEqual(obj.last_gate_rejection_reason, "retry-turn-open")
+
+        harness, obj, gen = self.armed_retry()
+        # no activity since arming, but the anchors are still inside the idle
+        # window at fire time: the full window has NOT elapsed
+        obj.last_normal_stop = obj.offline_retry_armed_at - 1.0
+        obj.last_lifecycle_activity = None
+        self.assertFalse(self.fire(obj, gen))
+        self.assertEqual(obj.last_gate_rejection_reason, "retry-idle-window-open")
+
+    def test_retry_after_an_uninterrupted_idle_stretch_fires(self):
+        harness, obj, gen = self.armed_retry()
+        # continuous idle since arming, and the full window elapsed at fire time
+        window = obj.cache_idle_seconds
+        old = time.time() - window - 30
+        obj.last_normal_stop = old
+        obj.last_lifecycle_activity = old
+        obj.last_local_input = None
+        obj.transcript_activity_at = None
+        self.assertTrue(obj.offline_retry_timer)
+        failures = len(obj.guard.find("offline-compact:failed"))
+        # the retry FIRED: the deterministic pass ran again (and failed again)
+        self.assertFalse(self.fire(obj, gen))
+        self.assertEqual(len(obj.guard.find("offline-compact:failed")), failures + 1)
+        self.assertEqual(obj.offline_compact_retry_count, 2)
+        self.assertTrue(obj.offline_retry_timer)  # retry 2 armed by the new failure
+
+    def test_channel_delivered_prompt_marks_the_seat_active_and_cancels_the_retry(self):
+        harness = self.failing_harness()
+        obj = harness.obj
+        obj.hold_timer = None
+        obj.dialog_timer = None
+        # a normal Stop boundary first (resets the transcript cursor to the end)
+        reply = obj._handle_event(
+            {
+                "kind": "event",
+                "channel": obj.channel,
+                "event": "stop",
+                "session_id": obj.session_id,
+                "stop_hook_active": False,
+            }
+        )
+        self.assertTrue(reply.get("ok"))
+        obj.transcript_quiescence_deadline = None
+        # a failure arms the retry (cache made cold, as the Stop boundary left it)
+        obj.last_normal_stop = time.time() - 100
+        obj.last_lifecycle_activity = time.time() - 100
+        self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+        self.assertTrue(obj.offline_retry_timer)
+        self.assertIsNotNone(obj.timer_deadline)
+        # a channel-delivered prompt arrives as a transcript user record with an
+        # inbound channel tag -- no UserPromptSubmit hook fires for it
+        with harness.transcript.open("a", encoding="utf-8") as stream:
+            stream.write(
+                json.dumps(
+                    {
+                        "type": "user",
+                        "uuid": str(uuid.uuid4()),
+                        "channel": "telegram",
+                        "message": {"role": "user", "content": "operator ping"},
+                    }
+                )
+                + "\n"
+            )
+        obj._tail_transcript()
+        # the seat is now ACTIVE with an open turn: the gate can no longer see
+        # it as idle mid-conversation (the 30 Nov ~00:00 shape)
+        self.assertEqual(obj.status, "active")
+        self.assertTrue(obj.turn_open)
+        self.assertFalse(obj.activity_only_active)
+        self.assertIn("channel-prompt-turn-open", obj.guard.names())
+        # the pending retry was cancelled by the activity
+        self.assertIsNone(obj.timer_deadline)
+        self.assertFalse(obj.offline_retry_timer)
+        # and even a fired generation is refused as session-active, not run
+        failures = len(obj.guard.find("offline-compact:failed"))
+        self.assertFalse(self.fire(obj, obj.timer_generation))
+        self.assertEqual(obj.last_gate_rejection_reason, "session-active")
+        self.assertEqual(len(obj.guard.find("offline-compact:failed")), failures)
+        self.assertEqual(read_written(harness.read_fd), b"")
+
+    def test_offline_retry_continuous_idle_gate_reasons(self):
+        import types
+        from unittest import mock
+
+        mod = self.settings
+        base = dict(
+            session_id="s",
+            completed_turn_epoch=3,
+            turn_open=False,
+            last_normal_stop=1000.0,
+            last_local_input=None,
+            last_lifecycle_activity=1000.0,
+            transcript_activity_at=None,
+            cache_idle_seconds=60.0,
+            offline_retry_armed_at=1010.0,
+            offline_retry_armed_epoch=("s", 3),
+        )
+
+        def owner(**overrides):
+            return types.SimpleNamespace(**{**base, **overrides})
+
+        with mock.patch.object(mod, "time") as clock:
+            clock.time.return_value = 1070.0  # full 60 s window elapsed
+            self.assertEqual(mod.offline_retry_continuous_idle(owner()), (True, "continuous-idle"))
+            clock.time.return_value = 1030.0  # window still open at fire time
+            self.assertEqual(
+                mod.offline_retry_continuous_idle(owner()), (False, "idle-window-open")
+            )
+        self.assertEqual(
+            mod.offline_retry_continuous_idle(owner(offline_retry_armed_at=None)),
+            (False, "not-armed"),
+        )
+        self.assertEqual(
+            mod.offline_retry_continuous_idle(owner(offline_retry_armed_epoch=("s", 4))),
+            (False, "epoch-changed"),
+        )
+        self.assertEqual(
+            mod.offline_retry_continuous_idle(owner(completed_turn_epoch=4)),
+            (False, "epoch-changed"),
+        )
+        self.assertEqual(
+            mod.offline_retry_continuous_idle(owner(turn_open=True)), (False, "turn-open")
+        )
+        self.assertEqual(
+            mod.offline_retry_continuous_idle(owner(last_lifecycle_activity=1020.0)),
+            (False, "activity-last_lifecycle_activity"),
+        )
+        self.assertEqual(
+            mod.offline_retry_continuous_idle(owner(last_local_input=1020.0)),
+            (False, "activity-last_local_input"),
+        )
+        self.assertEqual(
+            mod.offline_retry_continuous_idle(owner(transcript_activity_at=1020.0)),
+            (False, "activity-transcript_activity_at"),
+        )
+        self.assertEqual(
+            mod.offline_retry_continuous_idle(owner(last_normal_stop=1020.0)),
+            (False, "activity-last_normal_stop"),
+        )
+        self.assertEqual(
+            mod.offline_retry_continuous_idle(owner(cache_idle_seconds=None)),
+            (False, "window-unmeasured"),
+        )
+
+
+
+
+
 class StubRanker:
     """A deterministic relevance selector for tests (no endpoint, no guessing)."""
 
@@ -2279,11 +2702,373 @@ class StopFailureOwnershipTests(AlarmLeakGuard):
             child_tty="pty", child_tty_device=1, _guard_offline=lambda *a, **k:None,
             _detach_master_fd=lambda:self.fail("failed stop detached a live PTY"))
         ticks = itertools.count(0, 100)
+        owner._exit_via_pty = lambda pid: {"sent": False, "dialog": False, "choice": None}
         with patch.object(warm, "child_alive", return_value=True), \
              patch.object(warm.os, "killpg"), patch.object(warm.os, "waitpid", return_value=(0,0)), \
              patch.object(warm, "monotonic", side_effect=lambda:next(ticks)):
             self.assertFalse(warm.Supervisor._stop_child_for_relaunch(owner))
         self.assertEqual((owner.pid, owner.master_fd, owner.child_tty), (42, 8, "pty"))
+
+
+class Round11QueuedItemsTests(AlarmLeakGuard):
+    """Round 11 queue (Telegram 11314 / 11351, ruling R-0069): the relaunch
+    enumerates the child's background shells (processes plus the task output
+    files) into the handover note and the guard log, sends /exit and answers
+    the background-work dialog ONLY with 'Exit and stop tasks'; compaction
+    always runs inside the cache window (no deferral for background shells or
+    agents); the official per-seat native-compaction fallback refuses quietly
+    as 'native-fallback', exempt from the recheck, the stalled alarm and the
+    compact_boundary tripwire, with a launch guard line and a names listing."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "claude_warm_round11_queue")
+        cls.module = cls.warm._offline_compact_module()
+        assert cls.module is not None and cls.module.__file__ == str(MODULE)
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.directory.name)
+        self.harnesses = []
+
+    def tearDown(self):
+        for harness in self.harnesses:
+            harness.close()
+        self.directory.cleanup()
+
+    def harness(self, **kwargs) -> Harness:
+        harness = Harness(self.warm, self.tmp, **kwargs)
+        self.harnesses.append(harness)
+        return harness
+
+    # -- the /exit dialog (fake pane) ---------------------------------------
+
+    def _pane(self):
+        import socket
+        pane, fake = socket.socketpair()
+        self.addCleanup(pane.close)
+        self.addCleanup(fake.close)
+        return pane, fake
+
+    def _pane_owner(self, pane):
+        """A SimpleNamespace owner with the real _exit_via_pty/_pty_drain bound."""
+        import types
+        warm = self.warm
+        owner = types.SimpleNamespace(pid=os.getpid(), master_fd=pane.fileno())
+        owner._exit_via_pty = types.MethodType(warm.Supervisor._exit_via_pty, owner)
+        owner._pty_drain = types.MethodType(warm.Supervisor._pty_drain, owner)
+        return owner
+
+    def _read_pane(self, fake) -> bytes:
+        fake.setblocking(False)
+        written = b""
+        try:
+            while True:
+                chunk = fake.recv(4096)
+                if not chunk:
+                    break
+                written += chunk
+        except BlockingIOError:
+            pass
+        return written
+
+    def test_exit_dialog_is_answered_exit_and_stop_tasks_never_background(self):
+        import threading
+        warm = self.warm
+        pane, fake = self._pane()
+        owner = self._pane_owner(pane)
+        dialog = (
+            b"Background work is running \xe2\x80\xa6  "
+            b"1. Exit and stop tasks  2. Move to background and exit  3. Stay"
+        )
+
+        def feed():
+            try:
+                fake.sendall(dialog)
+            except OSError:
+                pass
+
+        thread = threading.Thread(target=feed)
+        thread.start()
+        self.addCleanup(thread.join, 2.0)
+        with mock.patch.object(warm, "OFFLINE_COMPACT_STOP_GRACE_SECONDS", 0.6):
+            report = warm.Supervisor._exit_via_pty(owner, os.getpid())
+        written = self._read_pane(fake)
+        self.assertTrue(report["sent"])
+        self.assertTrue(report["dialog"])
+        self.assertEqual(report["choice"], "exit-and-stop-tasks")
+        self.assertIn(b"/exit\r", written)
+        self.assertIn(b"1\r", written)       # "Exit and stop tasks"
+        self.assertNotIn(b"2\r", written)    # never "Move to background"
+
+    def test_exit_without_dialog_sends_only_the_exit_command(self):
+        warm = self.warm
+        pane, fake = self._pane()
+        owner = self._pane_owner(pane)
+        with mock.patch.object(warm, "OFFLINE_COMPACT_STOP_GRACE_SECONDS", 0.2):
+            report = warm.Supervisor._exit_via_pty(owner, os.getpid())
+        written = self._read_pane(fake)
+        self.assertEqual(written, b"/exit\r")
+        self.assertTrue(report["sent"])
+        self.assertFalse(report["dialog"])
+        self.assertIsNone(report["choice"])
+
+    def test_relaunch_asks_exit_and_logs_the_dialog_choice_never_background(self):
+        import itertools
+        import threading
+        import types
+        warm = self.warm
+        pane, fake = self._pane()
+        events = []
+        state = {"alive": True}
+
+        def fake_alive(pid):
+            return state["alive"]
+
+        received = []
+
+        dialog = (
+            b"Background work is running \xe2\x80\xa6  "
+            b"1. Exit and stop tasks  2. Move to background and exit  3. Stay"
+        )
+
+        def feed():
+            # the fake pane paints the dialog, then "exits" once the
+            # supervisor answers option 1
+            data = b""
+            fake.settimeout(2.0)
+            try:
+                fake.sendall(dialog)
+                while b"1\r" not in data:
+                    chunk = fake.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                    received.append(chunk)
+            except OSError:
+                pass
+            state["alive"] = False
+
+        thread = threading.Thread(target=feed)
+        thread.start()
+        self.addCleanup(thread.join, 3.0)
+        owner = types.SimpleNamespace(
+            pid=os.getpid(), master_fd=pane.fileno(), child_status=None,
+            child_tty=None, child_tty_device=None, last_exit_dialog=None,
+            _guard_offline=lambda *a, **k: None,
+            _guard_log=lambda event, **fields: events.append((event, fields)),
+            _detach_master_fd=lambda: None,
+        )
+        owner._exit_via_pty = types.MethodType(warm.Supervisor._exit_via_pty, owner)
+        owner._pty_drain = types.MethodType(warm.Supervisor._pty_drain, owner)
+        ticks = itertools.count(0, 0.05)
+        with mock.patch.object(warm, "child_alive", fake_alive), \
+             mock.patch.object(warm.os, "killpg"), \
+             mock.patch.object(warm.os, "waitpid", return_value=(0, 0)), \
+             mock.patch.object(warm, "monotonic", side_effect=lambda: next(ticks)), \
+             mock.patch.object(warm, "OFFLINE_COMPACT_STOP_GRACE_SECONDS", 2.0):
+            ok = warm.Supervisor._stop_child_for_relaunch(owner)
+        written = b"".join(received)
+        self.assertTrue(ok)
+        self.assertIn(b"/exit\r", written)
+        self.assertIn(b"1\r", written)
+        self.assertNotIn(b"2\r", written)
+        dialog_events = [fields for event, fields in events if event == "exit-dialog"]
+        self.assertEqual(len(dialog_events), 1)
+        self.assertTrue(dialog_events[0]["dialog"])
+        self.assertEqual(dialog_events[0]["choice"], "exit-and-stop-tasks")
+        self.assertEqual(owner.last_exit_dialog["choice"], "exit-and-stop-tasks")
+
+    # -- the background-shell handover record --------------------------------
+
+    def test_background_handover_records_alive_state_and_task_output_files(self):
+        import types
+        warm = self.warm
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        child = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        try:
+            obj.pid = os.getpid()  # the sleep runs as a descendant of it
+            obj.status = "active"
+            obj.activity_only_active = True  # only a background Notification
+            obj.turn_open = False
+            obj.cache_idle_seconds = 60
+            obj.last_normal_stop = time.time() - 100  # cold cache: due
+            # hermetic task output files under a fake home
+            home = self.tmp / "home"
+            task = home / ".claude" / "tasks" / "task-xyz"
+            task.mkdir(parents=True)
+            (task / "1.json").write_text(
+                "\n".join("output line %d" % index for index in range(30)) + "\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(warm.pathlib.Path, "home", return_value=home):
+                self.assertTrue(obj.attempt(obj.timer_generation))
+            tasks = obj.guard.find("offline-compact:background-tasks")[0]["tasks"]
+            processes = [item for item in tasks if item.get("kind") == "process"]
+            self.assertTrue(any(
+                item["alive"] and "sleep" in item["command"]
+                and item["output_path"] is None and item["tail"] == []
+                for item in processes
+            ), tasks)
+            outputs = [item for item in tasks if item.get("kind") == "task-output"]
+            self.assertEqual(len(outputs), 1)
+            self.assertTrue(outputs[0]["output_path"].endswith("task-xyz/1.json"))
+            self.assertEqual(outputs[0]["command"], "task-xyz")
+            self.assertEqual(len(outputs[0]["tail"]), 20)  # the last 20 lines
+            self.assertEqual(outputs[0]["tail"][-1], "output line 29")
+            notes = list((self.tmp / "state").rglob("handover.json"))
+            self.assertEqual(len(notes), 1)
+            note = json.loads(notes[0].read_text(encoding="utf-8"))
+            self.assertEqual(note["schema"], "dotcortex.compaction-handover.v2")
+            self.assertEqual(note["exit_dialog"], "exit-and-stop-tasks")
+            self.assertEqual(note["tasks"], tasks)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+
+    def test_compaction_runs_inside_the_cache_window_despite_background_work(self):
+        # No deferral for background shells or agents: a seat active only via
+        # a background task still compacts when the cache window went cold.
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        child = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        try:
+            obj.pid = os.getpid()
+            obj.status = "active"
+            obj.activity_only_active = True
+            obj.turn_open = False
+            obj.cache_idle_seconds = 60
+            obj.last_normal_stop = time.time() - 100  # cold: due inside the window
+            self.assertTrue(obj.attempt(obj.timer_generation))
+            trigger = obj.guard.find("offline-compact:trigger")[-1]
+            self.assertTrue(trigger["due"])
+            self.assertEqual(trigger["trigger"], "cache-cold")
+            self.assertIn("offline-compact:relaunched", obj.guard.names())
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+
+    # -- the official per-seat native-compaction fallback --------------------
+
+    def test_native_fallback_names_env_and_state_listing(self):
+        warm = self.warm
+        with tempfile.TemporaryDirectory() as directory:
+            names = Path(directory) / "native-compaction-fallback"
+            names.write_text("Auryn\nFable\n\n", encoding="utf-8")
+            with mock.patch.object(warm, "NATIVE_COMPACTION_FALLBACK_FILE", names):
+                self.assertEqual(warm.native_compaction_fallback_names(), ["auryn", "fable"])
+                with mock.patch.dict(os.environ, {"CLAUDE_WARM_HERDR_AGENT": "Auryn"}):
+                    self.assertTrue(warm._native_compaction_fallback())
+                with mock.patch.dict(os.environ, {"CLAUDE_WARM_HERDR_AGENT": "opus"}):
+                    self.assertFalse(warm._native_compaction_fallback())
+            with mock.patch.dict(os.environ, {"CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK": "1"}):
+                self.assertTrue(warm._native_compaction_fallback())
+        # the status/daily pass reads these keys from the supervisor state
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        obj.socket_path = self.tmp / "control.sock"
+        obj.guard_log_path = self.tmp / "guard.jsonl"
+        obj.debug_log_path = None
+        obj.herdr = type("Herdr", (), {"state": lambda self: {}, "agent": ""})()
+        obj.preservation_federation = type("Fed", (), {"state": lambda self: {}})()
+        for name, value in (
+            ("channel_specs", ()), ("channel_health", {}), ("channel_marker_seen", False),
+            ("channel_turn_seen", False), ("channel_attach_checked", None),
+            ("channel_attach_deadline", None), ("accepted_development_channels", ()),
+            ("development_channel_accept_deadline", None),
+            ("development_channel_accepted_at", None), ("last_channel_activity", None),
+            ("last_channel_death", None), ("last_channel_event", None),
+            ("last_local_input_classification", None), ("last_rearm_reason", None),
+            ("preservation_expected_epoch", None), ("preservation_failure", None),
+            ("preservation_reservation_id", None),
+            ("recovery_attempts", 0), ("recovery_reload_attempted", False),
+            ("screen_state", None), ("status_timestamp", None),
+            ("status_snapshot_epoch", None), ("status_snapshot_error_epoch", None),
+            ("cache_profile_requested", None), ("transcript_quiescence_at", None),
+        ):
+            if not hasattr(obj, name):
+                setattr(obj, name, value)
+        for _attempt in range(40):
+            try:
+                state = obj.state()
+                break
+            except AttributeError as error:
+                # the Harness fakes __init__; fill whatever state() still names
+                setattr(obj, str(error).split("'")[-2], None)
+        else:
+            self.fail("state() kept missing attributes")
+        self.assertIn("native_compaction_fallback", state)
+        self.assertIn("native_compaction_fallback_seats", state)
+        self.assertIsInstance(state["native_compaction_fallback_seats"], list)
+
+    def test_native_fallback_launch_guard_line_and_byte_exact_argv(self):
+        warm = self.warm
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        # off by default: no guard line
+        obj._log_native_fallback_launch()
+        self.assertEqual(obj.guard.find("native-fallback:on"), [])
+        with mock.patch.object(warm, "NATIVE_COMPACTION_FALLBACK", True):
+            obj._log_native_fallback_launch()
+            events = obj.guard.find("native-fallback:on")
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["seat"], obj.channel)
+            # the child keeps the launcher's argv byte for byte (no forced
+            # compaction-keys --settings)
+            self.assertEqual(obj._child_argv(), ["claude", "--resume", SESSION])
+
+    def test_native_fallback_refusal_is_exempt_and_never_injects_compact(self):
+        warm = self.warm
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        obj.cache_idle_seconds = 60
+        obj.last_normal_stop = time.time() - 100  # cold: due
+        with mock.patch.object(warm, "NATIVE_COMPACTION_FALLBACK", True):
+            self.assertFalse(obj.attempt(obj.timer_generation))
+            refused = obj.guard.find("offline-compact:refused")
+            self.assertEqual([item["reason"] for item in refused], ["native-fallback"])
+            # exempt from the 60 s refusal recheck and from the stall marker
+            self.assertEqual(obj.offline_refusal_recheck_count, 0)
+            self.assertIsNone(obj.timer_deadline)
+            self.assertIsNone(obj.offline_stall_due_at)
+            # no path answers it with a supervisor-issued /compact
+            self.assertEqual(read_written(harness.read_fd), b"")
+            # the stalled alarm stays silent for this reason
+            obj.last_gate_rejection_reason = "native-fallback"
+            obj.offline_stall_due_at = time.time() - warm.OFFLINE_STALL_SECONDS - 30
+            obj._check_offline_stall()
+            self.assertEqual(obj.guard.find("offline-compact:stalled"), [])
+            self.assertIsNone(obj.offline_stall_due_at)
+        self.assertIn("native-fallback", warm.OFFLINE_COMPACT_REFUSALS)
+
+    def test_native_fallback_compact_boundary_is_never_a_tripwire(self):
+        warm = self.warm
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        size_before = harness.transcript.stat().st_size
+        boundary = {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "uuid": str(uuid.uuid4()),
+            "parentUuid": None,
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
+            "compactMetadata": {"postTokens": 4321},
+        }
+        with harness.transcript.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(boundary) + "\n")
+        obj.transcript_inode = harness.transcript.stat().st_ino
+        obj.transcript_offset = size_before
+        with mock.patch.object(warm, "NATIVE_COMPACTION_FALLBACK", True):
+            obj._tail_transcript()
+        # expected on a fallback seat: logged once, never gate-blocking
+        self.assertEqual(len(obj.guard.find("native-fallback:compact-boundary")), 1)
+        self.assertFalse(obj.transcript_gate_blocked)
+        self.assertEqual(obj.post_compact_baseline_tokens, 4321)
 
 
 class CapacityTriggerTests(AlarmLeakGuard):
@@ -2543,6 +3328,174 @@ class CapacityTriggerTests(AlarmLeakGuard):
                 outcome,reason=self.warm.Supervisor._offline_compact_attempt(owner)
             self.assertEqual((outcome,reason),("refused","pending-input-or-pty"),patch)
             self.assertNotIn("start",events,patch)
+
+
+class Round7IdleNeverSilentlySkippedTests(AlarmLeakGuard):
+    """Round 7 (Telegram 11235): a refused idle compaction re-checks until it
+    runs; hold-denied and background work never wedge the seat active; a seat
+    armed and due but unrun past OFFLINE_STALL_SECONDS raises one alert."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "claude_warm_round7")
+        cls.module = cls.warm._offline_compact_module()
+        assert cls.module is not None and cls.module.__file__ == str(MODULE)
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.directory.name)
+        self.harnesses = []
+
+    def tearDown(self):
+        for harness in self.harnesses:
+            harness.close()
+        self.directory.cleanup()
+
+    def harness(self, **kwargs) -> Harness:
+        harness = Harness(self.warm, self.tmp, **kwargs)
+        self.harnesses.append(harness)
+        return harness
+
+    def test_hold_denied_turn_end_leaves_status_idle_and_arms_the_next_timer(self):
+        # The measured failure (Auryn, 29 Nov): a turn ended by a timed-out
+        # approval fires no Stop; the seat must still return to idle and arm.
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        obj.status = "active"
+        obj.turn_open = True  # the denied turn's prompt-submit
+        obj.cache_idle_seconds = 60
+        obj.last_normal_stop = time.time() - 100
+        obj._mark_turn_ended("hold-denied")
+        self.assertEqual(obj.status, "idle")
+        self.assertFalse(obj.turn_open)
+        self.assertFalse(obj.activity_only_active)
+        self.assertIn("offline-compact:turn-ended", obj.guard.names())
+        self.assertIsNotNone(obj.transcript_quiescence_deadline)
+        # the normal quiescence path arms the next timer
+        obj._complete_transcript_quiescence()
+        self.assertIsNotNone(obj.timer_deadline)
+        self.assertEqual(obj.timer_kind, "compact")
+        self.assertIn("armed", obj.guard.names())
+
+    def test_live_background_bash_child_does_not_block_the_run(self):
+        # A background shell in the child's process tree (and the Notification
+        # that reports it) must not keep the seat active for compaction; the
+        # relaunch records it in the guard log and the handover note.
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        child = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        try:
+            obj.pid = os.getpid()  # the sleep runs as a descendant of it
+            obj.status = "active"
+            obj.activity_only_active = True  # only a background Notification
+            obj.turn_open = False
+            obj.cache_idle_seconds = 60
+            obj.last_normal_stop = time.time() - 100  # cold cache: due
+            self.assertTrue(obj.attempt(obj.timer_generation))
+            tasks = obj.guard.find("offline-compact:background-tasks")
+            self.assertEqual(len(tasks), 1, obj.guard.events)
+            named = tasks[0]["tasks"]
+            self.assertTrue(any("sleep" in item["command"] for item in named), named)
+            self.assertEqual(tasks[0]["count"], len(named))
+            relaunched = obj.guard.find("offline-compact:relaunched")
+            self.assertEqual(len(relaunched), 1)
+            self.assertEqual(relaunched[0]["background_tasks"], named)
+            notes = list((self.tmp / "state").rglob("handover.json"))
+            self.assertEqual(len(notes), 1)
+            note = json.loads(notes[0].read_text(encoding="utf-8"))
+            self.assertEqual(note["ended_by"], "offline-compaction-relaunch")
+            self.assertEqual(note["tasks"], named)
+            self.assertEqual(len(obj.launches), 1)
+            self.assertEqual(read_written(harness.read_fd), b"")
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+
+    def test_session_active_refusal_rechecks_and_runs_once_idle(self):
+        # A fired timer refused with session-active is never terminal: it
+        # re-checks (each reason logged once) and runs once the turn ends.
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        obj.status = "active"
+        obj.turn_open = True  # a genuinely open turn
+        obj.cache_idle_seconds = 60
+        obj.last_normal_stop = time.time() - 100  # cold: due
+        self.assertFalse(obj.attempt(obj.timer_generation))
+        refused = obj.guard.find("offline-compact:refused")
+        self.assertEqual([r["reason"] for r in refused], ["session-active"])
+        self.assertEqual(obj.offline_refusal_recheck_count, 1)
+        self.assertIsNotNone(obj.timer_deadline)
+        self.assertEqual(obj.timer_kind, "compact")
+        rearmed = [f for e, f in obj.guard.events if e == "rearmed"]
+        self.assertTrue(rearmed and rearmed[-1]["reason"].startswith("offline-compact-recheck:"))
+        # the re-check fires (the run loop clears the one-shot timer first) and
+        # is refused again: the same reason is NOT logged twice
+        obj.timer_deadline = None
+        obj.timer_kind = None
+        self.assertFalse(obj.attempt(obj.timer_generation))
+        refused = obj.guard.find("offline-compact:refused")
+        self.assertEqual([r["reason"] for r in refused], ["session-active"])
+        self.assertEqual(obj.offline_refusal_recheck_count, 2)
+        # the turn ends (Stop boundary / hold-denied): the re-check now runs
+        obj.status = "idle"
+        obj.turn_open = False
+        obj.timer_deadline = None
+        obj.timer_kind = None
+        self.assertTrue(obj.attempt(obj.timer_generation))
+        self.assertIn("offline-compact:relaunched", obj.guard.names())
+        self.assertEqual(len(harness.installed_sessions()), 1)
+        self.assertEqual(read_written(harness.read_fd), b"")
+
+    def test_size_trigger_at_eighty_percent_refused_once_then_runs_on_recheck(self):
+        # The 80% size trigger gets the same rule: refused once (pending
+        # input), then it runs on the re-check.
+        harness = self.harness(mode="deterministic", tokens=170_000)
+        obj = harness.obj
+        obj.current_context_window_tokens = 200_000  # 80% = 160_000
+        obj.cache_idle_seconds = 3300  # warm cache: only the size trigger is due
+        obj.last_normal_stop = time.time() - 30
+        obj.mailcortex_input_dirty = True  # queued input refuses the pass
+        self.assertFalse(obj.attempt(obj.timer_generation))
+        refused = obj.guard.find("offline-compact:refused")
+        self.assertEqual([r["reason"] for r in refused], ["pending-input-or-pty"])
+        self.assertEqual(obj.offline_refusal_recheck_count, 1)
+        self.assertIsNotNone(obj.timer_deadline)
+        self.assertEqual(obj.timer_kind, "compact")
+        # the re-check fires with the input gone: the size trigger runs
+        obj.mailcortex_input_dirty = False
+        obj.timer_deadline = None
+        obj.timer_kind = None
+        self.assertTrue(obj.attempt(obj.timer_generation))
+        trigger = obj.guard.find("offline-compact:trigger")[-1]
+        self.assertTrue(trigger["due"])
+        self.assertEqual(trigger["trigger"], "size-trigger")
+        self.assertEqual(len(harness.installed_sessions()), 1)
+        self.assertEqual(read_written(harness.read_fd), b"")
+
+    def test_stalled_alarm_fires_once(self):
+        # Armed and due but unrun past OFFLINE_STALL_SECONDS: exactly one
+        # offline-compact:stalled operator alert, with the last refusal reason.
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        self.assertIn("offline-compact:stalled", self.warm.OPERATOR_ALERT_EVENTS)
+        obj.offline_stall_due_at = time.time() - self.warm.OFFLINE_STALL_SECONDS - 30
+        obj.last_gate_rejection_reason = "session-active"
+        obj.offline_refusal_recheck_count = 3
+        obj._check_offline_stall()
+        stalled = obj.guard.find("offline-compact:stalled")
+        self.assertEqual(len(stalled), 1)
+        self.assertEqual(stalled[0]["reason"], "session-active")
+        self.assertEqual(stalled[0]["rechecks"], 3)
+        self.assertGreater(stalled[0]["stalled_seconds"], self.warm.OFFLINE_STALL_SECONDS)
+        # a second tick does not raise a second alarm
+        obj._check_offline_stall()
+        self.assertEqual(len(obj.guard.find("offline-compact:stalled")), 1)
+        # a not-yet-stalled timer stays quiet
+        obj.offline_stall_due_at = time.time() - 1
+        obj._check_offline_stall()
+        self.assertEqual(len(obj.guard.find("offline-compact:stalled")), 1)
 
 
 if __name__ == "__main__":

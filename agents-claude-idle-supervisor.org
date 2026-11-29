@@ -75,6 +75,47 @@ keystroke at 22:33 with the same dormancy.
 
 Last-session record (sealed 2026-08-21, the Claudeificus revive): the runtime dir under `$XDG_RUNTIME_DIR/claude-idle-compaction/<channel>/` is removed on exit, which left a bot that had just quit with no recoverable session id — and the operator sad. The supervisor now writes `~/.local/state/claude-idle-compaction/<channel>.last-session.json` and, when `CLAUDE_WARM_HERDR_AGENT` names the bot, `last-session.<Label>.json`, on every session bind and again at exit. `pokedex nurse` and `nurse-joy revive` read the label file as the resume source for a down bot; it is the record of the last truth, never a guess.
 
+Background work and the relaunch (sealed 30 Nov 2026, measured on throwaway
+Claude Code 2.1.332 sessions; operator approval Telegram 11314). Compaction
+ALWAYS runs inside the cache window: there is no deferral for background
+shells or agents — a seat active only through a background task's
+Notification is idle for compaction. When the pass relaunches the child it
+first enumerates the child's background shells (the descendants of the
+Claude process and the task output files under `~/.claude/tasks/`) and
+writes each one's command, pid, alive state, output path and last 20 lines
+into the compaction handover note (`handover.json`, schema
+`dotcortex.compaction-handover.v2`) and the guard log (`offline-compact:
+background-tasks`). It then sends `/exit` and, if the dialog
+"Background work is running … 1. Exit and stop tasks / 2. Move to background
+and exit / 3. Stay" appears, answers ONLY option 1 ("Exit and stop tasks") —
+option 2 keeps the session alive in a `claude bg-pty-host` daemon, a second
+live copy that collides on resume, and is never chosen (the guard log's
+`exit-dialog` event records the choice). Detached-work convention (the
+harness convention, for operator approval): long-running background work is
+launched DETACHED — `setsid nohup <command> > <output>.log 2>&1 & disown` —
+so it is not a Claude task at all, never triggers the /exit dialog, and
+survives the compaction relaunch untouched. Only Claude tasks
+(`run_in_background`) are ended by the relaunch, and they are recorded in
+the handover note.
+
+Official per-seat native-compaction fallback (Telegram 11326–11351, 30 Nov
+2026; see commit 43a67f6dc). A seat named (one per line, case-insensitive,
+matched against `CLAUDE_WARM_HERDR_AGENT`) in
+`~/.config/dotcortex/native-compaction-fallback` — or with
+`CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK=1` — launches without
+`DISABLE_AUTO_COMPACT`/`DISABLE_COMPACT` and without the forced
+compaction-keys `--settings`, and its offline attempts refuse quietly as
+`native-fallback` (in `OFFLINE_COMPACT_REFUSALS`; no path answers it with a
+supervisor-issued `/compact`). That refusal is exempt from the 60 s refusal
+re-check, from the `offline-compact:stalled` alarm and from the
+`compact_boundary` tripwire. At launch the supervisor logs the guard line
+`native-fallback:on` (`native-fallback ON for <seat>`), and the daily and
+status passes list the names from the file (the supervisor state carries
+`native_compaction_fallback` and `native_compaction_fallback_seats`). The
+operator's one-click toggle is the nurse-joy (or Caddy) control, which adds
+or removes the seat's name in that file; removing the name returns the seat
+to the offline engine. Off by default on every seat.
+
 
 Resolver output is untrusted: only exact endpoint/model identity, supported
 confidence and positive ordered integer windows select measured timing.
@@ -225,6 +266,7 @@ import pathlib
 import pty
 import queue
 import re
+import select
 import selectors
 import shutil
 import signal
@@ -699,28 +741,44 @@ MIN_TOKENS = env_int("CLAUDE_IDLE_COMPACT_MIN_TOKENS", 70000)
 # prose summary over the engine's stubs-and-pointers index, so a configured
 # "native" -- or any unrecognised value -- is refused, never selected.
 OFFLINE_COMPACT_MODES = frozenset({"deterministic"})
-# Temporary per-seat escape hatch (Mètsàtron, Telegram 11326-11332, 30 Nov 2026):
-# CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK=1 hands the seat back to Claude Code's own
-# idle/auto compaction while the offline engine is being fixed. Off by default.
-# Also on for a seat named (CLAUDE_WARM_HERDR_AGENT, one per line, case-insensitive) in
-# ~/.config/dotcortex/native-compaction-fallback, so a relaunch picks it up with no env plumbing.
+# Official per-seat native-compaction fallback (Mètsàtron, Telegram 11326-11351,
+# 30 Nov 2026; see 43a67f6dc): a seat named (CLAUDE_WARM_HERDR_AGENT, one name
+# per line, case-insensitive) in ~/.config/dotcortex/native-compaction-fallback
+# -- or with CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK=1 -- launches WITHOUT the
+# native-compaction blockers and its offline attempts refuse quietly as
+# "native-fallback".  Off by default; the nurse-joy (or Caddy) one-click
+# toggles the name in that file, and the daily and status passes list the
+# names.  Every other seat keeps the deterministic engine as the only
+# compaction.
+NATIVE_COMPACTION_FALLBACK_FILE = (
+    pathlib.Path.home() / ".config/dotcortex/native-compaction-fallback"
+)
+
+
+def native_compaction_fallback_names() -> list[str]:
+    """The seat names listed in the fallback file (daily/status passes)."""
+    try:
+        text = NATIVE_COMPACTION_FALLBACK_FILE.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    return sorted({name.strip().lower() for name in text.split() if name.strip()})
+
+
 def _native_compaction_fallback() -> bool:
     if os.environ.get("CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK", "") == "1":
         return True
     agent = os.environ.get("CLAUDE_WARM_HERDR_AGENT", "").strip().lower()
     if not agent:
         return False
-    try:
-        names = (pathlib.Path.home() / ".config/dotcortex/native-compaction-fallback").read_text().split()
-    except OSError:
-        return False
-    return agent in {name.strip().lower() for name in names}
+    return agent in set(native_compaction_fallback_names())
 
 
 NATIVE_COMPACTION_FALLBACK = _native_compaction_fallback()
 # Compactor verdicts that mean "nothing to do", not "the pass broke": they must
 # never be answered with a paid /compact on a session that is already small.
-OFFLINE_COMPACT_REFUSALS = frozenset({"no-elision-needed"})
+# "native-fallback" is the official per-seat fallback refusal: no path may
+# answer it with a supervisor-issued /compact either.
+OFFLINE_COMPACT_REFUSALS = frozenset({"no-elision-needed", "native-fallback"})
 OFFLINE_COMPACT_CEILING_TOKENS = env_int(
     "CLAUDE_IDLE_COMPACT_CEILING_TOKENS", 70_000, 1_000
 )
@@ -847,6 +905,34 @@ COMPACT_RETRY_SECONDS = env_int("CLAUDE_IDLE_COMPACT_RETRY_SECONDS", 5 * 60, 1)
 COMPACT_TIMEOUT_SECONDS = env_int("CLAUDE_IDLE_COMPACT_TIMEOUT_SECONDS", 15 * 60, 1)
 # D4a: a failed pass retries once after 60 s, then once after 600 s.
 OFFLINE_COMPACT_RETRY_DELAYS = (60.0, 600.0)
+# Round 7: a REFUSED fired trigger (idle or size) is never terminal either --
+# it re-checks every OFFLINE_REFUSAL_RECHECK_SECONDS until it runs or a
+# genuinely new turn starts (prompt-submit).  A seat armed and due but unrun
+# for OFFLINE_STALL_SECONDS past its timer raises one OPERATOR_ALERT.
+OFFLINE_REFUSAL_RECHECK_SECONDS = env_float(
+    "CLAUDE_IDLE_COMPACT_REFUSAL_RECHECK_SECONDS", 60.0, 0.05
+)
+OFFLINE_STALL_SECONDS = env_float("CLAUDE_IDLE_COMPACT_STALL_SECONDS", 15 * 60, 1.0)
+# Round 7: how many live descendant processes are named in the guard log and
+# the compaction handover note when the run relaunches the child.
+OFFLINE_BACKGROUND_TASK_LIMIT = 16
+OFFLINE_BACKGROUND_TASK_COMMAND_CHARS = 200
+# Round 11 (queue, measured 30 Nov 2026 on throwaway Claude Code 2.1.332
+# sessions): the relaunch asks the child to /exit first.  With a
+# run_in_background shell alive, /exit shows
+# "Background work is running … 1. Exit and stop tasks / 2. Move to background
+# and exit / 3. Stay".  Option 2 keeps the shell alive AND keeps the session
+# alive in a "claude bg-pty-host" daemon -- a second live copy that collides on
+# resume, FORBIDDEN for seats -- so the supervisor answers ONLY option 1.
+EXIT_DIALOG_MARKER = "background work is running"
+EXIT_DIALOG_STOP_TASKS_CHOICE = "1"  # "Exit and stop tasks"
+EXIT_DIALOG_NEVER_CHOICE = "2"  # "Move to background and exit" -- never sent
+# The handover record also names the child's task output files under
+# ~/.claude/tasks, each with its path and the last tail lines.
+OFFLINE_BACKGROUND_TASK_TAIL_LINES = 20
+OFFLINE_BACKGROUND_TASK_TAIL_LINE_CHARS = 200
+OFFLINE_BACKGROUND_TASK_TAIL_CHARS = 8_000
+CLAUDE_TASKS_DIRNAME = ".claude/tasks"
 PTY_CHECK_ATTEMPTS = 3
 PTY_CHECK_RETRY_SECONDS = 0.05
 # Gate refusals that cannot clear without a new Stop, a control command, or
@@ -949,6 +1035,13 @@ OPERATOR_ALERT_EVENTS = frozenset({
     "decider-compact-backoff", "channel-attach-failed",
     "idle-compaction-settings-unreadable", "idle-compaction-settings-missing",
     "native-compaction-env-conflict",
+    # Round 7 (Telegram 11235): an armed-and-due compaction that stays unrun
+    # past OFFLINE_STALL_SECONDS pages the operator; it must never be silent.
+    "offline-compact:stalled",
+    # Round 8 (Telegram 11246): the converging fold cut as deep as it could and
+    # the tail alone still exceeds the ceiling -- the large cut installs anyway
+    # and pages the operator exactly once per Stop.
+    "offline-compact:over-ceiling",
 })
 
 
@@ -3020,6 +3113,30 @@ class Supervisor:
         self.offline_compact_chars_per_token = OFFLINE_COMPACT_CHARS_PER_TOKEN
         self.session_override: str | None = None
         self.offline_compact_stage: str | None = None
+        # Round 7 turn-end bookkeeping.  turn_open is True while a genuine
+        # prompt turn runs (user-prompt-submit / an admitted mail wake); it
+        # ends at every turn end, including the ones that fire no Stop.
+        # activity_only_active is True while the seat is marked active only
+        # by non-turn activity (a background task's Notification hook): such
+        # activity must never block the idle compaction.
+        self.turn_open = False
+        self.activity_only_active = False
+        # Round 7 refusal-retry state: a fired trigger that is refused re-checks
+        # until it runs or a new turn starts; each reason is logged once.
+        self.offline_refusal_recheck_count = 0
+        self.offline_refusal_reasons: list[str] = []
+        # D4a + round 9 (R-0069): a FAILED pass arms a bounded retry that may
+        # fire only after continuous idle since it was armed (the fire path
+        # asks compaction_settings.offline_retry_continuous_idle); any activity
+        # cancels it (cancel() clears the flag) and the next Stop re-arms the
+        # normal idle timer and resets the budget.
+        self.offline_compact_retry_count = 0
+        self.offline_retry_timer = False
+        self.offline_retry_armed_at: float | None = None
+        self.offline_retry_armed_epoch: tuple | None = None
+        # Round 7 stall alarm: the timer deadline of a fired compact timer that
+        # has not run yet (cleared when the pass lands or is not due).
+        self.offline_stall_due_at: float | None = None
         # Measured once per process and cached on the instance; None means "not
         # measured yet", never "zero harness".
         self.harness_baseline_cache: dict | None = None
@@ -3114,6 +3231,15 @@ class Supervisor:
             "channel_guard_log": str(self.guard_log_path),
             "channel_debug_log": str(self.debug_log_path) if self.watched_servers else None,
             "status": self.status,
+            # Round 11 (queue): the status pass (claude-warmctl list/show) and
+            # the daily pass that reads these state files list the official
+            # per-seat native-compaction fallback names.
+            "native_compaction_fallback": (
+                (os.environ.get("CLAUDE_WARM_HERDR_AGENT", "").strip().lower() or None)
+                if NATIVE_COMPACTION_FALLBACK
+                else None
+            ),
+            "native_compaction_fallback_seats": native_compaction_fallback_names(),
             "current_input_context_tokens": self.current_tokens,
             "context_window_tokens": getattr(self, "current_context_window_tokens", None),
             "offline_size_trigger_fraction": 0.8,
@@ -3150,6 +3276,8 @@ class Supervisor:
             "timer_deadline": self.timer_deadline,
             "timer_kind": self.timer_kind,
             "timer_generation": self.timer_generation,
+            "offline_retry_timer": getattr(self, "offline_retry_timer", False),
+            "offline_compact_retry_count": getattr(self, "offline_compact_retry_count", 0),
             "last_cancellation_reason": self.last_cancellation_reason,
             "last_gate_rejection_reason": self.last_gate_rejection_reason,
             "last_injection_result": self.last_injection_result,
@@ -3317,6 +3445,9 @@ class Supervisor:
         self.timer_deadline = None
         self.timer_kind = None
         self.transcript_quiescence_deadline = None
+        # Round 9 (R-0069): any activity cancels a pending failure retry too;
+        # the next Stop re-arms the normal idle timer.
+        self.offline_retry_timer = False
         self.timer_generation += 1
         self.last_cancellation_reason = reason
         self.last_state_transition = f"cancelled:{reason}"
@@ -3342,6 +3473,7 @@ class Supervisor:
         self.cache_idle_seconds, self.cache_ttl_seconds, self.cache_policy = measured_cache_window(
             self.current_model if snapshot_error is None else None, self.cache_profile
         )
+        self.offline_retry_timer = False  # round 9: a normal arm is not a retry
         self.timer_generation += 1
         self.timer_deadline = self.last_normal_stop + self.cache_idle_seconds
         self.timer_kind = "compact"
@@ -3467,6 +3599,7 @@ class Supervisor:
             delay = max(delay, anchor + self.cache_idle_seconds - now())
         if self.decider_compact_hold_until and self._decider_summary_ready():
             delay = max(delay, self.decider_compact_hold_until - now())
+        self.offline_retry_timer = False  # round 9: a rearm is not a retry
         self.timer_generation += 1
         self.timer_deadline = now() + delay
         self.timer_kind = "compact"
@@ -3814,6 +3947,185 @@ class Supervisor:
             )
         self.compaction_purpose = None
 
+    def _mark_turn_ended(self, reason: str) -> None:
+        """Record a turn end that fired no Stop hook (round 7, Telegram 11235).
+
+        Every path that marks the seat ``active`` must have a matching end.
+        A normal Stop ends the turn in the event handler, but an interrupted
+        turn -- above all a turn ended by a timed-out or denied approval
+        (hold-denied) -- fires no Stop, so without this the seat stayed
+        ``active`` forever and every later idle timer refused
+        session-active (Auryn's seat, 29 Nov: 2 h 11 min uncompacted at
+        ~735k tokens).  The seat goes idle here and the normal quiescence
+        path arms the next timer, so the fired trigger is retried.
+        """
+        self.turn_open = False
+        self.activity_only_active = False
+        if getattr(self, "compacting", False) or getattr(self, "recovery_awaiting", False):
+            return
+        if self.status in {"active", "idle"}:
+            self.status = "idle"
+            self.last_state_transition = f"turn-ended:{reason}"
+            self._guard_log("offline-compact:turn-ended", reason=reason)
+            self._begin_transcript_quiescence()
+            self._write_state()
+
+    def _compaction_seat_idle(self) -> bool:
+        """Idle for compaction: the Stop boundary plus safety checks, NOT
+        background work (round 7).  A seat marked active only by non-turn
+        activity -- a background Bash shell's, Monitor task's or background
+        agent's Notification -- is idle for compaction; a genuinely open
+        turn is not."""
+        if self.status == "idle":
+            return True
+        return (self.status == "active"
+                and getattr(self, "activity_only_active", False)
+                and not getattr(self, "turn_open", False))
+
+    def _background_tasks(self) -> list[dict]:
+        """Live background shells of the agent child, as known (round 7,
+        extended round 11): every descendant process of the child (command,
+        pid, alive state) plus the task output files under ~/.claude/tasks
+        (output path and the last tail lines).  The relaunch ends the
+        processes -- the /exit dialog is answered with "Exit and stop tasks"
+        -- so they are recorded in the guard log and the compaction handover
+        note rather than blocking the run."""
+        tasks: list[dict] = []
+        if self.pid:
+            pending = proc_children(self.pid)
+            seen: set[int] = set()
+            while pending and len(tasks) < OFFLINE_BACKGROUND_TASK_LIMIT:
+                candidate = pending.pop()
+                if candidate in seen:
+                    continue
+                seen.add(candidate)
+                command = process_command_line(candidate)
+                if command.strip():
+                    printable = "".join(
+                        ch if 32 <= ord(ch) < 127 else " " for ch in command
+                    ).strip()
+                    tasks.append({
+                        "kind": "process",
+                        "pid": candidate,
+                        "alive": child_alive(candidate),
+                        "command": printable[:OFFLINE_BACKGROUND_TASK_COMMAND_CHARS],
+                        "output_path": None,
+                        "tail": [],
+                    })
+                pending.extend(proc_children(candidate))
+        tasks.extend(self._task_output_files(OFFLINE_BACKGROUND_TASK_LIMIT - len(tasks)))
+        return tasks[:OFFLINE_BACKGROUND_TASK_LIMIT]
+
+    def _task_output_files(self, limit: int) -> list[dict]:
+        """The child's task output files under ~/.claude/tasks (round 11).
+
+        Each entry names the output path, its size and the last
+        OFFLINE_BACKGROUND_TASK_TAIL_LINES lines (each line truncated), so the
+        handover note and the guard log say what the ended background shells
+        were doing.  Bounded, newest first; unreadable entries are skipped."""
+        if limit <= 0:
+            return []
+        root = pathlib.Path.home() / CLAUDE_TASKS_DIRNAME
+        entries: list[dict] = []
+        try:
+            directories = sorted(
+                (item for item in root.iterdir() if item.is_dir()),
+                key=lambda item: item.stat().st_mtime,
+                reverse=True,
+            )
+        except OSError:
+            return []
+        for directory in directories:
+            if len(entries) >= limit:
+                break
+            try:
+                files = sorted(
+                    (
+                        item for item in directory.iterdir()
+                        if item.is_file() and not item.name.startswith(".")
+                    ),
+                    key=lambda item: item.stat().st_mtime,
+                    reverse=True,
+                )
+            except OSError:
+                continue
+            for path in files:
+                if len(entries) >= limit:
+                    break
+                try:
+                    stat = path.stat()
+                    raw = path.read_bytes()[-OFFLINE_BACKGROUND_TASK_TAIL_CHARS:]
+                    lines = raw.decode("utf-8", errors="replace").splitlines()
+                except OSError:
+                    continue
+                entries.append({
+                    "kind": "task-output",
+                    "pid": None,
+                    "alive": None,
+                    "command": directory.name[:OFFLINE_BACKGROUND_TASK_COMMAND_CHARS],
+                    "output_path": str(path),
+                    "bytes": stat.st_size,
+                    "tail": [
+                        line[:OFFLINE_BACKGROUND_TASK_TAIL_LINE_CHARS]
+                        for line in lines[-OFFLINE_BACKGROUND_TASK_TAIL_LINES:]
+                    ],
+                })
+        return entries
+
+    def _write_handover_note(self, workdir: object, tasks: list[dict]) -> None:
+        """Write the compaction handover note naming the ended background tasks.
+
+        The resumed session reads this note and knows the relaunch ended
+        them (the /exit dialog was answered with "Exit and stop tasks", never
+        "Move to background"); the same list is recorded in the guard log."""
+        note = {
+            "schema": "dotcortex.compaction-handover.v2",
+            "session": short_id(self.session_id or ""),
+            "ended_by": "offline-compaction-relaunch",
+            "exit_dialog": "exit-and-stop-tasks",
+            "tasks": tasks,
+        }
+        try:
+            directory = pathlib.Path(workdir)
+            path = directory / "handover.json"
+            temporary = directory / ".handover.json.tmp"
+            temporary.write_text(
+                json.dumps(note, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            os.replace(temporary, path)
+        except OSError as error:
+            self._guard_offline("handover-note-failed", detail=type(error).__name__)
+
+    def _check_offline_stall(self) -> None:
+        """Raise ONE operator alert when a fired compaction stays unrun (round 7).
+
+        A seat armed and due but unrun for OFFLINE_STALL_SECONDS past its
+        timer logs ``offline-compact:stalled`` with the last refusal reason;
+        that event is in OPERATOR_ALERT_EVENTS, so it pages the operator.
+        This must never happen silently again (Telegram 11235)."""
+        due_at = getattr(self, "offline_stall_due_at", None)
+        if due_at is None:
+            return
+        elapsed = now() - due_at
+        if elapsed <= OFFLINE_STALL_SECONDS:
+            return
+        self.offline_stall_due_at = None  # one alarm per fired timer
+        reason = self.last_gate_rejection_reason or "unrun"
+        if reason == "native-fallback":
+            # Round 11 (queue): the official per-seat native-compaction
+            # fallback is exempt from the stalled alarm -- the seat is on
+            # Claude's own compaction on purpose, so an unrun offline pass is
+            # not a stall.
+            return
+        self.last_state_transition = f"offline-compact:stalled:{reason}"
+        self._guard_log(
+            "offline-compact:stalled",
+            reason=reason,
+            stalled_seconds=int(elapsed),
+            rechecks=getattr(self, "offline_refusal_recheck_count", 0),
+        )
+        self._write_state()
+
     def _is_failed_compaction_entry(self, entry: dict) -> bool:
         """Recognize Claude's fixed markers for a rejected or skipped /compact."""
         if not self.compacting:
@@ -3977,6 +4289,23 @@ class Supervisor:
                 self._handle_attachment_delta(entry["attachment"])
                 self._record_transcript_observation("internal-attachment")
                 continue
+            # Round 11 (queue): on a native-fallback seat a
+            # system/compact_boundary record is written by Claude's OWN
+            # compaction.  It is expected, never a tripwire: it never
+            # gate-blocks the seat, it refreshes the PostCompact baseline, and
+            # it is logged once per process.
+            if (
+                NATIVE_COMPACTION_FALLBACK
+                and not self.compacting
+                and entry.get("type") == "system"
+                and entry.get("subtype") == "compact_boundary"
+            ):
+                if not getattr(self, "_native_fallback_boundary_logged", False):
+                    self._native_fallback_boundary_logged = True
+                    self._guard_log("native-fallback:compact-boundary", seat=self.channel)
+                self._load_latest_compaction_baseline(require_recent=True)
+                self._record_transcript_observation("native-fallback-boundary")
+                continue
             # A compacting session is expected to append system/boundary lines.
             # PostCompact clears the governor state; these lines must not look
             # like a remote Telegram turn in the meantime.
@@ -4015,6 +4344,27 @@ class Supervisor:
                 self.last_channel_event = "transcript"
                 self._abort_recovery("transcript-activity")
                 self.rearm("transcript-activity")
+                # Round 9 (R-0069): a channel-delivered prompt -- a user record
+                # carrying an inbound channel tag -- is a prompt turn even when
+                # no UserPromptSubmit hook fires for it.  Without this the
+                # gate saw the seat as NOT active mid-conversation (30 Nov
+                # ~00:00) and a failure retry ran under a live channel turn.
+                # The tag is a bounded label, never message content.
+                entry_channel = entry.get("channel")
+                if (
+                    isinstance(entry_channel, str)
+                    and entry_channel.strip()
+                    and entry_channel.strip() != self.channel
+                    and re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", entry_channel.strip())
+                ):
+                    self.status = "active"
+                    self.turn_open = True
+                    self.activity_only_active = False
+                    self._guard_log(
+                        "channel-prompt-turn-open",
+                        channel=entry_channel.strip()[:64],
+                        completed_turn_epoch=self.completed_turn_epoch,
+                    )
 
     def _record_transcript_activity(self) -> None:
         """Tail the transcript after inotify or fallback-poll notification."""
@@ -4121,13 +4471,15 @@ class Supervisor:
             }
         )
         if NATIVE_COMPACTION_FALLBACK:
-            # Fallback seat: Claude's own compaction is allowed again.
+            # Official per-seat fallback (Telegram 11326-11351): this seat is
+            # handed back to Claude's own compaction on purpose.
             environment.pop("DISABLE_AUTO_COMPACT", None)
             environment.pop("DISABLE_COMPACT", None)
         # A per-seat native token window would let Claude compact behind the
         # engine's back and overwrite the stubs-and-pointers index with a prose
         # summary, so it is removed from the child env when inherited.
         environment.pop("CLAUDE_CODE_AUTO_COMPACT_WINDOW", None)
+        self._log_native_fallback_launch()
         child_argv = self._child_argv()  # before the fork: D3a may raise here
         pid, master_fd = pty.fork()
         if pid == 0:
@@ -4153,6 +4505,24 @@ class Supervisor:
         self.herdr.child_pid = pid
         self._register_herdr()
         self._write_state()
+
+    def _log_native_fallback_launch(self) -> None:
+        """Round 11 (queue): the launch guard line -- "native-fallback ON for
+        <seat>" -- so a fallback seat is visible in the guard log and every
+        listing.  Emitted once per launch, only on a fallback seat."""
+        if not NATIVE_COMPACTION_FALLBACK:
+            return
+        herdr = getattr(self, "herdr", None)
+        agent = (getattr(herdr, "agent", "") or "") if herdr is not None else ""
+        self._guard_log(
+            "native-fallback:on",
+            seat=self.channel,
+            agent=agent,
+            source=(
+                "env" if os.environ.get("CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK", "") == "1"
+                else "names-file"
+            ),
+        )
 
     def _read_child_tty(self) -> str | None:
         """Return the child stdin terminal path from the live process table."""
@@ -4338,6 +4708,8 @@ class Supervisor:
         # place, a FILE is only read and verified -- never copied -- and an
         # unreadable or non-compliant source raises and refuses the launch.
         if NATIVE_COMPACTION_FALLBACK:
+            # Official per-seat fallback: the child keeps the launcher's argv
+            # byte for byte, no forced compaction-keys settings.
             return argv
         mod = _compaction_settings_module()
         if mod is None:
@@ -4660,8 +5032,11 @@ class Supervisor:
             except Exception:
                 cache_idle = None
         usage_limited = bool(self.usage_limit_until and now() < self.usage_limit_until)
+        # Round 7: background activity does not make the seat active for the
+        # due decision either -- idle is the Stop boundary plus safety checks.
+        status = "idle" if self._compaction_seat_idle() else self.status
         return offline_compact_due(
-            status=self.status,
+            status=status,
             idle_age=self._offline_idle_age(),
             cache_idle_seconds=cache_idle,
             usage_limited=usage_limited,
@@ -4741,15 +5116,31 @@ class Supervisor:
         timer and the preservation path use -- so the trigger is that event, and
         ``offline_compact_due`` then decides whether the event means the cache
         boundary was crossed.  The token count is only a floor.
+
+        Round 11 (queue): compaction ALWAYS runs inside the cache window --
+        there is no deferral for background shells or agents (round 7 already
+        treats a seat active only by non-turn activity as idle).
         """
         if NATIVE_COMPACTION_FALLBACK:
+            # Official per-seat fallback (Telegram 11326-11351): this seat is
+            # handed to Claude's own compaction on purpose; the offline pass
+            # refuses quietly.  "native-fallback" is in OFFLINE_COMPACT_REFUSALS,
+            # so no path answers it with a supervisor-issued /compact, and it
+            # is exempt from the refusal recheck, the stalled alarm and the
+            # compact_boundary tripwire.
             return "refused", "native-fallback"
         if self.offline_compact_stage not in (None, "failed", "relaunched", "waiting"):
             return "refused", "already-running"
         if not self.enabled:
             return "refused", "session-disabled"
-        if self.status == "active":
+        # Round 7: idle is the Stop boundary plus the safety checks, NOT
+        # background work.  A seat marked active only by non-turn activity
+        # (a background task's Notification) is still idle here; a genuinely
+        # open turn (turn_open) still refuses.
+        if self.status == "active" and not getattr(self, "activity_only_active", False):
             return "refused", "session-active"
+        if self.status not in {"idle", "active"}:
+            return "refused", "session-not-running"
         if self.compacting:
             return "refused", "already-compacting"
         if not self.dirty:
@@ -4878,22 +5269,38 @@ class Supervisor:
             return "failed", "identity-not-preserved"
         after = report.get("est_tokens_after")
         total = report.get("total_reload_tokens")
-        if (
+        over_ceiling = (
             not report.get("ceiling_met")
             or not isinstance(after, int)
             or not isinstance(total, int)
             or after > self.offline_compact_ceiling
             or total > self.offline_compact_ceiling
-        ):
-            self._guard_offline(
-                "failed",
-                reason="ceiling-not-met",
-                est_tokens_after=after,
-                harness_tokens=report.get("harness_tokens"),
-                total_reload_tokens=total,
-                ceiling_tokens=self.offline_compact_ceiling,
-            )
-            return "failed", "ceiling-not-met"
+        )
+        if over_ceiling:
+            if report.get("ceiling_reason") == "tail-exceeds-ceiling":
+                # Round 8: a large cut always installs.  The fold ran out of
+                # levers with the tail at its floor, so the smallest result
+                # ships and ONE operator alarm is raised (deduped per Stop).
+                self._guard_log(
+                    "offline-compact:over-ceiling",
+                    reason="tail-exceeds-ceiling",
+                    est_tokens_after=after,
+                    harness_tokens=report.get("harness_tokens"),
+                    total_reload_tokens=total,
+                    ceiling_tokens=self.offline_compact_ceiling,
+                    range_folds=report.get("range_folds"),
+                    tail_records_final=report.get("tail_records_final"),
+                )
+            else:
+                self._guard_offline(
+                    "failed",
+                    reason="ceiling-not-met",
+                    est_tokens_after=after,
+                    harness_tokens=report.get("harness_tokens"),
+                    total_reload_tokens=total,
+                    ceiling_tokens=self.offline_compact_ceiling,
+                )
+                return "failed", "ceiling-not-met"
         if not _compaction_settings_module().source_still_current(
                 self, source, source_digest, source_epoch):
             self._guard_offline("failed", reason="source-or-input-changed")
@@ -4948,6 +5355,19 @@ class Supervisor:
                 self, source, source_digest, source_epoch):
             self._guard_offline("failed", reason="source-or-input-changed-before-stop")
             return "failed", "source-or-input-changed-before-stop"
+        # Round 7 + round 11: a live background Bash child / Monitor task /
+        # background agent never blocks the run (compaction ALWAYS runs inside
+        # the cache window -- there is no deferral for background shells or
+        # agents); the relaunch ends them via /exit answered with "Exit and
+        # stop tasks", so record them -- command, pid, alive state, output
+        # path, last 20 lines -- in the guard log and the compaction handover
+        # note BEFORE the /exit.
+        background_tasks = self._background_tasks()
+        if background_tasks:
+            self._guard_offline(
+                "background-tasks", count=len(background_tasks), tasks=background_tasks
+            )
+            self._write_handover_note(workdir, background_tasks)
         if not self._stop_child_for_relaunch():
             try:
                 installed.unlink()
@@ -5012,11 +5432,16 @@ class Supervisor:
             return "failed", "relaunch-failed"
         self._guard_offline(
             "relaunched",
+            # round 11: which /exit dialog choice the relaunch used (never
+            # "move-to-background")
+            _exit_dialog=getattr(self, "last_exit_dialog", None),
             session=new_session,
             child_pid=self.pid,
             est_tokens_after=after,
             ceiling_tokens=self.offline_compact_ceiling,
+            background_tasks=background_tasks,
         )
+        self.offline_stall_due_at = None
         return "landed", None
 
     def _detach_master_fd(self) -> None:
@@ -5034,19 +5459,99 @@ class Supervisor:
         except OSError:
             pass
 
+    def _pty_drain(self, seconds: float) -> bytes:
+        """Bounded drain of the PTY master; returns what arrived (round 11).
+
+        Stops early once the /exit dialog marker shows up, so the dialog is
+        answered as soon as it is painted.  A dead or bogus fd just ends the
+        drain."""
+        fd = self.master_fd
+        if fd is None:
+            return b""
+        collected = b""
+        deadline = monotonic() + seconds
+        marker = EXIT_DIALOG_MARKER.encode()
+        while monotonic() < deadline:
+            try:
+                ready, _writable, _errored = select.select([fd], [], [], 0.05)
+            except (OSError, ValueError):
+                break
+            if not ready:
+                continue
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            collected += chunk
+            if marker in collected.lower():
+                break
+        return collected
+
+    def _exit_via_pty(self, pid: int) -> dict:
+        """Ask the child to /exit and handle the background-work dialog (round 11).
+
+        Measured 30 Nov 2026 on throwaway Claude Code 2.1.332 sessions: /exit
+        with a run_in_background shell alive paints
+        "Background work is running … 1. Exit and stop tasks / 2. Move to
+        background and exit / 3. Stay".  Option 2 keeps the shell alive AND
+        keeps the session alive in a "claude bg-pty-host" daemon -- a second
+        live copy that collides on resume, FORBIDDEN for seats -- so the
+        dialog is detected deterministically (case-insensitive marker) and
+        answered ONLY with option 1 ("Exit and stop tasks"); choice "2" is
+        never written to the PTY.  Returns a small report dict.
+        """
+        report = {"sent": False, "dialog": False, "choice": None}
+        fd = self.master_fd
+        if fd is None or not child_alive(pid):
+            return report
+        try:
+            write_all(fd, b"/exit\r")
+            report["sent"] = True
+        except OSError:
+            return report
+        deadline = monotonic() + OFFLINE_COMPACT_STOP_GRACE_SECONDS
+        seen = b""
+        while child_alive(pid) and monotonic() < deadline:
+            seen += self._pty_drain(0.1)
+            if EXIT_DIALOG_MARKER.encode() in seen.lower():
+                report["dialog"] = True
+                # option 1, "Exit and stop tasks" -- never option 2
+                report["choice"] = "exit-and-stop-tasks"
+                try:
+                    write_all(fd, EXIT_DIALOG_STOP_TASKS_CHOICE.encode() + b"\r")
+                except OSError:
+                    pass
+                seen = b""
+                deadline = min(deadline, monotonic() + OFFLINE_COMPACT_STOP_GRACE_SECONDS)
+        return report
+
     def _stop_child_for_relaunch(self) -> bool:
         """Stop the agent child gracefully, reap it and detach its PTY.
 
-        SIGHUP is what the supervisor forwards for a normal terminal shutdown;
-        SIGTERM and SIGKILL are bounded escalations.  Every wait is capped so a
-        wedged child cannot hold the supervisor forever, and a zombie is reaped
-        explicitly (a zombie still answers ``kill(pid, 0)``).  Returns True only
-        when the child is gone.
+        Round 11: the child is asked to /exit through the PTY FIRST; when the
+        background-work dialog appears it is answered with "Exit and stop
+        tasks" only (see ``_exit_via_pty`` -- "Move to background" is never
+        chosen).  SIGHUP is what the supervisor forwards for a normal terminal
+        shutdown; SIGTERM and SIGKILL are bounded escalations.  Every wait is
+        capped so a wedged child cannot hold the supervisor forever, and a
+        zombie is reaped explicitly (a zombie still answers ``kill(pid, 0)``).
+        Returns True only when the child is gone.
         """
         pid = self.pid
         if not pid:
             self._detach_master_fd()
             return True
+        exit_report = self._exit_via_pty(pid)
+        self.last_exit_dialog = exit_report
+        if exit_report["sent"]:
+            self._guard_log(
+                "exit-dialog",
+                sent=True,
+                dialog=exit_report["dialog"],
+                choice=exit_report["choice"],
+            )
         for signum, wait_for in (
             (signal.SIGHUP, OFFLINE_COMPACT_STOP_GRACE_SECONDS),
             (signal.SIGTERM, OFFLINE_COMPACT_STOP_GRACE_SECONDS),
@@ -5099,6 +5604,30 @@ class Supervisor:
             self.last_gate_rejection_reason = "stale-timer"
             self._guard_log("gate-refused", purpose=purpose, reason="stale-timer")
             return False
+        # Round 9 (R-0069, Telegram 11257): a FAILURE retry never runs on its
+        # fixed 60 s/600 s clock alone.  It must have been continuously idle
+        # since it was armed -- same completed-turn epoch, no prompt-submit,
+        # session, transcript or terminal activity since arming -- AND the
+        # full idle window must have elapsed at fire time.  Any activity
+        # already cancelled the armed timer; this gate also catches what no
+        # event reported (a channel-delivered prompt, 30 Nov ~00:00) and
+        # refuses instead of running.  The next Stop re-arms the normal idle
+        # timer, which already waits for the full idle window.
+        if expected_generation is not None and getattr(self, "offline_retry_timer", False):
+            self.offline_retry_timer = False
+            _rs = _compaction_settings_module()
+            if _rs is None:
+                retry_ok, retry_reason = False, "settings-lib-missing"
+            else:
+                retry_ok, retry_reason = _rs.offline_retry_continuous_idle(self)
+            if not retry_ok:
+                reason = f"retry-{retry_reason}"
+                self.last_gate_rejection_reason = reason
+                self.last_state_transition = f"gate-refused:{reason}"
+                self._guard_log("gate-refused", purpose=purpose, reason=reason)
+                self._debug(f"retry-refused:{reason} channel={short_id(self.channel)}")
+                self._write_state()
+                return False
         if (purpose == "compact" and expected_generation is not None
                 and not self._refresh_cache_policy_for_action()):
             return False
@@ -5125,6 +5654,7 @@ class Supervisor:
                 self.last_gate_rejection_reason = None
                 self.last_state_transition = f"offline-compact:not-due:{offline_reason}"
                 self._guard_log("offline-compact:not-due", reason=offline_reason)
+                self.offline_stall_due_at = None  # nothing was due: no stall alarm
                 self._write_state()
                 return False
             if outcome == "refused":
@@ -5132,8 +5662,37 @@ class Supervisor:
                     self.offline_compact_stage = None
                 self.last_gate_rejection_reason = offline_reason
                 self.last_state_transition = f"offline-compact:refused:{offline_reason}"
-                self._guard_log("offline-compact:refused", reason=offline_reason)
+                # Round 7: log each refusal reason ONCE per fired timer
+                # (deduped); the re-check cadence itself is logged by the
+                # rearm event that schedule_offline_refusal_recheck writes.
+                reasons = getattr(self, "offline_refusal_reasons", None)
+                if reasons is None:
+                    reasons = []
+                    self.offline_refusal_reasons = reasons
+                if offline_reason not in reasons:
+                    reasons.append(offline_reason)
+                    self._guard_log("offline-compact:refused", reason=offline_reason)
                 self._write_state()
+                # Round 7 (Telegram 11235): a refusal from a FIRED timer is
+                # never terminal.  Re-check until it runs or a genuinely new
+                # turn starts (prompt-submit cancels this timer and resets
+                # the budget); the loop is bounded to the cache window plus
+                # one size check, and a seat still unrun past
+                # OFFLINE_STALL_SECONDS raises one OPERATOR_ALERT.
+                if expected_generation is not None:
+                    if offline_reason == "native-fallback":
+                        # Round 11 (queue): the official per-seat fallback is
+                        # EXEMPT from the 60 s refusal recheck and from the
+                        # offline-compact:stalled alarm -- the seat is on
+                        # Claude's own compaction on purpose; re-checking or
+                        # paging about it would be noise.
+                        self.offline_stall_due_at = None
+                    else:
+                        self.offline_stall_due_at = getattr(self, "offline_stall_due_at", None) or now()
+                        _s = _compaction_settings_module()
+                        if _s is not None:
+                            _s.schedule_offline_refusal_recheck(self)
+                    self._write_state()
                 return False
             # outcome == "failed": the deterministic pass is the ONLY compaction
             # path on every seat, so there is nothing to fall back to.
@@ -5144,6 +5703,9 @@ class Supervisor:
             # D4a: bounded retries (60 s, 600 s) via the same branch.
             self.last_gate_rejection_reason = offline_reason
             self.last_state_transition = f"offline-compact:failed:{offline_reason}"
+            # Round 7: the failure already alarmed (offline-compact:failed is
+            # in OPERATOR_ALERT_EVENTS); it must not also raise the stall alarm.
+            self.offline_stall_due_at = None
             _s = _compaction_settings_module()
             if _s is not None:
                 _s.schedule_offline_retry(self, OFFLINE_COMPACT_RETRY_DELAYS)
@@ -5206,6 +5768,7 @@ class Supervisor:
             return False
         queued_behind_turn = self.status == "active"
         self.status = "active"
+        self.activity_only_active = False  # an injection is not background work
         self.last_gate_rejection_reason = None
         self.last_injection_result = "pending"
         self.last_state_transition = "injection-attempted"
@@ -5354,6 +5917,8 @@ class Supervisor:
             if new_session:
                 self._load_latest_compaction_baseline(require_recent=False)
             self.status = "starting"
+            self.turn_open = False
+            self.activity_only_active = False
             if self.hold_timer is not None:
                 self.hold_timer.clear()
             if self.dialog_timer is not None:
@@ -5385,12 +5950,16 @@ class Supervisor:
             if self.recovery_ignore_next_stop:
                 self.recovery_ignore_next_stop = False
                 self.status = "idle"
+                self.turn_open = False
+                self.activity_only_active = False
                 self.last_lifecycle_activity = current
                 self.cancel("recovery-command-stop")
                 self._guard_log("recovery-command-stop")
                 return {"ok": True, "ignored": "recovery-command-stop"}
             if self.recovery_awaiting and self.recovery_expected_stop:
                 self.status = "idle"
+                self.turn_open = False
+                self.activity_only_active = False
                 self.recovery_command_inflight = False
                 self.recovery_expected_stop = False
                 self._guard_log("recovery-command-stopped")
@@ -5399,11 +5968,15 @@ class Supervisor:
             if self.compaction_ignore_next_stop:
                 self.compaction_ignore_next_stop = False
                 self.status = "idle"
+                self.turn_open = False
+                self.activity_only_active = False
                 self.last_lifecycle_activity = current
                 self.cancel("compaction-failed-stop")
                 return {"ok": True, "ignored": "compaction-failed-stop"}
             if self.compacting:
                 self.status = "idle"
+                self.turn_open = False
+                self.activity_only_active = False
                 self.cancel("compaction-stop")
                 return {"ok": True, "ignored": "compaction-stop"}
             if (
@@ -5415,6 +5988,8 @@ class Supervisor:
                 self._guard_log("duplicate-stop")
                 return {"ok": True, "ignored": "duplicate-stop"}
             self.status = "idle"
+            self.turn_open = False
+            self.activity_only_active = False
             self.dirty = True
             self.completed_turn_epoch += 1
             self.status_snapshot_epoch = None
@@ -5424,6 +5999,12 @@ class Supervisor:
             self.last_local_input = None
             self.transcript_activity_at = None
             self.offline_compact_retry_count = 0  # D4a: new Stop, fresh budget
+            # Round 7: a new Stop also resets the refusal re-check budget and
+            # the stall marker; the fired trigger that was refused gets a
+            # fresh chance from this boundary.
+            self.offline_refusal_recheck_count = 0
+            self.offline_refusal_reasons = []
+            self.offline_stall_due_at = None
             if self.preservation_state == "requested":
                 self._guard_log(
                     "preservation-safe-boundary",
@@ -5444,6 +6025,14 @@ class Supervisor:
             if self.dialog_timer is not None:
                 self.dialog_timer.clear()
             self.status = "active"
+            # Round 7: a prompt-submit is a genuinely new turn -- it opens the
+            # turn (so it blocks compaction) and it cancels any pending
+            # refusal re-check of the previous fired timer.
+            self.turn_open = True
+            self.activity_only_active = False
+            self.offline_refusal_recheck_count = 0
+            self.offline_refusal_reasons = []
+            self.offline_stall_due_at = None
             self.last_lifecycle_activity = current
             self.compaction_ignore_next_stop = False
             if self.compacting:
@@ -5461,6 +6050,8 @@ class Supervisor:
                 self.cancel("prompt-submit")
         elif event == "post-compact":
             self.status = "idle"
+            self.turn_open = False
+            self.activity_only_active = False
             self.dirty = False
             self.compacting = False
             self.compaction_requested_at = None
@@ -5519,9 +6110,16 @@ class Supervisor:
             # refused by rearm()'s child_alive gate regardless.
             if child_alive(self.pid):
                 self.status = "idle"
+                self.turn_open = False
+                self.activity_only_active = False
                 self.rearm("stop-failure-retry")
         else:
             self.status = "active"
+            # Round 7: activity with no prompt behind it (a background task's
+            # Notification hook) must not keep the seat active FOR
+            # COMPACTION -- it does not open a turn.
+            if not getattr(self, "turn_open", False):
+                self.activity_only_active = True
             self.last_lifecycle_activity = current
             if self.recovery_pending and not self.recovery_expected_stop:
                 self._abort_recovery("session-activity")
@@ -5905,7 +6503,13 @@ class Supervisor:
 
     def _hold_denied(self, queue_id) -> None:
         """A hold-timeout deny landed. The plain owner cannot admit text, so
-        it only records the fact; the mail-wake owner explains the refusal."""
+        it only records the fact; the mail-wake owner explains the refusal.
+
+        Round 7 (Telegram 11235): the deny ends the turn -- the interrupted
+        turn fires no Stop hook -- so the seat is marked idle here (the
+        matching end of the prompt-submit that marked it active) and the
+        next timer is armed through the normal quiescence path."""
+        self._mark_turn_ended("hold-denied")
         self._guard_log("pty-hold-denied-unexplained")
 
     def _hold_notice_tick(self) -> None:
@@ -6079,14 +6683,22 @@ class Supervisor:
                 if self.timer_deadline is not None and now() >= self.timer_deadline:
                     generation = self.timer_generation
                     kind = self.timer_kind
+                    due_at = self.timer_deadline
                     self.timer_deadline = None
                     self.timer_kind = None
                     if kind == "compact":
+                        # Round 7: remember when this armed-and-due timer fired;
+                        # if the pass does not run, _check_offline_stall raises
+                        # one OPERATOR_ALERT past OFFLINE_STALL_SECONDS.
+                        self.offline_stall_due_at = due_at
                         self.attempt(generation)
                     elif kind == "channel-recovery":
                         self._recovery_step(generation)
                     elif kind == "channel-recovery-confirm":
                         self._recovery_confirmation(generation)
+                # Round 7 (Telegram 11235): an armed-and-due compaction that
+                # stays unrun must never be silent.
+                self._check_offline_stall()
                 # inotify is the fast path; this low-frequency reconciliation
                 # poll also covers editor-style atomic replacement and dropped
                 # queue notifications without becoming a busy scanner.
@@ -6304,7 +6916,13 @@ def main(argv: list[str]) -> int:
         print("a FILE is only read and verified, never copied); an unreadable or")
         print("non-compliant --settings refuses the launch, a native-knob env block logs a conflict)")
         print("  due at the COLD CACHE BOUNDARY or when usage-limited -- never merely because")
-        print("  the transcript is large; MIN_TOKENS is only a floor)")
+        print("  the transcript is large; MIN_TOKENS is only a floor; compaction always runs inside")
+        print("  the cache window -- no deferral for background shells or agents.  Long-running work")
+        print("  goes detached (setsid nohup ... > out.log 2>&1 & disown) so it survives the relaunch;")
+        print("  the relaunch's /exit dialog is always answered 'Exit and stop tasks', never background")
+        print("CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK=1 or a name in ~/.config/dotcortex/native-compaction-fallback")
+        print("  = the official per-seat native-compaction fallback (nurse-joy/Caddy one-click toggles")
+        print("  the name there); it logs native-fallback:on at launch and refuses offline passes quietly)")
         print("CLAUDE_IDLE_COMPACT_CEILING_TOKENS (total cold reload), CLAUDE_IDLE_COMPACT_CHARS_PER_TOKEN,")
         print("CLAUDE_IDLE_COMPACT_KEEP_RECENT_RECORDS, CLAUDE_IDLE_COMPACT_STUB_OVER_CHARS,")
         print("CLAUDE_IDLE_COMPACT_GROUP_POINTERS=1|0 (group elisions by task into one")
@@ -7822,6 +8440,50 @@ def staged_stub(part: dict, stub: str) -> dict:
     out.pop("content", None)
     out["content"] = stub
     return out
+
+
+RANGE_PLACEHOLDER_TEMPLATE = "[in range {gid}]"
+
+
+def range_placeholder(gid: str) -> str:
+    """The minimal NON-EMPTY stand-in a folded range member keeps (R-0069).
+
+    Measured on a real resumed session (round 10, F1): a folded member emptied
+    to ``""`` or ``[]`` makes ``claude --resume`` fail its first turn with
+    API 400 "user messages must have non-empty content", so no folded member
+    may ever be empty.  The budget loop measures these placeholders like any
+    other text.
+    """
+    return RANGE_PLACEHOLDER_TEMPLATE.format(gid=gid)
+
+
+def placeholder_part(part: object, placeholder: str) -> object:
+    """One folded block's minimal non-empty stand-in, keeping the block KIND
+    valid for the loader and the API: a text block keeps ``text``, a tool call
+    keeps its id and name with ``input`` {}, a tool result keeps its
+    ``tool_use_id`` with the placeholder as ``content``, thinking keeps its
+    signature with the placeholder as ``thinking``; any other block collapses
+    to a single text placeholder block."""
+    if not isinstance(part, dict):
+        return {"type": "text", "text": placeholder}
+    kind = part.get("type")
+    if kind == "tool_use":
+        out = {key: value for key, value in part.items() if key != "input"}
+        out["input"] = {}
+        return out
+    if kind == "tool_result":
+        out = {key: value for key, value in part.items() if key != "content"}
+        out["content"] = placeholder
+        return out
+    if kind == "text":
+        out = dict(part)
+        out["text"] = placeholder
+        return out
+    if kind == "thinking":
+        out = dict(part)
+        out["thinking"] = placeholder
+        return out
+    return {"type": "text", "text": placeholder}
 
 
 def text_of_part(part: dict) -> str:
@@ -9343,8 +10005,12 @@ def _group_summary(count: int, chars: int, members: list[Candidate], texts: dict
     """A deterministic summary of what a group contains: no model, no guessing.
 
     What a reader needs from a summary is what the blocks WERE: which files they
-    touched and how they began.  Both are read off the text itself, so the summary
-    cannot drift from the content it describes.
+    touched.  That is read off the text itself, so the summary cannot drift from
+    the content it describes.  Round 9 (Telegram 11253): the summary carries NO
+    per-block preview text -- no verbatim first lines of member blocks.  The
+    index is the store and keeps the full block bodies byte-exact; the pointer
+    stub that travels in the transcript stays minimal (counts and file paths
+    only), so no block content rides in a pointer.
     """
     paths: list[str] = []
     for candidate in members:
@@ -9353,21 +10019,9 @@ def _group_summary(count: int, chars: int, members: list[Candidate], texts: dict
                 paths.append(match)
         if len(paths) >= 4:
             break
-    heads: list[str] = []
-    seen: set[str] = set()
-    for candidate in members:
-        first = next((line.strip() for line in texts.get(candidate.key, "").splitlines() if line.strip()), "")
-        first = " ".join(first.split())[:60]
-        if first and first not in seen:
-            seen.add(first)
-            heads.append(first)
-        if len(heads) >= 2:
-            break
     parts = ["{} blocks, {:,} chars".format(count, chars)]
     if paths:
         parts.append("files: " + ", ".join(paths[:4]))
-    if heads:
-        parts.append('begins: "' + '" / "'.join(heads) + '"')
     summary = "; ".join(parts)
     return summary[:POINTER_GROUP_MAX_SUMMARY_CHARS]
 
@@ -9508,6 +10162,479 @@ def verify_groups(index: "ElisionIndex", groups: list[dict]) -> list[dict]:
                 }
             )
     return mismatches
+
+
+# --------------------------------------------------------------------------
+# round 8: the converging fold -- whole stretches become one range pointer
+# --------------------------------------------------------------------------
+#
+# Per-block elision cannot always reach the ceiling: the stubs themselves, the
+# prose kept verbatim and the un-elidable records hold the remainder.  So after
+# the per-block pass, whole STRETCHES of older loader-visible records are folded
+# into ONE range pointer each.  A range pointer is a single stub record naming
+# the source line range, the block count, the human-message count and the group
+# id in the index; every original block of the range is archived in the index
+# first, so it stays retrievable byte-exact.  Stretches fold oldest first until
+# the reload is under the ceiling; protected records split a range, and the
+# recent tail is never folded -- it shrinks only step by step, down to a floor
+# of RANGE_TAIL_FLOOR records.  A result that still exceeds the ceiling after
+# that installs anyway (a large cut always installs) and alarms the operator.
+
+RANGE_POINTER_TEMPLATE = (
+    "[folded {records} records ({blocks} blocks, {humans} human messages), "
+    "{chars:,} chars at line {first:,} of {name} through line {last:,}; "
+    "group {gid} of {index}]"
+)
+RANGE_TAIL_FLOOR = 4
+
+
+def prose_chars(record: dict) -> int:
+    """Characters carried by prose blocks (text / tool_use) or whole-string content.
+
+    With ``fold_prose`` off the per-block pass never folds prose, so a range
+    must not swallow a record that carries any either: human words leave the
+    working copy only as proven byte-exact relocations, never under a prose
+    folding the operator turned off.
+    """
+    message = record.get("message")
+    if not isinstance(message, dict):
+        return 0
+    content = message.get("content")
+    if isinstance(content, str):
+        return len(content)
+    if isinstance(content, list):
+        return sum(
+            len(block_text(part))
+            for part in content
+            if isinstance(part, dict) and part.get("type") in PROSE_BLOCK_TYPES
+        )
+    return 0
+
+
+def record_text_chars(record: dict) -> int:
+    return all_text(record) + attachment_chars(record)
+
+
+def visible_text_chars(records: list[dict], visible) -> int:
+    return sum(record_text_chars(records[p]) for p in visible if p < len(records))
+
+
+def foldable_positions(
+    records: list[dict],
+    *,
+    visible,
+    protected,
+    pinned_summary,
+    tail_start: int,
+    fold_prose: bool,
+) -> list[int]:
+    """Positions a range fold may swallow, oldest first.
+
+    Loader-visible only (a record the resume does not load saves nothing),
+    never protected (preserved, anchor, dependencies -- a range splits around
+    them), never the pinned summary, never inside the recent tail, and -- with
+    prose folding off -- never a record that carries prose.  A record whose
+    attachment payload would survive the fold still splits the range.  Every
+    other record is INCLUDED even when it holds no message text at all (system
+    bookkeeping, empty turns): letting a range step over such pass-through
+    records merges what would otherwise be hundreds of one-record stretches,
+    and each stretch costs one stub.
+    """
+    found: list[int] = []
+    for position in sorted(visible):
+        if position in protected or position == pinned_summary or position >= tail_start:
+            continue
+        if position >= len(records):
+            continue
+        record = records[position]
+        if attachment_chars(record) > 0:
+            continue
+        # Round 10 (F4): a compact_boundary or a carried summary
+        # (isCompactSummary) that still carries text is resume semantics, not
+        # bulk -- it is never folded, wherever in the old history it sits.
+        if _carries_resume_text(record):
+            continue
+        if not fold_prose and prose_chars(record) > 0:
+            continue
+        found.append(position)
+    return found
+
+
+def _carries_resume_text(record: dict) -> bool:
+    """True for a compact_boundary / carried-summary record that still carries
+    text: resume semantics, never bulk (round 10, F4).  Used both to keep such
+    records out of the foldable set and as the hard barrier a range edge never
+    moves across (round 11)."""
+    if (
+        record.get("subtype") == "compact_boundary"
+        or record.get("type") == "compact_boundary"
+        or record.get("isCompactSummary")
+    ):
+        message = record.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if (isinstance(content, str) and content) or (
+            isinstance(content, list)
+            and any(
+                isinstance(part, dict) and (part.get("text") or text_of_part(part))
+                for part in content
+            )
+        ):
+            return True
+    return False
+
+
+def tool_use_positions(records: list[dict]) -> tuple[dict[str, int], dict[str, int]]:
+    """tool_use_id -> position of the tool_use record and of its tool_result."""
+    uses: dict[str, int] = {}
+    results: dict[str, int] = {}
+    for position, record in enumerate(records):
+        message = record.get("message")
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "tool_use" and isinstance(part.get("id"), str):
+                uses[part["id"]] = position
+            elif part.get("type") == "tool_result" and isinstance(part.get("tool_use_id"), str):
+                results[part["tool_use_id"]] = position
+    return uses, results
+
+
+def runs_keep_tool_pairs_whole(
+    records: list[dict],
+    runs: list[list[int]],
+    *,
+    pinned_summary: int | None = None,
+) -> list[list[int]]:
+    """Round 11 (R-0069): a tool_use and its tool_result are always folded
+    into the SAME range.  When the pair would straddle a range edge, the edge
+    MOVES -- every run between the two halves merges into one -- so the pair
+    is never split (round 10 folded neither half, which is why a live session
+    kept hundreds of unfolded tool blocks).  When one half is not foldable at
+    all (recent tail, protected), NEITHER half folds: one side folded to a
+    placeholder against a verbatim other side is a pair the resume cannot
+    read.  A text-bearing compact_boundary / carried summary (or the pinned
+    summary) between the halves is a HARD barrier (round 10, F4): the edge
+    never moves across it, the pair drops instead.  Protected records stay
+    out of the ranges: a merge never adds a non-foldable position to a run,
+    so an intervening protected record keeps its content verbatim inside the
+    span but is never archived or placeholdered."""
+    run_of: dict[int, int] = {}
+    for index, run in enumerate(runs):
+        for position in run:
+            run_of[position] = index
+    uses, results = tool_use_positions(records)
+    barriers: set[int] = {
+        position
+        for position, record in enumerate(records)
+        if _carries_resume_text(record)
+    }
+    if pinned_summary is not None:
+        barriers.add(pinned_summary)
+    parent = list(range(len(runs)))
+
+    def find(node: int) -> int:
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    drop: set[int] = set()
+    merged_any = False
+    for tool_id, use_position in uses.items():
+        result_position = results.get(tool_id)
+        if result_position is None:
+            continue
+        use_run = run_of.get(use_position)
+        result_run = run_of.get(result_position)
+        if use_run is None or result_run is None:
+            # one half is not foldable at all: never split the pair
+            if use_run is not None:
+                drop.add(use_position)
+            if result_run is not None:
+                drop.add(result_position)
+            continue
+        if use_run == result_run:
+            continue
+        low, high = min(use_position, result_position), max(use_position, result_position)
+        if any(low < barrier < high for barrier in barriers):
+            # resume semantics between the halves: the edge never moves
+            # across it, so the pair is not folded at all
+            drop.add(use_position)
+            drop.add(result_position)
+            continue
+        # move the edge: merge every run from use_run to result_run into one
+        merged_any = True
+        root = find(use_run)
+        for index in range(min(use_run, result_run), max(use_run, result_run) + 1):
+            other = find(index)
+            if other != root:
+                low_root, high_root = min(root, other), max(root, other)
+                parent[high_root] = low_root
+                root = low_root
+    if not drop and not merged_any:
+        return runs
+    groups: dict[int, list[int]] = {}
+    for index, run in enumerate(runs):
+        groups.setdefault(find(index), []).extend(run)
+    merged: list[list[int]] = []
+    for positions in groups.values():
+        run = sorted(set(positions) - drop)
+        if run:
+            merged.append(run)
+    merged.sort(key=lambda run: run[0])
+    return merged
+
+
+def contiguous_runs(ordered, foldable) -> list[list[int]]:
+    """Maximal stretches of foldable positions IN RESUME ORDER.
+
+    ``ordered`` is the loader-visible positions sorted; a stretch breaks at
+    every visible record that may not be folded (protected, pinned, tail,
+    attachment-bearing, prose with folding off).  Records the resume never
+    loads (logging blobs interleaved between chain records) do NOT break a
+    stretch: they carry nothing and the range simply steps over their lines.
+    """
+    foldable = set(foldable)
+    runs: list[list[int]] = []
+    current: list[int] = []
+    for position in ordered:
+        if position in foldable:
+            current.append(position)
+        elif current:
+            runs.append(current)
+            current = []
+    if current:
+        runs.append(current)
+    return runs
+
+
+def fold_range(
+    index: "ElisionIndex",
+    records: list[dict],
+    rows: list[tuple[int, dict]],
+    run: list[int],
+    *,
+    chosen_keys: dict,
+    relocated_human: list[dict],
+    pointers: list[dict],
+    gid: str,
+    pointer_name: str,
+    project: str,
+    label: str,
+) -> tuple[dict, dict]:
+    """Fold one stretch into one range pointer; returns (report row, group).
+
+    Every block of every record in the range is archived in the index BEFORE
+    the record loses it (the same ordering rule as the per-block pass).  The
+    head record then carries the single range stub; the other records keep a
+    NON-EMPTY placeholder OF THE SAME SHAPE (round 10, F1/R-0069: an emptied
+    member breaks resume with API 400 "user messages must have non-empty
+    content"), so the changed-key bookkeeping keeps its block indexes stable
+    and every relocated human word stays provable.
+    """
+    placeholder = range_placeholder(gid)
+    def processable(position: int) -> bool:
+        """A member the fold actually rewrites: it has message text to archive."""
+        record = records[position]
+        message = record.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        return isinstance(content, (str, list)) and record_text_chars(record) > 0
+
+    # The stub rides in the first member that has text; leading pass-through
+    # records (no message text) are simply stepped over by the range's span.
+    head = next((position for position in run if processable(position)), run[0])
+    first_line = int(rows[head][0])
+    last_line = int(rows[run[-1]][0])
+    head_record = records[head]
+    head_message = head_record.get("message")
+    head_content = head_message.get("content") if isinstance(head_message, dict) else None
+    head_was_list = isinstance(head_content, list)
+    head_pointer = {"block_index": -1, "chars": 0, "uuid": head_record.get("uuid")}
+    members: list[dict] = []
+    texts: dict[str, str] = {}
+    block_count = 0
+    human_count = 0
+    total_chars = 0
+    for position in run:
+        record = records[position]
+        message = record.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, (str, list)) or record_text_chars(record) <= 0:
+            # pass-through member: nothing to archive, nothing to empty; the
+            # range steps over it and it keeps the chain whole, untouched
+            continue
+        line_number = int(rows[position][0])
+        uuid = record.get("uuid") if isinstance(record.get("uuid"), str) else None
+        role = message.get("role") if isinstance(message, dict) else None
+        if isinstance(content, str):
+            key = "r{}-s".format(position)
+            if key in chosen_keys:
+                text = index.body(key) or ""
+            else:
+                text = content
+                index.add(key, text, line_number)
+                if role == "user":
+                    relocated_human.append(
+                        {
+                            "key": key,
+                            "hkey": "{}:-1".format(uuid),
+                            "chars": len(text),
+                            "kind": "text",
+                            "text": text,
+                        }
+                    )
+            members.append({"key": key, "line": line_number, "uuid": uuid, "chars": len(text)})
+            texts[key] = text
+            block_count += 1
+            total_chars += len(text)
+            if role == "user":
+                human_count += 1
+            if position == head:
+                head_pointer = {"block_index": -1, "chars": len(text), "uuid": uuid}
+            # keep the content SHAPE (str stays str, list stays list) so the
+            # changed-key bookkeeping keeps its block indexes stable; the
+            # placeholder is non-empty, so the record still resumes
+            message["content"] = placeholder
+        elif isinstance(content, list):
+            for block_index, part in enumerate(content):
+                key = "r{}-{}".format(position, block_index)
+                if isinstance(part, dict):
+                    if part.get("type") == "text" and isinstance(part.get("text"), str):
+                        text = part["text"]
+                    else:
+                        # Round 10 (F3): every NON-TEXT block is archived WHOLE
+                        # (sorted json.dumps) so it reads back byte-exact --
+                        # block_text is lossy for tool_use (id/name) and
+                        # tool_result (tool_use_id/is_error) blocks.
+                        text = json.dumps(part, ensure_ascii=False, sort_keys=True)
+                else:
+                    text = json.dumps(part, ensure_ascii=False)
+                if key in chosen_keys:
+                    original = index.body(key)
+                    if original is not None:
+                        text = original
+                else:
+                    index.add(key, text, line_number)
+                    if (
+                        isinstance(part, dict)
+                        and part.get("type") == "text"
+                        and role == "user"
+                    ):
+                        relocated_human.append(
+                            {
+                                "key": key,
+                                "hkey": "{}:{}".format(uuid, block_index),
+                                "chars": len(block_text(part)),
+                                "kind": "text",
+                                "text": block_text(part),
+                            }
+                        )
+                members.append({"key": key, "line": line_number, "uuid": uuid, "chars": len(text)})
+                texts[key] = text
+                block_count += 1
+                total_chars += len(text)
+                if position == head and head_pointer["block_index"] == -1 and isinstance(part, dict):
+                    # the pointer names the first block of the head record;
+                    # verification measures that block in the SOURCE file
+                    head_pointer = {
+                        "block_index": block_index,
+                        "chars": len(block_text(part)) if key not in chosen_keys else len(text),
+                        "uuid": uuid,
+                    }
+            if role == "user":
+                human_count += 1
+            # same shape, one non-empty placeholder per original block
+            message["content"] = [placeholder_part(part, placeholder) for part in content]
+    stub = RANGE_POINTER_TEMPLATE.format(
+        records=len(run),
+        blocks=block_count,
+        humans=human_count,
+        chars=total_chars,
+        first=first_line,
+        name=pointer_name,
+        last=last_line,
+        gid=gid,
+        index="index",
+    )
+    if head_was_list:
+        # Keep every block index stable: the range stub rides in the head's
+        # first text part (or its first part), the other parts are emptied IN
+        # PLACE, so the changed-key bookkeeping still names the same indexes.
+        placed = False
+        new_content = []
+        for part in head_content:
+            if isinstance(part, dict) and part.get("type") == "text" and not placed:
+                new_content.append({"type": "text", "text": stub})
+                placed = True
+            elif isinstance(part, dict):
+                # non-empty placeholder, same block kind (round 10, F1)
+                new_content.append(placeholder_part(part, placeholder))
+            else:
+                new_content.append(part)
+        if not placed:
+            if new_content and isinstance(new_content[0], dict):
+                new_content[0] = staged_stub(new_content[0], stub)
+            else:
+                new_content = [{"type": "text", "text": stub}]
+        head_message["content"] = new_content
+    else:
+        head_message["content"] = stub
+    summary = _group_summary(
+        block_count,
+        total_chars,
+        [
+            Candidate(key=m["key"], position=-1, block_index=-1, chars=m["chars"], uuid=m["uuid"], excerpt="")
+            for m in members
+        ],
+        texts,
+    )
+    group = {
+        "gid": gid,
+        "label": label or "folded range",
+        "project": project,
+        "summary": summary,
+        "chars": total_chars,
+        "blocks": block_count,
+        "first_line": first_line,
+        "last_line": last_line,
+        "members": members,
+        "stub": stub,
+        "individual_cost": 0,
+        "collapsed_cost": len(stub),
+        "range": True,
+        "records": len(run),
+        "human_messages": human_count,
+    }
+    index.add_group(group)
+    claimed_line = pointer_line(stub)
+    pointers.append(
+        {
+            "line": first_line if claimed_line is None else claimed_line,
+            "names_line": claimed_line is not None,
+            "record_line": first_line,
+            "uuid": head_pointer["uuid"],
+            "block_index": head_pointer["block_index"],
+            "chars": head_pointer["chars"],
+            "key": members[0]["key"] if members else "range:{}".format(gid),
+            "group": gid,
+        }
+    )
+    row = {
+        "gid": gid,
+        "first_line": first_line,
+        "last_line": last_line,
+        "records": len(run),
+        "blocks": block_count,
+        "human_messages": human_count,
+        "chars": total_chars,
+        "stub_chars": len(stub),
+    }
+    return row, group
 
 
 # --------------------------------------------------------------------------
@@ -9792,6 +10919,10 @@ def compact(
         groups_by_id = {group["gid"]: group for group in groups}
     report["pointer_groups_offered"] = len(groups)
 
+    # Round 8: task labels for the range folds are read off the records BEFORE
+    # the write loop stubs anything (a stubbed record no longer names its task).
+    range_labels = task_labels(records)
+
     index_dir = archive_dir / "index"
     try:
         index = ElisionIndex(index_dir)
@@ -9807,6 +10938,13 @@ def compact(
     pointers: list[dict] = []
     relocated_human: list[dict] = []
     folded_prose = 0
+    # Round 8: the converging fold state (planned and applied after the
+    # per-block write loop, while the records are already stubbed in memory).
+    range_rows: list[dict] = []
+    range_groups: list[dict] = []
+    folded_positions: set[int] = set()
+    convergence_steps = 0
+    tail_records_final = int(keep_recent_records)
     try:
         # The group summaries exist before any block may point at them.
         for group in groups:
@@ -9934,7 +11072,98 @@ def compact(
                         rewritten_positions.add(position)
                 handle.write(json.dumps(record) + "\n")
                 handle.flush()
+        # Round 8 -- the converging fold.  Per-block elision alone cannot always
+        # reach the ceiling (the stubs themselves, the verbatim prose and the
+        # un-elidable records hold the remainder), so whole stretches of older
+        # loader-visible records become ONE range pointer each, oldest first,
+        # until the reload is under the ceiling.  Protected records split a
+        # range; the recent tail shrinks only step by step, down to the floor.
+        budget_chars = conversation_budget_tokens * float(chars_per_token)
+        chars_now = visible_text_chars(records, visible)
+        # The range stub names the source file by its BASENAME: with hundreds of
+        # small stretches (protected records split the chain) the full path in
+        # every stub would itself become the payload.  Verification still runs
+        # against the full pointer_source path.
+        range_name = Path(pointer_name).name if pointer_name else "source.jsonl"
+        # The fold runs only with prose folding on: its payload is the prose-
+        # bearing stretches, and with fold_prose=0 the operator has forbidden
+        # exactly that relocation, so no range folds.  Round 10 (F2): that no
+        # longer means refusal -- a big per-block cut with no range fold still
+        # installs over-ceiling (one OPERATOR_ALERT); only a result that is
+        # NOT smaller than the source refuses with ceiling-not-met.
+        while bool(fold_prose) and chars_now > budget_chars:
+            foldable = [
+                position
+                for position in foldable_positions(
+                    records,
+                    visible=visible,
+                    protected=view.protected,
+                    pinned_summary=pinned_summary,
+                    tail_start=len(records) - tail_records_final,
+                    fold_prose=bool(fold_prose),
+                )
+                if position not in folded_positions
+            ]
+            # Round 11 (R-0069): tool_use/tool_result PAIRS fold together --
+            # a pair straddling a range edge moves the edge (the runs merge)
+            # instead of losing both halves.
+            runs = runs_keep_tool_pairs_whole(
+                records,
+                contiguous_runs(sorted(visible), foldable),
+                pinned_summary=pinned_summary,
+            )
+            # the oldest stretch that still carries text, folded whole --
+            # repeated until the reload is under the ceiling or only the
+            # recent tail remains; stretches of empty records are stepped
+            # over (they merge runs) but never folded on their own
+            run = next(
+                (
+                    candidate
+                    for candidate in runs
+                    if sum(record_text_chars(records[p]) for p in candidate) > 0
+                ),
+                None,
+            )
+            if run is not None:
+                gid = "g{:02d}".format(len(groups) + len(range_groups) + 1)
+                label = range_labels[run[0]] if run[0] < len(range_labels) else ""
+                row, group = fold_range(
+                    index,
+                    records,
+                    rows,
+                    run,
+                    chosen_keys=chosen_keys,
+                    relocated_human=relocated_human,
+                    pointers=pointers,
+                    gid=gid,
+                    pointer_name=range_name,
+                    project=project,
+                    label=label,
+                )
+                range_rows.append(row)
+                range_groups.append(group)
+                folded_positions.update(run)
+                rewritten_positions.update(run)
+                convergence_steps += 1
+                chars_now = visible_text_chars(records, visible)
+                continue
+            if tail_records_final > RANGE_TAIL_FLOOR:
+                tail_records_final -= 1
+                convergence_steps += 1
+                continue
+            break
+        if folded_positions:
+            # The working copy was written in its pre-fold shape; rewrite it once
+            # so out carries the range stubs and the empty member contents.
+            with out.open("w", encoding="utf-8") as handle:
+                for position, (_line_number, record) in enumerate(rows):
+                    if position in excluded_positions or position in ledger_positions:
+                        continue
+                    handle.write(json.dumps(record) + "\n")
+                    handle.flush()
         group_mismatches = verify_groups(index, groups) if groups else []
+        if range_groups:
+            group_mismatches = group_mismatches + verify_groups(index, range_groups)
         relocated_missing = [
             item["key"] for item in relocated_human if index.body(item["key"]) is None
         ]
@@ -10062,6 +11291,14 @@ def compact(
         and tokens_after <= conversation_budget_tokens
         and chars_after <= conversation_budget_tokens * float(chars_per_token)
     )
+    # Round 8 + round 10 (F2): a large cut always installs.  When the result IS
+    # smaller than the source but the ceiling is still not met -- every older
+    # stretch folded and the tail at its floor, or a big per-block cut with no
+    # range fold at all (fold_prose off) -- the smallest result ships anyway
+    # and claude-warm raises one OPERATOR_ALERT.
+    report["ceiling_reason"] = None
+    if not ceiling_met and chars_after < chars_before:
+        report["ceiling_reason"] = "tail-exceeds-ceiling"
     report.update(
         {
             "elided_blocks": elided,
@@ -10095,6 +11332,11 @@ def compact(
             "human_relocation_missing": relocated_missing[:10],
             "human_relocation_mismatch": relocated_mismatch[:10],
             "pointer_groups": len(groups),
+            "range_folds": len(range_rows),
+            "ranges": range_rows,
+            "tail_records_final": tail_records_final,
+            "convergence_steps": convergence_steps,
+            "range_blocks_archived": sum(int(row.get("blocks") or 0) for row in range_rows),
             "pointer_group_blocks": sum(len(group.get("members") or []) for group in groups),
             "pointer_group_stub_chars": sum(len(str(group.get("stub", ""))) for group in groups),
             "pointer_group_saved_chars": sum(
@@ -10176,8 +11418,14 @@ def compact(
         except OSError:
             pass
     elif not ceiling_met:
-        reason = "ceiling-not-met"
-    elif elided == 0:
+        if report.get("ceiling_reason") == "tail-exceeds-ceiling":
+            # Round 8: the fold cut, but the tail alone still exceeds the
+            # ceiling -- install anyway (the caller alarms over-ceiling).
+            reason = None
+        else:
+            # the folded result is not smaller than the source: refuse
+            reason = "ceiling-not-met"
+    elif elided == 0 and not range_rows:
         reason = "no-elision-needed"
     return CompactResult(
         reason is None,
@@ -10497,9 +11745,22 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(report["pointer_mismatch_count"], 0)
         self.assertEqual(report["human_relocation_missing"], [])
         self.assertEqual(report["human_relocation_mismatch"], [])
-        folded = [row for row in written if isinstance(row["message"]["content"], str) and "elided" in row["message"]["content"]]
-        self.assertTrue(folded)
+        # round 8: the record may carry an individual elision pointer, be the
+        # head of a folded range (a "[folded ...]" range pointer), or be a range
+        # member whose text now lives only in the index -- in every case the
+        # text is gone from the working copy and byte-exact in the index
         self.assertNotIn(big, json.dumps(written))
+        stubbed = [
+            row for row in written
+            if isinstance(row["message"]["content"], str)
+            and ("elided" in row["message"]["content"] or "folded" in row["message"]["content"])
+        ] or [row for row in written if "[folded" in json.dumps(row.get("message"))]
+        self.assertTrue(stubbed)
+        index = oc.ElisionIndex(Path(report["index_path"]))
+        try:
+            self.assertEqual(index.body("r2-s"), big)
+        finally:
+            index.close()
 
     def test_relocated_human_words_are_proven_byte_exact(self):
         """Operator ruling Telegram 10666: relocation-only is accepted, and the
@@ -10940,6 +12201,533 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(report["loader_visible_records"], 6)
 
 
+    # -- round 8: the converging fold -----------------------------------------
+
+    def range_fold_rows(self, old=120, tail=6, block_chars=120, human_chars=90):
+        """Built like the measured 29 Nov failure: many SHORT tool blocks
+        (below stub_over_chars, so the per-block pass cannot elide them) plus
+        human prose, so the ceiling is reachable only through range folds."""
+        rows = []
+        parent = None
+        for index in range(old + tail):
+            role = "user" if index % 2 == 0 else "assistant"
+            if index < old:
+                blocks = [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "t%d" % index,
+                        "content": "out %d " % index + "x" * block_chars,
+                    }
+                ]
+                if role == "user":
+                    blocks.append(
+                        {"type": "text", "text": "operator words %d: " % index + "y" * human_chars}
+                    )
+            else:
+                blocks = [{"type": "text", "text": "closing note %d " % index + "z" * 400}]
+            rows.append(record(role, role, blocks, parent))
+            parent = rows[-1]["uuid"]
+        return rows
+
+    def test_range_fold_converges_and_every_block_reads_back_byte_exact(self):
+        rows = self.range_fold_rows()
+        # every old block is below stub_over_chars, so the per-block pass elides
+        # nothing: only the converging fold can reach the ceiling
+        result, written = self.run_compact(
+            rows,
+            # round 10 (F1): folded members keep non-empty placeholders, which
+            # the budget loop measures, so the ceiling must leave room for them
+            ceiling_tokens=3000,
+            harness={"harness_tokens": 200},
+            keep_recent_records=6,
+            stub_over_chars=300,
+            fold_prose=True,
+        )
+        report = result.report
+        self.assertTrue(result.ok, result.reason)
+        self.assertTrue(report["ceiling_met"])
+        self.assertGreater(report["range_folds"], 0)
+        self.assertGreater(report["convergence_steps"], 0)
+        self.assertEqual(report["tail_records_final"], 6)
+        self.assertEqual(report["loader_view_recheck"], "unchanged")
+        self.assertEqual(report["pointer_mismatch_count"], 0)
+        self.assertEqual(report["group_mismatch_count"], 0)
+        self.assertEqual(report["human_relocation_missing"], [])
+        self.assertEqual(report["human_relocation_mismatch"], [])
+        self.assertGreater(report["human_blocks_relocated"], 0)
+        self.assertEqual(
+            set(report["human_words_changed_keys"]), set(report["human_blocks_relocated_keys"])
+        )
+        # one stub record per range, carrying the range pointer
+        stubs = [row for row in written if "[folded" in json.dumps(row.get("message"))]
+        self.assertEqual(len(stubs), report["range_folds"])
+        # every folded block reads back byte-exact from the index
+        index = oc.ElisionIndex(Path(report["index_path"]))
+        try:
+            covered = set()
+            for span in report["ranges"]:
+                self.assertIn("first_line", span)
+                self.assertIn("last_line", span)
+                self.assertIn("blocks", span)
+                self.assertIn("human_messages", span)
+                covered.update(range(span["first_line"] - 1, span["last_line"]))
+            self.assertTrue(covered)
+            tail_start = len(rows) - 6
+            for position in sorted(covered):
+                self.assertLess(position, tail_start, "the recent tail is never folded")
+                content = rows[position]["message"]["content"]
+                if isinstance(content, str):
+                    keys = [("r%d-s" % position, content)]
+                else:
+                    keys = [
+                        (
+                            "r%d-%d" % (position, block_index),
+                            # round 10 (F3): text blocks archive their text,
+                            # every non-text block archives its whole sorted json
+                            part["text"]
+                            if isinstance(part, dict)
+                            and part.get("type") == "text"
+                            and isinstance(part.get("text"), str)
+                            else json.dumps(part, ensure_ascii=False, sort_keys=True),
+                        )
+                        for block_index, part in enumerate(content)
+                    ]
+                for key, original in keys:
+                    self.assertEqual(index.body(key), original, key)
+        finally:
+            index.close()
+
+    def test_protected_records_are_never_inside_a_range(self):
+        rows, boundary_position = boundary_rows(pre=4, post=30, pre_chars=100, post_chars=120)
+        boundary = boundary_of(rows)
+        anchor = rows[boundary_position + 1]["uuid"]
+        preserved = [rows[1]["uuid"], rows[3]["uuid"]]
+        boundary["compactMetadata"] = {
+            "preservedMessages": {"anchorUuid": anchor, "uuids": preserved, "allUuids": []}
+        }
+        result, written = self.run_compact(
+            rows,
+            ceiling_tokens=500,
+            harness={"harness_tokens": 100},
+            keep_recent_records=4,
+            stub_over_chars=300,
+            fold_prose=True,
+        )
+        report = result.report
+        self.assertGreater(report["range_folds"], 0)
+        self.assertEqual(report["loader_view_recheck"], "unchanged")
+        protected_lines = {
+            index + 1 for index, row in enumerate(rows) if row["uuid"] in set(preserved) | {anchor}
+        }
+        for span in report["ranges"]:
+            span_lines = set(range(span["first_line"], span["last_line"] + 1))
+            self.assertFalse(span_lines & protected_lines, span)
+        # the preserved records keep their text verbatim, not a range stub
+        by_uuid = {row["uuid"]: row for row in written}
+        for uid in preserved:
+            self.assertIn("p" * 100, json.dumps(by_uuid[uid]))
+            self.assertNotIn("[folded", json.dumps(by_uuid[uid]))
+
+    def test_tail_shrink_reaches_floor_and_installs_anyway_with_ceiling_reason(self):
+        """The recent tail alone is bigger than the whole conversation budget:
+        even folding every older stretch and shrinking the tail to the floor
+        cannot meet the ceiling, so the smallest result installs anyway and the
+        report marks ceiling_met False with reason tail-exceeds-ceiling."""
+        rows = self.range_fold_rows(old=40, tail=10, block_chars=100, human_chars=80)
+        for index in range(40, 50):
+            rows[index]["message"]["content"] = [
+                {"type": "text", "text": "huge tail %d " % index + "t" * 5000}
+            ]
+        result, written = self.run_compact(
+            rows,
+            ceiling_tokens=300,
+            harness={"harness_tokens": 100},
+            keep_recent_records=10,
+            stub_over_chars=300,
+            fold_prose=True,
+        )
+        report = result.report
+        self.assertTrue(result.ok, result.reason)
+        self.assertFalse(report["ceiling_met"])
+        self.assertEqual(report["ceiling_reason"], "tail-exceeds-ceiling")
+        self.assertEqual(report["tail_records_final"], oc.RANGE_TAIL_FLOOR)
+        self.assertGreaterEqual(report["tail_records_final"], 4)
+        self.assertGreater(report["range_folds"], 0)
+        self.assertIsNotNone(result.out_path)
+        self.assertTrue(result.out_path.exists())
+
+    def test_ceiling_not_met_still_refuses_when_nothing_can_be_folded(self):
+        """Round 8 keeps the old refusal: with prose folding off and every
+        record carrying prose, no range may fold, so the folded result is not
+        smaller than the source and the pass refuses with ceiling-not-met."""
+        rows = []
+        parent = None
+        for index in range(12):
+            rows.append(
+                record(
+                    "user", "user",
+                    [{"type": "text", "text": "note %d " % index + "y" * 40_000}],
+                    parent,
+                )
+            )
+            parent = rows[-1]["uuid"]
+        result, _ = self.run_compact(
+            rows,
+            ceiling_tokens=70_000,
+            harness={"harness_tokens": 0},
+            keep_recent_records=0,
+            stub_over_chars=400,
+            fold_prose=False,
+        )
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "ceiling-not-met")
+        self.assertEqual(result.report["range_folds"], 0)
+        self.assertIsNone(result.out_path)
+
+    # -- round 10: Bunta's HOLD on rounds 7+8 (F1-F4) ------------------------
+
+    def test_folded_members_keep_non_empty_placeholders(self):
+        """F1 (measured on a real resumed session): a folded member emptied to
+        "" or [] makes `claude --resume` fail its first turn with API 400
+        "user messages must have non-empty content".  Every folded member
+        keeps a minimal non-empty placeholder; no empty text block remains."""
+        rows = self.range_fold_rows()
+        result, written = self.run_compact(
+            rows,
+            ceiling_tokens=1000,
+            harness={"harness_tokens": 200},
+            keep_recent_records=6,
+            stub_over_chars=300,
+            fold_prose=True,
+        )
+        report = result.report
+        self.assertTrue(result.ok, result.reason)
+        self.assertGreater(report["range_folds"], 0)
+        folded_positions = set()
+        for span in report["ranges"]:
+            folded_positions.update(range(span["first_line"] - 1, span["last_line"]))
+        heads = len(report["ranges"])
+        self.assertTrue(folded_positions)
+        placeholders = 0
+        for row in written:
+            message = row.get("message")
+            if not isinstance(message, dict):
+                continue
+            content = message.get("content")
+            self.assertNotEqual(content, "", "an emptied string member breaks resume")
+            self.assertNotEqual(content, [], "an emptied list member breaks resume")
+            if isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        self.assertTrue(part.get("text"), "an empty text block breaks resume")
+            if "[in range g" in json.dumps(message):
+                placeholders += 1
+        # every folded member is either the head stub or a range placeholder
+        # (a head whose list carried several blocks keeps placeholders in the
+        # non-stub parts too, so it may count on both sides)
+        self.assertGreaterEqual(placeholders, len(folded_positions) - heads)
+        for position in folded_positions:
+            body = json.dumps(written[position]["message"])
+            self.assertTrue("[folded" in body or "[in range g" in body, position)
+
+    def test_non_text_blocks_archive_whole_sorted_json(self):
+        """F3: a tool_use, a tool_result and a thinking block folded by a range
+        archive their WHOLE block (sorted json.dumps) in the index, so each
+        index body equals the SOURCE line's block, not block_text's excerpt."""
+        rows = []
+        parent = None
+        for index in range(39):
+            if index % 3 == 0:
+                role = "assistant"
+                content = [
+                    {"type": "thinking", "thinking": "ponder %d " % index + "h" * 200, "signature": "sig%d" % index},
+                    {"type": "tool_use", "id": "toolu_%d" % index, "name": "Bash", "input": {"command": "ls %d" % index, "description": "d" * 200}},
+                ]
+            elif index % 3 == 1:
+                role = "user"
+                content = [
+                    {"type": "tool_result", "tool_use_id": "toolu_%d" % (index - 1), "content": "out %d " % index + "o" * 200, "is_error": False},
+                ]
+            else:
+                role = "user" if index % 2 == 0 else "assistant"
+                content = [{"type": "text", "text": "note %d " % index + "n" * 200}]
+            rows.append(record(role, role, content, parent))
+            parent = rows[-1]["uuid"]
+        for index in range(6):
+            rows.append(record("user", "user", [{"type": "text", "text": "closing %d " % index + "z" * 400}], parent))
+            parent = rows[-1]["uuid"]
+        result, written = self.run_compact(
+            rows,
+            ceiling_tokens=800,
+            harness={"harness_tokens": 100},
+            keep_recent_records=6,
+            stub_over_chars=10_000,
+            fold_prose=True,
+        )
+        report = result.report
+        self.assertTrue(result.ok, result.reason)
+        self.assertGreater(report["range_folds"], 0)
+        index = oc.ElisionIndex(Path(report["index_path"]))
+        try:
+            covered = set()
+            for span in report["ranges"]:
+                covered.update(range(span["first_line"] - 1, span["last_line"]))
+            self.assertTrue(covered)
+            checked = 0
+            for position in sorted(covered):
+                if position >= len(rows) - 6:
+                    continue  # the recent tail is never folded
+                content = rows[position]["message"]["content"]
+                for block_index, part in enumerate(content):
+                    key = "r%d-%d" % (position, block_index)
+                    body = index.body(key)
+                    self.assertIsNotNone(body, key)
+                    if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                        self.assertEqual(body, part["text"], key)
+                    else:
+                        # compared with the SOURCE line's block, whole
+                        self.assertEqual(body, json.dumps(part, ensure_ascii=False, sort_keys=True), key)
+                        checked += 1
+            # tool_use, tool_result and thinking blocks were all folded and archived whole
+            self.assertGreaterEqual(checked, 3)
+        finally:
+            index.close()
+
+    def test_big_per_block_cut_without_range_fold_installs_over_ceiling(self):
+        """F2: with fold_prose=0 no range fold runs, but a large per-block cut
+        (tool output over stub_over_chars) that still leaves the reload over
+        the ceiling INSTALLS anyway -- R-0069: a large cut never refuses; the
+        caller alarms over-ceiling."""
+        rows = []
+        parent = None
+        for index in range(20):
+            role = "user" if index % 2 == 0 else "assistant"
+            rows.append(record(role, role, [{"type": "tool_result", "tool_use_id": "t%d" % index, "content": "out %d " % index + "x" * 2000}], parent))
+            parent = rows[-1]["uuid"]
+        for index in range(4):
+            rows.append(record("user", "user", [{"type": "text", "text": "huge tail %d " % index + "t" * 9000}], parent))
+            parent = rows[-1]["uuid"]
+        result, written = self.run_compact(
+            rows,
+            ceiling_tokens=300,
+            harness={"harness_tokens": 100},
+            keep_recent_records=4,
+            stub_over_chars=300,
+            fold_prose=False,
+        )
+        report = result.report
+        self.assertEqual(report["range_folds"], 0)
+        self.assertFalse(report["fold_prose"])
+        self.assertGreater(report["elided_blocks"], 0)
+        self.assertLess(report["text_chars_after"], report["text_chars_before"])
+        self.assertFalse(report["ceiling_met"])
+        self.assertEqual(report["ceiling_reason"], "tail-exceeds-ceiling")
+        self.assertTrue(result.ok, result.reason)
+        self.assertIsNotNone(result.out_path)
+        self.assertTrue(result.out_path.exists())
+
+    def test_run_boundary_never_splits_a_tool_use_tool_result_pair(self):
+        """F4: a run boundary never splits a tool_use from its tool_result.
+        Here the tool_result sits in the untouchable recent tail, so the
+        tool_use record just before it must not fold either."""
+        rows = []
+        parent = None
+        for index in range(30):
+            role = "user" if index % 2 == 0 else "assistant"
+            rows.append(record(role, role, [{"type": "tool_result", "tool_use_id": "t%d" % index, "content": "out %d " % index + "x" * 200}], parent))
+            parent = rows[-1]["uuid"]
+        rows.append(record("assistant", "assistant", [{"type": "tool_use", "id": "toolu_tail", "name": "Bash", "input": {"command": "make all", "description": "d" * 300}}], parent))
+        use_position = len(rows) - 1
+        parent = rows[-1]["uuid"]
+        rows.append(record("user", "user", [{"type": "tool_result", "tool_use_id": "toolu_tail", "content": "build ok " + "b" * 200}], parent))
+        result_position = len(rows) - 1
+        parent = rows[-1]["uuid"]
+        rows.append(record("user", "user", [{"type": "text", "text": "closing note " + "z" * 400}], parent))
+        result, written = self.run_compact(
+            rows,
+            ceiling_tokens=600,
+            harness={"harness_tokens": 100},
+            keep_recent_records=2,
+            stub_over_chars=10_000,
+            fold_prose=True,
+        )
+        report = result.report
+        self.assertTrue(result.ok, result.reason)
+        self.assertGreater(report["range_folds"], 0)
+        covered = set()
+        for span in report["ranges"]:
+            covered.update(range(span["first_line"] - 1, span["last_line"]))
+        self.assertNotIn(use_position, covered)
+        self.assertNotIn(result_position, covered)
+        # both halves keep their original content verbatim
+        self.assertEqual(written[use_position]["message"]["content"][0]["input"], {"command": "make all", "description": "d" * 300})
+        self.assertIn("build ok", written[result_position]["message"]["content"][0]["content"])
+
+    def test_pair_straddling_a_range_edge_moves_the_edge(self):
+        """Round 11 (R-0069): when a non-foldable record (an attachment-bearing
+        one) sits between a tool_use and its tool_result, the pair lands in two
+        different runs -- the EDGE MOVES: the runs merge and BOTH halves fold
+        into the SAME range.  The attachment record between them stays out of
+        the range (never archived, never placeholdered): it keeps its payload
+        verbatim.  The tool_use keeps its id and name with input {}, the
+        tool_result keeps its tool_use_id with content "[in range gNN]"."""
+        rows = []
+        parent = None
+        for index in range(12):
+            role = "user" if index % 2 == 0 else "assistant"
+            rows.append(record(role, role, [{"type": "tool_result", "tool_use_id": "t%d" % index, "content": "out %d " % index + "x" * 200}], parent))
+            parent = rows[-1]["uuid"]
+        rows.append(record("assistant", "assistant", [{"type": "tool_use", "id": "toolu_split", "name": "Bash", "input": {"command": "make", "description": "d" * 300}}], parent))
+        use_position = len(rows) - 1
+        parent = rows[-1]["uuid"]
+        attachment = {"type": "attachment", "uuid": str(uuid.uuid4()), "parentUuid": parent, "attachment": {"type": "file", "content": "a" * 500}}
+        attachment_position = len(rows)
+        rows.append(attachment)
+        parent = attachment["uuid"]
+        rows.append(record("user", "user", [{"type": "tool_result", "tool_use_id": "toolu_split", "content": "done " + "b" * 200}], parent))
+        result_position = len(rows) - 1
+        parent = rows[-1]["uuid"]
+        for index in range(4):
+            rows.append(record("user", "user", [{"type": "text", "text": "closing %d " % index + "z" * 400}], parent))
+            parent = rows[-1]["uuid"]
+        result, written = self.run_compact(
+            rows,
+            ceiling_tokens=400,
+            harness={"harness_tokens": 50},
+            keep_recent_records=2,
+            stub_over_chars=10_000,
+            fold_prose=True,
+        )
+        report = result.report
+        self.assertTrue(result.ok, result.reason)
+        self.assertGreater(report["range_folds"], 0)
+        spans = [span for span in report["ranges"]]
+        pair_spans = [
+            span for span in spans
+            if span["first_line"] - 1 <= use_position < span["last_line"]
+            and span["first_line"] - 1 <= result_position < span["last_line"]
+        ]
+        # both halves folded into ONE range: the edge moved, the pair is whole
+        self.assertEqual(len(pair_spans), 1)
+        placeholder = "[in range {}]".format(pair_spans[0]["gid"])
+        # the tool_use keeps its id and name, input {} (R-0069 placeholder)
+        use_block = written[use_position]["message"]["content"][0]
+        self.assertEqual(use_block["type"], "tool_use")
+        self.assertEqual(use_block["id"], "toolu_split")
+        self.assertEqual(use_block["name"], "Bash")
+        self.assertEqual(use_block["input"], {})
+        # the tool_result keeps its tool_use_id, content "[in range gNN]"
+        result_block = written[result_position]["message"]["content"][0]
+        self.assertEqual(result_block["type"], "tool_result")
+        self.assertEqual(result_block["tool_use_id"], "toolu_split")
+        self.assertEqual(result_block["content"], placeholder)
+        # the attachment record between the halves is NOT folded: it stays
+        # byte-identical to the source record (never archived, never a
+        # placeholder) even though the range span steps over its line
+        self.assertEqual(
+            json.dumps(written[attachment_position], sort_keys=True),
+            json.dumps(attachment, sort_keys=True),
+        )
+        self.assertEqual(written[attachment_position]["attachment"], {"type": "file", "content": "a" * 500})
+
+    def test_pair_straddling_a_text_bearing_boundary_drops_instead(self):
+        """Round 11 (R-0069) with F4: a text-bearing compact_boundary between
+        the halves is a HARD barrier -- the edge never moves across it, so
+        NEITHER half folds (the boundary keeps resume semantics verbatim)."""
+        rows = []
+        parent = None
+        for index in range(8):
+            role = "user" if index % 2 == 0 else "assistant"
+            rows.append(record(role, role, [{"type": "tool_result", "tool_use_id": "t%d" % index, "content": "out %d " % index + "x" * 200}], parent))
+            parent = rows[-1]["uuid"]
+        rows.append(record("assistant", "assistant", [{"type": "tool_use", "id": "toolu_barrier", "name": "Bash", "input": {"command": "make", "description": "d" * 300}}], parent))
+        use_position = len(rows) - 1
+        parent = rows[-1]["uuid"]
+        boundary = {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "uuid": str(uuid.uuid4()),
+            "parentUuid": parent,
+            "message": {"role": "system", "content": [{"type": "text", "text": "boundary note " + "b" * 300}]},
+        }
+        rows.append(boundary)
+        boundary_position = len(rows) - 1
+        parent = boundary["uuid"]
+        rows.append(record("user", "user", [{"type": "tool_result", "tool_use_id": "toolu_barrier", "content": "done " + "b" * 200}], parent))
+        result_position = len(rows) - 1
+        parent = rows[-1]["uuid"]
+        for index in range(4):
+            rows.append(record("user", "user", [{"type": "text", "text": "closing %d " % index + "z" * 400}], parent))
+            parent = rows[-1]["uuid"]
+        result, written = self.run_compact(
+            rows,
+            ceiling_tokens=400,
+            harness={"harness_tokens": 50},
+            keep_recent_records=2,
+            stub_over_chars=10_000,
+            fold_prose=True,
+        )
+        report = result.report
+        self.assertTrue(result.ok, result.reason)
+        covered = set()
+        for span in report["ranges"]:
+            covered.update(range(span["first_line"] - 1, span["last_line"]))
+        self.assertNotIn(use_position, covered)
+        self.assertNotIn(result_position, covered)
+        self.assertNotIn(boundary_position, covered)
+        self.assertEqual(written[use_position]["message"]["content"][0]["input"], {"command": "make", "description": "d" * 300})
+        self.assertIn("done", written[result_position]["message"]["content"][0]["content"])
+        self.assertIn("boundary note", json.dumps(written[boundary_position]))
+
+    def test_text_bearing_boundary_and_carried_summary_are_never_folded(self):
+        """F4: a compact_boundary or an isCompactSummary record that carries
+        text, in the middle of the old history, is never folded -- not even
+        stepped over inside a folded span."""
+        rows = []
+        parent = None
+        for index in range(6):
+            role = "user" if index % 2 == 0 else "assistant"
+            rows.append(record(role, role, [{"type": "tool_result", "tool_use_id": "pre%d" % index, "content": "pre %d " % index + "p" * 100}], parent))
+            parent = rows[-1]["uuid"]
+        boundary = {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "uuid": str(uuid.uuid4()),
+            "parentUuid": parent,
+            "message": {"role": "system", "content": [{"type": "text", "text": "boundary note " + "b" * 300}]},
+        }
+        rows.append(boundary)
+        boundary_position = len(rows) - 1
+        parent = boundary["uuid"]
+        summary = record("user", "user", [{"type": "text", "text": "carried summary words " + "s" * 400}], parent, isCompactSummary=True)
+        rows.append(summary)
+        summary_position = len(rows) - 1
+        parent = summary["uuid"]
+        for index in range(40):
+            role = "user" if index % 2 == 0 else "assistant"
+            rows.append(record(role, role, [{"type": "tool_result", "tool_use_id": "post%d" % index, "content": "post %d " % index + "q" * 200}], parent))
+            parent = rows[-1]["uuid"]
+        result, written = self.run_compact(
+            rows,
+            ceiling_tokens=500,
+            harness={"harness_tokens": 100},
+            keep_recent_records=4,
+            stub_over_chars=10_000,
+            fold_prose=True,
+        )
+        report = result.report
+        self.assertTrue(result.ok, result.reason)
+        self.assertGreater(report["range_folds"], 0)
+        covered = set()
+        for span in report["ranges"]:
+            covered.update(range(span["first_line"] - 1, span["last_line"]))
+        self.assertNotIn(boundary_position, covered)
+        self.assertNotIn(summary_position, covered)
+        by_uuid = {row["uuid"]: row for row in written}
+        self.assertIn("boundary note", json.dumps(by_uuid[boundary["uuid"]]))
+        self.assertIn("carried summary words", json.dumps(by_uuid[summary["uuid"]]))
+
+
 class FleetAcceptanceRegressionTests(unittest.TestCase):
     def test_latest_of_two_native_boundaries_wins(self):
         rows, first = boundary_rows(pre=2, post=2)
@@ -11001,6 +12789,7 @@ import os
 import re
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -11186,6 +12975,14 @@ class Harness:
         obj.state_root = self.state_dir  # D3a: a --settings FILE is verified, never copied here
         obj.rearm_count = 0
         obj.offline_compact_retry_count = 0  # D4a
+        # Round 7 fixture fields, mirroring Supervisor.__init__.
+        obj.turn_open = False
+        obj.activity_only_active = False
+        obj.offline_refusal_recheck_count = 0
+        obj.offline_refusal_reasons = []
+        obj.offline_stall_due_at = None
+        obj.cache_profile = "long"
+        obj.current_context_window_tokens = None
         obj.lifecycle_health = "wired"
         obj.completed_turn_epoch = 0
         obj.argv = ["claude", "--resume", SESSION]
@@ -12081,9 +13878,13 @@ class OfflineCompactModeTests(AlarmLeakGuard):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "source.jsonl"
-            # Human text is never elided: 12 x 40_000 chars is 120K tokens, so
-            # no amount of tool-output elision can reach the 70K ceiling.
-            build_transcript(source, big=12, tail=0, tool_chars=1_000, human_chars=40_000)
+            # Nothing is elidable at all: human text is never folded with
+            # fold_prose off, and the tool output sits below stub_over_chars, so
+            # the result is NOT smaller than the source and the pass refuses.
+            # (A big cut that stays over the ceiling installs instead -- see
+            # test_big_per_block_cut_without_range_fold_installs_and_alarms,
+            # round 10 F2 / R-0069.)
+            build_transcript(source, big=12, tail=0, tool_chars=100, human_chars=40_000)
             result = self.module.compact(
                 source, root / "out.jsonl", root / "archive", keep_recent_records=0
             )
@@ -12092,6 +13893,138 @@ class OfflineCompactModeTests(AlarmLeakGuard):
             self.assertGreater(result.report["est_tokens_after"], 70_000)
             self.assertFalse(result.report["ceiling_met"])
             self.assertIsNone(result.out_path)
+
+    # -- 6a. round 8: a large cut always installs and alarms over-ceiling ----
+
+    def test_tail_exceeds_ceiling_installs_anyway_and_alarms_once(self):
+        """Telegram 11246: the converging fold cut as deep as it could, the
+        recent tail alone still exceeds the ceiling -- the smallest result
+        installs anyway and claude-warm raises ONE offline-compact:over-ceiling
+        OPERATOR_ALERT instead of refusing."""
+        harness = self.harness(mode="deterministic", usage_limit_until=time.time() + 600)
+        obj = harness.obj
+        # 40 old records of short tool output (below STUB_OVER_CHARS=150, so
+        # the per-block pass elides nothing) plus a 30-record tail whose 80k-char
+        # notes alone blow the 70k ceiling even after the tail shrinks to 4.
+        rows = []
+        previous = None
+        for index in range(70):
+            uid = str(uuid.uuid4())
+            role = "user" if index % 2 == 0 else "assistant"
+            if index < 40:
+                content = [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_%d" % index,
+                        "content": "out %d " % index + "x" * 100,
+                    }
+                ]
+            else:
+                content = [{"type": "text", "text": "huge tail %d " % index + "t" * 80_000}]
+            rows.append(
+                {
+                    "type": role,
+                    "uuid": uid,
+                    "parentUuid": previous,
+                    "sessionId": SESSION,
+                    "timestamp": "2026-11-29T09:%02d:00Z" % index,
+                    "message": {"role": role, "content": content},
+                }
+            )
+            previous = uid
+        harness.transcript.write_text(
+            "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+        )
+        harness.rows = rows
+        self.assertTrue(obj.attempt(command="/compact", purpose="compact"))
+        installed = harness.installed_sessions()
+        self.assertEqual(len(installed), 1, installed)
+        report = json.loads(
+            next(
+                iter(Path(obj.offline_compact_root).glob("*/*/archive/compaction-report.json"))
+            ).read_text()
+        )
+        self.assertGreater(report["range_folds"], 0)
+        self.assertFalse(report["ceiling_met"])
+        self.assertEqual(report["ceiling_reason"], "tail-exceeds-ceiling")
+        self.assertEqual(report["tail_records_final"], 4)
+        self.assertGreater(report["total_reload_tokens"], report["ceiling_tokens"])
+        # exactly one over-ceiling alarm event, and it is an OPERATOR_ALERT event
+        alarms = obj.guard.find("offline-compact:over-ceiling")
+        self.assertEqual(len(alarms), 1, obj.guard.names())
+        self.assertEqual(alarms[0]["reason"], "tail-exceeds-ceiling")
+        self.assertIn("offline-compact:over-ceiling", self.warm.OPERATOR_ALERT_EVENTS)
+        # the old refusal did NOT fire for this outcome
+        self.assertNotIn(
+            "ceiling-not-met", [f.get("reason") for f in obj.guard.find("offline-compact:failed")]
+        )
+
+    def test_big_per_block_cut_without_range_fold_installs_and_alarms(self):
+        """Round 10 (F2): fold_prose=0 means no range fold runs, but a large
+        per-block cut (tool output over STUB_OVER_CHARS) that still leaves the
+        reload over the ceiling INSTALLS anyway and raises exactly ONE
+        offline-compact:over-ceiling OPERATOR_ALERT -- a big cut never refuses
+        (R-0069)."""
+        harness = self.harness(mode="deterministic", usage_limit_until=time.time() + 600)
+        obj = harness.obj
+        # 40 old records of 5k-char tool output (per-block elidable) plus a
+        # 30-record tail whose 80k-char notes alone blow the 70k ceiling.
+        rows = []
+        previous = None
+        for index in range(70):
+            uid = str(uuid.uuid4())
+            role = "user" if index % 2 == 0 else "assistant"
+            if index < 40:
+                content = [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_%d" % index,
+                        "content": "out %d " % index + "x" * 5_000,
+                    }
+                ]
+            else:
+                content = [{"type": "text", "text": "huge tail %d " % index + "t" * 80_000}]
+            rows.append(
+                {
+                    "type": role,
+                    "uuid": uid,
+                    "parentUuid": previous,
+                    "sessionId": SESSION,
+                    "timestamp": "2026-11-29T09:%02d:00Z" % index,
+                    "message": {"role": role, "content": content},
+                }
+            )
+            previous = uid
+        harness.transcript.write_text(
+            "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+        )
+        harness.rows = rows
+        saved_fold = self.warm.OFFLINE_COMPACT_FOLD_PROSE
+        self.warm.OFFLINE_COMPACT_FOLD_PROSE = 0
+        try:
+            self.assertTrue(obj.attempt(command="/compact", purpose="compact"))
+        finally:
+            self.warm.OFFLINE_COMPACT_FOLD_PROSE = saved_fold
+        self.assertEqual(read_written(harness.read_fd), b"")
+        installed = harness.installed_sessions()
+        self.assertEqual(len(installed), 1, installed)
+        report = self.relocation_report(obj)
+        # no range fold ran (fold_prose=0), but the per-block pass cut a lot
+        self.assertEqual(report["range_folds"], 0)
+        self.assertFalse(report["fold_prose"])
+        self.assertGreater(report["elided_blocks"], 0)
+        self.assertLess(report["text_chars_after"], report["text_chars_before"])
+        self.assertFalse(report["ceiling_met"])
+        self.assertEqual(report["ceiling_reason"], "tail-exceeds-ceiling")
+        self.assertGreater(report["total_reload_tokens"], report["ceiling_tokens"])
+        # exactly one over-ceiling alarm event, and it is an OPERATOR_ALERT event
+        alarms = obj.guard.find("offline-compact:over-ceiling")
+        self.assertEqual(len(alarms), 1, obj.guard.names())
+        self.assertEqual(alarms[0]["reason"], "tail-exceeds-ceiling")
+        self.assertIn("offline-compact:over-ceiling", self.warm.OPERATOR_ALERT_EVENTS)
+        self.assertNotIn(
+            "ceiling-not-met", [f.get("reason") for f in obj.guard.find("offline-compact:failed")]
+        )
 
     # -- 7. Decider unavailable -> deterministic fallback, labelled -------
 
@@ -12740,6 +14673,7 @@ class OfflineCompactModeTests(AlarmLeakGuard):
         self.assertIsNotNone(obj.timer_deadline)
         self.assertEqual(obj.timer_kind, "compact")
 
+
     # -- D3c: settings env blocks that re-enable a native knob ---------------
 
     def test_native_compaction_env_conflicts_are_named_by_file_and_key_only(self):
@@ -13217,6 +15151,283 @@ class OfflineCompactModeTests(AlarmLeakGuard):
         self.assertEqual(obj.current_tokens, report["total_reload_tokens"])
 
 
+class FailureRetryIdleGateTests(AlarmLeakGuard):
+    """Round 9 (R-0069, Telegram 11257): a failure retry never runs while the
+    seat has been busy.
+
+    A retry armed by schedule_offline_retry fires only after CONTINUOUS idle
+    since it was armed -- same completed-turn epoch, no prompt-submit, session,
+    transcript or terminal activity since arming -- and only once the full idle
+    window has elapsed at fire time.  Any activity cancels the pending retry;
+    the next Stop re-arms the normal idle timer.  A channel-delivered prompt
+    (a transcript user record with an inbound channel tag, no UserPromptSubmit
+    hook) marks the seat active so the gate never sees it idle mid-conversation
+    (the 30 Nov ~00:00 retry that alarmed under a live channel turn).
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "claude_warm_retry_idle_gate")
+        cls.module = cls.warm._offline_compact_module()
+        assert cls.module is not None and cls.module.__file__ == str(MODULE)
+        cls.settings = cls.warm._compaction_settings_module()
+        assert cls.settings is not None
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.directory.name)
+        self.harnesses = []
+
+    def tearDown(self):
+        for harness in self.harnesses:
+            harness.close()
+        self.directory.cleanup()
+
+    def harness(self, **kwargs) -> Harness:
+        harness = Harness(self.warm, self.tmp / ("h%d" % len(self.harnesses)), **kwargs)
+        self.harnesses.append(harness)
+        return harness
+
+    def failing_harness(self, **kwargs) -> Harness:
+        """A harness whose deterministic pass always fails (compactor error)."""
+        harness = self.harness(mode="deterministic", **kwargs)
+        real_compact = self.module.compact
+
+        def boom(*args, **kw):
+            raise RuntimeError("compactor exploded")
+
+        self.module.compact = boom
+        self.addCleanup(setattr, self.module, "compact", real_compact)
+        return harness
+
+    def armed_retry(self):
+        """Fail once so retry 1 is armed; return (harness, obj, generation)."""
+        harness = self.failing_harness()
+        obj = harness.obj
+        self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+        self.assertEqual(obj.offline_compact_retry_count, 1)
+        self.assertIsNotNone(obj.timer_deadline)
+        self.assertTrue(obj.offline_retry_timer)
+        self.assertIsNotNone(obj.offline_retry_armed_at)
+        self.assertEqual(
+            obj.offline_retry_armed_epoch, (obj.session_id, obj.completed_turn_epoch)
+        )
+        return harness, obj, obj.timer_generation
+
+    def fire(self, obj, gen):
+        """Fire the armed timer the way the run loop does: consume the deadline,
+        then call attempt with the armed generation."""
+        obj.timer_deadline = None
+        obj.timer_kind = None
+        return obj.attempt(expected_generation=gen, command="/compact", purpose="compact")
+
+    def test_retry_armed_then_prompt_submit_cancels_it(self):
+        harness, obj, _gen = self.armed_retry()
+        obj.hold_timer = None
+        obj.dialog_timer = None
+        reply = obj._handle_event(
+            {
+                "kind": "event",
+                "channel": obj.channel,
+                "event": "user-prompt-submit",
+                "session_id": obj.session_id,
+            }
+        )
+        self.assertTrue(reply.get("ok"))
+        self.assertEqual(obj.status, "active")
+        self.assertTrue(obj.turn_open)
+        # the pending retry is cancelled: no timer, no retry flag
+        self.assertIsNone(obj.timer_deadline)
+        self.assertFalse(obj.offline_retry_timer)
+        # and the next Stop resets the budget and re-arms the normal idle timer
+        reply = obj._handle_event(
+            {
+                "kind": "event",
+                "channel": obj.channel,
+                "event": "stop",
+                "session_id": obj.session_id,
+                "stop_hook_active": False,
+            }
+        )
+        self.assertTrue(reply.get("ok"))
+        self.assertEqual(obj.offline_compact_retry_count, 0)
+        self.assertEqual(obj.status, "idle")
+        self.assertFalse(obj.turn_open)
+
+    def test_retry_with_activity_in_between_never_fires(self):
+        for field, reason in [
+            ("last_lifecycle_activity", "retry-activity-last_lifecycle_activity"),
+            ("last_local_input", "retry-activity-last_local_input"),
+            ("transcript_activity_at", "retry-activity-transcript_activity_at"),
+            ("last_normal_stop", "retry-activity-last_normal_stop"),
+        ]:
+            harness, obj, gen = self.armed_retry()
+            setattr(obj, field, time.time())  # activity AFTER it was armed
+            failures = len(obj.guard.find("offline-compact:failed"))
+            self.assertFalse(self.fire(obj, gen), field)
+            self.assertEqual(obj.last_gate_rejection_reason, reason, field)
+            # the pass did NOT run again: no new failure, nothing injected
+            self.assertEqual(len(obj.guard.find("offline-compact:failed")), failures, field)
+            self.assertEqual(read_written(harness.read_fd), b"", field)
+
+    def test_retry_refused_on_epoch_change_open_turn_or_open_window(self):
+        harness, obj, gen = self.armed_retry()
+        obj.completed_turn_epoch += 1  # a new Stop happened since arming
+        self.assertFalse(self.fire(obj, gen))
+        self.assertEqual(obj.last_gate_rejection_reason, "retry-epoch-changed")
+
+        harness, obj, gen = self.armed_retry()
+        obj.turn_open = True  # a prompt turn is open
+        self.assertFalse(self.fire(obj, gen))
+        self.assertEqual(obj.last_gate_rejection_reason, "retry-turn-open")
+
+        harness, obj, gen = self.armed_retry()
+        # no activity since arming, but the anchors are still inside the idle
+        # window at fire time: the full window has NOT elapsed
+        obj.last_normal_stop = obj.offline_retry_armed_at - 1.0
+        obj.last_lifecycle_activity = None
+        self.assertFalse(self.fire(obj, gen))
+        self.assertEqual(obj.last_gate_rejection_reason, "retry-idle-window-open")
+
+    def test_retry_after_an_uninterrupted_idle_stretch_fires(self):
+        harness, obj, gen = self.armed_retry()
+        # continuous idle since arming, and the full window elapsed at fire time
+        window = obj.cache_idle_seconds
+        old = time.time() - window - 30
+        obj.last_normal_stop = old
+        obj.last_lifecycle_activity = old
+        obj.last_local_input = None
+        obj.transcript_activity_at = None
+        self.assertTrue(obj.offline_retry_timer)
+        failures = len(obj.guard.find("offline-compact:failed"))
+        # the retry FIRED: the deterministic pass ran again (and failed again)
+        self.assertFalse(self.fire(obj, gen))
+        self.assertEqual(len(obj.guard.find("offline-compact:failed")), failures + 1)
+        self.assertEqual(obj.offline_compact_retry_count, 2)
+        self.assertTrue(obj.offline_retry_timer)  # retry 2 armed by the new failure
+
+    def test_channel_delivered_prompt_marks_the_seat_active_and_cancels_the_retry(self):
+        harness = self.failing_harness()
+        obj = harness.obj
+        obj.hold_timer = None
+        obj.dialog_timer = None
+        # a normal Stop boundary first (resets the transcript cursor to the end)
+        reply = obj._handle_event(
+            {
+                "kind": "event",
+                "channel": obj.channel,
+                "event": "stop",
+                "session_id": obj.session_id,
+                "stop_hook_active": False,
+            }
+        )
+        self.assertTrue(reply.get("ok"))
+        obj.transcript_quiescence_deadline = None
+        # a failure arms the retry (cache made cold, as the Stop boundary left it)
+        obj.last_normal_stop = time.time() - 100
+        obj.last_lifecycle_activity = time.time() - 100
+        self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+        self.assertTrue(obj.offline_retry_timer)
+        self.assertIsNotNone(obj.timer_deadline)
+        # a channel-delivered prompt arrives as a transcript user record with an
+        # inbound channel tag -- no UserPromptSubmit hook fires for it
+        with harness.transcript.open("a", encoding="utf-8") as stream:
+            stream.write(
+                json.dumps(
+                    {
+                        "type": "user",
+                        "uuid": str(uuid.uuid4()),
+                        "channel": "telegram",
+                        "message": {"role": "user", "content": "operator ping"},
+                    }
+                )
+                + "\n"
+            )
+        obj._tail_transcript()
+        # the seat is now ACTIVE with an open turn: the gate can no longer see
+        # it as idle mid-conversation (the 30 Nov ~00:00 shape)
+        self.assertEqual(obj.status, "active")
+        self.assertTrue(obj.turn_open)
+        self.assertFalse(obj.activity_only_active)
+        self.assertIn("channel-prompt-turn-open", obj.guard.names())
+        # the pending retry was cancelled by the activity
+        self.assertIsNone(obj.timer_deadline)
+        self.assertFalse(obj.offline_retry_timer)
+        # and even a fired generation is refused as session-active, not run
+        failures = len(obj.guard.find("offline-compact:failed"))
+        self.assertFalse(self.fire(obj, obj.timer_generation))
+        self.assertEqual(obj.last_gate_rejection_reason, "session-active")
+        self.assertEqual(len(obj.guard.find("offline-compact:failed")), failures)
+        self.assertEqual(read_written(harness.read_fd), b"")
+
+    def test_offline_retry_continuous_idle_gate_reasons(self):
+        import types
+        from unittest import mock
+
+        mod = self.settings
+        base = dict(
+            session_id="s",
+            completed_turn_epoch=3,
+            turn_open=False,
+            last_normal_stop=1000.0,
+            last_local_input=None,
+            last_lifecycle_activity=1000.0,
+            transcript_activity_at=None,
+            cache_idle_seconds=60.0,
+            offline_retry_armed_at=1010.0,
+            offline_retry_armed_epoch=("s", 3),
+        )
+
+        def owner(**overrides):
+            return types.SimpleNamespace(**{**base, **overrides})
+
+        with mock.patch.object(mod, "time") as clock:
+            clock.time.return_value = 1070.0  # full 60 s window elapsed
+            self.assertEqual(mod.offline_retry_continuous_idle(owner()), (True, "continuous-idle"))
+            clock.time.return_value = 1030.0  # window still open at fire time
+            self.assertEqual(
+                mod.offline_retry_continuous_idle(owner()), (False, "idle-window-open")
+            )
+        self.assertEqual(
+            mod.offline_retry_continuous_idle(owner(offline_retry_armed_at=None)),
+            (False, "not-armed"),
+        )
+        self.assertEqual(
+            mod.offline_retry_continuous_idle(owner(offline_retry_armed_epoch=("s", 4))),
+            (False, "epoch-changed"),
+        )
+        self.assertEqual(
+            mod.offline_retry_continuous_idle(owner(completed_turn_epoch=4)),
+            (False, "epoch-changed"),
+        )
+        self.assertEqual(
+            mod.offline_retry_continuous_idle(owner(turn_open=True)), (False, "turn-open")
+        )
+        self.assertEqual(
+            mod.offline_retry_continuous_idle(owner(last_lifecycle_activity=1020.0)),
+            (False, "activity-last_lifecycle_activity"),
+        )
+        self.assertEqual(
+            mod.offline_retry_continuous_idle(owner(last_local_input=1020.0)),
+            (False, "activity-last_local_input"),
+        )
+        self.assertEqual(
+            mod.offline_retry_continuous_idle(owner(transcript_activity_at=1020.0)),
+            (False, "activity-transcript_activity_at"),
+        )
+        self.assertEqual(
+            mod.offline_retry_continuous_idle(owner(last_normal_stop=1020.0)),
+            (False, "activity-last_normal_stop"),
+        )
+        self.assertEqual(
+            mod.offline_retry_continuous_idle(owner(cache_idle_seconds=None)),
+            (False, "window-unmeasured"),
+        )
+
+
+
+
+
 class StubRanker:
     """A deterministic relevance selector for tests (no endpoint, no guessing)."""
 
@@ -13262,11 +15473,373 @@ class StopFailureOwnershipTests(AlarmLeakGuard):
             child_tty="pty", child_tty_device=1, _guard_offline=lambda *a, **k:None,
             _detach_master_fd=lambda:self.fail("failed stop detached a live PTY"))
         ticks = itertools.count(0, 100)
+        owner._exit_via_pty = lambda pid: {"sent": False, "dialog": False, "choice": None}
         with patch.object(warm, "child_alive", return_value=True), \
              patch.object(warm.os, "killpg"), patch.object(warm.os, "waitpid", return_value=(0,0)), \
              patch.object(warm, "monotonic", side_effect=lambda:next(ticks)):
             self.assertFalse(warm.Supervisor._stop_child_for_relaunch(owner))
         self.assertEqual((owner.pid, owner.master_fd, owner.child_tty), (42, 8, "pty"))
+
+
+class Round11QueuedItemsTests(AlarmLeakGuard):
+    """Round 11 queue (Telegram 11314 / 11351, ruling R-0069): the relaunch
+    enumerates the child's background shells (processes plus the task output
+    files) into the handover note and the guard log, sends /exit and answers
+    the background-work dialog ONLY with 'Exit and stop tasks'; compaction
+    always runs inside the cache window (no deferral for background shells or
+    agents); the official per-seat native-compaction fallback refuses quietly
+    as 'native-fallback', exempt from the recheck, the stalled alarm and the
+    compact_boundary tripwire, with a launch guard line and a names listing."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "claude_warm_round11_queue")
+        cls.module = cls.warm._offline_compact_module()
+        assert cls.module is not None and cls.module.__file__ == str(MODULE)
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.directory.name)
+        self.harnesses = []
+
+    def tearDown(self):
+        for harness in self.harnesses:
+            harness.close()
+        self.directory.cleanup()
+
+    def harness(self, **kwargs) -> Harness:
+        harness = Harness(self.warm, self.tmp, **kwargs)
+        self.harnesses.append(harness)
+        return harness
+
+    # -- the /exit dialog (fake pane) ---------------------------------------
+
+    def _pane(self):
+        import socket
+        pane, fake = socket.socketpair()
+        self.addCleanup(pane.close)
+        self.addCleanup(fake.close)
+        return pane, fake
+
+    def _pane_owner(self, pane):
+        """A SimpleNamespace owner with the real _exit_via_pty/_pty_drain bound."""
+        import types
+        warm = self.warm
+        owner = types.SimpleNamespace(pid=os.getpid(), master_fd=pane.fileno())
+        owner._exit_via_pty = types.MethodType(warm.Supervisor._exit_via_pty, owner)
+        owner._pty_drain = types.MethodType(warm.Supervisor._pty_drain, owner)
+        return owner
+
+    def _read_pane(self, fake) -> bytes:
+        fake.setblocking(False)
+        written = b""
+        try:
+            while True:
+                chunk = fake.recv(4096)
+                if not chunk:
+                    break
+                written += chunk
+        except BlockingIOError:
+            pass
+        return written
+
+    def test_exit_dialog_is_answered_exit_and_stop_tasks_never_background(self):
+        import threading
+        warm = self.warm
+        pane, fake = self._pane()
+        owner = self._pane_owner(pane)
+        dialog = (
+            b"Background work is running \xe2\x80\xa6  "
+            b"1. Exit and stop tasks  2. Move to background and exit  3. Stay"
+        )
+
+        def feed():
+            try:
+                fake.sendall(dialog)
+            except OSError:
+                pass
+
+        thread = threading.Thread(target=feed)
+        thread.start()
+        self.addCleanup(thread.join, 2.0)
+        with mock.patch.object(warm, "OFFLINE_COMPACT_STOP_GRACE_SECONDS", 0.6):
+            report = warm.Supervisor._exit_via_pty(owner, os.getpid())
+        written = self._read_pane(fake)
+        self.assertTrue(report["sent"])
+        self.assertTrue(report["dialog"])
+        self.assertEqual(report["choice"], "exit-and-stop-tasks")
+        self.assertIn(b"/exit\r", written)
+        self.assertIn(b"1\r", written)       # "Exit and stop tasks"
+        self.assertNotIn(b"2\r", written)    # never "Move to background"
+
+    def test_exit_without_dialog_sends_only_the_exit_command(self):
+        warm = self.warm
+        pane, fake = self._pane()
+        owner = self._pane_owner(pane)
+        with mock.patch.object(warm, "OFFLINE_COMPACT_STOP_GRACE_SECONDS", 0.2):
+            report = warm.Supervisor._exit_via_pty(owner, os.getpid())
+        written = self._read_pane(fake)
+        self.assertEqual(written, b"/exit\r")
+        self.assertTrue(report["sent"])
+        self.assertFalse(report["dialog"])
+        self.assertIsNone(report["choice"])
+
+    def test_relaunch_asks_exit_and_logs_the_dialog_choice_never_background(self):
+        import itertools
+        import threading
+        import types
+        warm = self.warm
+        pane, fake = self._pane()
+        events = []
+        state = {"alive": True}
+
+        def fake_alive(pid):
+            return state["alive"]
+
+        received = []
+
+        dialog = (
+            b"Background work is running \xe2\x80\xa6  "
+            b"1. Exit and stop tasks  2. Move to background and exit  3. Stay"
+        )
+
+        def feed():
+            # the fake pane paints the dialog, then "exits" once the
+            # supervisor answers option 1
+            data = b""
+            fake.settimeout(2.0)
+            try:
+                fake.sendall(dialog)
+                while b"1\r" not in data:
+                    chunk = fake.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                    received.append(chunk)
+            except OSError:
+                pass
+            state["alive"] = False
+
+        thread = threading.Thread(target=feed)
+        thread.start()
+        self.addCleanup(thread.join, 3.0)
+        owner = types.SimpleNamespace(
+            pid=os.getpid(), master_fd=pane.fileno(), child_status=None,
+            child_tty=None, child_tty_device=None, last_exit_dialog=None,
+            _guard_offline=lambda *a, **k: None,
+            _guard_log=lambda event, **fields: events.append((event, fields)),
+            _detach_master_fd=lambda: None,
+        )
+        owner._exit_via_pty = types.MethodType(warm.Supervisor._exit_via_pty, owner)
+        owner._pty_drain = types.MethodType(warm.Supervisor._pty_drain, owner)
+        ticks = itertools.count(0, 0.05)
+        with mock.patch.object(warm, "child_alive", fake_alive), \
+             mock.patch.object(warm.os, "killpg"), \
+             mock.patch.object(warm.os, "waitpid", return_value=(0, 0)), \
+             mock.patch.object(warm, "monotonic", side_effect=lambda: next(ticks)), \
+             mock.patch.object(warm, "OFFLINE_COMPACT_STOP_GRACE_SECONDS", 2.0):
+            ok = warm.Supervisor._stop_child_for_relaunch(owner)
+        written = b"".join(received)
+        self.assertTrue(ok)
+        self.assertIn(b"/exit\r", written)
+        self.assertIn(b"1\r", written)
+        self.assertNotIn(b"2\r", written)
+        dialog_events = [fields for event, fields in events if event == "exit-dialog"]
+        self.assertEqual(len(dialog_events), 1)
+        self.assertTrue(dialog_events[0]["dialog"])
+        self.assertEqual(dialog_events[0]["choice"], "exit-and-stop-tasks")
+        self.assertEqual(owner.last_exit_dialog["choice"], "exit-and-stop-tasks")
+
+    # -- the background-shell handover record --------------------------------
+
+    def test_background_handover_records_alive_state_and_task_output_files(self):
+        import types
+        warm = self.warm
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        child = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        try:
+            obj.pid = os.getpid()  # the sleep runs as a descendant of it
+            obj.status = "active"
+            obj.activity_only_active = True  # only a background Notification
+            obj.turn_open = False
+            obj.cache_idle_seconds = 60
+            obj.last_normal_stop = time.time() - 100  # cold cache: due
+            # hermetic task output files under a fake home
+            home = self.tmp / "home"
+            task = home / ".claude" / "tasks" / "task-xyz"
+            task.mkdir(parents=True)
+            (task / "1.json").write_text(
+                "\n".join("output line %d" % index for index in range(30)) + "\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(warm.pathlib.Path, "home", return_value=home):
+                self.assertTrue(obj.attempt(obj.timer_generation))
+            tasks = obj.guard.find("offline-compact:background-tasks")[0]["tasks"]
+            processes = [item for item in tasks if item.get("kind") == "process"]
+            self.assertTrue(any(
+                item["alive"] and "sleep" in item["command"]
+                and item["output_path"] is None and item["tail"] == []
+                for item in processes
+            ), tasks)
+            outputs = [item for item in tasks if item.get("kind") == "task-output"]
+            self.assertEqual(len(outputs), 1)
+            self.assertTrue(outputs[0]["output_path"].endswith("task-xyz/1.json"))
+            self.assertEqual(outputs[0]["command"], "task-xyz")
+            self.assertEqual(len(outputs[0]["tail"]), 20)  # the last 20 lines
+            self.assertEqual(outputs[0]["tail"][-1], "output line 29")
+            notes = list((self.tmp / "state").rglob("handover.json"))
+            self.assertEqual(len(notes), 1)
+            note = json.loads(notes[0].read_text(encoding="utf-8"))
+            self.assertEqual(note["schema"], "dotcortex.compaction-handover.v2")
+            self.assertEqual(note["exit_dialog"], "exit-and-stop-tasks")
+            self.assertEqual(note["tasks"], tasks)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+
+    def test_compaction_runs_inside_the_cache_window_despite_background_work(self):
+        # No deferral for background shells or agents: a seat active only via
+        # a background task still compacts when the cache window went cold.
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        child = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        try:
+            obj.pid = os.getpid()
+            obj.status = "active"
+            obj.activity_only_active = True
+            obj.turn_open = False
+            obj.cache_idle_seconds = 60
+            obj.last_normal_stop = time.time() - 100  # cold: due inside the window
+            self.assertTrue(obj.attempt(obj.timer_generation))
+            trigger = obj.guard.find("offline-compact:trigger")[-1]
+            self.assertTrue(trigger["due"])
+            self.assertEqual(trigger["trigger"], "cache-cold")
+            self.assertIn("offline-compact:relaunched", obj.guard.names())
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+
+    # -- the official per-seat native-compaction fallback --------------------
+
+    def test_native_fallback_names_env_and_state_listing(self):
+        warm = self.warm
+        with tempfile.TemporaryDirectory() as directory:
+            names = Path(directory) / "native-compaction-fallback"
+            names.write_text("Auryn\nFable\n\n", encoding="utf-8")
+            with mock.patch.object(warm, "NATIVE_COMPACTION_FALLBACK_FILE", names):
+                self.assertEqual(warm.native_compaction_fallback_names(), ["auryn", "fable"])
+                with mock.patch.dict(os.environ, {"CLAUDE_WARM_HERDR_AGENT": "Auryn"}):
+                    self.assertTrue(warm._native_compaction_fallback())
+                with mock.patch.dict(os.environ, {"CLAUDE_WARM_HERDR_AGENT": "opus"}):
+                    self.assertFalse(warm._native_compaction_fallback())
+            with mock.patch.dict(os.environ, {"CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK": "1"}):
+                self.assertTrue(warm._native_compaction_fallback())
+        # the status/daily pass reads these keys from the supervisor state
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        obj.socket_path = self.tmp / "control.sock"
+        obj.guard_log_path = self.tmp / "guard.jsonl"
+        obj.debug_log_path = None
+        obj.herdr = type("Herdr", (), {"state": lambda self: {}, "agent": ""})()
+        obj.preservation_federation = type("Fed", (), {"state": lambda self: {}})()
+        for name, value in (
+            ("channel_specs", ()), ("channel_health", {}), ("channel_marker_seen", False),
+            ("channel_turn_seen", False), ("channel_attach_checked", None),
+            ("channel_attach_deadline", None), ("accepted_development_channels", ()),
+            ("development_channel_accept_deadline", None),
+            ("development_channel_accepted_at", None), ("last_channel_activity", None),
+            ("last_channel_death", None), ("last_channel_event", None),
+            ("last_local_input_classification", None), ("last_rearm_reason", None),
+            ("preservation_expected_epoch", None), ("preservation_failure", None),
+            ("preservation_reservation_id", None),
+            ("recovery_attempts", 0), ("recovery_reload_attempted", False),
+            ("screen_state", None), ("status_timestamp", None),
+            ("status_snapshot_epoch", None), ("status_snapshot_error_epoch", None),
+            ("cache_profile_requested", None), ("transcript_quiescence_at", None),
+        ):
+            if not hasattr(obj, name):
+                setattr(obj, name, value)
+        for _attempt in range(40):
+            try:
+                state = obj.state()
+                break
+            except AttributeError as error:
+                # the Harness fakes __init__; fill whatever state() still names
+                setattr(obj, str(error).split("'")[-2], None)
+        else:
+            self.fail("state() kept missing attributes")
+        self.assertIn("native_compaction_fallback", state)
+        self.assertIn("native_compaction_fallback_seats", state)
+        self.assertIsInstance(state["native_compaction_fallback_seats"], list)
+
+    def test_native_fallback_launch_guard_line_and_byte_exact_argv(self):
+        warm = self.warm
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        # off by default: no guard line
+        obj._log_native_fallback_launch()
+        self.assertEqual(obj.guard.find("native-fallback:on"), [])
+        with mock.patch.object(warm, "NATIVE_COMPACTION_FALLBACK", True):
+            obj._log_native_fallback_launch()
+            events = obj.guard.find("native-fallback:on")
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["seat"], obj.channel)
+            # the child keeps the launcher's argv byte for byte (no forced
+            # compaction-keys --settings)
+            self.assertEqual(obj._child_argv(), ["claude", "--resume", SESSION])
+
+    def test_native_fallback_refusal_is_exempt_and_never_injects_compact(self):
+        warm = self.warm
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        obj.cache_idle_seconds = 60
+        obj.last_normal_stop = time.time() - 100  # cold: due
+        with mock.patch.object(warm, "NATIVE_COMPACTION_FALLBACK", True):
+            self.assertFalse(obj.attempt(obj.timer_generation))
+            refused = obj.guard.find("offline-compact:refused")
+            self.assertEqual([item["reason"] for item in refused], ["native-fallback"])
+            # exempt from the 60 s refusal recheck and from the stall marker
+            self.assertEqual(obj.offline_refusal_recheck_count, 0)
+            self.assertIsNone(obj.timer_deadline)
+            self.assertIsNone(obj.offline_stall_due_at)
+            # no path answers it with a supervisor-issued /compact
+            self.assertEqual(read_written(harness.read_fd), b"")
+            # the stalled alarm stays silent for this reason
+            obj.last_gate_rejection_reason = "native-fallback"
+            obj.offline_stall_due_at = time.time() - warm.OFFLINE_STALL_SECONDS - 30
+            obj._check_offline_stall()
+            self.assertEqual(obj.guard.find("offline-compact:stalled"), [])
+            self.assertIsNone(obj.offline_stall_due_at)
+        self.assertIn("native-fallback", warm.OFFLINE_COMPACT_REFUSALS)
+
+    def test_native_fallback_compact_boundary_is_never_a_tripwire(self):
+        warm = self.warm
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        size_before = harness.transcript.stat().st_size
+        boundary = {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "uuid": str(uuid.uuid4()),
+            "parentUuid": None,
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
+            "compactMetadata": {"postTokens": 4321},
+        }
+        with harness.transcript.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(boundary) + "\n")
+        obj.transcript_inode = harness.transcript.stat().st_ino
+        obj.transcript_offset = size_before
+        with mock.patch.object(warm, "NATIVE_COMPACTION_FALLBACK", True):
+            obj._tail_transcript()
+        # expected on a fallback seat: logged once, never gate-blocking
+        self.assertEqual(len(obj.guard.find("native-fallback:compact-boundary")), 1)
+        self.assertFalse(obj.transcript_gate_blocked)
+        self.assertEqual(obj.post_compact_baseline_tokens, 4321)
 
 
 class CapacityTriggerTests(AlarmLeakGuard):
@@ -13526,6 +16099,174 @@ class CapacityTriggerTests(AlarmLeakGuard):
                 outcome,reason=self.warm.Supervisor._offline_compact_attempt(owner)
             self.assertEqual((outcome,reason),("refused","pending-input-or-pty"),patch)
             self.assertNotIn("start",events,patch)
+
+
+class Round7IdleNeverSilentlySkippedTests(AlarmLeakGuard):
+    """Round 7 (Telegram 11235): a refused idle compaction re-checks until it
+    runs; hold-denied and background work never wedge the seat active; a seat
+    armed and due but unrun past OFFLINE_STALL_SECONDS raises one alert."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "claude_warm_round7")
+        cls.module = cls.warm._offline_compact_module()
+        assert cls.module is not None and cls.module.__file__ == str(MODULE)
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.directory.name)
+        self.harnesses = []
+
+    def tearDown(self):
+        for harness in self.harnesses:
+            harness.close()
+        self.directory.cleanup()
+
+    def harness(self, **kwargs) -> Harness:
+        harness = Harness(self.warm, self.tmp, **kwargs)
+        self.harnesses.append(harness)
+        return harness
+
+    def test_hold_denied_turn_end_leaves_status_idle_and_arms_the_next_timer(self):
+        # The measured failure (Auryn, 29 Nov): a turn ended by a timed-out
+        # approval fires no Stop; the seat must still return to idle and arm.
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        obj.status = "active"
+        obj.turn_open = True  # the denied turn's prompt-submit
+        obj.cache_idle_seconds = 60
+        obj.last_normal_stop = time.time() - 100
+        obj._mark_turn_ended("hold-denied")
+        self.assertEqual(obj.status, "idle")
+        self.assertFalse(obj.turn_open)
+        self.assertFalse(obj.activity_only_active)
+        self.assertIn("offline-compact:turn-ended", obj.guard.names())
+        self.assertIsNotNone(obj.transcript_quiescence_deadline)
+        # the normal quiescence path arms the next timer
+        obj._complete_transcript_quiescence()
+        self.assertIsNotNone(obj.timer_deadline)
+        self.assertEqual(obj.timer_kind, "compact")
+        self.assertIn("armed", obj.guard.names())
+
+    def test_live_background_bash_child_does_not_block_the_run(self):
+        # A background shell in the child's process tree (and the Notification
+        # that reports it) must not keep the seat active for compaction; the
+        # relaunch records it in the guard log and the handover note.
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        child = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        try:
+            obj.pid = os.getpid()  # the sleep runs as a descendant of it
+            obj.status = "active"
+            obj.activity_only_active = True  # only a background Notification
+            obj.turn_open = False
+            obj.cache_idle_seconds = 60
+            obj.last_normal_stop = time.time() - 100  # cold cache: due
+            self.assertTrue(obj.attempt(obj.timer_generation))
+            tasks = obj.guard.find("offline-compact:background-tasks")
+            self.assertEqual(len(tasks), 1, obj.guard.events)
+            named = tasks[0]["tasks"]
+            self.assertTrue(any("sleep" in item["command"] for item in named), named)
+            self.assertEqual(tasks[0]["count"], len(named))
+            relaunched = obj.guard.find("offline-compact:relaunched")
+            self.assertEqual(len(relaunched), 1)
+            self.assertEqual(relaunched[0]["background_tasks"], named)
+            notes = list((self.tmp / "state").rglob("handover.json"))
+            self.assertEqual(len(notes), 1)
+            note = json.loads(notes[0].read_text(encoding="utf-8"))
+            self.assertEqual(note["ended_by"], "offline-compaction-relaunch")
+            self.assertEqual(note["tasks"], named)
+            self.assertEqual(len(obj.launches), 1)
+            self.assertEqual(read_written(harness.read_fd), b"")
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+
+    def test_session_active_refusal_rechecks_and_runs_once_idle(self):
+        # A fired timer refused with session-active is never terminal: it
+        # re-checks (each reason logged once) and runs once the turn ends.
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        obj.status = "active"
+        obj.turn_open = True  # a genuinely open turn
+        obj.cache_idle_seconds = 60
+        obj.last_normal_stop = time.time() - 100  # cold: due
+        self.assertFalse(obj.attempt(obj.timer_generation))
+        refused = obj.guard.find("offline-compact:refused")
+        self.assertEqual([r["reason"] for r in refused], ["session-active"])
+        self.assertEqual(obj.offline_refusal_recheck_count, 1)
+        self.assertIsNotNone(obj.timer_deadline)
+        self.assertEqual(obj.timer_kind, "compact")
+        rearmed = [f for e, f in obj.guard.events if e == "rearmed"]
+        self.assertTrue(rearmed and rearmed[-1]["reason"].startswith("offline-compact-recheck:"))
+        # the re-check fires (the run loop clears the one-shot timer first) and
+        # is refused again: the same reason is NOT logged twice
+        obj.timer_deadline = None
+        obj.timer_kind = None
+        self.assertFalse(obj.attempt(obj.timer_generation))
+        refused = obj.guard.find("offline-compact:refused")
+        self.assertEqual([r["reason"] for r in refused], ["session-active"])
+        self.assertEqual(obj.offline_refusal_recheck_count, 2)
+        # the turn ends (Stop boundary / hold-denied): the re-check now runs
+        obj.status = "idle"
+        obj.turn_open = False
+        obj.timer_deadline = None
+        obj.timer_kind = None
+        self.assertTrue(obj.attempt(obj.timer_generation))
+        self.assertIn("offline-compact:relaunched", obj.guard.names())
+        self.assertEqual(len(harness.installed_sessions()), 1)
+        self.assertEqual(read_written(harness.read_fd), b"")
+
+    def test_size_trigger_at_eighty_percent_refused_once_then_runs_on_recheck(self):
+        # The 80% size trigger gets the same rule: refused once (pending
+        # input), then it runs on the re-check.
+        harness = self.harness(mode="deterministic", tokens=170_000)
+        obj = harness.obj
+        obj.current_context_window_tokens = 200_000  # 80% = 160_000
+        obj.cache_idle_seconds = 3300  # warm cache: only the size trigger is due
+        obj.last_normal_stop = time.time() - 30
+        obj.mailcortex_input_dirty = True  # queued input refuses the pass
+        self.assertFalse(obj.attempt(obj.timer_generation))
+        refused = obj.guard.find("offline-compact:refused")
+        self.assertEqual([r["reason"] for r in refused], ["pending-input-or-pty"])
+        self.assertEqual(obj.offline_refusal_recheck_count, 1)
+        self.assertIsNotNone(obj.timer_deadline)
+        self.assertEqual(obj.timer_kind, "compact")
+        # the re-check fires with the input gone: the size trigger runs
+        obj.mailcortex_input_dirty = False
+        obj.timer_deadline = None
+        obj.timer_kind = None
+        self.assertTrue(obj.attempt(obj.timer_generation))
+        trigger = obj.guard.find("offline-compact:trigger")[-1]
+        self.assertTrue(trigger["due"])
+        self.assertEqual(trigger["trigger"], "size-trigger")
+        self.assertEqual(len(harness.installed_sessions()), 1)
+        self.assertEqual(read_written(harness.read_fd), b"")
+
+    def test_stalled_alarm_fires_once(self):
+        # Armed and due but unrun past OFFLINE_STALL_SECONDS: exactly one
+        # offline-compact:stalled operator alert, with the last refusal reason.
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        self.assertIn("offline-compact:stalled", self.warm.OPERATOR_ALERT_EVENTS)
+        obj.offline_stall_due_at = time.time() - self.warm.OFFLINE_STALL_SECONDS - 30
+        obj.last_gate_rejection_reason = "session-active"
+        obj.offline_refusal_recheck_count = 3
+        obj._check_offline_stall()
+        stalled = obj.guard.find("offline-compact:stalled")
+        self.assertEqual(len(stalled), 1)
+        self.assertEqual(stalled[0]["reason"], "session-active")
+        self.assertEqual(stalled[0]["rechecks"], 3)
+        self.assertGreater(stalled[0]["stalled_seconds"], self.warm.OFFLINE_STALL_SECONDS)
+        # a second tick does not raise a second alarm
+        obj._check_offline_stall()
+        self.assertEqual(len(obj.guard.find("offline-compact:stalled")), 1)
+        # a not-yet-stalled timer stays quiet
+        obj.offline_stall_due_at = time.time() - 1
+        obj._check_offline_stall()
+        self.assertEqual(len(obj.guard.find("offline-compact:stalled")), 1)
 
 
 if __name__ == "__main__":
@@ -14657,9 +17398,13 @@ def size_due(owner) -> bool:
 
 
 def schedule_size_compaction(owner):
-    """Shorten the existing timer at a genuine idle Stop; retain retry bounds."""
+    """Shorten the existing timer at a genuine idle Stop; retain retry bounds.
+
+    Round 7: the seat must be idle for compaction (Stop boundary + safety
+    checks), not merely ``status == "idle"`` -- background activity alone does
+    not block the size trigger either."""
     if not (getattr(owner, "enabled", False) and getattr(owner, "dirty", False)
-            and getattr(owner, "status", None) == "idle"
+            and seat_idle_for_compaction(owner)
             and getattr(owner, "last_normal_stop", None)
             and getattr(owner, "completed_turn_epoch", 0) > 0
             and getattr(owner, "offline_size_attempt_epoch", None) != (owner.session_id, owner.completed_turn_epoch)
@@ -14796,6 +17541,26 @@ def _input_veto(owner, condition: str) -> None:
             pass
 
 
+def seat_idle_for_compaction(owner) -> bool:
+    """Round 7 (Telegram 11235): idle for compaction is the Stop boundary plus
+    the safety checks -- NOT background work.
+
+    A seat whose ``active`` status comes only from non-turn activity (a
+    background Bash shell's, Monitor task's or background agent's
+    Notification hook) counts as idle; a genuinely open turn
+    (``turn_open``) does not.  Unknown owners fail closed: an ``active``
+    status without the activity-only marker is treated as a live turn.
+    """
+    status = getattr(owner, "status", None)
+    if status == "idle":
+        return True
+    if status != "active":
+        return False
+    return bool(getattr(owner, "activity_only_active", False)) and not bool(
+        getattr(owner, "turn_open", False)
+    )
+
+
 def owner_input_quiet(owner):
     """Check draft and pending input before synchronous paging work starts.
 
@@ -14804,10 +17569,14 @@ def owner_input_quiet(owner):
     ``no-classifier``, ``draft`` (the prompt box is not empty),
     ``pty-not-owned``, ``pty-readable`` (select(0) saw PTY output) or
     ``error:<TypeName>``.
+
+    Round 7: ``status-not-idle`` fires only when the seat is not idle for
+    compaction (see seat_idle_for_compaction); background work alone does
+    not veto.
     """
     try:
         classifier = getattr(owner, "screen_classifier", None)
-        if getattr(owner, "status", None) != "idle":
+        if not seat_idle_for_compaction(owner):
             _input_veto(owner, "status-not-idle")
             return False
         if getattr(owner, "mailcortex_input_dirty", False):
@@ -14846,7 +17615,10 @@ def source_still_current(owner, source, digest, epoch):
     try:
         if epoch != (owner.session_id, owner.pid, owner.timer_generation, owner._idle_anchor()):
             return False
-        if (owner.status == "active" or getattr(owner, "mailcortex_input_dirty", False)
+        # Round 7: only a genuinely open turn (not background activity) vetoes
+        # adoption here.
+        if (not seat_idle_for_compaction(owner)
+                or getattr(owner, "mailcortex_input_dirty", False)
                 or hashlib.sha256(source.read_bytes()).digest() != digest):
             return False
         classifier = getattr(owner, "screen_classifier", None)
@@ -14897,7 +17669,7 @@ def _child_alive(pid) -> bool:
 
 
 def schedule_offline_retry(owner, delays) -> bool:
-    """D4a: arm the next bounded retry of a FAILED deterministic pass.
+    """D4a + round 9 (R-0069): arm the next bounded retry of a FAILED pass.
 
     Re-arm once after delays[0] (60 s), then once after delays[1] (600 s), then
     stop: the count is never above len(delays) until a new Stop resets
@@ -14905,7 +17677,15 @@ def schedule_offline_retry(owner, delays) -> bool:
     through the supervisor's attempt(purpose="compact"), i.e. the deterministic
     pass only.  Every failure has already logged offline-compact:failed before
     this runs.  Returns True when a retry was armed.
+
+    Round 9 (R-0069, Telegram 11257): the armed retry is NOT a fixed clock.  It
+    may fire only after CONTINUOUS idle since it was armed -- the arming context
+    (wall time, completed-turn epoch) is recorded here and the fire path asks
+    offline_retry_continuous_idle() before running anything.  Any activity
+    cancels the armed timer (cancel() clears owner.offline_retry_timer); the
+    next Stop re-arms the normal idle timer and resets the budget.
     """
+    owner.offline_retry_timer = False
     count = int(getattr(owner, "offline_compact_retry_count", 0))
     if count >= len(delays):
         return False
@@ -14923,6 +17703,14 @@ def schedule_offline_retry(owner, delays) -> bool:
         return False
     delay = float(delays[count])
     owner.offline_compact_retry_count = count + 1
+    # Round 9 (R-0069): the fire path re-checks continuous idle against this
+    # arming context; a retry never runs on the delay alone.
+    owner.offline_retry_armed_at = time.time()
+    owner.offline_retry_armed_epoch = (
+        getattr(owner, "session_id", None),
+        getattr(owner, "completed_turn_epoch", None),
+    )
+    owner.offline_retry_timer = True
     reason = f"offline-compact-retry:{count + 1}"
     owner.timer_generation = int(getattr(owner, "timer_generation", 0)) + 1
     owner.timer_deadline = time.time() + delay
@@ -14938,6 +17726,140 @@ def schedule_offline_retry(owner, delays) -> bool:
         delay=int(delay),
         retry=count + 1,
         max_retries=len(delays),
+        rearm_count=owner.rearm_count,
+    )
+    owner._write_state()
+    return True
+
+
+def _retry_activity_anchor(owner) -> float | None:
+    """The most recent activity of any kind that moves the idle window.
+
+    Same four anchors the supervisor's own _idle_anchor() uses, recomputed here
+    so a plain owner (a test fixture) needs no supervisor method.
+    """
+    values = []
+    for name in (
+        "last_normal_stop",
+        "last_local_input",
+        "last_lifecycle_activity",
+        "transcript_activity_at",
+    ):
+        value = getattr(owner, name, None)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            values.append(float(value))
+    return max(values) if values else None
+
+
+def offline_retry_continuous_idle(owner) -> tuple[bool, str]:
+    """Round 9 (R-0069, Telegram 11257): may the armed failure retry fire NOW?
+
+    A failure retry runs only after continuous idle since it was armed:
+
+    * the completed-turn epoch is unchanged (no new Stop, no prompt-submit
+      since arming) -- "epoch-changed";
+    * no turn is open, and no session/lifecycle, transcript or terminal input
+      activity happened after the arming instant -- "turn-open" /
+      "activity-<anchor>";
+    * the FULL idle window has elapsed at fire time, the same window a fresh
+      idle trigger waits for -- "idle-window-open" (or "window-unmeasured"
+      when the window cannot be proven, failing closed).
+
+    Returns (True, "continuous-idle") only when all three hold.
+    """
+    armed_at = getattr(owner, "offline_retry_armed_at", None)
+    armed_epoch = getattr(owner, "offline_retry_armed_epoch", None)
+    if not isinstance(armed_at, (int, float)) or isinstance(armed_at, bool) or armed_epoch is None:
+        return False, "not-armed"
+    if armed_epoch != (
+        getattr(owner, "session_id", None),
+        getattr(owner, "completed_turn_epoch", None),
+    ):
+        return False, "epoch-changed"
+    if getattr(owner, "turn_open", False):
+        return False, "turn-open"
+    for name in (
+        "last_lifecycle_activity",
+        "last_local_input",
+        "transcript_activity_at",
+        "last_normal_stop",
+    ):
+        value = getattr(owner, name, None)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > armed_at:
+            return False, "activity-" + name
+    window = getattr(owner, "cache_idle_seconds", None)
+    if not isinstance(window, (int, float)) or isinstance(window, bool) or window <= 0:
+        return False, "window-unmeasured"
+    anchor = _retry_activity_anchor(owner)
+    if anchor is None or time.time() - anchor < float(window):
+        return False, "idle-window-open"
+    return True, "continuous-idle"
+
+
+REFUSAL_RECHECK_SECONDS_ENV = "CLAUDE_IDLE_COMPACT_REFUSAL_RECHECK_SECONDS"
+
+
+def refusal_recheck_seconds() -> float:
+    """Round 7: how often a refused fired trigger re-checks (default 60 s)."""
+    raw = os.environ.get(REFUSAL_RECHECK_SECONDS_ENV, "").strip()
+    try:
+        value = float(raw) if raw else 60.0
+    except ValueError:
+        value = 60.0
+    return max(0.05, value)
+
+
+def schedule_offline_refusal_recheck(owner) -> bool:
+    """Round 7 (Telegram 11235): arm the next re-check of a REFUSED fired pass.
+
+    A refusal is never terminal.  When an idle or size timer fires and the
+    pass is refused (session-active, already-compacting, no-normal-stop,
+    pending input, ...), the same one-shot compact timer is re-armed after
+    refusal_recheck_seconds() until the pass runs or a genuinely new turn
+    starts (prompt-submit cancels the timer and resets the budget; a new
+    Stop resets it too).  The loop is BOUNDED to the cache window plus one
+    size check: at most ceil(cache_idle_seconds / delay) + 1 re-checks, so a
+    wedged seat cannot loop forever -- OFFLINE_STALL_SECONDS past the fired
+    timer raises one OPERATOR_ALERT instead.  Returns True when armed.
+    """
+    delay = refusal_recheck_seconds()
+    cache_window = float(getattr(owner, "cache_idle_seconds", 0) or 0)
+    if cache_window > 0:
+        max_rechecks = int(cache_window // delay) + 2  # cache window + one size check
+    else:
+        max_rechecks = 2
+    count = int(getattr(owner, "offline_refusal_recheck_count", 0))
+    if count >= max_rechecks:
+        return False
+    pid = getattr(owner, "pid", None)
+    if not (
+        getattr(owner, "enabled", False)
+        and getattr(owner, "dirty", False)
+        and getattr(owner, "status", "") in {"idle", "active"}
+        and not getattr(owner, "compacting", False)
+        and pid
+        and _child_alive(pid)
+        and getattr(owner, "timer_deadline", None) is None
+        and not getattr(owner, "recovery_pending", False)
+    ):
+        return False
+    owner.offline_refusal_recheck_count = count + 1
+    reason = f"offline-compact-recheck:{count + 1}"
+    owner.timer_generation = int(getattr(owner, "timer_generation", 0)) + 1
+    owner.timer_deadline = time.time() + delay
+    owner.timer_kind = "compact"
+    owner.rearm_count = int(getattr(owner, "rearm_count", 0)) + 1
+    owner.last_rearm_reason = reason
+    owner.last_state_transition = f"rearmed:{reason}"
+    owner._debug(f"rearmed channel={reason} delay={delay}")
+    owner._guard_log(
+        "rearmed",
+        kind="compact",
+        reason=reason,
+        delay=round(delay, 3),
+        recheck=count + 1,
+        max_rechecks=max_rechecks,
+        refusal=getattr(owner, "last_gate_rejection_reason", None),
         rearm_count=owner.rearm_count,
     )
     owner._write_state()
