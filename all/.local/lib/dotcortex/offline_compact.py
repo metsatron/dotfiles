@@ -283,6 +283,33 @@ LEDGER_ATTACHMENT_TYPES = frozenset(
     }
 )
 
+# Round 19: attachments that can carry a human word or a file body are never
+# DROPPED (above), but outside the recent tail their long strings may be
+# FOLDED: the whole payload goes byte-exact into the index under r<pos>-att,
+# and each string longer than ATTACHMENT_FOLD_MIN_CHARS becomes one pointer.
+# The payload keeps its keys, nesting and value types, so Claude Code renders
+# it exactly as before, only shorter.  Measured on a real seat: old voice
+# transcripts in hook_additional_context and file bodies were about 45k chars
+# of an under-ceiling floor.
+FOLDABLE_ATTACHMENT_TYPES = frozenset({"hook_additional_context", "file"})
+ATTACHMENT_FOLD_MIN_CHARS = 200
+ATTACHMENT_FOLD_STUB = (
+    "[folded attachment, {chars:,} chars at line {line:,} of {name}; "
+    "byte-exact in the index as {key}]"
+)
+
+
+def fold_attachment_payload(payload, stub: str, min_chars: int = ATTACHMENT_FOLD_MIN_CHARS):
+    """A copy of ``payload`` with every string longer than ``min_chars`` replaced
+    by ``stub``; keys, nesting and value types are kept."""
+    if isinstance(payload, dict):
+        return {key: fold_attachment_payload(value, stub, min_chars) for key, value in payload.items()}
+    if isinstance(payload, list):
+        return [fold_attachment_payload(value, stub, min_chars) for value in payload]
+    if isinstance(payload, str) and len(payload) > min_chars:
+        return stub
+    return payload
+
 
 def attachment_payload(record: dict) -> dict | None:
     """The attachment body of an attachment record, else None."""
@@ -470,35 +497,61 @@ def usage_fit_points(
     return [], "fallback:no-usage-points"
 
 
+FALLBACK_FIXED_OVERHEAD_TOKENS = 45_000
+FALLBACK_CONVERSATION_SLOPE = 1.3
+MIN_CONVERSATION_SLOPE = 1.0
+
+
 def fit_reload_model(
-    points: list[tuple[float, float]], harness_tokens: int,
+    points: list[tuple[float, float]],
+    harness_tokens: int,
+    fixed_overhead_tokens: int | None = None,
 ) -> dict[str, object]:
-    """Fit ``real = F + a * estimated`` or return the mandated sparse fallback."""
-    fallback = {
-        "fixed_overhead_tokens": float(max(int(harness_tokens), 45_000)),
-        "conversation_slope": 1.3,
-        "fit_points": len(points),
-        "fit_residual_tokens": None,
-        "fit_basis": "fallback:too-few-points",
-    }
-    if len(points) < 2:
-        return fallback
-    mean_x = sum(point[0] for point in points) / len(points)
-    mean_y = sum(point[1] for point in points) / len(points)
-    denominator = sum((point[0] - mean_x) ** 2 for point in points)
-    if denominator <= 0:
-        return fallback
-    slope = sum((x - mean_x) * (y - mean_y) for x, y in points) / denominator
-    fixed = mean_y - slope * mean_x
+    """Predict ``real = F + a * estimated`` with F MEASURED, fitting only ``a``.
+
+    Round 19 (R-0069 live acceptance, 2026-12-01): F is never a regression
+    intercept.  On a real 28 MB seat the least-squares intercept came out at
+    -43,364 because every usage point lies far above the size a fold produces
+    (69k-301k est), and the line extrapolated down to the folded 56k
+    predicted 68,925 where the resume billed 131,448.  A fresh one-turn session
+    in the same configuration measured F = 33,147, and F + 1.74 * est predicted
+    that resume within 2%.  So F comes from a measurement of the seat
+    (``fixed_overhead_tokens``), never below the measured harness, and without
+    one the mandated fallback max(harness, 45k) stands.  The slope is then the
+    least-squares fit through ``(est, real - F)``, floored at 1.0, because
+    chars/4 has never over-counted a measured seat.
+    """
+    measured = fixed_overhead_tokens is not None and int(fixed_overhead_tokens) > 0
+    if measured:
+        fixed = float(max(int(fixed_overhead_tokens), int(harness_tokens)))
+        basis = "measured-F"
+    else:
+        fixed = float(max(int(harness_tokens), FALLBACK_FIXED_OVERHEAD_TOKENS))
+        basis = "fallback-F"
+    usable = [(x, y) for x, y in points if x > 0 and y > 0]
+    if len(usable) < 2:
+        # One point is not a slope: the mandated sparse fallback stands.
+        return {
+            "fixed_overhead_tokens": fixed,
+            "conversation_slope": FALLBACK_CONVERSATION_SLOPE,
+            "fit_points": len(points),
+            "fit_residual_tokens": None,
+            "fit_basis": "fallback:too-few-points",
+            "fixed_overhead_measured": measured,
+        }
+    slope = sum(x * (y - fixed) for x, y in usable) / sum(x * x for x, _ in usable)
+    floored = slope < MIN_CONVERSATION_SLOPE
+    slope = max(slope, MIN_CONVERSATION_SLOPE)
     residual = math.sqrt(
-        sum((y - (fixed + slope * x)) ** 2 for x, y in points) / len(points)
+        sum((y - (fixed + slope * x)) ** 2 for x, y in usable) / len(usable)
     )
     return {
         "fixed_overhead_tokens": fixed,
         "conversation_slope": slope,
-        "fit_points": len(points),
+        "fit_points": len(usable),
         "fit_residual_tokens": residual,
-        "fit_basis": "least-squares",
+        "fit_basis": basis + (":slope-floored" if floored else ":slope-fit"),
+        "fixed_overhead_measured": measured,
     }
 
 
@@ -2577,8 +2630,16 @@ def compact(
     group_min_saving_chars: int = POINTER_GROUP_MIN_SAVING_CHARS,
     project: str = "",
     drop_ledger_attachments: bool = True,
+    fixed_overhead_tokens: int | None = None,
+    fold_attachment_content: bool = True,
 ) -> CompactResult:
     """Compact a transcript COPY into ``out``; never mutates ``source``.
+
+    Round 19: ``fixed_overhead_tokens`` is the seat's MEASURED fixed reload
+    (a fresh one-turn session's billed input); see ``fit_reload_model``.
+    ``fold_attachment_content`` folds the content of old
+    FOLDABLE_ATTACHMENT_TYPES records outside the recent tail into pointers,
+    archived byte-exact in the index; the record and its uuid stay.
 
     ``ceiling_tokens`` is the COLD-RELOAD ceiling (70_000 by default) and
     ``harness`` is the measured baseline a resume pays before the conversation
@@ -2677,6 +2738,19 @@ def compact(
 
     visible = view.positions - excluded_positions - ledger_positions
 
+    # Round 19: old FOLDABLE_ATTACHMENT_TYPES records outside the recent tail
+    # have their long strings folded in the write loop below (record and uuid
+    # kept, payload archived byte-exact first).
+    attachment_fold_positions: set[int] = set()
+    if fold_attachment_content:
+        attachment_tail_floor = len(records) - int(keep_recent_records)
+        for position in visible:
+            if position >= attachment_tail_floor or position >= len(records):
+                continue
+            payload = attachment_payload(records[position])
+            if payload is not None and payload.get("type") in FOLDABLE_ATTACHMENT_TYPES:
+                attachment_fold_positions.add(position)
+
     def resolve_parent(parent):
         seen = set()
         while isinstance(parent, str) and parent in dropped_parent and parent not in seen:
@@ -2741,7 +2815,7 @@ def compact(
     # the fixed system/tool/harness prompt as if it were conversation text.
     real_tokens, _newest_usage_basis = newest_usage_tokens(records, visible)
     fit_points, points_basis = usage_fit_points(records, chain_before, chars_per_token)
-    fit = fit_reload_model(fit_points, harness_tokens)
+    fit = fit_reload_model(fit_points, harness_tokens, fixed_overhead_tokens)
     fixed_overhead = float(fit["fixed_overhead_tokens"])
     conversation_slope = float(fit["conversation_slope"])
     predicted_before = fixed_overhead + conversation_slope * tokens_before
@@ -2784,12 +2858,19 @@ def compact(
     candidates = elidable_candidates(
         records, keep_recent_records, stub_over_chars, include_prose=fold_prose
     )
-    # Elision candidates are the VISIBLE records minus every PROTECTED one:
-    # a preserved record, the anchor or a dependency may never be stubbed (D1a).
+    # Elision candidates are the VISIBLE records.  Round 19: a PROTECTED record
+    # (preserved, anchor, dependency) may have its CONTENT stubbed: D1a's rule
+    # is that a preserved UUID must never go missing, and a per-block stub keeps
+    # the record, its uuid, parentUuid, type and tool ids byte-exact.  Measured
+    # on a real seat: the native boundary's 354 preserved records were 120k
+    # chars that no ceiling could reach, and stubbing their content resumed
+    # cleanly (RESUME-OK) and took the billed reload from 132,222 to 90,888.
+    # Range folds still split around protected records, because a range empties
+    # its members and folds their records together.
     candidates = [
         candidate
         for candidate in candidates
-        if candidate.position in visible and candidate.position not in view.protected
+        if candidate.position in visible
     ]
     # The newest carried summary ("This session is being continued...") is the
     # one block that says what the work is. It stays verbatim: a pointer to it
@@ -2884,6 +2965,8 @@ def compact(
     attachment_keys: list[str] = []
     attachment_originals: dict[str, str] = {}
     attachment_dropped_chars = 0
+    attachments_folded = 0
+    attachment_folded_chars = 0
     pointers: list[dict] = []
     relocated_human: list[dict] = []
     folded_prose = 0
@@ -2911,6 +2994,24 @@ def compact(
                     attachment_originals[attachment_key] = json.dumps(record["attachment"])
                     attachment_dropped_chars += attachment_chars(record)
                     continue
+                if position in attachment_fold_positions:
+                    payload = record["attachment"]
+                    original = json.dumps(payload)
+                    attachment_key = "r{}-att".format(position)
+                    stub = ATTACHMENT_FOLD_STUB.format(
+                        chars=len(original), line=line_number,
+                        name=Path(pointer_name).name, key=attachment_key,
+                    )
+                    folded_payload = fold_attachment_payload(payload, stub)
+                    folded_json = json.dumps(folded_payload)
+                    if len(folded_json) < len(original):
+                        # Archived and committed BEFORE the payload shrinks.
+                        index.add(attachment_key, original, line_number)
+                        attachment_keys.append(attachment_key)
+                        attachment_originals[attachment_key] = original
+                        record["attachment"] = folded_payload
+                        attachments_folded += 1
+                        attachment_folded_chars += len(original) - len(folded_json)
                 if dropped_parent:
                     record["parentUuid"] = resolve_parent(record.get("parentUuid"))
                 message = record.get("message")
@@ -3277,6 +3378,8 @@ def compact(
             "attachment_records_dropped": len(ledger_positions),
             "dropped_ledger_uuids": sorted(dropped_parent),
             "attachment_chars_dropped": attachment_dropped_chars,
+            "attachments_folded": attachments_folded,
+            "attachment_chars_folded": attachment_folded_chars,
             "attachment_index_missing": attachment_index_missing[:10],
             "human_words_changed": human_changed,
             "human_words_changed_keys": sorted(set(human_changed_keys)),
@@ -3633,6 +3736,17 @@ def extend_compacted_with_appended_tail(
     if existing_set & pending_uuid_set:
         report["reason"] = "duplicate-uuid"
         return report
+    # Bunta's round-18 land-safety review: the installed file is a NEW
+    # session uuid, so the adopted tail must carry it too (metadata only;
+    # the chain is untouched).  Round 15 had this; round 17 dropped it.
+    session_id = None
+    for record in reversed(existing):
+        value = record.get("sessionId")
+        if isinstance(value, str) and value:
+            session_id = value
+            break
+    if session_id:
+        rewrite_session_id(pending, session_id)
     identities_before = identity_snapshot(existing)
     temporary = compacted.with_name("." + compacted.name + ".tail.tmp")
     try:
