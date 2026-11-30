@@ -5170,6 +5170,9 @@ class Supervisor:
             ceiling_tokens=report.get("ceiling_tokens"),
             ceiling_met=report.get("ceiling_met"),
             tokenizer=report.get("tokenizer"),
+            real_context_tokens=report.get("real_context_tokens"),
+            calibration_k=report.get("calibration_k"),
+            calibrated_total_reload_tokens=report.get("calibrated_total_reload_tokens"),
         )
         if not getattr(result, "ok", False):
             refusal = str(getattr(result, "reason", None) or "compactor-refused")
@@ -5202,12 +5205,20 @@ class Supervisor:
             return "failed", "identity-not-preserved"
         after = report.get("est_tokens_after")
         total = report.get("total_reload_tokens")
+        # R-0069 (round 15): the ceiling is judged on the CALIBRATED reload --
+        # est_after * k + the measured harness -- because chars/4 alone runs
+        # about 2.4x low and would ship a seat far above its ceiling.
+        judged = report.get("calibrated_total_reload_tokens")
+        if not isinstance(judged, int):
+            judged = total
         over_ceiling = (
             not report.get("ceiling_met")
             or not isinstance(after, int)
             or not isinstance(total, int)
+            or not isinstance(judged, int)
             or after > self.offline_compact_ceiling
             or total > self.offline_compact_ceiling
+            or judged > self.offline_compact_ceiling
         )
         if over_ceiling:
             if report.get("ceiling_reason") == "tail-exceeds-ceiling":
@@ -5234,10 +5245,32 @@ class Supervisor:
                     ceiling_tokens=self.offline_compact_ceiling,
                 )
                 return "failed", "ceiling-not-met"
+        appended_uuids: list[str] = []
+
+        def adopt_tail(target, where, epoch_source):
+            """R-0070: a source that only gained APPENDED records still lands."""
+            nonlocal source_digest
+            settings_module = _compaction_settings_module()
+            ok, source_digest, detail = settings_module.adopt_appended_tail(
+                self, module, source, copy_path, target, source_digest, epoch_source
+            )
+            if ok:
+                appended_uuids.extend(detail.get("appended_uuids") or [])
+                self._guard_offline(
+                    "appended-tail",
+                    at=where,
+                    appended=detail.get("appended"),
+                    appended_total=len(appended_uuids),
+                )
+            else:
+                self._debug(f"appended-tail-refused stage={where} reason={detail.get('reason')}")
+            return ok
+
         if not _compaction_settings_module().source_still_current(
                 self, source, source_digest, source_epoch):
-            self._guard_offline("failed", reason="source-or-input-changed")
-            return "failed", "source-or-input-changed"
+            if not adopt_tail(out_path, "pre-install", source_epoch):
+                self._guard_offline("failed", reason="source-or-input-changed")
+                return "failed", "source-or-input-changed"
         project_dir = self.transcript_project_dir or source.parent
         new_session = str(uuid.uuid4())
         try:
@@ -5264,7 +5297,9 @@ class Supervisor:
             self._guard_offline("failed", reason="chain-check-error", detail=type(error).__name__)
             return "failed", "chain-check-error"
         dropped = set(report.get("dropped_ledger_uuids") or [])
-        expected_chain = [item for item in chain_source if item not in dropped]
+        expected_chain = list(reversed(appended_uuids)) + [
+            item for item in chain_source if item not in dropped
+        ]
         if chain_installed != expected_chain:
             try:
                 installed.unlink()
@@ -5286,8 +5321,9 @@ class Supervisor:
         )
         if not _compaction_settings_module().source_still_current(
                 self, source, source_digest, source_epoch):
-            self._guard_offline("failed", reason="source-or-input-changed-before-stop")
-            return "failed", "source-or-input-changed-before-stop"
+            if not adopt_tail(installed, "post-install", source_epoch):
+                self._guard_offline("failed", reason="source-or-input-changed-before-stop")
+                return "failed", "source-or-input-changed-before-stop"
         # Round 7 + round 11: a live background Bash child / Monitor task /
         # background agent never blocks the run (compaction ALWAYS runs inside
         # the cache window -- there is no deferral for background shells or
@@ -5309,26 +5345,27 @@ class Supervisor:
             self._guard_offline("failed", reason="child-stop-failed")
             return "failed", "child-stop-failed"
         if not _compaction_settings_module().source_digest_matches(source, source_digest):
-            # Round 5 (item 3 defect): the restore path must unlink the
-            # installed new-session JSONL before relaunching the old session,
-            # like every other post-install failure path -- a stray JSONL would
-            # be pickable by --continue or the resume picker.
-            try:
-                installed.unlink()
-            except OSError:
-                pass
-            self.session_id = previous_session
-            self.session_override = previous_session
-            self.transcript_path = source
-            self.transcript_project_dir = source.parent
-            try:
-                self.launch()
-            except Exception as restore_error:
-                self._guard_offline("failed", reason="restore-failed",
-                                    detail=type(restore_error).__name__)
-                return "failed", "restore-failed"
-            self._guard_offline("failed", reason="source-changed-at-stop")
-            return "failed", "source-changed-at-stop"
+            if not adopt_tail(installed, "post-stop", None):
+                # Round 5 (item 3 defect): the restore path must unlink the
+                # installed new-session JSONL before relaunching the old session,
+                # like every other post-install failure path -- a stray JSONL would
+                # be pickable by --continue or the resume picker.
+                try:
+                    installed.unlink()
+                except OSError:
+                    pass
+                self.session_id = previous_session
+                self.session_override = previous_session
+                self.transcript_path = source
+                self.transcript_project_dir = source.parent
+                try:
+                    self.launch()
+                except Exception as restore_error:
+                    self._guard_offline("failed", reason="restore-failed",
+                                        detail=type(restore_error).__name__)
+                    return "failed", "restore-failed"
+                self._guard_offline("failed", reason="source-changed-at-stop")
+                return "failed", "source-changed-at-stop"
         self.session_id = new_session
         self.session_override = new_session
         self.transcript_path = installed
@@ -5339,9 +5376,10 @@ class Supervisor:
         self.compaction_requested_at = None
         self.compaction_ignore_next_stop = False
         # The CLI will re-read the harness AND the conversation, so the size it
-        # reports after the relaunch is the total reload, not the conversation.
-        self.current_tokens = total
-        self.post_compact_baseline_tokens = total
+        # reports after the relaunch is the total reload, not the conversation --
+        # and the CALIBRATED total is the one that matches what it will bill.
+        self.current_tokens = judged
+        self.post_compact_baseline_tokens = judged
         self.post_compact_baseline_at = now()
         self.last_cancellation_reason = "offline-compaction-landed"
         self.last_injection_result = "requested"
