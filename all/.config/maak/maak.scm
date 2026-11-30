@@ -657,6 +657,21 @@
    (task 'cargo:health "Show DotCortex Rust env and versions"
          (lambda () (sh "~/.local/bin/cargo-health")))
 
+   (task 'caddy-android:setup
+         "Build the pinned task-local Android Tauri toolchain image"
+         (lambda ()
+           (sh "\"${DOTCORTEX_ROOT:-$HOME/DotCortex}/all/.local/bin/caddy-android-setup\"")))
+
+   (task 'caddy-android:build
+         "Build an ARM64 development APK from the shared Tauri crate"
+         (lambda ()
+           (sh "\"${DOTCORTEX_ROOT:-$HOME/DotCortex}/all/.local/bin/caddy-android-build\"")))
+
+   (task 'caddy-android:verify
+         "Verify the development APK signature, package and architecture"
+         (lambda ()
+           (sh "\"${DOTCORTEX_ROOT:-$HOME/DotCortex}/all/.local/bin/caddy-android-verify\"")))
+
    ;; Build on a remote host in an ABI-matched container, verify, then install.
    ;; For hosts that cannot survive a local rustc storm -- see package-cargo.org.
    (task 'cargo:remote-apply

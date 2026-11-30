@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+set -euo pipefail
+[[ ! -e "$HOME/.config/dotcortex/no-local-builds" ]] || { echo "Thermal policy refuses local compilation" >&2; exit 4; }
+: "${CADDY_ORIGIN:?Set the private development HTTPS origin}"
+: "${CADDY_ANDROID_RUN:?Set a new receipt directory}"
+: "${CADDY_ANDROID_SIGNING:?Set a persistent private debug-signer directory}"
+prefix="${CADDY_ANDROID_PREFIX:-$HOME/.cache/dotcortex/caddy-android}"
+python3 - "$CADDY_ORIGIN" <<'PYORIGIN'
+import sys,urllib.parse
+u=urllib.parse.urlsplit(sys.argv[1])
+assert u.scheme == 'https' and u.hostname and not u.username and not u.password, 'HTTPS origin required'
+PYORIGIN
+image_id=$(cat "$prefix/image-id")
+[[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]] || exit 2
+docker image inspect "$image_id" >/dev/null
+[[ ! -e "$CADDY_ANDROID_RUN" ]] || { echo "Use a new receipt directory" >&2; exit 2; }
+mkdir -p "$CADDY_ANDROID_RUN" "$CADDY_ANDROID_SIGNING"
+chmod 700 "$CADDY_ANDROID_SIGNING"
+run_dir=$(realpath "$CADDY_ANDROID_RUN")
+signing_dir=$(realpath "$CADDY_ANDROID_SIGNING")
+cache_dir="${CADDY_ANDROID_CACHE:-$run_dir/cache}"
+mkdir -p "$run_dir/input" "$run_dir/work" "$run_dir/artifacts" "$cache_dir"
+cache_dir=$(realpath "$cache_dir")
+exec 9>"$cache_dir/.build.lock"
+flock -n 9 || { echo "Android compiler cache is in use" >&2; exit 3; }
+python3 - "$run_dir" "$image_id" <<'PYSNAPSHOT'
+import pathlib,sys,json,subprocess,hashlib,tarfile,os,shutil
+run=pathlib.Path(sys.argv[1])
+archive=os.environ.get('CADDY_ANDROID_ARCHIVE')
+if archive:
+    path=pathlib.Path(archive)
+    digest=hashlib.sha256(path.read_bytes()).hexdigest()
+    assert digest == os.environ['CADDY_ANDROID_ARCHIVE_SHA256'], 'Archive hash mismatch'
+    commit=os.environ['CADDY_ANDROID_SOURCE_COMMIT']
+    assert len(commit)==40 and all(c in '0123456789abcdef' for c in commit), 'Full source commit required'
+    manifest={}
+    with tarfile.open(path) as tar:
+        for member in tar:
+            name=pathlib.PurePosixPath(member.name)
+            assert not name.is_absolute() and '..' not in name.parts, 'Unsafe archive path'
+            assert member.isfile() or member.isdir(), 'Archive links and special files refused'
+            if member.isfile():
+                manifest[str(name)]=hashlib.sha256(tar.extractfile(member).read()).hexdigest()
+    assert all(x in manifest for x in ['Cargo.toml','Cargo.lock','build.rs','tauri.android.conf.json'])
+    shutil.copyfile(path,run/'input/source.tar')
+else:
+    source=pathlib.Path(os.environ['CADDY_ANDROID_SOURCE']).resolve()
+    assert not subprocess.check_output(['git','-C',str(source),'status','--porcelain','--','.']), 'Native crate must be committed'
+    commit=subprocess.check_output(['git','-C',str(source),'rev-parse','HEAD'],text=True).strip()
+    files=[source/r for r in ['Cargo.toml','Cargo.lock','build.rs','tauri.conf.json','tauri.android.conf.json']]
+    for name in ['src','dist','icons','capabilities']:
+        files.extend(p for p in (source/name).rglob('*') if p.is_file())
+    assert all(not p.is_symlink() for p in files), 'Symlink input refused'
+    manifest={str(p.relative_to(source)):hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(files)}
+    with tarfile.open(run/'input/source.tar','w') as tar:
+        for p in sorted(files): tar.add(p,arcname=str(p.relative_to(source)))
+receipt={'source_commit':commit,'image_id':sys.argv[2],'channel':'dev','files':manifest,
+         'archive_sha256':hashlib.sha256((run/'input/source.tar').read_bytes()).hexdigest()}
+(run/'input-receipt.json').write_text(json.dumps(receipt,indent=2)+'\n')
+PYSNAPSHOT
+set +e
+docker run --rm --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
+ --mount "type=bind,src=$run_dir/input,dst=/input,readonly" \
+ --mount "type=bind,src=$run_dir/work,dst=/work" \
+ --mount "type=bind,src=$cache_dir,dst=/cache" \
+ --mount "type=bind,src=$signing_dir,dst=/signing" \
+ -e CARGO_HOME=/cache/cargo -e CARGO_TARGET_DIR=/cache/target -e CARGO_PROFILE_DEV_DEBUG=0 -e GRADLE_USER_HOME=/cache/gradle -e ANDROID_USER_HOME=/signing \
+ -e JAVA_TOOL_OPTIONS=-Duser.home=/signing \
+ -e CADDY_CHANNEL=dev -e CADDY_ORIGIN \
+ "$image_id" bash -euc '
+ tar -xf /input/source.tar -C /work
+ cd /work
+ cargo tauri android init --ci --skip-targets-install --config tauri.android.conf.json
+ cargo tauri android build --ci --debug --target aarch64 --apk true --aab false --config tauri.android.conf.json
+ ' 2>&1 | tee "$run_dir/build.log"
+result=${PIPESTATUS[0]}
+set -e
+printf '{"exit_code":%s}\n' "$result" > "$run_dir/build-exit.json"
+(( result == 0 )) || exit "$result"
+mapfile -d '' apks < <(find "$run_dir/work/gen/android/app/build/outputs/apk" -name '*.apk' -type f -print0)
+(( ${#apks[@]} == 1 )) || { echo "Expected exactly one development APK" >&2; exit 3; }
+cp -- "${apks[0]}" "$run_dir/artifacts/caddy-android-dev-arm64.apk"
+sha256sum "$run_dir/artifacts/caddy-android-dev-arm64.apk" > "$run_dir/artifacts/SHA256SUMS"
+printf '%s\n' "$run_dir/artifacts/caddy-android-dev-arm64.apk"

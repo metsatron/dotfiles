@@ -1,0 +1,238 @@
+#+TITLE: Caddy Android build toolchain
+#+DESCRIPTION: Rebuildable container toolchain for the existing Tauri application.
+#+PROPERTY: header-args :mkdirp yes :comments no :padline no
+
+* Ownership
+
+This module defines a task-local build image. It never installs packages into
+the runner host, changes another container, or bypasses the existing thermal
+marker. Native application source and private deployment origins are supplied
+separately at build time. No signing material is part of the image.
+
+The JDK and Rust bases are pinned to verified amd64 OCI digests. Android
+command-line tools are checked against the vendor SHA-256; SDK/NDK and Tauri
+versions are declared in the container source. The SDK repository manifest is
+not asserted to be cryptographically signed. Image identity and the exact
+recipe digest are recorded for every successful setup. This is a repeatable
+source-defined build, with no claim of bit-for-bit container or APK identity.
+
+References: https://developer.android.com/studio/ and
+https://v2.tauri.app/start/prerequisites/.
+
+* Container definition
+
+#+begin_src dockerfile :tangle all/.local/share/dotcortex/caddy-android/Containerfile
+# Pin both bases by linux/amd64 digest. The tags are documentation only.
+ARG TEMURIN_DIGEST=sha256:c2fd820ce6cc82ca15ef89165c4cd89e635d26908b675cc7723dfd1f12ce79e6
+ARG RUST_DIGEST=sha256:39f68a3e8e3ff425f8945ffa91128e60ff930d53e17fbb5214e95824bdd46f1b
+ARG CMDLINE_TOOLS_URL=https://dl.google.com/android/repository/commandlinetools-linux-15859902_latest.zip
+ARG CMDLINE_TOOLS_SHA256=4e4c464f145a7512b57d088ac6c278c03c9eea610886b35a5e0804e74eedf583
+
+FROM --platform=linux/amd64 eclipse-temurin:17-jdk-jammy@${TEMURIN_DIGEST} AS jdk
+FROM --platform=linux/amd64 rust:1.97.1-slim-bookworm@${RUST_DIGEST} AS build
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates curl unzip git pkg-config build-essential libssl-dev \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY --from=jdk /opt/java/openjdk /opt/java/openjdk
+ENV JAVA_HOME=/opt/java/openjdk
+ENV PATH=${JAVA_HOME}/bin:${PATH}
+
+ARG CMDLINE_TOOLS_URL
+ARG CMDLINE_TOOLS_SHA256
+ENV ANDROID_SDK_ROOT=/opt/android-sdk
+RUN mkdir -p "${ANDROID_SDK_ROOT}/cmdline-tools" /tmp/cmdline \
+ && curl -fsSL "${CMDLINE_TOOLS_URL}" -o /tmp/cmdline.zip \
+ && echo "${CMDLINE_TOOLS_SHA256}  /tmp/cmdline.zip" | sha256sum -c - \
+ && unzip -q /tmp/cmdline.zip -d /tmp/cmdline \
+ && mv /tmp/cmdline/cmdline-tools "${ANDROID_SDK_ROOT}/cmdline-tools/latest" \
+ && rm -rf /tmp/cmdline /tmp/cmdline.zip
+ENV PATH=${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin:${ANDROID_SDK_ROOT}/platform-tools:${PATH}
+
+# Exact package versions. The repository manifest is not asserted signed here.
+RUN yes | sdkmanager --licenses >/dev/null \
+ && sdkmanager --install \
+      "platform-tools" "platforms;android-36" "build-tools;35.0.0" "ndk;26.1.10909125" \
+ && rm -rf "${HOME}/.android/cache"
+ENV ANDROID_HOME=${ANDROID_SDK_ROOT}
+ENV NDK_HOME=${ANDROID_SDK_ROOT}/ndk/26.1.10909125
+
+ENV CARGO_BUILD_JOBS=4
+
+# The Rust image already carries rustc 1.97.1; add only the Android target and
+# the pinned Tauri CLI. Everything is container-local.
+RUN rustup target add aarch64-linux-android \
+ && cargo install tauri-cli --version 2.9.2 --locked
+
+RUN java -version && rustc --version && cargo tauri --version
+WORKDIR /work
+CMD ["bash"]
+#+end_src
+
+* Setup
+
+Tangle this module, then invoke =caddy-android-setup= on a capable Linux Docker
+runner. =CADDY_ANDROID_CONTEXT= may point to the generated container directory;
+=CADDY_ANDROID_PREFIX= selects task-local receipt storage. Build and artifact
+verification are added alongside the shared Tauri Android source integration.
+
+#+begin_src bash :tangle all/.local/bin/caddy-android-setup :shebang "#!/usr/bin/env bash" :tangle-mode (identity #o755)
+set -euo pipefail
+if [[ -e "$HOME/.config/dotcortex/no-local-builds" ]]; then
+  echo "Refusing local compilation on a thermally constrained host." >&2
+  exit 4
+fi
+context="${CADDY_ANDROID_CONTEXT:-$HOME/.local/share/dotcortex/caddy-android}"
+prefix="${CADDY_ANDROID_PREFIX:-$HOME/.cache/dotcortex/caddy-android}"
+[[ -f "$context/Containerfile" ]] || { echo "Missing generated Containerfile" >&2; exit 2; }
+mkdir -p "$prefix"
+available=$(df -Pk "$prefix" | awk 'NR==2 {print $4}')
+(( available >= 12582912 )) || { echo "At least 12 GiB free is required" >&2; exit 3; }
+recipe=$(sha256sum "$context/Containerfile" | awk '{print $1}')
+image="dotcortex/caddy-android:${recipe:0:16}"
+docker info >/dev/null
+DOCKER_BUILDKIT="${DOCKER_BUILDKIT:-0}" docker build --platform linux/amd64 --iidfile "$prefix/image-id" --label "org.dotcortex.caddy-android.recipe=$recipe" --file "$context/Containerfile" --tag "$image" "$context"
+image_id=$(cat "$prefix/image-id")
+docker image inspect "$image_id" > "$prefix/image-inspect.json"
+printf 'recipe_sha256=%s\nimage_id=%s\n' "$recipe" "$image_id" > "$prefix/toolchain-receipt.txt"
+docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges "$image_id" bash -euc 'java -version; rustc --version; cargo tauri --version; rustup target list --installed; test -d "$ANDROID_HOME/platforms/android-36"; test -d "$ANDROID_HOME/build-tools/35.0.0"; test -d "$NDK_HOME"'
+#+end_src
+
+* Development APK build
+
+The build consumes only the existing native crate from a clean committed
+checkout. It copies an allowlisted snapshot, records every input hash and uses
+separate task directories for compiler caches, output and the persistent Android
+debug signer. A fresh source checkout can reuse that signer, so a rebuild can
+update the installed development package. Stable signing is outside this verb.
+Private origins are supplied by the caller and are never baked into this module.
+
+Set =CADDY_ANDROID_SOURCE= to the existing native crate, =CADDY_ORIGIN= to the
+private development HTTPS origin and =CADDY_ANDROID_RUN= to a new build receipt
+directory. =CADDY_ANDROID_SIGNING= must point to a persistent private directory.
+For an off-host build, export the native crate with =git archive COMMIT:PATH=,
+then supply =CADDY_ANDROID_ARCHIVE=, its =CADDY_ANDROID_ARCHIVE_SHA256= and the
+original =CADDY_ANDROID_SOURCE_COMMIT=. The archive is checked before use; the
+full repository and its private metadata never enter the container.
+The input repository must have no changes inside the native crate. The build
+never installs an APK or changes a running desktop. The development package
+keeps WebView debugging and runtime logs, with native DWARF symbols omitted to
+keep the APK small enough for direct transfer.
+
+#+begin_src bash :tangle all/.local/bin/caddy-android-build :shebang "#!/usr/bin/env bash" :tangle-mode (identity #o755)
+set -euo pipefail
+[[ ! -e "$HOME/.config/dotcortex/no-local-builds" ]] || { echo "Thermal policy refuses local compilation" >&2; exit 4; }
+: "${CADDY_ORIGIN:?Set the private development HTTPS origin}"
+: "${CADDY_ANDROID_RUN:?Set a new receipt directory}"
+: "${CADDY_ANDROID_SIGNING:?Set a persistent private debug-signer directory}"
+prefix="${CADDY_ANDROID_PREFIX:-$HOME/.cache/dotcortex/caddy-android}"
+python3 - "$CADDY_ORIGIN" <<'PYORIGIN'
+import sys,urllib.parse
+u=urllib.parse.urlsplit(sys.argv[1])
+assert u.scheme == 'https' and u.hostname and not u.username and not u.password, 'HTTPS origin required'
+PYORIGIN
+image_id=$(cat "$prefix/image-id")
+[[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]] || exit 2
+docker image inspect "$image_id" >/dev/null
+[[ ! -e "$CADDY_ANDROID_RUN" ]] || { echo "Use a new receipt directory" >&2; exit 2; }
+mkdir -p "$CADDY_ANDROID_RUN" "$CADDY_ANDROID_SIGNING"
+chmod 700 "$CADDY_ANDROID_SIGNING"
+run_dir=$(realpath "$CADDY_ANDROID_RUN")
+signing_dir=$(realpath "$CADDY_ANDROID_SIGNING")
+cache_dir="${CADDY_ANDROID_CACHE:-$run_dir/cache}"
+mkdir -p "$run_dir/input" "$run_dir/work" "$run_dir/artifacts" "$cache_dir"
+cache_dir=$(realpath "$cache_dir")
+exec 9>"$cache_dir/.build.lock"
+flock -n 9 || { echo "Android compiler cache is in use" >&2; exit 3; }
+python3 - "$run_dir" "$image_id" <<'PYSNAPSHOT'
+import pathlib,sys,json,subprocess,hashlib,tarfile,os,shutil
+run=pathlib.Path(sys.argv[1])
+archive=os.environ.get('CADDY_ANDROID_ARCHIVE')
+if archive:
+    path=pathlib.Path(archive)
+    digest=hashlib.sha256(path.read_bytes()).hexdigest()
+    assert digest == os.environ['CADDY_ANDROID_ARCHIVE_SHA256'], 'Archive hash mismatch'
+    commit=os.environ['CADDY_ANDROID_SOURCE_COMMIT']
+    assert len(commit)==40 and all(c in '0123456789abcdef' for c in commit), 'Full source commit required'
+    manifest={}
+    with tarfile.open(path) as tar:
+        for member in tar:
+            name=pathlib.PurePosixPath(member.name)
+            assert not name.is_absolute() and '..' not in name.parts, 'Unsafe archive path'
+            assert member.isfile() or member.isdir(), 'Archive links and special files refused'
+            if member.isfile():
+                manifest[str(name)]=hashlib.sha256(tar.extractfile(member).read()).hexdigest()
+    assert all(x in manifest for x in ['Cargo.toml','Cargo.lock','build.rs','tauri.android.conf.json'])
+    shutil.copyfile(path,run/'input/source.tar')
+else:
+    source=pathlib.Path(os.environ['CADDY_ANDROID_SOURCE']).resolve()
+    assert not subprocess.check_output(['git','-C',str(source),'status','--porcelain','--','.']), 'Native crate must be committed'
+    commit=subprocess.check_output(['git','-C',str(source),'rev-parse','HEAD'],text=True).strip()
+    files=[source/r for r in ['Cargo.toml','Cargo.lock','build.rs','tauri.conf.json','tauri.android.conf.json']]
+    for name in ['src','dist','icons','capabilities']:
+        files.extend(p for p in (source/name).rglob('*') if p.is_file())
+    assert all(not p.is_symlink() for p in files), 'Symlink input refused'
+    manifest={str(p.relative_to(source)):hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(files)}
+    with tarfile.open(run/'input/source.tar','w') as tar:
+        for p in sorted(files): tar.add(p,arcname=str(p.relative_to(source)))
+receipt={'source_commit':commit,'image_id':sys.argv[2],'channel':'dev','files':manifest,
+         'archive_sha256':hashlib.sha256((run/'input/source.tar').read_bytes()).hexdigest()}
+(run/'input-receipt.json').write_text(json.dumps(receipt,indent=2)+'\n')
+PYSNAPSHOT
+set +e
+docker run --rm --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
+ --mount "type=bind,src=$run_dir/input,dst=/input,readonly" \
+ --mount "type=bind,src=$run_dir/work,dst=/work" \
+ --mount "type=bind,src=$cache_dir,dst=/cache" \
+ --mount "type=bind,src=$signing_dir,dst=/signing" \
+ -e CARGO_HOME=/cache/cargo -e CARGO_TARGET_DIR=/cache/target -e CARGO_PROFILE_DEV_DEBUG=0 -e GRADLE_USER_HOME=/cache/gradle -e ANDROID_USER_HOME=/signing \
+ -e JAVA_TOOL_OPTIONS=-Duser.home=/signing \
+ -e CADDY_CHANNEL=dev -e CADDY_ORIGIN \
+ "$image_id" bash -euc '
+ tar -xf /input/source.tar -C /work
+ cd /work
+ cargo tauri android init --ci --skip-targets-install --config tauri.android.conf.json
+ cargo tauri android build --ci --debug --target aarch64 --apk true --aab false --config tauri.android.conf.json
+ ' 2>&1 | tee "$run_dir/build.log"
+result=${PIPESTATUS[0]}
+set -e
+printf '{"exit_code":%s}\n' "$result" > "$run_dir/build-exit.json"
+(( result == 0 )) || exit "$result"
+mapfile -d '' apks < <(find "$run_dir/work/gen/android/app/build/outputs/apk" -name '*.apk' -type f -print0)
+(( ${#apks[@]} == 1 )) || { echo "Expected exactly one development APK" >&2; exit 3; }
+cp -- "${apks[0]}" "$run_dir/artifacts/caddy-android-dev-arm64.apk"
+sha256sum "$run_dir/artifacts/caddy-android-dev-arm64.apk" > "$run_dir/artifacts/SHA256SUMS"
+printf '%s\n' "$run_dir/artifacts/caddy-android-dev-arm64.apk"
+#+end_src
+
+* Artifact verification
+
+Verification reads the APK through a read-only container mount. It checks the
+Android signature, expected development package and ARM64 native library. It
+records the signer certificate, so independent rebuilds can verify continuity.
+It does not claim a device launch or casting acceptance.
+
+#+begin_src bash :tangle all/.local/bin/caddy-android-verify :shebang "#!/usr/bin/env bash" :tangle-mode (identity #o755)
+set -euo pipefail
+: "${CADDY_ANDROID_RUN:?Set the build receipt directory}"
+prefix="${CADDY_ANDROID_PREFIX:-$HOME/.cache/dotcortex/caddy-android}"
+run_dir=$(realpath "$CADDY_ANDROID_RUN")
+image_id=$(cat "$prefix/image-id")
+[[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]] || exit 2
+apk="$run_dir/artifacts/caddy-android-dev-arm64.apk"
+[[ -f "$apk" ]] || exit 2
+docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+ --mount "type=bind,src=$run_dir/artifacts,dst=/artifacts,readonly" \
+ "$image_id" bash -euc '
+ tools="$ANDROID_HOME/build-tools/35.0.0"
+ "$tools/apksigner" verify --verbose --print-certs /artifacts/caddy-android-dev-arm64.apk
+ "$tools/aapt" dump badging /artifacts/caddy-android-dev-arm64.apk > /tmp/badging
+ cat /tmp/badging
+ grep -F "package: name='\''helm.caddy.android.dev'\''" /tmp/badging
+ unzip -l /artifacts/caddy-android-dev-arm64.apk | grep -E "lib/arm64-v8a/[^/]+[.]so$"
+ ' 2>&1 | tee "$run_dir/artifact-verification.txt"
+sha256sum "$apk"
+#+end_src
