@@ -16,6 +16,12 @@ import { readFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 
 export const name = 'helmcortex-skills-index';
+
+// The service this plugin consumes. Declaring it is what orders the boot: cordis applies a group's
+// entries through Promise.allSettled, so position in the insert list does not sequence anything. With
+// inject declared, the fiber waits for @deepseek-ai/dsh-skill instead of racing it - and the guard in
+// apply() becomes a genuine invariant rather than a coin flip.
+export const inject = ['skills'];
 export const SCHEMA = 'helmcortex.skills-index.v1';
 export const PROVIDER_NAME = 'helmcortex-skills-index';
 export const PROVIDER_SOURCE = 'custom';
