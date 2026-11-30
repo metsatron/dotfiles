@@ -252,6 +252,52 @@ def apply_offers(watcher, now: float, seats: list[str] | None, rows: list[dict])
     return {"moved": moved}
 
 
+def retire_exhausted(watcher, now: float, seats: list[str] | None = None) -> dict:
+    """Operator-only: retire the mail the cap gave up waking. Never implicit.
+
+    SPEC rev 5. A receipt at or past MAX_WAKE_OFFERS with no terminal handling state is
+    rewritten `observed` with reason `defer_exhausted`. The name is deliberate and
+    additive: not `rejected` and not `failed`, because those are the seat's statement
+    about a message, and a cap firing is the watcher giving up on a wake nobody picked up.
+    A person deciding a lane's mail is dead is a decision; a scanner deciding it is the 18
+    Nov wedge.
+
+    Nothing here runs unless `--apply --retire-exhausted` is given: the same hold that
+    covers the mover covers this, so landing it moves nothing. No mail is touched; only
+    receipts change, under the seat's move lock so a live scan cannot rewrite one
+    underneath.
+    """
+    receipts_root = watcher.MAILCORTEX.runtime_root() / "receipts"
+    retired: dict[str, list[str]] = {}
+    if not receipts_root.is_dir():
+        return {"retired": retired}
+    for seat_dir in sorted(p for p in receipts_root.iterdir() if p.is_dir()):
+        seat = seat_dir.name
+        if seats and seat not in seats:
+            continue
+        ids: list[str] = []
+        with watcher.seat_move_lock(seat):
+            for path in sorted(seat_dir.glob("*.json")):
+                try:
+                    receipt = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(receipt, dict):
+                    continue
+                if receipt.get("handling_state") in watcher.TERMINAL_HANDLING_STATES:
+                    continue
+                if not watcher.defer_cap_reached(receipt):
+                    continue
+                message_id = str(receipt.get("message_id") or path.stem)
+                watcher.MAILCORTEX.write_wake_receipt(
+                    seat, message_id, "observed",
+                    reason=watcher.DEFER_EXHAUSTED_REASON, wake_updated_at=now)
+                ids.append(message_id)
+        if ids:
+            retired[seat] = ids
+    return {"retired": retired}
+
+
 def render(rows: list[dict], summary: dict, applied: dict, now: float,
            watcher=None) -> str:
     # The read-stamp source names live in the watcher, so it is read from there rather
@@ -296,6 +342,13 @@ def render(rows: list[dict], summary: dict, applied: dict, now: float,
     if applied:
         for seat, count in sorted(applied.get("moved", {}).items()):
             lines.append(f"  re-offered {seat}: {count}")
+    # SPEC rev 5: an operator retirement reports the IDS, never a count - a count cannot
+    # be checked against a mailbox and an id can.
+    retired = (applied or {}).get("retired") or {}
+    for seat, ids in sorted(retired.items()):
+        shown = ", ".join(ids[:20])
+        more = "" if len(ids) <= 20 else f" (+{len(ids) - 20} more)"
+        lines.append(f"  retired exhausted {seat} ({len(ids)}): {shown}{more}")
     return "\n".join(lines)
 
 
@@ -308,6 +361,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--apply", action="store_true",
                         help="move due messages cur/ -> new/ and write their receipts "
                              "(default: report only)")
+    parser.add_argument("--retire-exhausted", action="store_true",
+                        help="with --apply only: retire receipts at the offer cap as "
+                             "`observed` with reason defer_exhausted")
     parser.add_argument("--seat", action="append", default=None,
                         help="limit to one seat (repeatable)")
     parser.add_argument("--now", type=float, default=None,
@@ -315,13 +371,28 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="machine-readable output")
     parser.add_argument("--verbose", action="store_true", help="one line per receipt")
     args = parser.parse_args(argv)
+    if args.retire_exhausted and not args.apply:
+        print("mailcortex-wake-reconcile: --retire-exhausted is an operator decision and "
+              "is refused unless --apply is also given; retiring a lane's mail is never a "
+              "default", file=sys.stderr)
+        return 2
     now = time.time() if args.now is None else args.now
     watcher = load_watcher()
     rows = survey(watcher, now, args.seat)
     summary = counts(rows)
-    applied: dict[str, int] = {}
+    applied: dict[str, object] = {}
     if args.apply:
+        if args.retire_exhausted:
+            # Retire BEFORE offering: a capped receipt whose window has just passed is
+            # otherwise recoverable, and a retirement is the operator's statement that it
+            # should not be offered again.
+            retired = retire_exhausted(watcher, now, args.seat)
+            rows = survey(watcher, now, args.seat)
+            summary = counts(rows)
+        else:
+            retired = {"retired": {}}
         applied = apply_offers(watcher, now, args.seat, rows)
+        applied.update(retired)
     if args.json:
         print(json.dumps({"now": now, "rows": rows, "summary": summary, "applied": applied},
                          indent=1, sort_keys=True))

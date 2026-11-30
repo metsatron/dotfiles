@@ -2324,6 +2324,53 @@ TRANSIENT_DEFER_REASONS = frozenset(getattr(
     {"busy", "rate_limited", "reply_pending", "transport_unavailable", "observe_deadline"}))
 DEFERRED_RETRY_SECONDS = 15 * 60
 
+# SPEC rev 5 (2026-11-30): the cool-off loop had no terminal outcome and no bound.
+# `requeue_with_attempts` re-offers a refused wake, cools it off for DEFERRED_RETRY_SECONDS
+# and hands it a fresh attempt budget; every cool-off also rewrites `wake_updated_at`, so
+# REQUEUE_MAX_AGE_SECONDS is measured from the last cool-off and never accumulates. The
+# loop was therefore unbounded: measured on the fleet, 22 receipts sat at six or more
+# cycles with no terminal handling state (21 hermes, 1 ecco, the worst at 25 cycles) and
+# every one of them was a working seat's unanswered mail. The mail is NOT consumed here -
+# the 18 Nov wedge retired live mail by spending the attempt budget, and a terminal cap is
+# the same wedge with a new name - so the loop is bounded twice: one alarm at a stated
+# offer count, and an offer rate that decays from one per fifteen minutes to one per
+# twelve hours and stays there.
+#
+# The threshold is denominated in OFFERS, not cycles. A cycle is a cool-off, and
+# REQUEUE_MAX_ATTEMPTS can change; a threshold written on cycles would silently move with
+# it. `wake_offers` on the receipt is monotonic: incremented once per refused offer and
+# never reset by a cool-off.
+MAX_WAKE_OFFERS = 48
+# The binary backoff is keyed on `defer_cycles`, which is the throttle rather than the
+# count of work: a cycle is cheap to count and expensive in time (measured 2026-11-30,
+# median 16.0 min per cycle over five receipts, mean 17.3, range 13.5-26.0 - an observed
+# range, never a constant, and nothing asserts it). Below the cap the window stays
+# DEFERRED_RETRY_SECONDS; from the sixth cycle it doubles, and the ceiling is
+# REQUEUE_MAX_AGE_SECONDS so the rate bound and the age bound read as one policy.
+MAX_DEFER_CYCLES = 6
+DEFERR_RETRY_CEILING_SECONDS = REQUEUE_MAX_AGE_SECONDS
+# One cool-off is spent by REQUEUE_MAX_ATTEMPTS offers plus the one that trips it, so this
+# is the loop's own figure for a cycle. MAX_WAKE_OFFERS is a policy number (48 = six
+# cycles at eight offers each, the amendment's arithmetic) and the legacy derivation below
+# uses this one, so a receipt written before the field existed arrives slightly PAST the
+# threshold at six cycles rather than exactly on it. That direction is deliberate: it has
+# already been round six times.
+OFFERS_PER_DEFER_CYCLE = REQUEUE_MAX_ATTEMPTS + 1
+WAKE_OFFERS_FIELD = "wake_offers"
+# Receipt field holding the epoch of the one cap alarm raised for a receipt at the
+# threshold. Same rule as LOST_WAKE_ALARM_FIELD: written only after the notification is
+# accepted, so a Herald failure retries on the next scan instead of being silenced.
+DEFER_CAP_ALARM_FIELD = "defer_cap_alarm_at"
+# One scan may raise at most this many cap alarms; the rest wait for the next scan.
+# Twenty-two fleet receipts are at or past the threshold today, and twenty-two incidents
+# raised in one pass is an operator's queue flooded by one rule.
+DEFER_CAP_ALARMS_PER_SCAN = 5
+# The operator-only retirement reason (mailcortex-wake-reconcile --apply
+# --retire-exhausted). Additive, and deliberately neither `rejected` nor `failed`: those
+# are the seat's statement about a message, and a cap firing is the watcher giving up on a
+# wake nobody picked up.
+DEFER_EXHAUSTED_REASON = "defer_exhausted"
+
 # Bunta's hard rule (SPEC rev 4, 2026-11-30): a message with ANY terminal handling receipt
 # is never re-injected, whatever its wake state or its read evidence. A completion is the
 # seat's own statement about its turn, and a classifier that cannot see that turn does not
@@ -2638,7 +2685,8 @@ def requeue_stalled(seat: str, mailbox: Path, now: float) -> int:
 
 
 def requeue_with_attempts(seat: str, mid: str, reason: str, old: dict | None, now: float,
-                          wake_error: str | None = None) -> int:
+                          wake_error: str | None = None, *, record: dict | None = None,
+                          alarm_budget: "DeferCapAlarmBudget | None" = None) -> int:
     """Write a queued wake that carries its own attempt count forward.
 
     A wake refused for a stalled reason (busy, rate_limited, transport_unavailable) is
@@ -2653,19 +2701,48 @@ def requeue_with_attempts(seat: str, mid: str, reason: str, old: dict | None, no
     unavailable mid-transition — must never consume the mail: the 18 Nov wedge retired
     every one of Fable's mails as `observed` because a busy seat spent the attempt budget
     and the scanner never re-offers a terminal receipt. Transient reasons therefore cool
-    off for DEFERRED_RETRY_SECONDS and come back with a fresh budget instead.
+    off and come back with a fresh budget instead.
+
+    SPEC rev 5 (2026-11-30): that cool-off was unbounded, because each one rewrote
+    `wake_updated_at` and the age bound restarted with it. It now carries a monotonic
+    `wake_offers`, doubles its window per cycle from the sixth cycle to a twelve-hour
+    ceiling, and raises ONE `mail_wake_defer_exhausted` alarm at MAX_WAKE_OFFERS — while
+    the wake stays `queued` and the mail stays where it is. Bounded rate, unbounded
+    patience: a live seat's unanswered mail is never consumed by a transient condition.
     """
-    attempts = (old or {}).get("wake_attempts")
-    attempts = attempts if isinstance(attempts, int) else 0
+    old = old if isinstance(old, dict) else {}
+    # A12 before A10 (Ecco, rev 5): a receipt carrying a terminal handling state is the
+    # seat's own statement about its turn, and this path writes NOTHING to it — no window,
+    # no guard, no reason. scan_seats skips settled receipts before it gets here; this
+    # guard makes the rule true of the function, not only of one of its callers.
+    if old.get("handling_state") in TERMINAL_HANDLING_STATES:
+        return 0
+    attempts = old.get("wake_attempts")
+    attempts = attempts if isinstance(attempts, int) and not isinstance(attempts, bool) else 0
     attempts += 1
+    # Monotonic, and never reset by a cool-off: one per refused offer, which is the
+    # quantity MAX_WAKE_OFFERS bounds. `defer_cycles` stays the throttle the window
+    # doubling is keyed on.
+    offers = wake_offers_of(old) + 1
     if attempts > REQUEUE_MAX_ATTEMPTS:
         if reason in TRANSIENT_DEFER_REASONS:
-            cycles = (old or {}).get("defer_cycles")
-            cycles = (cycles if isinstance(cycles, int) else 0) + 1
-            MAILCORTEX.write_wake_receipt(
-                seat, mid, "queued", reason=reason, wake_deferred=True,
-                wake_attempts=0, defer_cycles=cycles,
-                wake_defer_until=now + DEFERRED_RETRY_SECONDS, wake_updated_at=now)
+            cycles = old.get("defer_cycles")
+            cycles = cycles if isinstance(cycles, int) and not isinstance(cycles, bool) else 0
+            cycles += 1
+            extra = {"reason": reason, "wake_deferred": True, "wake_attempts": 0,
+                     "defer_cycles": cycles, WAKE_OFFERS_FIELD: offers,
+                     "wake_defer_until": now + defer_next_window(cycles),
+                     "wake_updated_at": now}
+            # SPEC A17: the cool-off window and the alarm guard travel in ONE receipt
+            # write, and the notification is attempted BEFORE it. A crash between notify
+            # and write can then only repeat a notification on the next scan; the other
+            # order can leave a capped receipt that never alarmed. Repeating an alarm is
+            # survivable, silence is not.
+            if defer_cap_reached(old, offers):
+                if raise_defer_cap_alarm(seat, record, mid, old, cycles, now,
+                                         offers=offers, budget=alarm_budget):
+                    extra[DEFER_CAP_ALARM_FIELD] = now
+            MAILCORTEX.write_wake_receipt(seat, mid, "queued", **extra)
             return 0
         # "observed" is the schema's terminal state: the scanner never re-offers it and
         # requeue_stalled only moves wakes still marked queued, so a spent receipt stays
@@ -2675,7 +2752,7 @@ def requeue_with_attempts(seat: str, mid: str, reason: str, old: dict | None, no
         return attempts
     extra = {"wake_error": wake_error} if wake_error else {}
     MAILCORTEX.write_wake_receipt(seat, mid, "queued", reason=reason,
-        wake_attempts=attempts, wake_updated_at=now, **extra)
+        wake_attempts=attempts, wake_updated_at=now, WAKE_OFFERS_FIELD=offers, **extra)
     return attempts
 
 
@@ -2683,6 +2760,11 @@ def scan_seats(registry: dict, adapter: object, now: float | None = None) -> int
     now = time.time() if now is None else now
     count = 0
     seen: set[tuple[str, str]] = set()
+    # One budget for the whole scan, not one per seat: the cap alarm burst is bounded per
+    # scan, so a fleet-wide arrival of capped receipts cannot become a hundred incidents.
+    # A receipt that already carries its guard consumes nothing, so a fixed scan order
+    # cannot starve the tail of the list (Ecco's no-starvation condition).
+    alarm_budget = DeferCapAlarmBudget()
     for seat, record in registry["seats"].items():
         if record.get("transport") == "poll":
             # Leave mail, receipts and wake ownership entirely to the native poller.
@@ -2743,7 +2825,8 @@ def scan_seats(registry: dict, adapter: object, now: float | None = None) -> int
                     unavailable = isinstance(error, (OSError, transport_adapter.peer.CoordinatorUnavailable))
                     requeue_with_attempts(seat, mid,
                         "transport_unavailable" if unavailable else "authentication_refused",
-                        old, now, wake_error=type(error).__name__)
+                        old, now, wake_error=type(error).__name__,
+                        record=record, alarm_budget=alarm_budget)
                     continue
                 MAILCORTEX.write_wake_receipt(seat, mid, "injected", filename=path.name,
                     transport_ack=ack["state"], peer_message_id=ack["message_id"],
@@ -2786,12 +2869,14 @@ def scan_seats(registry: dict, adapter: object, now: float | None = None) -> int
                                                   reason="auto_submitted", wake_updated_at=now)
                 continue
             if last_injected and last_injected + record["rate_limit_seconds"] > now:
-                requeue_with_attempts(seat, mid, "rate_limited", old, now)
+                requeue_with_attempts(seat, mid, "rate_limited", old, now,
+                                      record=record, alarm_budget=alarm_budget)
                 continue
             MAILCORTEX.write_wake_receipt(seat, mid, "observed", filename=path.name,
                                           wake_updated_at=now)
             if pending_reply:
-                requeue_with_attempts(seat, mid, "reply_pending", old, now)
+                requeue_with_attempts(seat, mid, "reply_pending", old, now,
+                                      record=record, alarm_budget=alarm_budget)
                 continue
             try:
                 pane_id = transport_adapter.resolve_idle_pane(record)
@@ -2799,11 +2884,13 @@ def scan_seats(registry: dict, adapter: object, now: float | None = None) -> int
                 if record["transport"] not in {"herdr", "deepseek", "ductor", "hermes", "nanobot", "opencode", "claude-local", "gemma-pi", "codex-telegram"}:
                     raise
                 requeue_with_attempts(seat, mid, "transport_unavailable", old, now,
-                                      wake_error=diagnostic(error))
+                                      wake_error=diagnostic(error),
+                                      record=record, alarm_budget=alarm_budget)
                 report_error(seat, path.name, error, now=now)
                 continue
             if pane_id is None:
-                requeue_with_attempts(seat, mid, "busy", old, now)
+                requeue_with_attempts(seat, mid, "busy", old, now,
+                                      record=record, alarm_budget=alarm_budget)
                 continue
             extra = {}
             mailback_error = None
@@ -3093,6 +3180,159 @@ def raise_lost_wake_alarm(seat: str, record: dict, mid: str, receipt: dict, now:
     MAILCORTEX.write_wake_receipt(seat, mid, receipt.get("wake_state") or "injected",
                                   **{LOST_WAKE_ALARM_FIELD: now})
     return True
+
+
+def wake_offers_of(receipt: dict | None) -> int:
+    """How many wake offers this receipt has spent - stored, or derived for a legacy row.
+
+    SPEC rev 5. `wake_offers` is monotonic: incremented once per refused offer and never
+    reset by a cool-off, which is what makes it a bound where `defer_cycles` is only a
+    throttle.
+
+    A receipt written before the field existed carries no `wake_offers`, and defaulting
+    that to zero would be a silent no-op of the whole amendment: the 22 live receipts this
+    round exists for are all legacy rows, and none of them would reach the threshold on a
+    scan that counted from zero. So an absent field is DERIVED from the cycle count and
+    the attempt count the loop already maintains. A stored value wins whenever it is
+    present, including a small one: a receipt that says it has spent three offers is
+    believed, because the store is where the monotonic truth lives.
+    """
+    if not isinstance(receipt, dict):
+        return 0
+    stored = receipt.get(WAKE_OFFERS_FIELD)
+    if isinstance(stored, int) and not isinstance(stored, bool):
+        return max(0, stored)
+    cycles = receipt.get("defer_cycles")
+    cycles = cycles if isinstance(cycles, int) and not isinstance(cycles, bool) else 0
+    attempts = receipt.get("wake_attempts")
+    attempts = attempts if isinstance(attempts, int) and not isinstance(attempts, bool) else 0
+    return max(0, cycles) * OFFERS_PER_DEFER_CYCLE + max(0, attempts)
+
+
+def defer_cap_reached(receipt: dict | None, offers: int | None = None) -> bool:
+    """True when a receipt has spent its offer budget and the cool-off must back off."""
+    spent = wake_offers_of(receipt) if offers is None else offers
+    return spent >= MAX_WAKE_OFFERS
+
+
+def defer_next_window(cycles: int) -> float:
+    """The cool-off window after `cycles` spent cycles: flat, then doubling to the ceiling.
+
+    Bounded rate, unbounded patience. The window never shrinks, nothing is written
+    terminal, and the mail stays queued however long a seat takes to come back.
+    """
+    cycles = cycles if isinstance(cycles, int) and not isinstance(cycles, bool) else 0
+    if cycles <= MAX_DEFER_CYCLES:
+        return float(DEFERRED_RETRY_SECONDS)
+    doublings = cycles - MAX_DEFER_CYCLES
+    return float(min(DEFERRED_RETRY_SECONDS * (2 ** doublings),
+                     DEFERR_RETRY_CEILING_SECONDS))
+
+
+def defer_exhausted_event(seat: str, record: dict, mid: str, receipt: dict,
+                          cycles: int, now: float, offers: int | None = None) -> dict:
+    """One trusted timeark.fleet-incident.v1 record for a receipt at the offer cap.
+
+    SPEC rev 5. It names the seat and the FULL message id, because the point of the event
+    is that a person can find the mail: an incident saying "five receipts are churning"
+    cannot be acted on, and one naming an id can.
+
+    The key set is exactly `lost_wake_event`'s, and the id is keyed on (seat, mid) with a
+    `cap` segment so it can never collide with the lost-wake event for the same message.
+    The offer count, the cycle count and the last reason ride in the summary rather than
+    as new keys, because the Herald validates this schema and a v1 consumer has no
+    business meeting an unknown field because a watcher was upgraded.
+    """
+    observed = datetime.fromtimestamp(now, timezone.utc).isoformat()
+    condition = hashlib.sha256(json.dumps([seat, mid]).encode()).hexdigest()
+    incident = "mail-wake-" + hashlib.sha256(seat.encode()).hexdigest()[:32]
+    spent = wake_offers_of(receipt) if offers is None else offers
+    base, deferred = MAILCORTEX.wake_reason(receipt)
+    return {
+        "schema": "timeark.fleet-incident.v1",
+        "event_id": f"{incident}-cap-{condition[:16]}",
+        "kind": "mail_wake_defer_exhausted",
+        "occurred_at": observed,
+        "observed_at": observed,
+        "identity": {"host": record["host"], "owner": "metsatron", "agent": seat,
+                     "account": "mailcortex", "provider": record["harness"],
+                     "endpoint": "mailcortex:" + record["mailbox"],
+                     "model": "not-applicable", "auth_scope": "seat"},
+        "incident_id": incident,
+        "state_revision": 1,
+        "evidence": {"basis": "mailbox_receipts",
+                     "source_ref": f"mailcortex:receipt:{mid}", "sha256": condition},
+        "summary": (f"{spent} wake offers over {cycles} cool-offs for {mid} "
+                    f"(reason {base or 'unknown'}); mail NOT retired")[:180],
+        "severity": "warning",
+    }
+
+
+class DeferCapAlarmBudget:
+    """How many cap alarms ONE scan may raise - per scan, not per seat.
+
+    Ecco's no-starvation condition (SPEC rev 5): the scan order is fixed, so a receipt
+    that already carries the guard must not spend budget. Six guarded receipts ahead of a
+    fresh one would otherwise starve it forever. The guard test therefore lives in
+    `raise_defer_cap_alarm` BEFORE `take()` is reached.
+    """
+
+    def __init__(self, remaining: int = DEFER_CAP_ALARMS_PER_SCAN):
+        self.remaining = max(0, int(remaining))
+
+    def take(self) -> bool:
+        if self.remaining <= 0:
+            return False
+        self.remaining -= 1
+        return True
+
+
+def raise_defer_cap_alarm(seat: str, record: dict, mid: str, receipt: dict,
+                          cycles: int, now: float, offers: int | None = None,
+                          notify=None,
+                          budget: "DeferCapAlarmBudget | None" = None) -> bool:
+    """Raise at most ONE `mail_wake_defer_exhausted` alarm; never move mail, never retire.
+
+    SPEC rev 5, three rules in this order, and the order is the requirement:
+
+    1. A receipt that already carries DEFER_CAP_ALARM_FIELD has had its alarm - return
+       False WITHOUT spending scan budget, so the budget reaches mail that has had none.
+    2. A terminal handling state is tested by the CALLER before this is reached (A12): a
+       settled receipt never arrives here at all.
+    3. The alarm is only real if the channel accepted it, which is why this function does
+       NOT write the guard: the caller folds `defer_cap_alarm_at` into the one receipt
+       write that also carries the new cool-off window (SPEC A17). Notification first,
+       single write second. That failure direction is the whole point - a crash between
+       them repeats a notification, while the other order can leave a capped receipt that
+       never alarmed.
+
+    `notify` resolves to the module's `herald_notify` at CALL time rather than through a
+    defaulted argument, so a test or an operator can substitute the channel without
+    patching this signature.
+
+    A spent budget is taken before the notification is attempted, so a wedged Herald
+    costs at most DEFER_CAP_ALARMS_PER_SCAN invocations per scan instead of one per
+    eligible receipt; a failed alarm is not guarded, so the next scan retries it.
+    """
+    if not isinstance(record, dict) or not isinstance(receipt, dict):
+        return False
+    guarded = receipt.get(DEFER_CAP_ALARM_FIELD)
+    if isinstance(guarded, (int, float)) and not isinstance(guarded, bool):
+        return False
+    if budget is not None and not budget.take():
+        return False
+    notify = herald_notify if notify is None else notify
+    accepted = False
+    try:
+        accepted = bool(notify(defer_exhausted_event(seat, record, mid, receipt, cycles, now,
+                                                     offers=offers)))
+    except Exception:  # an alarm must never stop the wake loop
+        accepted = False
+    spent = wake_offers_of(receipt) if offers is None else offers
+    print(f"mailcortex-seat-watcher: seat={seat} id={mid}: {spent} wake offers over "
+          f"{cycles} cool-offs; cap alarm "
+          f"{'raised' if accepted else 'NOT delivered, will retry'}", file=sys.stderr)
+    return accepted
 
 
 def check_stale_lanes(registry: dict, now: float, notify=herald_notify) -> list[str]:
@@ -3672,6 +3912,52 @@ def apply_offers(watcher, now: float, seats: list[str] | None, rows: list[dict])
     return {"moved": moved}
 
 
+def retire_exhausted(watcher, now: float, seats: list[str] | None = None) -> dict:
+    """Operator-only: retire the mail the cap gave up waking. Never implicit.
+
+    SPEC rev 5. A receipt at or past MAX_WAKE_OFFERS with no terminal handling state is
+    rewritten `observed` with reason `defer_exhausted`. The name is deliberate and
+    additive: not `rejected` and not `failed`, because those are the seat's statement
+    about a message, and a cap firing is the watcher giving up on a wake nobody picked up.
+    A person deciding a lane's mail is dead is a decision; a scanner deciding it is the 18
+    Nov wedge.
+
+    Nothing here runs unless `--apply --retire-exhausted` is given: the same hold that
+    covers the mover covers this, so landing it moves nothing. No mail is touched; only
+    receipts change, under the seat's move lock so a live scan cannot rewrite one
+    underneath.
+    """
+    receipts_root = watcher.MAILCORTEX.runtime_root() / "receipts"
+    retired: dict[str, list[str]] = {}
+    if not receipts_root.is_dir():
+        return {"retired": retired}
+    for seat_dir in sorted(p for p in receipts_root.iterdir() if p.is_dir()):
+        seat = seat_dir.name
+        if seats and seat not in seats:
+            continue
+        ids: list[str] = []
+        with watcher.seat_move_lock(seat):
+            for path in sorted(seat_dir.glob("*.json")):
+                try:
+                    receipt = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(receipt, dict):
+                    continue
+                if receipt.get("handling_state") in watcher.TERMINAL_HANDLING_STATES:
+                    continue
+                if not watcher.defer_cap_reached(receipt):
+                    continue
+                message_id = str(receipt.get("message_id") or path.stem)
+                watcher.MAILCORTEX.write_wake_receipt(
+                    seat, message_id, "observed",
+                    reason=watcher.DEFER_EXHAUSTED_REASON, wake_updated_at=now)
+                ids.append(message_id)
+        if ids:
+            retired[seat] = ids
+    return {"retired": retired}
+
+
 def render(rows: list[dict], summary: dict, applied: dict, now: float,
            watcher=None) -> str:
     # The read-stamp source names live in the watcher, so it is read from there rather
@@ -3716,6 +4002,13 @@ def render(rows: list[dict], summary: dict, applied: dict, now: float,
     if applied:
         for seat, count in sorted(applied.get("moved", {}).items()):
             lines.append(f"  re-offered {seat}: {count}")
+    # SPEC rev 5: an operator retirement reports the IDS, never a count - a count cannot
+    # be checked against a mailbox and an id can.
+    retired = (applied or {}).get("retired") or {}
+    for seat, ids in sorted(retired.items()):
+        shown = ", ".join(ids[:20])
+        more = "" if len(ids) <= 20 else f" (+{len(ids) - 20} more)"
+        lines.append(f"  retired exhausted {seat} ({len(ids)}): {shown}{more}")
     return "\n".join(lines)
 
 
@@ -3728,6 +4021,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--apply", action="store_true",
                         help="move due messages cur/ -> new/ and write their receipts "
                              "(default: report only)")
+    parser.add_argument("--retire-exhausted", action="store_true",
+                        help="with --apply only: retire receipts at the offer cap as "
+                             "`observed` with reason defer_exhausted")
     parser.add_argument("--seat", action="append", default=None,
                         help="limit to one seat (repeatable)")
     parser.add_argument("--now", type=float, default=None,
@@ -3735,13 +4031,28 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="machine-readable output")
     parser.add_argument("--verbose", action="store_true", help="one line per receipt")
     args = parser.parse_args(argv)
+    if args.retire_exhausted and not args.apply:
+        print("mailcortex-wake-reconcile: --retire-exhausted is an operator decision and "
+              "is refused unless --apply is also given; retiring a lane's mail is never a "
+              "default", file=sys.stderr)
+        return 2
     now = time.time() if args.now is None else args.now
     watcher = load_watcher()
     rows = survey(watcher, now, args.seat)
     summary = counts(rows)
-    applied: dict[str, int] = {}
+    applied: dict[str, object] = {}
     if args.apply:
+        if args.retire_exhausted:
+            # Retire BEFORE offering: a capped receipt whose window has just passed is
+            # otherwise recoverable, and a retirement is the operator's statement that it
+            # should not be offered again.
+            retired = retire_exhausted(watcher, now, args.seat)
+            rows = survey(watcher, now, args.seat)
+            summary = counts(rows)
+        else:
+            retired = {"retired": {}}
         applied = apply_offers(watcher, now, args.seat, rows)
+        applied.update(retired)
     if args.json:
         print(json.dumps({"now": now, "rows": rows, "summary": summary, "applied": applied},
                          indent=1, sort_keys=True))
@@ -4660,6 +4971,430 @@ class DeliveryClaimTest(WakeFixture):
         self.assertEqual(receipt["delivered_at"], NOW)
         self.assertEqual(receipt["reinject_attempts"], 1,
                          "the re-offer is counted, so the budget is finite")
+
+
+class DeferCapHelpers:
+    """Named accessors and fixtures for the rev-5 cap, shared by both test classes."""
+
+    def cap(self, name: str) -> int:
+        value = getattr(self.watcher, name, None)
+        if not isinstance(value, int) or isinstance(value, bool):
+            self.fail(f"the watcher states no {name}; SPEC rev 5 requires the bound as a "
+                      f"named constant, not a magic number at the call site")
+        return value
+
+    def field(self, name: str, subject: str) -> str:
+        value = getattr(self.watcher, name, None)
+        if not isinstance(value, str):
+            self.fail(f"the watcher has no {name}; {subject} is not implemented on this tree")
+        return value
+
+    def offers_field(self) -> str:
+        return self.field("WAKE_OFFERS_FIELD", "the monotonic offer count (A16)")
+
+    def guard_field(self) -> str:
+        return self.field("DEFER_CAP_ALARM_FIELD", "the one-alarm guard (A10)")
+
+    def budget(self, remaining: int | None = None):
+        cls = getattr(self.watcher, "DeferCapAlarmBudget", None)
+        if cls is None:
+            self.fail("the watcher has no DeferCapAlarmBudget; the per-scan alarm burst is "
+                      "unbounded (A15)")
+        return cls() if remaining is None else cls(remaining)
+
+    def churning(self, mid: str, cycles: int = 5, offers: int | None = None,
+                 folder: str = "new", **extra) -> str:
+        """A receipt one refusal away from its next cool-off, at five spent cycles."""
+        self.deliver(mid, folder, seen=folder == "cur")
+        fields = {"reason": "busy", "wake_deferred": True,
+                  "wake_attempts": self.watcher.REQUEUE_MAX_ATTEMPTS,
+                  "defer_cycles": cycles, "filename": "fixture",
+                  "wake_updated_at": NOW - 60}
+        if offers is not None:
+            fields[self.offers_field()] = offers
+        fields.update(extra)
+        self.receipt(mid, **fields)
+        return mid
+
+    def cool_off(self, mid: str, now: float = NOW, budget=None, record=None) -> int:
+        """The one refusal that spends the budget and trips the cool-off."""
+        return self.watcher.requeue_with_attempts(
+            SEAT, mid, "busy", self.read(mid), now,
+            record=DELIVERY_RECORD if record is None else record,
+            alarm_budget=self.budget() if budget is None else budget)
+
+    def all_receipts(self) -> list[dict]:
+        directory = self.mailcortex.runtime_root() / "receipts" / SEAT
+        return [json.loads(path.read_text()) for path in sorted(directory.glob("*.json"))]
+
+
+class DeferCapTest(DeferCapHelpers, WakeFixture):
+    """SPEC rev 5 (A10-A21): bound the churn without retiring live mail.
+
+    The cool-off loop had no terminal outcome and no bound: `requeue_with_attempts`
+    cooled a refused wake off for fifteen minutes, handed it a fresh attempt budget, and
+    every cool-off also rewrote `wake_updated_at`, so the age bound never accumulated.
+    Twenty-two fleet receipts sat at six or more cycles with no terminal handling state,
+    one of them at twenty-five, all of it a working seat's unanswered mail.
+
+    A terminal cap would consume that mail - it is the 18 Nov wedge with a new name - so
+    the watcher path is capped twice instead and never retires anything: one alarm per
+    message id at MAX_WAKE_OFFERS, and an offer rate that doubles per cycle from the sixth
+    cycle to a twelve-hour ceiling. Most tests here drive the function boundary with the
+    scan's own budget object, because a second watcher scan cannot re-trip the same receipt
+    (the first cool-off hands it a fresh budget); the two that assert mail movement and the
+    terminal-state control go through `scan_seats`, which is where a fleet would see it.
+    """
+
+    # -- A10 -------------------------------------------------------------
+    def test_cap_raises_one_alarm(self):
+        mid = self.churning("<a10@node.helm>", offers=self.cap("MAX_WAKE_OFFERS") - 1)
+        sent: list[dict] = []
+        with mock.patch.object(self.watcher, "herald_notify",
+                               side_effect=lambda event: sent.append(event) or True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.cool_off(mid), 0)
+        self.assertEqual(len(sent), 1, "reaching the offer cap raises exactly one alarm")
+        event = sent[0]
+        self.assertEqual(event["kind"], "mail_wake_defer_exhausted")
+        self.assertEqual(event["schema"], "timeark.fleet-incident.v1")
+        self.assertEqual(event["identity"]["agent"], SEAT, "the alarm names the seat")
+        self.assertTrue(event["evidence"]["source_ref"].endswith(mid),
+                        "and names the full message id it is about")
+        self.assertIn(str(self.cap("MAX_WAKE_OFFERS")), event["summary"],
+                      "the event body carries the offer count a person has to read")
+        self.assertIn("busy", event["summary"], "and the last reason")
+        receipt = self.read(mid)
+        self.assertEqual(receipt[self.guard_field()], NOW,
+                         "the guard records the one alarm, on the injected clock")
+        self.assertEqual(receipt["wake_state"], "queued",
+                         "an alarm is a threshold, not a terminal transition")
+        self.assertEqual(receipt["defer_cycles"], self.cap("MAX_DEFER_CYCLES"))
+        self.assertEqual(receipt[self.offers_field()], self.cap("MAX_WAKE_OFFERS"),
+                         "the offer count is stored, so the next scan reads it not derives it")
+        self.assertEqual(receipt["wake_defer_until"],
+                         NOW + self.watcher.DEFERRED_RETRY_SECONDS,
+                         "the window at the cap is still the flat cool-off")
+        self.assertEqual((self.in_new(), self.in_cur()), (1, 0),
+                         "and no mail moved")
+
+    # -- A10, once --------------------------------------------
+    def test_cap_alarm_is_not_repeated(self):
+        mid = self.churning("<a10b@node.helm>", offers=self.cap("MAX_WAKE_OFFERS") - 1)
+        sent: list[dict] = []
+        with mock.patch.object(self.watcher, "herald_notify",
+                               side_effect=lambda event: sent.append(event) or True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.cool_off(mid)
+            self.receipt(mid, reason="busy", wake_deferred=True,
+                         wake_attempts=self.watcher.REQUEUE_MAX_ATTEMPTS,
+                         wake_updated_at=NOW + 1000)
+            self.cool_off(mid, now=NOW + 1000)
+        self.assertEqual(len(sent), 1, "at most one cap alarm per message id")
+        self.assertEqual(self.read(mid)["defer_cycles"], self.cap("MAX_DEFER_CYCLES") + 1,
+                         "the second cool-off still happens; only the alarm is spent")
+
+        refused = self.churning("<a10c@node.helm>", offers=self.cap("MAX_WAKE_OFFERS") - 1)
+        with mock.patch.object(self.watcher, "herald_notify", return_value=False), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.cool_off(refused)
+        receipt = self.read(refused)
+        self.assertNotIn(self.guard_field(), receipt,
+                         "a refused Herald writes no guard, so the next scan retries")
+        self.assertEqual(receipt["wake_state"], "queued",
+                         "and the failed alarm never becomes a terminal state")
+        retried: list[dict] = []
+        with mock.patch.object(self.watcher, "herald_notify",
+                               side_effect=lambda event: retried.append(event) or True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.receipt(refused, reason="busy", wake_deferred=True,
+                         wake_attempts=self.watcher.REQUEUE_MAX_ATTEMPTS,
+                         wake_updated_at=NOW + 2000)
+            self.cool_off(refused, now=NOW + 2000)
+        self.assertEqual(len(retried), 1, "the next scan retries instead of silencing it")
+        self.assertEqual(self.read(refused)[self.guard_field()], NOW + 2000)
+
+    # -- A15 / A21 -------------------------------------------------------
+    def test_cap_alarm_burst_is_bounded(self):
+        per_scan = self.cap("DEFER_CAP_ALARMS_PER_SCAN")
+        ids = [self.churning(f"<a15burst{i}@node.helm>",
+                            offers=self.cap("MAX_WAKE_OFFERS") - 1)
+              for i in range(per_scan + 1)]
+        sent: list[dict] = []
+        scan_one = self.budget()
+        with mock.patch.object(self.watcher, "herald_notify",
+                               side_effect=lambda event: sent.append(event) or True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            for mid in ids:  # scan one: ONE budget for the whole scan, not one per receipt
+                self.cool_off(mid, budget=scan_one)
+            self.assertEqual(len(sent), per_scan,
+                             f"one scan raises at most {per_scan} cap alarms")
+            first = {event["evidence"]["source_ref"].rsplit(":", 1)[-1] for event in sent}
+            self.assertEqual(first, set(ids[:per_scan]),
+                             "the first five in scan order are the ones raised")
+            scan_two = self.budget()
+            for mid in ids:  # scan two: a fresh budget, the guarded ones consume nothing
+                self.receipt(mid, reason="busy", wake_deferred=True,
+                             wake_attempts=self.watcher.REQUEUE_MAX_ATTEMPTS,
+                             wake_updated_at=NOW + 100000)
+                self.cool_off(mid, now=NOW + 100000, budget=scan_two)
+        self.assertEqual(len(sent), per_scan + 1,
+                         "the sixth is reached on the following scan rather than starved: a "
+                         "guarded receipt consumes no scan budget")
+        self.assertEqual(sent[-1]["evidence"]["source_ref"].rsplit(":", 1)[-1], ids[-1])
+
+    # -- A11 / A20 -------------------------------------------------------
+    def test_offer_rate_decays_and_ceils(self):
+        window = self.consumer(self.watcher, "defer_next_window", "the watcher")
+        base = self.watcher.DEFERRED_RETRY_SECONDS
+        ceiling = self.cap("DEFERR_RETRY_CEILING_SECONDS")
+        cap = self.cap("MAX_DEFER_CYCLES")
+        self.assertEqual(window(cap), base, "at the cap the window is still the flat cool-off")
+        self.assertEqual(window(cap + 1), base * 2, "one cycle past it, the window doubles")
+        self.assertEqual(window(cap + 2), base * 4, "and doubles again")
+        self.assertEqual(window(20), ceiling, "past twenty cycles it sits at the ceiling")
+        self.assertEqual(window(60), ceiling, "and stays there however long a seat is away")
+        self.assertEqual(ceiling, self.watcher.REQUEUE_MAX_AGE_SECONDS,
+                         "the decay ceiling and the age bound read as one policy")
+        for cycles in range(0, 60):
+            self.assertLessEqual(window(cycles), ceiling)
+            if cycles:
+                self.assertGreaterEqual(window(cycles), window(cycles - 1),
+                                        "the window never shrinks back")
+
+        mid = self.churning("<a11@node.helm>", cycles=cap, offers=100)
+        seen = []
+        with mock.patch.object(self.watcher, "herald_notify", return_value=True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            for step in range(3):
+                at = NOW + step * 100000
+                self.cool_off(mid, now=at)
+                receipt = self.read(mid)
+                seen.append((receipt["defer_cycles"], receipt[self.offers_field()],
+                             round(receipt["wake_defer_until"] - at)))
+                self.receipt(mid, reason="busy", wake_deferred=True,
+                             wake_attempts=self.watcher.REQUEUE_MAX_ATTEMPTS,
+                             wake_updated_at=at)
+        self.assertEqual([row[0] for row in seen], [cap + 1, cap + 2, cap + 3],
+                         "the cycle count is monotonic and never reset by the backoff")
+        self.assertEqual([row[1] for row in seen], [101, 102, 103],
+                         "and so is the offer count: the cool-off resets attempts, not offers")
+        self.assertEqual([row[2] for row in seen], [1800, 3600, 7200],
+                         "the window doubles once per cycle")
+
+    def test_cap_boundary_at_47_48_and_49_offers(self):
+        threshold = self.cap("MAX_WAKE_OFFERS")
+        outcomes: dict[int, tuple[int, int, int, int]] = {}
+        # The boundary is read on the count WRITTEN, so each case is seeded one offer short
+        # of the count it will record: 46 stored becomes 47 written, and so on.
+        for written in (threshold - 1, threshold, threshold + 1):
+            mid = self.churning(f"<a20{written}@node.helm>", offers=written - 1)
+            sent: list[dict] = []
+            with mock.patch.object(self.watcher, "herald_notify",
+                                   side_effect=lambda event: sent.append(event) or True), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.cool_off(mid)
+            receipt = self.read(mid)
+            self.assertEqual(receipt[self.offers_field()], written,
+                             "the count recorded is the one this offer spends")
+            outcomes[written] = (len(sent), receipt["defer_cycles"],
+                                 receipt[self.offers_field()],
+                                 round(receipt["wake_defer_until"] - NOW))
+        self.assertEqual(outcomes[threshold - 1][0], 0,
+                         f"{threshold - 1} offers is one short of the cap: no alarm")
+        self.assertEqual(outcomes[threshold][0], 1, f"{threshold} offers IS the cap: one alarm")
+        self.assertEqual(outcomes[threshold + 1][0], 1,
+                         "a receipt that arrives past the cap still alarms, once")
+        for written, (_sent, cycles, _offers, window) in outcomes.items():
+            self.assertEqual(cycles, self.cap("MAX_DEFER_CYCLES"),
+                             "the window's cycle count advances beside the offer count")
+            self.assertEqual(window, self.watcher.DEFERRED_RETRY_SECONDS,
+                             "at six cycles the elapsed bound is the stated flat cool-off, "
+                             "derived rather than a fixed hour asserted as universal")
+
+    # -- A18 -------------------------------------------------------------
+    def test_legacy_receipts_are_backfilled(self):
+        offers_of = self.consumer(self.watcher, "wake_offers_of", "the watcher")
+        threshold = self.cap("MAX_WAKE_OFFERS")
+        self.assertGreaterEqual(
+            offers_of({"message_id": "<x>", "defer_cycles": 25, "wake_attempts": 0}),
+            threshold,
+            "a legacy receipt at 25 cycles arrives already over the threshold; a derivation "
+            "that answered zero would make this round a no-op on exactly the live receipts "
+            "it exists for")
+        self.assertEqual(offers_of({"defer_cycles": 25, "wake_attempts": 8,
+                                    self.offers_field(): 3}), 3,
+                         "a stored count is believed, including a small one")
+        self.assertEqual(offers_of({}), 0, "a receipt that has spent nothing has spent nothing")
+        mid = self.churning("<a18@node.helm>", cycles=25, offers=None)
+        sent: list[dict] = []
+        with mock.patch.object(self.watcher, "herald_notify",
+                               side_effect=lambda event: sent.append(event) or True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.cool_off(mid)
+        self.assertEqual(len(sent), 1,
+                         "the 25-cycle row alarms on its first cool-off after landing")
+        receipt = self.read(mid)
+        self.assertGreaterEqual(receipt[self.offers_field()], threshold)
+        self.assertEqual(receipt["wake_defer_until"], NOW + self.cap("DEFERR_RETRY_CEILING_SECONDS"),
+                         "and its window is already at the ceiling")
+
+    # -- A19 -------------------------------------------------------------
+    def test_cap_atomicity_from_both_sides(self):
+        mid = self.churning("<a19a@node.helm>", offers=self.cap("MAX_WAKE_OFFERS") - 1)
+        before = self.mailcortex.receipt_path(SEAT, mid).read_bytes()
+        order: list[str] = []
+        sent: list[dict] = []
+
+        def notify(event: dict) -> bool:
+            order.append("notify")
+            sent.append(event)
+            return True
+
+        def failing_write(*_args, **_kwargs):
+            order.append("write")
+            raise OSError("receipt store is not writable")
+
+        with mock.patch.object(self.watcher, "herald_notify", side_effect=notify), \
+                mock.patch.object(self.mailcortex, "write_wake_receipt",
+                                  side_effect=failing_write), \
+                contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(OSError):
+                self.cool_off(mid)
+        self.assertEqual(order, ["notify", "write"],
+                         "the notification is attempted BEFORE the receipt write; writing "
+                         "the receipt first is a refusal, not a variation (A17)")
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(self.mailcortex.receipt_path(SEAT, mid).read_bytes(), before,
+                         "a failed write leaves no guard and no window on disk")
+        self.assertEqual((self.in_new(), self.in_cur()), (1, 0), "and moves no mail")
+        again: list[dict] = []
+        with mock.patch.object(self.watcher, "herald_notify",
+                               side_effect=lambda event: again.append(event) or True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.cool_off(mid)
+        self.assertEqual(len(again), 1,
+                         "the duplicate notification is permitted on the next scan")
+        self.assertEqual(self.read(mid)[self.guard_field()], NOW,
+                         "and the accepted write that follows spends the guard")
+        third: list[dict] = []
+        with mock.patch.object(self.watcher, "herald_notify",
+                               side_effect=lambda event: third.append(event) or True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.receipt(mid, reason="busy", wake_deferred=True,
+                         wake_attempts=self.watcher.REQUEUE_MAX_ATTEMPTS,
+                         wake_updated_at=NOW + 3000)
+            self.cool_off(mid, now=NOW + 3000)
+        self.assertEqual(third, [], "but never a third: the guard is what halts the repeat")
+
+        refused = self.churning("<a19b@node.helm>", offers=self.cap("MAX_WAKE_OFFERS") - 1)
+        with mock.patch.object(self.watcher, "herald_notify", return_value=False), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.cool_off(refused)
+        receipt = self.read(refused)
+        self.assertNotIn(self.guard_field(), receipt,
+                         "a refused notification writes nothing that claims an alarm")
+        self.assertEqual(receipt["defer_cycles"], self.cap("MAX_DEFER_CYCLES"),
+                         "while the cool-off and its window still land")
+
+    # -- A12 -------------------------------------------------------------
+    def test_terminal_handling_is_untouched_by_the_cap(self):
+        mid = self.churning("<a12@node.helm>", cycles=99, offers=999,
+                            handling_state="handling_completed",
+                            handling_updated_at=NOW - 600)
+        before = self.mailcortex.receipt_path(SEAT, mid).read_bytes()
+        sent: list[dict] = []
+        budget = self.budget()
+        with mock.patch.object(self.watcher, "herald_notify",
+                               side_effect=lambda event: sent.append(event) or True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.cool_off(mid, budget=budget), 0)
+        self.assertEqual(self.mailcortex.receipt_path(SEAT, mid).read_bytes(), before,
+                         "a terminal receipt is byte-identical across the cap: no write at all")
+        self.assertEqual(sent, [], "and no alarm: the cap never speaks for a settled receipt")
+        self.assertEqual(budget.remaining, self.cap("DEFER_CAP_ALARMS_PER_SCAN"),
+                         "nor does a settled receipt consume scan budget")
+
+    # -- A14 -------------------------------------------------------------
+    def test_transient_refusal_is_never_terminated(self):
+        mid = self.churning("<a14@node.helm>", cycles=999, offers=9999)
+        with mock.patch.object(self.watcher, "herald_notify", return_value=True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            for step in range(2):
+                transport = FakeTransport()
+                transport.resolve_idle_pane = lambda record: None
+                self.scan(transport, NOW + step * 200000)
+                self.assertEqual(self.read(mid)["wake_state"], "queued",
+                                 "a transient refusal at any cycle count stays queued")
+        states = {receipt.get("wake_state") for receipt in self.all_receipts()}
+        self.assertNotIn("observed", states,
+                         "nothing on this path may write a terminal wake state (the 18 Nov rule)")
+        reasons = {receipt.get("reason") for receipt in self.all_receipts()}
+        self.assertNotIn("defer_exhausted", reasons,
+                         "and the watcher never retires a lane's mail")
+        self.assertEqual((self.in_new(), self.in_cur()), (1, 0),
+                         "two scans and the mail is exactly where it started")
+
+    # -- A13 -------------------------------------------------------------
+    def test_cap_never_moves_mail(self):
+        for index in range(3):
+            self.churning(f"<a13mail{index}@node.helm>",
+                         offers=self.cap("MAX_WAKE_OFFERS") - 1)
+        self.deliver("<a13cur@node.helm>", "cur", seen=True)
+        names = lambda folder: sorted(path.name.split(":2,", 1)[0]
+                                      for path in (self.mailbox / folder).iterdir())
+        before = (names("new"), names("cur"))
+        with mock.patch.object(self.watcher, "herald_notify", return_value=True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            for step in range(2):
+                transport = FakeTransport()
+                transport.resolve_idle_pane = lambda record: None
+                self.scan(transport, NOW + step * 200000)
+        after = (names("new"), names("cur"))
+        self.assertEqual(before[0], after[0],
+                         "the cap never moves a message into new/")
+        self.assertEqual(before[1], after[1],
+                         "and never moves one out of cur/: a seat's unread state is not a "
+                         "scanner's to change")
+
+
+class RetireExhaustedTest(DeferCapHelpers, WakeFixture):
+    """The operator-only retirement: explicit, additive, and never a default."""
+
+    def test_retire_exhausted_is_operator_only(self):
+        reconciler = self.reconciler()
+        capped = self.churning("<a22capped@node.helm>", cycles=9, offers=None,
+                               folder="cur")
+        fresh = self.churning("<a22fresh@node.helm>", cycles=1, offers=0, folder="cur")
+        settled = self.churning("<a22settled@node.helm>", cycles=99, offers=999,
+                                folder="cur", handling_state="handling_completed",
+                                handling_updated_at=NOW - 600)
+        directory = self.mailcortex.runtime_root() / "receipts" / SEAT
+        before = {path.name: path.read_bytes() for path in sorted(directory.glob("*.json"))}
+        self.assertNotEqual(reconciler.main(["--retire-exhausted", "--now", str(NOW)]), 0,
+                            "--retire-exhausted is refused unless --apply is also given: "
+                            "retiring a lane's mail is a decision, never a default")
+        after = {path.name: path.read_bytes() for path in sorted(directory.glob("*.json"))}
+        self.assertEqual(before, after, "a refused invocation writes nothing")
+        rows = reconciler.survey(self.watcher, NOW)
+        retired = reconciler.retire_exhausted(self.watcher, NOW)
+        self.assertEqual(retired, {"retired": {SEAT: [capped]}},
+                         "retirement reports the IDS, and retires exactly the capped receipt")
+        self.assertIn(capped, reconciler.render(rows, reconciler.counts(rows),
+                                                retired, NOW),
+                      "and the report a person reads carries the id")
+        state = self.read(capped)
+        self.assertEqual(state["wake_state"], "observed",
+                         "retirement uses the schema's existing terminal state")
+        self.assertEqual(state["reason"], "defer_exhausted",
+                         "with an additive reason: neither rejected nor failed, because those "
+                         "are the seat's statement and this is the watcher's")
+        self.assertEqual(self.read(settled)["handling_state"], "handling_completed",
+                         "a settled receipt is never retired by a cap")
+        self.assertEqual(self.read(fresh)["wake_state"], "queued",
+                         "nor is anything below the cap")
+        self.assertEqual((self.in_new(), self.in_cur()), (0, 3),
+                         "and retirement moves no mail: all three stay in cur/")
 
 
 if __name__ == "__main__":
