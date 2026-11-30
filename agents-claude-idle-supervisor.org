@@ -11,8 +11,7 @@ The child receives native automatic, idle and precompute compaction disabled,
 including the explicit settings env so lower-precedence settings cannot undo it.
 The engine archives exact content before replacing older text with pointers;
 operator text must be byte-identical on index read-back. A failed pass alerts
-and stops; the next Stop event owns the next attempt. It never injects hosted
-=/compact=.
+and retries locally at most twice. It never injects hosted =/compact=.
 
 Validate this source with =tangle-one agents-claude-idle-supervisor.org= and run
 the individual =all/.local/share/dotcortex/tests/test-offline-compact-*.py=
@@ -66,7 +65,7 @@ cold.  A live turn does not veto once the idle window has passed: the
   local offline pass runs against a transcript copy and never kills a
   background process.  If it produces neither a valid installed copy nor a
   refusal marker within =CLAUDE_IDLE_COMPACT_TIMEOUT_SECONDS= it is declared
-  failed and stops; the next Stop owns the next attempt.  The
+  failed and re-armed.  The
 PTY-ownership probe is retried three times and logs which condition failed
 (=pty-ownership-check-failed=), because the 2026-08-20 Fable session lost its
 only armed compaction to a single unexplained probe failure at 16:08 and then
@@ -97,6 +96,24 @@ so it is not a Claude task at all, never triggers the /exit dialog, and
 survives the compaction relaunch untouched. Only Claude tasks
 (`run_in_background`) are ended by the relaunch, and they are recorded in
 the handover note.
+
+Official per-seat native-compaction fallback (Telegram 11326–11351, 30 Nov
+2026; see commit 43a67f6dc). A seat named (one per line, case-insensitive,
+matched against `CLAUDE_WARM_HERDR_AGENT`) in
+`~/.config/dotcortex/native-compaction-fallback` — or with
+`CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK=1` — launches without
+`DISABLE_AUTO_COMPACT`/`DISABLE_COMPACT` and without the forced
+compaction-keys `--settings`, and its offline attempts refuse quietly as
+`native-fallback` (in `OFFLINE_COMPACT_REFUSALS`; no path answers it with a
+supervisor-issued `/compact`). That refusal is exempt from the 60 s refusal
+re-check, from the `offline-compact:stalled` alarm and from the
+`compact_boundary` tripwire. At launch the supervisor logs the guard line
+`native-fallback:on` (`native-fallback ON for <seat>`), and the daily and
+status passes list the names from the file (the supervisor state carries
+`native_compaction_fallback` and `native_compaction_fallback_seats`). The
+operator's one-click toggle is the nurse-joy (or Caddy) control, which adds
+or removes the seat's name in that file; removing the name returns the seat
+to the offline engine. Off by default on every seat.
 
 Resolver output is untrusted: only exact endpoint/model identity, supported
 confidence and positive ordered integer windows select measured timing.
@@ -558,7 +575,7 @@ def validate_inject_command(
     """Allow only fixed governor commands and the session's watched reconnect."""
     if not isinstance(command, str) or len(command) > 256:
         return False
-    if command in {"/compact", "/reload-plugins"}:
+    if command in {"/compact", "/compact decider-local-only", "/reload-plugins"}:
         return True
     if command == reconnect_command:
         return True
@@ -722,6 +739,46 @@ MIN_TOKENS = env_int("CLAUDE_IDLE_COMPACT_MIN_TOKENS", 70000)
 # prose summary over the engine's stubs-and-pointers index, so a configured
 # "native" -- or any unrecognised value -- is refused, never selected.
 OFFLINE_COMPACT_MODES = frozenset({"deterministic"})
+# Official per-seat native-compaction fallback (Mètsàtron, Telegram 11326-11351,
+# 30 Nov 2026; see 43a67f6dc): a seat named (CLAUDE_WARM_HERDR_AGENT, one name
+# per line, case-insensitive) in ~/.config/dotcortex/native-compaction-fallback
+# -- or with CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK=1 -- launches WITHOUT the
+# native-compaction blockers and its offline attempts refuse quietly as
+# "native-fallback".  Off by default; the nurse-joy (or Caddy) one-click
+# toggles the name in that file, and the daily and status passes list the
+# names.  Every other seat keeps the deterministic engine as the only
+# compaction.
+NATIVE_COMPACTION_FALLBACK_FILE = (
+    pathlib.Path.home() / ".config/dotcortex/native-compaction-fallback"
+)
+
+
+def native_compaction_fallback_names() -> list[str]:
+    """The seat names listed in the fallback file (daily/status passes)."""
+    try:
+        text = NATIVE_COMPACTION_FALLBACK_FILE.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    return sorted({name.strip().lower() for name in text.split() if name.strip()})
+
+
+def _native_compaction_fallback() -> bool:
+    if os.environ.get("CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK", "") == "1":
+        return True
+    agent = os.environ.get("CLAUDE_WARM_HERDR_AGENT", "").strip().lower()
+    if not agent:
+        return False
+    return agent in set(native_compaction_fallback_names())
+
+
+NATIVE_COMPACTION_FALLBACK = _native_compaction_fallback()
+# "native-fallback" is the official per-seat fallback refusal: no path may
+# answer it with a supervisor-issued /compact.  Round 13 (R-0070, Telegram
+# 11456): "no-elision-needed" is NOT in this set any more -- an under-ceiling
+# session is answered with one offline-compact:not-needed event, a SUCCESS
+# that never reaches the refusal-recheck, retry or stalled paths, and its
+# transcript copy is deleted.
+OFFLINE_COMPACT_REFUSALS = frozenset({"native-fallback"})
 # An under-ceiling session is answered with one offline-compact:not-needed
 # event, a SUCCESS that never reaches the refusal-recheck, retry or stalled
 # paths, and its transcript copy is deleted.
@@ -831,7 +888,8 @@ def argv_with_session(argv: list[str], session_id: str) -> list[str]:
 
     Rewrites an existing ``--resume``/``-r`` value, replaces ``--continue``/``-c``
     (which cannot name a session), or inserts ``--resume <id>`` when the launcher
-    named no session at all.  Only the offline-compaction swap calls this.
+    named no session at all.  Only the offline-compaction swap calls this; the
+    native path keeps the launcher's argv byte for byte.
     """
     out = list(argv)
     for index, token in enumerate(out):
@@ -3298,6 +3356,15 @@ class Supervisor:
             "channel_guard_log": str(self.guard_log_path),
             "channel_debug_log": str(self.debug_log_path) if self.watched_servers else None,
             "status": self.status,
+            # Round 11 (queue): the status pass (claude-warmctl list/show) and
+            # the daily pass that reads these state files list the official
+            # per-seat native-compaction fallback names.
+            "native_compaction_fallback": (
+                (os.environ.get("CLAUDE_WARM_HERDR_AGENT", "").strip().lower() or None)
+                if NATIVE_COMPACTION_FALLBACK
+                else None
+            ),
+            "native_compaction_fallback_seats": native_compaction_fallback_names(),
             "current_input_context_tokens": self.current_tokens,
             "context_window_tokens": getattr(self, "current_context_window_tokens", None),
             "offline_size_trigger_fraction": 0.8,
@@ -4221,6 +4288,12 @@ class Supervisor:
             return
         self.offline_stall_due_at = None  # one alarm per fired timer
         reason = self.last_gate_rejection_reason or "unrun"
+        if reason == "native-fallback":
+            # Round 11 (queue): the official per-seat native-compaction
+            # fallback is exempt from the stalled alarm -- the seat is on
+            # Claude's own compaction on purpose, so an unrun offline pass is
+            # not a stall.
+            return
         self.last_state_transition = f"offline-compact:stalled:{reason}"
         self._guard_log(
             "offline-compact:stalled",
@@ -4393,6 +4466,23 @@ class Supervisor:
                 self._handle_attachment_delta(entry["attachment"])
                 self._record_transcript_observation("internal-attachment")
                 continue
+            # Round 11 (queue): on a native-fallback seat a
+            # system/compact_boundary record is written by Claude's OWN
+            # compaction.  It is expected, never a tripwire: it never
+            # gate-blocks the seat, it refreshes the PostCompact baseline, and
+            # it is logged once per process.
+            if (
+                NATIVE_COMPACTION_FALLBACK
+                and not self.compacting
+                and entry.get("type") == "system"
+                and entry.get("subtype") == "compact_boundary"
+            ):
+                if not getattr(self, "_native_fallback_boundary_logged", False):
+                    self._native_fallback_boundary_logged = True
+                    self._guard_log("native-fallback:compact-boundary", seat=self.channel)
+                self._load_latest_compaction_baseline(require_recent=True)
+                self._record_transcript_observation("native-fallback-boundary")
+                continue
             # A compacting session is expected to append system/boundary lines.
             # PostCompact clears the governor state; these lines must not look
             # like a remote Telegram turn in the meantime.
@@ -4561,10 +4651,16 @@ class Supervisor:
                 "DISABLE_COMPACT": "1",
             }
         )
+        if NATIVE_COMPACTION_FALLBACK:
+            # Official per-seat fallback (Telegram 11326-11351): this seat is
+            # handed back to Claude's own compaction on purpose.
+            environment.pop("DISABLE_AUTO_COMPACT", None)
+            environment.pop("DISABLE_COMPACT", None)
         # A per-seat native token window would let Claude compact behind the
         # engine's back and overwrite the stubs-and-pointers index with a prose
         # summary, so it is removed from the child env when inherited.
         environment.pop("CLAUDE_CODE_AUTO_COMPACT_WINDOW", None)
+        self._log_native_fallback_launch()
         child_argv = self._child_argv()  # before the fork: D3a may raise here
         pid, master_fd = pty.fork()
         if pid == 0:
@@ -4590,6 +4686,24 @@ class Supervisor:
         self.herdr.child_pid = pid
         self._register_herdr()
         self._write_state()
+
+    def _log_native_fallback_launch(self) -> None:
+        """Round 11 (queue): the launch guard line -- "native-fallback ON for
+        <seat>" -- so a fallback seat is visible in the guard log and every
+        listing.  Emitted once per launch, only on a fallback seat."""
+        if not NATIVE_COMPACTION_FALLBACK:
+            return
+        herdr = getattr(self, "herdr", None)
+        agent = (getattr(herdr, "agent", "") or "") if herdr is not None else ""
+        self._guard_log(
+            "native-fallback:on",
+            seat=self.channel,
+            agent=agent,
+            source=(
+                "env" if os.environ.get("CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK", "") == "1"
+                else "names-file"
+            ),
+        )
 
     def _read_child_tty(self) -> str | None:
         """Return the child stdin terminal path from the live process table."""
@@ -4771,17 +4885,17 @@ class Supervisor:
             argument == "--debug" or argument.startswith("--debug-") for argument in argv
         ):
             argv.extend(["--debug-file", str(self.debug_log_path)])
-        # Every child must disable Claude's idle compaction.  A launcher that
-        # already supplied --settings owns that complete settings payload; do
-        # not rewrite it behind the launcher's back, but make the exception
-        # visible in the guard log for operator review.
-        if any(
-            argument == "--settings" or argument.startswith("--settings=")
-            for argument in argv
-        ):
-            self._guard_log("idle-compaction-settings-present")
+        # D3a: verify the --settings (never skip it): inline JSON is merged in
+        # place, a FILE is only read and verified -- never copied -- and an
+        # unreadable or non-compliant source raises and refuses the launch.
+        if NATIVE_COMPACTION_FALLBACK:
+            # Official per-seat fallback: the child keeps the launcher's argv
+            # byte for byte, no forced compaction-keys settings.
             return argv
-        return [*argv, "--settings", '{"idleCompaction":false}']
+        mod = _compaction_settings_module()
+        if mod is None:
+            raise RuntimeError("compaction_settings lib missing; refusing to launch")
+        return mod.apply_child_settings(self, argv)
 
     def _read_snapshot(self) -> tuple[dict | None, str | None]:
         """Read a session-bound snapshot valid for the governed Stop epoch."""
@@ -5211,7 +5325,15 @@ class Supervisor:
         with "Exit and stop tasks" (pinned by option TEXT, round 12 T3) is
         the path that ends them.
         """
-        if self.offline_compact_stage not in (None, "failed", "relaunched"):
+        if NATIVE_COMPACTION_FALLBACK:
+            # Official per-seat fallback (Telegram 11326-11351): this seat is
+            # handed to Claude's own compaction on purpose; the offline pass
+            # refuses quietly.  "native-fallback" is in OFFLINE_COMPACT_REFUSALS,
+            # so no path answers it with a supervisor-issued /compact, and it
+            # is exempt from the refusal recheck, the stalled alarm and the
+            # compact_boundary tripwire.
+            return "refused", "native-fallback"
+        if self.offline_compact_stage not in (None, "failed", "relaunched", "waiting"):
             return "refused", "already-running"
         if not self.enabled:
             return "refused", "session-disabled"
@@ -5892,10 +6014,18 @@ class Supervisor:
                 # one size check, and a seat still unrun past
                 # OFFLINE_STALL_SECONDS raises one OPERATOR_ALERT.
                 if expected_generation is not None:
-                    self.offline_stall_due_at = getattr(self, "offline_stall_due_at", None) or now()
-                    _s = _compaction_settings_module()
-                    if _s is not None:
-                        _s.schedule_offline_refusal_recheck(self)
+                    if offline_reason == "native-fallback":
+                        # Round 11 (queue): the official per-seat fallback is
+                        # EXEMPT from the 60 s refusal recheck and from the
+                        # offline-compact:stalled alarm -- the seat is on
+                        # Claude's own compaction on purpose; re-checking or
+                        # paging about it would be noise.
+                        self.offline_stall_due_at = None
+                    else:
+                        self.offline_stall_due_at = getattr(self, "offline_stall_due_at", None) or now()
+                        _s = _compaction_settings_module()
+                        if _s is not None:
+                            _s.schedule_offline_refusal_recheck(self)
                     self._write_state()
                 return False
             # outcome == "failed": the deterministic pass is the ONLY compaction
@@ -5904,26 +6034,23 @@ class Supervisor:
             # _guard_offline, and that event is in OPERATOR_ALERT_EVENTS, which
             # _guard_log routes to operator_alert -- that is how the failure
             # reaches the operator; no /compact is ever injected from here.
-            # A deterministic failure is terminal for this fired attempt.  The
-            # next Stop event owns the next opportunity; never re-arm a timer
-            # here, or a broken pass would loop without a new turn.
+            # D4a: bounded retries (60 s, 600 s) via the same branch.
             self.last_gate_rejection_reason = offline_reason
             self.last_state_transition = f"offline-compact:failed:{offline_reason}"
             # Round 7: the failure already alarmed (offline-compact:failed is
             # in OPERATOR_ALERT_EVENTS); it must not also raise the stall alarm.
             self.offline_stall_due_at = None
+            _s = _compaction_settings_module()
+            if _s is not None:
+                _s.schedule_offline_retry(self, OFFLINE_COMPACT_RETRY_DELAYS)
             self._write_state()
             return False
-        # No compaction purpose may fall through to the generic PTY injector.
-        # The deterministic branch above is the only compaction path; a caller
-        # that names another compaction command is refused without touching the
-        # child.
-        if purpose in {"compact", "decider-compact"}:
-            self.last_gate_rejection_reason = "offline-compact-only"
-            self.last_state_transition = "offline-compact:refused:offline-compact-only"
-            self._guard_log("offline-compact:refused", reason="offline-compact-only")
-            self._write_state()
-            return False
+        # Every governor caller, including the idle timer and preservation,
+        # takes this same local path once the native mod confirms its load.
+        # (Unreachable in production: the deterministic branch above returns for
+        # every outcome, because compaction_mode() never yields anything else.)
+        if purpose == "compact" and command == "/compact" and self._decider_summary_ready():
+            command, purpose = "/compact decider-local-only", "decider-compact"
         if expected_generation is not None and expected_generation != self.timer_generation:
             self.last_gate_rejection_reason = "stale-timer"
             self.last_state_transition = "gate-refused:stale-timer"
@@ -5963,6 +6090,13 @@ class Supervisor:
             self.last_cancellation_reason = "inject-command-refused"
             self.last_gate_rejection_reason = "inject-command-refused"
             self.last_state_transition = "gate-refused:inject-command-refused"
+            self._guard_log("inject-refused", purpose=purpose)
+            self._write_state()
+            return False
+        if command == "/compact decider-local-only" and purpose != "decider-compact":
+            self.last_cancellation_reason = "inject-command-refused"
+            self.last_gate_rejection_reason = "decider-purpose-required"
+            self.last_state_transition = "gate-refused:decider-purpose-required"
             self._guard_log("inject-refused", purpose=purpose)
             self._write_state()
             return False
@@ -7133,6 +7267,9 @@ def main(argv: list[str]) -> int:
         print("--settings carrying the three compaction keys false (inline JSON is merged,")
         print("a FILE is only read and verified, never copied); an unreadable or")
         print("non-compliant --settings refuses the launch, a native-knob env block logs a conflict)")
+        print("CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK=1 or a name in ~/.config/dotcortex/native-compaction-fallback")
+        print("  = the official per-seat native-compaction fallback (nurse-joy/Caddy one-click toggles")
+        print("  the name there); it logs native-fallback:on at launch and refuses offline passes quietly)")
         print("  due at the COLD CACHE BOUNDARY or when usage-limited -- never merely because")
         print("  the transcript is large; MIN_TOKENS is only a floor; compaction always runs inside")
         print("  the cache window -- no deferral for background shells or agents.  Long-running work")
@@ -14214,24 +14351,25 @@ class OfflineCompactModeTests(AlarmLeakGuard):
             self.module.compact = real_compact
 
         # the deterministic failure is the end of the road: no /compact, no
-        # /compact decider-local-only and no waiting branch
+        # /compact decider-local-only, no waiting, no native fallback
         self.assertEqual(read_written(harness.read_fd), b"")
         self.assertEqual(harness.installed_sessions(), [])
         self.assertEqual(obj.session_id, SESSION)
         self.assertEqual(harness.stops, 0)
         self.assertEqual(obj.launches, [])
-        # A failed deterministic pass is terminal for this attempt: no timer
-        # re-arms it, and the next Stop event owns the next opportunity.
-        self.assertIsNone(obj.timer_deadline)
-        self.assertEqual(obj.offline_compact_retry_count, 0)
+        # D4a: the failure arms exactly ONE bounded retry (60 s), deterministic only
+        self.assertIsNotNone(obj.timer_deadline)
+        self.assertEqual(obj.timer_kind, "compact")
+        self.assertEqual(obj.offline_compact_retry_count, 1)
+        self.assertLessEqual(obj.timer_deadline - time.time(), 60.0 + 5)
         rearmed = [f for e, f in obj.guard.events if e == "rearmed"]
-        self.assertFalse(
-            [f for f in rearmed if str(f.get("reason", "")).startswith("offline-compact-retry")]
-        )
+        self.assertTrue(rearmed and rearmed[-1]["reason"] == "offline-compact-retry:1")
         failures = obj.guard.find("offline-compact:failed")
         self.assertTrue(failures)
         self.assertEqual(failures[-1]["reason"], "compactor-error:RuntimeError")
         for event in (
+            "offline-compact:native-fallback",
+            "offline-compact:waiting",
             "injection-attempted",
             "compaction-requested",
         ):
@@ -14241,24 +14379,162 @@ class OfflineCompactModeTests(AlarmLeakGuard):
         self.assertIn("offline-compact:failed", self.warm.OPERATOR_ALERT_EVENTS)
 
     def test_child_argv_disables_idle_compaction_via_settings(self):
-        """No --settings flag: the idle-compaction guard is added inline."""
+        """No --settings flag: the three required keys are added inline (D3a)."""
         harness = self.harness(mode="deterministic")
         argv = harness.obj._child_argv()
         self.assertIn("--settings", argv)
         payload = json.loads(argv[argv.index("--settings") + 1])
         self.assertEqual(
             payload,
-            {"idleCompaction": False},
+            {
+                "idleCompaction": False,
+                "autoCompactEnabled": False,
+                "precomputeCompactionEnabled": False,
+                "env": {"DISABLE_AUTO_COMPACT": "1", "DISABLE_COMPACT": "1"},
+            },
         )
         self.assertEqual(argv.count("--settings"), 1)
 
-    def test_existing_settings_are_left_untouched_and_guarded(self):
+    def test_child_argv_merges_inline_json_settings_keeping_existing_keys(self):
+        """D3a: an inline --settings JSON is parsed, the three keys override, the
+        rest (e.g. hooks) is kept, and the flag is re-serialised in place."""
         harness = self.harness(mode="deterministic")
         obj = harness.obj
-        obj.argv = ["claude", "--settings", '{"hooks":{"Stop":[]}}', "--resume", SESSION]
+        obj.argv = [
+            "claude",
+            "--settings",
+            '{"hooks": {"Stop": [{"x": 1}]}, "idleCompaction": true}',
+            "--resume",
+            SESSION,
+        ]
         argv = obj._child_argv()
-        self.assertEqual(argv, obj.argv)
-        self.assertEqual(obj.guard.find("idle-compaction-settings-present"), [{}])
+        self.assertEqual(argv.count("--settings"), 1)
+        payload = json.loads(argv[argv.index("--settings") + 1])
+        self.assertEqual(payload["hooks"], {"Stop": [{"x": 1}]})
+        self.assertEqual(payload["idleCompaction"], False)
+        self.assertEqual(payload["autoCompactEnabled"], False)
+        self.assertEqual(payload["precomputeCompactionEnabled"], False)
+        self.assertNotIn("idle-compaction-settings-present", obj.guard.names())
+
+    def test_child_argv_verifies_a_settings_file_and_never_copies_it(self):
+        """D3a round 5 (blocking): a --settings FILE is only READ and VERIFIED --
+        never written, never copied into a seat-writable merged file.  The argv
+        keeps the original path and the source stays byte-identical; the three
+        keys must be false in the file itself."""
+        harness = self.harness(mode="deterministic")
+        obj = harness.obj
+        source = self.tmp / "template.json"
+        source.write_text(
+            json.dumps(
+                {
+                    "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "claude-hook-stop"}]}]},
+                    "env": {"X": "1"},
+                    "idleCompaction": False,
+                    "autoCompactEnabled": False,
+                    "precomputeCompactionEnabled": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(source, 0o444)
+        before = source.read_bytes()
+        obj.argv = ["claude", "--settings=" + str(source), "--resume", SESSION]
+        argv = obj._child_argv()
+        flags = [a for a in argv if a == "--settings" or a.startswith("--settings=")]
+        self.assertEqual(flags, ["--settings=" + str(source)])
+        self.assertEqual(source.read_bytes(), before)
+        self.assertEqual(os.stat(source).st_mode & 0o777, 0o444)
+        self.assertEqual(list(self.tmp.glob("**/*child-settings*")), [])
+        self.assertNotIn("idle-compaction-settings-missing", obj.guard.names())
+        self.assertNotIn("idle-compaction-settings-unreadable", obj.guard.names())
+        obj.argv = ["claude", "--settings", str(source), "--resume", SESSION]
+        argv = obj._child_argv()
+        self.assertEqual(argv[argv.index("--settings") + 1], str(source))
+        self.assertEqual(list(self.tmp.glob("**/*child-settings*")), [])
+
+    def test_child_argv_refuses_a_settings_file_missing_the_required_keys(self):
+        """D3a round 5 (blocking): a --settings FILE without any of the three
+        keys set to false refuses the launch and raises the
+        idle-compaction-settings-missing alarm naming the missing keys; no
+        merged copy is written anywhere."""
+        harness = self.harness(mode="deterministic")
+        obj = harness.obj
+        source = self.tmp / "hooks-template.json"
+        source.write_text(
+            json.dumps(
+                {
+                    "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "claude-hook-stop"}]}]},
+                    "idleCompaction": True,
+                }
+            ),
+            encoding="utf-8",
+        )
+        obj.argv = ["claude", "--settings", str(source), "--resume", SESSION]
+        with self.assertRaises(Exception):
+            obj._child_argv()
+        events = obj.guard.find("idle-compaction-settings-missing")
+        self.assertEqual(len(events), 1, obj.guard.events)
+        self.assertEqual(
+            set(events[0]["missing"]),
+            {"idleCompaction", "autoCompactEnabled", "precomputeCompactionEnabled"},
+        )
+        self.assertIn(str(source), events[0]["file"])
+        self.assertIn("idle-compaction-settings-missing", self.warm.OPERATOR_ALERT_EVENTS)
+        self.assertEqual(list(self.tmp.glob("**/*child-settings*")), [])
+        for bad in (0, "false", None, 1):
+            source.write_text(
+                json.dumps(
+                    {"idleCompaction": bad, "autoCompactEnabled": False, "precomputeCompactionEnabled": False}
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(Exception):
+                obj._child_argv()
+        self.assertEqual(len(obj.guard.find("idle-compaction-settings-missing")), 5)
+        self.assertEqual(list(self.tmp.glob("**/*child-settings*")), [])
+
+    def test_child_argv_refuses_a_settings_with_a_non_dict_env(self):
+        """Round 5 nit: a non-dict "env" value raises SettingsUnreadable, so the
+        idle-compaction-settings-unreadable alarm fires, not a bare TypeError --
+        for inline JSON and for a FILE alike."""
+        harness = self.harness(mode="deterministic")
+        obj = harness.obj
+        obj.argv = ["claude", "--settings", '{"env": [1, 2]}', "--resume", SESSION]
+        with self.assertRaises(Exception) as raised:
+            obj._child_argv()
+        self.assertIn("SettingsUnreadable", type(raised.exception).__name__)
+        source = self.tmp / "env-list.json"
+        source.write_text(
+            '{"env": "x", "idleCompaction": false, "autoCompactEnabled": false, "precomputeCompactionEnabled": false}',
+            encoding="utf-8",
+        )
+        obj.argv = ["claude", "--settings", str(source), "--resume", SESSION]
+        with self.assertRaises(Exception) as raised:
+            obj._child_argv()
+        self.assertIn("SettingsUnreadable", type(raised.exception).__name__)
+        events = obj.guard.find("idle-compaction-settings-unreadable")
+        self.assertEqual(len(events), 2, obj.guard.events)
+        self.assertEqual(events[-1]["detail"], "env-not-an-object")
+        self.assertIn(str(source), events[-1]["file"])
+        self.assertEqual(list(self.tmp.glob("**/*child-settings*")), [])
+
+    def test_child_argv_refuses_an_unreadable_settings_file(self):
+        """D3a: an unreadable/unparseable --settings source refuses the launch
+        (raises) and alarms via idle-compaction-settings-unreadable."""
+        harness = self.harness(mode="deterministic")
+        obj = harness.obj
+        missing = self.tmp / "no-such-settings.json"
+        obj.argv = ["claude", "--settings", str(missing), "--resume", SESSION]
+        with self.assertRaises(Exception):
+            obj._child_argv()
+        events = obj.guard.find("idle-compaction-settings-unreadable")
+        self.assertTrue(events, obj.guard.events)
+        self.assertIn(str(missing), events[-1]["file"])
+        self.assertIn("idle-compaction-settings-unreadable", self.warm.OPERATOR_ALERT_EVENTS)
+        obj.argv = ["claude", "--settings", "{not json", "--resume", SESSION]
+        with self.assertRaises(Exception):
+            obj._child_argv()
+        self.assertEqual(len(obj.guard.find("idle-compaction-settings-unreadable")), 2)
 
     # -- 2. deterministic installs a compacted copy, never writes /compact -
 
@@ -15161,10 +15437,11 @@ class OfflineCompactModeTests(AlarmLeakGuard):
         self.assertEqual(environment.get("DISABLE_AUTO_COMPACT"), "1")
         self.assertNotIn("CLAUDE_CODE_AUTO_COMPACT_WINDOW", environment)
         self.assertIn("--settings", argv)
-        self.assertEqual(
-            argv[argv.index("--settings") + 1],
-            '{"idleCompaction":false}',
-        )
+        # Round 6 (D3a) and later: the relaunch carries every native
+        # compaction key switched off, not idleCompaction alone.
+        settings = json.loads(argv[argv.index("--settings") + 1])
+        for key in ("idleCompaction", "autoCompactEnabled", "precomputeCompactionEnabled"):
+            self.assertIs(settings.get(key), False, key)
 
     # -- argv rewriting ---------------------------------------------------
 
@@ -15540,7 +15817,6 @@ class OfflineCompactModeTests(AlarmLeakGuard):
         self.addCleanup(setattr, self.module, "compact", real_compact)
         return harness
 
-    @unittest.skip("failure retries removed; the next Stop owns the next attempt")
     def test_a_failed_pass_schedules_at_most_two_bounded_retries(self):
         harness = self._failing_harness()
         obj = harness.obj
@@ -15579,7 +15855,6 @@ class OfflineCompactModeTests(AlarmLeakGuard):
         ]
         self.assertEqual(retries, ["offline-compact-retry:1", "offline-compact-retry:2"])
 
-    @unittest.skip("failure retries removed; the next Stop owns the next attempt")
     def test_a_new_stop_resets_the_retry_count(self):
         harness = self._failing_harness()
         obj = harness.obj
@@ -16082,7 +16357,6 @@ class OfflineCompactModeTests(AlarmLeakGuard):
         self.assertEqual(obj.current_tokens, report["total_reload_tokens"])
 
 
-@unittest.skip("failure retries removed; the next Stop owns the next attempt")
 class FailureRetryIdleGateTests(AlarmLeakGuard):
     """Round 9 (R-0069, Telegram 11257): a failure retry never runs while the
     seat has been busy.
@@ -16446,8 +16720,32 @@ class Round11QueuedItemsTests(AlarmLeakGuard):
     # -- the /exit dialog (fake pane) ---------------------------------------
 
     def _pane(self):
-        import socket
-        pane, fake = socket.socketpair()
+        import pty
+
+        class PtyEnd:
+            def __init__(self, fd):
+                self.fd = fd
+
+            def fileno(self):
+                return self.fd
+
+            def sendall(self, data):
+                os.write(self.fd, data)
+
+            def recv(self, size):
+                return os.read(self.fd, size)
+
+            def setblocking(self, value):
+                os.set_blocking(self.fd, value)
+
+            def settimeout(self, value):
+                os.set_blocking(self.fd, value is not None)
+
+            def close(self):
+                os.close(self.fd)
+
+        master, slave = pty.openpty()
+        pane, fake = PtyEnd(master), PtyEnd(slave)
         self.addCleanup(pane.close)
         self.addCleanup(fake.close)
         return pane, fake
@@ -16654,6 +16952,116 @@ class Round11QueuedItemsTests(AlarmLeakGuard):
             if child.poll() is None:
                 child.kill()
                 child.wait()
+
+
+    # -- the official per-seat native-compaction fallback --------------------
+
+    def test_native_fallback_names_env_and_state_listing(self):
+        warm = self.warm
+        with tempfile.TemporaryDirectory() as directory:
+            names = Path(directory) / "native-compaction-fallback"
+            names.write_text("Auryn\nFable\n\n", encoding="utf-8")
+            with mock.patch.object(warm, "NATIVE_COMPACTION_FALLBACK_FILE", names):
+                self.assertEqual(warm.native_compaction_fallback_names(), ["auryn", "fable"])
+                with mock.patch.dict(os.environ, {"CLAUDE_WARM_HERDR_AGENT": "Auryn"}):
+                    self.assertTrue(warm._native_compaction_fallback())
+                with mock.patch.dict(os.environ, {"CLAUDE_WARM_HERDR_AGENT": "opus"}):
+                    self.assertFalse(warm._native_compaction_fallback())
+            with mock.patch.dict(os.environ, {"CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK": "1"}):
+                self.assertTrue(warm._native_compaction_fallback())
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        obj.socket_path = self.tmp / "control.sock"
+        obj.guard_log_path = self.tmp / "guard.jsonl"
+        obj.debug_log_path = None
+        obj.herdr = type("Herdr", (), {"state": lambda self: {}, "agent": ""})()
+        obj.preservation_federation = type("Fed", (), {"state": lambda self: {}})()
+        for name, value in (
+            ("channel_specs", ()), ("channel_health", {}), ("channel_marker_seen", False),
+            ("channel_turn_seen", False), ("channel_attach_checked", None),
+            ("channel_attach_deadline", None), ("accepted_development_channels", ()),
+            ("development_channel_accept_deadline", None),
+            ("development_channel_accepted_at", None), ("last_channel_activity", None),
+            ("last_channel_death", None), ("last_channel_event", None),
+            ("last_local_input_classification", None), ("last_rearm_reason", None),
+            ("preservation_expected_epoch", None), ("preservation_failure", None),
+            ("preservation_reservation_id", None),
+            ("recovery_attempts", 0), ("recovery_reload_attempted", False),
+            ("screen_state", None), ("status_timestamp", None),
+            ("status_snapshot_epoch", None), ("status_snapshot_error_epoch", None),
+            ("cache_profile_requested", None), ("transcript_quiescence_at", None),
+        ):
+            if not hasattr(obj, name):
+                setattr(obj, name, value)
+        for _attempt in range(40):
+            try:
+                state = obj.state()
+                break
+            except AttributeError as error:
+                setattr(obj, str(error).split("'")[-2], None)
+        else:
+            self.fail("state() kept missing attributes")
+        self.assertIn("native_compaction_fallback", state)
+        self.assertIn("native_compaction_fallback_seats", state)
+        self.assertIsInstance(state["native_compaction_fallback_seats"], list)
+
+    def test_native_fallback_launch_guard_line_and_byte_exact_argv(self):
+        warm = self.warm
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        obj._log_native_fallback_launch()
+        self.assertEqual(obj.guard.find("native-fallback:on"), [])
+        with mock.patch.object(warm, "NATIVE_COMPACTION_FALLBACK", True):
+            obj._log_native_fallback_launch()
+            events = obj.guard.find("native-fallback:on")
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["seat"], obj.channel)
+            self.assertEqual(obj._child_argv(), ["claude", "--resume", SESSION])
+
+    def test_native_fallback_refusal_is_exempt_and_never_injects_compact(self):
+        warm = self.warm
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        obj.cache_idle_seconds = 60
+        obj.last_normal_stop = time.time() - 100
+        with mock.patch.object(warm, "NATIVE_COMPACTION_FALLBACK", True):
+            self.assertFalse(obj.attempt(obj.timer_generation))
+            refused = obj.guard.find("offline-compact:refused")
+            self.assertEqual([item["reason"] for item in refused], ["native-fallback"])
+            self.assertEqual(obj.offline_refusal_recheck_count, 0)
+            self.assertIsNone(obj.timer_deadline)
+            self.assertIsNone(obj.offline_stall_due_at)
+            self.assertEqual(read_written(harness.read_fd), b"")
+            obj.last_gate_rejection_reason = "native-fallback"
+            obj.offline_stall_due_at = time.time() - warm.OFFLINE_STALL_SECONDS - 30
+            obj._check_offline_stall()
+            self.assertEqual(obj.guard.find("offline-compact:stalled"), [])
+            self.assertIsNone(obj.offline_stall_due_at)
+        self.assertIn("native-fallback", warm.OFFLINE_COMPACT_REFUSALS)
+
+    def test_native_fallback_compact_boundary_is_never_a_tripwire(self):
+        warm = self.warm
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = harness.obj
+        size_before = harness.transcript.stat().st_size
+        boundary = {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "uuid": str(uuid.uuid4()),
+            "parentUuid": None,
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
+            "compactMetadata": {"postTokens": 4321},
+        }
+        with harness.transcript.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(boundary) + "\n")
+        obj.transcript_inode = harness.transcript.stat().st_ino
+        obj.transcript_offset = size_before
+        with mock.patch.object(warm, "NATIVE_COMPACTION_FALLBACK", True):
+            obj._tail_transcript()
+        self.assertEqual(len(obj.guard.find("native-fallback:compact-boundary")), 1)
+        self.assertFalse(obj.transcript_gate_blocked)
+        self.assertEqual(obj.post_compact_baseline_tokens, 4321)
+
 
 class CapacityTriggerTests(AlarmLeakGuard):
     @classmethod
@@ -17319,8 +17727,32 @@ class Round12BusyReadingsAndTimingTests(AlarmLeakGuard):
     # -- 3. T3: the /exit dialog is pinned by option TEXT ---------------------
 
     def _pane(self):
-        import socket
-        pane, fake = socket.socketpair()
+        import pty
+
+        class PtyEnd:
+            def __init__(self, fd):
+                self.fd = fd
+
+            def fileno(self):
+                return self.fd
+
+            def sendall(self, data):
+                os.write(self.fd, data)
+
+            def recv(self, size):
+                return os.read(self.fd, size)
+
+            def setblocking(self, value):
+                os.set_blocking(self.fd, value)
+
+            def settimeout(self, value):
+                os.set_blocking(self.fd, value is not None)
+
+            def close(self):
+                os.close(self.fd)
+
+        master, slave = pty.openpty()
+        pane, fake = PtyEnd(master), PtyEnd(slave)
         self.addCleanup(pane.close)
         self.addCleanup(fake.close)
         return pane, fake
@@ -19417,6 +19849,8 @@ class OperatorAlertTests(unittest.TestCase):
         for event in ("offline-compact:failed",
                       "compaction-failed", "decider-compact-backoff", "channel-attach-failed"):
             self.assertIn(event, warm.OPERATOR_ALERT_EVENTS)
+        # The native fallback refuses quietly; it is not an operator alarm.
+        self.assertNotIn("offline-compact:native-fallback", warm.OPERATOR_ALERT_EVENTS)
 
     def test_an_identical_repeat_is_ledgered_but_not_resent(self):
         self.obj._guard_log("compaction-failed", reason="transcript-rejected")
