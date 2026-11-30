@@ -132,6 +132,9 @@ class ProseFoldingTests(unittest.TestCase):
             keep_recent_records=4,
             ceiling_tokens=12_000,
             harness=HARNESS,
+            # Round 19: F is measured, never fitted; this fixture's seat costs
+            # exactly its harness, as the usage records above encode.
+            fixed_overhead_tokens=HARNESS["harness_tokens"],
             ranker=None,
             group_pointers=False,
         )

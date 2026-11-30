@@ -572,8 +572,11 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(report["loader_view_recheck"], "unchanged")
         self.assertIn(result.reason, (None, "no-elision-needed"))
 
-    def test_preserved_records_are_never_stubbed(self):
-        """A preserved record with a big elidable block keeps its text verbatim (D1a)."""
+    def test_preserved_records_keep_their_identity_when_their_content_folds(self):
+        """Round 19 (supersedes the D1a never-stubbed rule): a preserved record's
+        big block may fold to a pointer, but the record stays, once, with its
+        uuid, parentUuid, type and tool_use_id byte-exact, and the loader view
+        of the output is unchanged.  A live seat resumed cleanly this way."""
         rows, _ = boundary_rows(pre=6, post=3, pre_chars=100, post_chars=500)
         big = record(
             "user", "user",
@@ -588,10 +591,16 @@ class ContextTests(unittest.TestCase):
         }
         result, written = self.run_compact(rows, ceiling_tokens=30_000)
         report = result.report
+        self.assertTrue(result.ok, result.reason)
         kept = [row for row in written if row.get("uuid") == big["uuid"]]
         self.assertEqual(len(kept), 1)
-        self.assertEqual(kept[0]["message"]["content"][0]["content"], "B" * 20_000)
-        self.assertNotIn("[elided", json.dumps(kept[0]))
+        self.assertEqual(kept[0]["parentUuid"], big["parentUuid"])
+        self.assertEqual(kept[0]["type"], big["type"])
+        block = kept[0]["message"]["content"][0]
+        self.assertEqual(block["type"], "tool_result")
+        self.assertEqual(block["tool_use_id"], "big")
+        self.assertNotEqual(block["content"], "B" * 20_000)
+        self.assertEqual(report["pointer_mismatch_count"], 0)
         self.assertEqual(report["loader_view_recheck"], "unchanged")
 
     # -- D1b: the output loader view is re-checked -----------------------------
@@ -1108,6 +1117,9 @@ class ContextTests(unittest.TestCase):
             keep_recent_records=2,
             stub_over_chars=10_000,
             fold_prose=True,
+            # This test pins RANGE behaviour around an attachment; round 19's
+            # attachment-content fold is tested on its own.
+            fold_attachment_content=False,
         )
         report = result.report
         self.assertTrue(result.ok, result.reason)
@@ -1140,6 +1152,47 @@ class ContextTests(unittest.TestCase):
             json.dumps(attachment, sort_keys=True),
         )
         self.assertEqual(written[attachment_position]["attachment"], {"type": "file", "content": "a" * 500})
+
+    def test_round_19_old_hook_context_folds_byte_exact_and_the_tail_keeps_its_own(self):
+        """Round 19: an old hook_additional_context (a voice transcript) folds to
+        pointers -- same record, same uuid, same keys and value types -- with
+        the whole payload byte-exact in the index; one inside the recent tail
+        stays verbatim."""
+        rows = []
+        parent = None
+        old_payload = {"type": "hook_additional_context",
+                       "content": ["[voice transcript] " + "spoken words " * 80]}
+        old = {"type": "attachment", "uuid": str(uuid.uuid4()), "parentUuid": parent,
+               "attachment": json.loads(json.dumps(old_payload))}
+        rows.append(old)
+        parent = old["uuid"]
+        for index in range(10):
+            role = "user" if index % 2 == 0 else "assistant"
+            rows.append(record(role, role, [{"type": "text", "text": "turn %d " % index + "w" * 300}], parent))
+            parent = rows[-1]["uuid"]
+        tail_payload = {"type": "hook_additional_context",
+                        "content": ["[voice transcript] " + "recent words " * 80]}
+        recent = {"type": "attachment", "uuid": str(uuid.uuid4()), "parentUuid": parent,
+                  "attachment": json.loads(json.dumps(tail_payload))}
+        rows.append(recent)
+        parent = recent["uuid"]
+        rows.append(record("user", "user", [{"type": "text", "text": "last"}], parent))
+        result, written = self.run_compact(rows, keep_recent_records=3)
+        self.assertTrue(result.ok, result.reason)
+        report = result.report
+        self.assertEqual(report["attachments_folded"], 1)
+        self.assertEqual(report["attachment_index_missing"], [])
+        folded = [row for row in written if row.get("uuid") == old["uuid"]]
+        self.assertEqual(len(folded), 1)
+        payload = folded[0]["attachment"]
+        self.assertEqual(sorted(payload), sorted(old_payload))
+        self.assertIsInstance(payload["content"], list)
+        self.assertIn("byte-exact in the index as r0-att", payload["content"][0])
+        index = oc.ElisionIndex(Path(report["index_path"]))
+        self.addCleanup(index.close)
+        self.assertEqual(index.body("r0-att"), json.dumps(old_payload))
+        kept = [row for row in written if row.get("uuid") == recent["uuid"]]
+        self.assertEqual(kept[0]["attachment"], tail_payload)
 
     def test_pair_straddling_a_text_bearing_boundary_drops_instead(self):
         """Round 11 (R-0069) with F4: a text-bearing compact_boundary between
@@ -1502,6 +1555,26 @@ class RealContextCalibrationTests(unittest.TestCase):
         self.assertAlmostEqual(fit["conversation_slope"], 2.0)
         self.assertEqual(fit["fit_points"], 5)
         self.assertAlmostEqual(fit["fit_residual_tokens"], 0.0)
+
+    def test_round_19_f_is_measured_never_a_negative_intercept(self):
+        """The live seat of 2026-12-01: points far above the folded size made the
+        least-squares intercept -43k and predicted 68,925 for a resume that
+        billed 131,448.  With F measured (33,147) only the slope is fitted, and
+        the prediction at the folded size lands on the bill."""
+        points = [(69_023.0, 150_467.0), (154_999.0, 262_462.0),
+                  (207_628.0, 370_221.0), (251_978.0, 461_157.0),
+                  (301_605.0, 554_553.0)]
+        fit = oc.fit_reload_model(points, harness_tokens=16_950, fixed_overhead_tokens=33_147)
+        self.assertEqual(fit["fixed_overhead_tokens"], 33_147.0)
+        self.assertTrue(fit["fixed_overhead_measured"])
+        predicted = fit["fixed_overhead_tokens"] + fit["conversation_slope"] * 55_852
+        self.assertLess(abs(predicted - 132_222) / 132_222, 0.05)
+        # never below the measured harness, and never fitted when unmeasured
+        low = oc.fit_reload_model(points, harness_tokens=16_950, fixed_overhead_tokens=5_000)
+        self.assertEqual(low["fixed_overhead_tokens"], 16_950.0)
+        unmeasured = oc.fit_reload_model(points, harness_tokens=16_950)
+        self.assertEqual(unmeasured["fixed_overhead_tokens"], 45_000.0)
+        self.assertFalse(unmeasured["fixed_overhead_measured"])
 
 
 class AppendedTailTests(unittest.TestCase):
