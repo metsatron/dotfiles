@@ -524,11 +524,13 @@ def _native_compaction_fallback() -> bool:
 
 
 NATIVE_COMPACTION_FALLBACK = _native_compaction_fallback()
-# Compactor verdicts that mean "nothing to do", not "the pass broke": they must
-# never be answered with a paid /compact on a session that is already small.
 # "native-fallback" is the official per-seat fallback refusal: no path may
-# answer it with a supervisor-issued /compact either.
-OFFLINE_COMPACT_REFUSALS = frozenset({"no-elision-needed", "native-fallback"})
+# answer it with a supervisor-issued /compact.  Round 13 (R-0070, Telegram
+# 11456): "no-elision-needed" is NOT in this set any more -- an under-ceiling
+# session is answered with one offline-compact:not-needed event, a SUCCESS
+# that never reaches the refusal-recheck, retry or stalled paths, and its
+# transcript copy is deleted.
+OFFLINE_COMPACT_REFUSALS = frozenset({"native-fallback"})
 OFFLINE_COMPACT_CEILING_TOKENS = env_int(
     "CLAUDE_IDLE_COMPACT_CEILING_TOKENS", 70_000, 1_000
 )
@@ -2708,6 +2710,74 @@ class PreservationFederationClient:
             owner._write_state()
 
 # Source continuation; this column-zero comment preserves Python indentation.
+
+def transcript_has_open_tool_use(path: pathlib.Path, tail_bytes: int = 2_000_000) -> bool:
+    """Round 14: True when the transcript's newest assistant tool_use has no
+    tool_result after it, i.e. a tool is still running.  Reads only the tail;
+    an unreadable transcript answers False (the backstop's other evidence
+    decides)."""
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - tail_bytes))
+            data = handle.read()
+    except OSError:
+        return False
+    lines = data.split(b"\n")
+    if size > tail_bytes and lines:
+        lines = lines[1:]  # the first line may be cut mid-record
+    open_ids: set[str] = set()
+    answered: set[str] = set()
+    for raw in reversed(lines):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            record = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(record, dict) or record.get("isSidechain"):
+            continue
+        message = record.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            continue
+        if record.get("type") == "user":
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    answered.add(str(block.get("tool_use_id")))
+        elif record.get("type") == "assistant":
+            ids = [
+                str(block.get("id"))
+                for block in content
+                if isinstance(block, dict) and block.get("type") == "tool_use"
+            ]
+            if ids:
+                open_ids = {i for i in ids if i not in answered}
+                return bool(open_ids)
+            if any(isinstance(b, dict) and b.get("type") == "text" for b in content):
+                return False
+    return False
+
+
+def newest_sidechain_write(path: pathlib.Path) -> float | None:
+    """Round 14: mtime of the newest subagent sidechain file of this session
+    (``<session>/subagents/*.jsonl`` beside the main transcript), or None."""
+    folder = path.with_suffix("") / "subagents"
+    newest = None
+    try:
+        for child in folder.glob("*.jsonl"):
+            try:
+                stamp = child.stat().st_mtime
+            except OSError:
+                continue
+            if newest is None or stamp > newest:
+                newest = stamp
+    except OSError:
+        return None
+    return newest
+
 class Supervisor:
     """Own one Claude PTY, lifecycle socket, state file, and idle timer."""
 
@@ -2890,6 +2960,9 @@ class Supervisor:
         self.offline_compact_chars_per_token = OFFLINE_COMPACT_CHARS_PER_TOKEN
         self.session_override: str | None = None
         self.offline_compact_stage: str | None = None
+        # Round 13 (R-0070, Telegram 11456): the run dir of the pass in flight;
+        # a run that installs nothing deletes it (no 2 MB copy left behind).
+        self._run_dir = None
         # Round 7 turn-end bookkeeping.  turn_open is True while a genuine
         # prompt turn runs (user-prompt-submit / an admitted mail wake); it
         # ends at every turn end, including the ones that fire no Stop.
@@ -3776,6 +3849,18 @@ class Supervisor:
             return
         last = getattr(self, "last_transcript_turn_at", None)
         if last is None or now() - last < TRANSCRIPT_TURN_QUIET_MINUTES * 60:
+            return
+        # Round 14 (Bunta's round-12 review, R-0070): a REAL turn can be this
+        # quiet.  A foreground subagent writes only to its own sidechain file
+        # until it returns, and a long tool call (a slow suite, a held
+        # approval) writes nothing until its result arrives.  Ending such a
+        # turn would let the 55-minute timer relaunch the seat mid-work --
+        # the harm R-0070 exists to stop -- so neither case ever fires.
+        transcript = pathlib.Path(self.transcript_path)
+        if transcript_has_open_tool_use(transcript):
+            return
+        sidechain = newest_sidechain_write(transcript)
+        if sidechain is not None and now() - sidechain < TRANSCRIPT_TURN_QUIET_MINUTES * 60:
             return
         self._guard_log(
             "busy-backstop",
@@ -4916,12 +5001,26 @@ class Supervisor:
         return report
 
     def _offline_compact_attempt(self) -> tuple[str, str | None]:
+        """Round 13 (R-0070, Telegram 11456): an under-ceiling pass leaves no
+        run dir behind -- its transcript copy is deleted, so a seat that is
+        already small never accumulates copies.  A FAILED pass keeps its run
+        dir: the report and archive are the evidence the alarm points at."""
+        outcome, reason = Supervisor._offline_compact_pass(self)
+        run_dir = getattr(self, "_run_dir", None)
+        self._run_dir = None
+        if outcome == "not-needed" and run_dir is not None:
+            shutil.rmtree(run_dir, ignore_errors=True)
+        return outcome, reason
+
+    def _offline_compact_pass(self) -> tuple[str, str | None]:
         """Replace one /compact injection with a local pass over a transcript copy.
 
         Returns (outcome, reason) with outcome in {"landed", "refused", "not-due",
-        "failed"}: ``refused`` is an ordinary gate veto that changed nothing,
-        ``not-due`` means the cold-boundary rule says there is nothing to do (a
-        warm cache and a live seat: correct behaviour, never a failure), and
+        "not-needed", "failed"}: ``refused`` is an ordinary gate veto that changed
+        nothing, ``not-due`` means the cold-boundary rule says there is nothing to
+        do (a warm cache and a live seat: correct behaviour, never a failure),
+        ``not-needed`` (round 13, R-0070) means the session is ALREADY under the
+        ceiling -- a SUCCESS with nothing to do -- and
         ``failed`` is a loud local failure with NO fallback: the deterministic
         pass is the only compaction on every seat, so the caller returns False
         and lets the next Stop re-arm.
@@ -5004,6 +5103,7 @@ class Supervisor:
         if settings_mod is None or not settings_mod.owner_input_quiet(self):
             return "refused", "pending-input-or-pty"
         workdir = self._compaction_workdir()
+        self._run_dir = workdir
         self._guard_offline(
             "start",
             session=short_id(self.session_id or ""),
@@ -5073,11 +5173,20 @@ class Supervisor:
         )
         if not getattr(result, "ok", False):
             refusal = str(getattr(result, "reason", None) or "compactor-refused")
+            if refusal == "no-elision-needed":
+                # Round 13 (R-0070, Telegram 11456): the session is already
+                # under the ceiling -- a SUCCESS with nothing to do, never a
+                # failure, recheck or stall.  The run dir is deleted by
+                # _offline_compact_attempt, so no copy is left behind.
+                self._guard_offline(
+                    "not-needed",
+                    est_tokens_before=report.get("est_tokens_before"),
+                    total_reload_tokens=report.get("total_reload_tokens"),
+                    ceiling_tokens=self.offline_compact_ceiling,
+                )
+                return "not-needed", None
             self._guard_offline("failed", step="compactor", reason=refusal)
             if refusal in OFFLINE_COMPACT_REFUSALS:
-                # Nothing needed eliding: this is not a failure and must not
-                # spend a paid /compact on a session that is already under the
-                # ceiling.
                 return "refused", refusal
             return "failed", refusal
         # Operator ruling (Telegram 10666): a moved human word is accepted only
@@ -5401,7 +5510,9 @@ class Supervisor:
             # Round 12 (Bunta T3): the menu showed the marker but NOT the
             # pinned "Exit and stop tasks" text, so the option number cannot
             # be trusted and nothing was sent.  Raise ONE alarm and leave the
-            # seat running -- no signals, no kill.
+            # seat running -- no signals, no kill.  The flag is never reset:
+            # this alarms ONCE per supervisor process (Bunta, round-12
+            # review); a later mismatch in the same process stays silent.
             if not getattr(self, "_exit_dialog_text_mismatch_alarmed", False):
                 self._exit_dialog_text_mismatch_alarmed = True
                 self._guard_log("exit-dialog:text-mismatch", marker=EXIT_DIALOG_MARKER)
@@ -5509,6 +5620,18 @@ class Supervisor:
                 self.last_state_transition = f"offline-compact:not-due:{offline_reason}"
                 self._guard_log("offline-compact:not-due", reason=offline_reason)
                 self.offline_stall_due_at = None  # nothing was due: no stall alarm
+                self._write_state()
+                return False
+            if outcome == "not-needed":
+                # Round 13 (R-0070, Telegram 11456): under the ceiling is a
+                # SUCCESS, not a failure -- no failed event (none was logged),
+                # no 60 s refusal recheck, no stall alarm, no operator alert.
+                # The next Stop re-arms the normal R-0070 cache timer, so the
+                # next check is about 55 min after that turn ends.
+                self.offline_compact_stage = None
+                self.last_gate_rejection_reason = None
+                self.last_state_transition = "offline-compact:not-needed"
+                self.offline_stall_due_at = None
                 self._write_state()
                 return False
             if outcome == "refused":
