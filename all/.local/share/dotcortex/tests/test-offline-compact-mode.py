@@ -1042,14 +1042,24 @@ class OfflineCompactModeTests(AlarmLeakGuard):
         ))
         self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
         self.assertEqual(read_written(harness.read_fd), b"")
-        refused = [
-            fields
-            for fields in obj.guard.find("offline-compact:refused")
-            if fields.get("reason") == "no-elision-needed"
-        ]
-        self.assertTrue(refused, obj.guard.events)
+        # Round 13 (R-0070, Telegram 11456): an under-ceiling session is a
+        # SUCCESS with nothing to do -- one not-needed event, never a failed
+        # or refused event, no 60 s refusal recheck, no stall alarm, and the
+        # transcript copy is deleted.
+        self.assertTrue(obj.guard.find("offline-compact:not-needed"), obj.guard.events)
+        self.assertEqual(obj.guard.find("offline-compact:failed"), [])
+        self.assertEqual(obj.guard.find("offline-compact:refused"), [])
+        self.assertIsNone(obj.offline_stall_due_at)
+        self.assertEqual(getattr(obj, "offline_refusal_recheck_count", 0), 0)
+        self.assertFalse(
+            [f for f in obj.guard.find("rearmed") if str(f.get("reason", "")).startswith("offline-compact-recheck:")],
+            obj.guard.events,
+        )
         self.assertNotIn("offline-compact:native-fallback", obj.guard.names())
         self.assertEqual(harness.installed_sessions(), [])
+        runs = Path(obj.offline_compact_root) / obj.channel
+        leftovers = [d for d in runs.iterdir() if d.is_dir() and (d / "source.jsonl").exists()] if runs.exists() else []
+        self.assertEqual(leftovers, [], "an under-ceiling run must leave no transcript copy behind")
 
     # -- 6. the ceiling trims the keep-set and the report shows both sizes -
 
@@ -3568,6 +3578,59 @@ class Round12BusyReadingsAndTimingTests(AlarmLeakGuard):
         self.assertEqual(obj.status, "active")
         self.assertTrue(obj.turn_open)
         self.assertNotIn("busy-backstop", obj.guard.names())
+
+    def _quiet_active(self, harness):
+        obj = harness.obj
+        obj.status = "active"
+        obj.turn_open = True
+        obj.activity_only_active = False
+        obj.transcript_path = harness.transcript
+        obj.last_transcript_turn_at = (
+            time.time() - (self.warm.TRANSCRIPT_TURN_QUIET_MINUTES * 60 + 60)
+        )
+        return obj
+
+    def test_open_tool_use_keeps_a_quiet_turn_active(self):
+        # Round 14 (Bunta, round-12 review): a long tool call writes nothing
+        # until its result arrives.  31 quiet minutes with the newest
+        # assistant record holding an unanswered tool_use is a running turn.
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = self._quiet_active(harness)
+        with open(harness.transcript, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({
+                "type": "assistant", "uuid": "open-tool", "sessionId": "s",
+                "message": {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_slow", "name": "Bash", "input": {}}]},
+            }) + "\n")
+        self.warm.Supervisor._busy_backstop(obj)
+        self.assertEqual(obj.status, "active")
+        self.assertNotIn("busy-backstop", obj.guard.names())
+        # The result arrives: the turn is no longer held open by the tool.
+        with open(harness.transcript, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({
+                "type": "user", "uuid": "tool-done", "sessionId": "s",
+                "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_slow", "content": "ok"}]},
+            }) + "\n")
+        self.assertFalse(self.warm.transcript_has_open_tool_use(Path(harness.transcript)))
+
+    def test_subagent_sidechain_write_keeps_a_quiet_turn_active(self):
+        # Round 14: a foreground subagent writes only to its own sidechain
+        # file beside the main transcript; a recent write there is activity.
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        obj = self._quiet_active(harness)
+        side = Path(harness.transcript).with_suffix("") / "subagents"
+        side.mkdir(parents=True, exist_ok=True)
+        (side / "agent-test.jsonl").write_text("{}\n", encoding="utf-8")
+        self.warm.Supervisor._busy_backstop(obj)
+        self.assertEqual(obj.status, "active")
+        self.assertNotIn("busy-backstop", obj.guard.names())
+        # An old sidechain write no longer holds the seat: the backstop fires.
+        old = time.time() - (self.warm.TRANSCRIPT_TURN_QUIET_MINUTES * 60 + 60)
+        os.utime(side / "agent-test.jsonl", (old, old))
+        self.warm.Supervisor._busy_backstop(obj)
+        self.assertEqual(obj.status, "idle")
+        self.assertIn("busy-backstop", obj.guard.names())
 
     def test_backstop_skips_compacting_and_unbound_transcript(self):
         harness = self.harness(mode="deterministic", tokens=300_000)
