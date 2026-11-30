@@ -336,6 +336,14 @@ class WrapperTests(unittest.TestCase):
         self.assertIn("--body", out)
         self.assertFalse([c for c in fake.calls if c[0] == "send"])
 
+    def test_inbox_rows_come_numbered(self):
+        fake = Fake()
+        code, out = run(self.mod, fake, "inbox")
+        self.assertEqual(code, 0)
+        self.assertIn("row 1\tseen\t111.1_a.kikin-kushi", out)
+        self.assertIn("row 3\tnew\t333.3_c.kikin-kushi", out)
+        self.assertNotIn("row 4", out)
+
     def test_refusals_log_the_shape_never_the_content(self):
         run(self.mod, Fake(), "send --to nobody --subject secret-words --body hidden-text")
         logged = open(self.mod.LOG).read()
