@@ -890,5 +890,429 @@ class DeliveryClaimTest(WakeFixture):
                          "the re-offer is counted, so the budget is finite")
 
 
+class DeferCapHelpers:
+    """Named accessors and fixtures for the rev-5 cap, shared by both test classes."""
+
+    def cap(self, name: str) -> int:
+        value = getattr(self.watcher, name, None)
+        if not isinstance(value, int) or isinstance(value, bool):
+            self.fail(f"the watcher states no {name}; SPEC rev 5 requires the bound as a "
+                      f"named constant, not a magic number at the call site")
+        return value
+
+    def field(self, name: str, subject: str) -> str:
+        value = getattr(self.watcher, name, None)
+        if not isinstance(value, str):
+            self.fail(f"the watcher has no {name}; {subject} is not implemented on this tree")
+        return value
+
+    def offers_field(self) -> str:
+        return self.field("WAKE_OFFERS_FIELD", "the monotonic offer count (A16)")
+
+    def guard_field(self) -> str:
+        return self.field("DEFER_CAP_ALARM_FIELD", "the one-alarm guard (A10)")
+
+    def budget(self, remaining: int | None = None):
+        cls = getattr(self.watcher, "DeferCapAlarmBudget", None)
+        if cls is None:
+            self.fail("the watcher has no DeferCapAlarmBudget; the per-scan alarm burst is "
+                      "unbounded (A15)")
+        return cls() if remaining is None else cls(remaining)
+
+    def churning(self, mid: str, cycles: int = 5, offers: int | None = None,
+                 folder: str = "new", **extra) -> str:
+        """A receipt one refusal away from its next cool-off, at five spent cycles."""
+        self.deliver(mid, folder, seen=folder == "cur")
+        fields = {"reason": "busy", "wake_deferred": True,
+                  "wake_attempts": self.watcher.REQUEUE_MAX_ATTEMPTS,
+                  "defer_cycles": cycles, "filename": "fixture",
+                  "wake_updated_at": NOW - 60}
+        if offers is not None:
+            fields[self.offers_field()] = offers
+        fields.update(extra)
+        self.receipt(mid, **fields)
+        return mid
+
+    def cool_off(self, mid: str, now: float = NOW, budget=None, record=None) -> int:
+        """The one refusal that spends the budget and trips the cool-off."""
+        return self.watcher.requeue_with_attempts(
+            SEAT, mid, "busy", self.read(mid), now,
+            record=DELIVERY_RECORD if record is None else record,
+            alarm_budget=self.budget() if budget is None else budget)
+
+    def all_receipts(self) -> list[dict]:
+        directory = self.mailcortex.runtime_root() / "receipts" / SEAT
+        return [json.loads(path.read_text()) for path in sorted(directory.glob("*.json"))]
+
+
+class DeferCapTest(DeferCapHelpers, WakeFixture):
+    """SPEC rev 5 (A10-A21): bound the churn without retiring live mail.
+
+    The cool-off loop had no terminal outcome and no bound: `requeue_with_attempts`
+    cooled a refused wake off for fifteen minutes, handed it a fresh attempt budget, and
+    every cool-off also rewrote `wake_updated_at`, so the age bound never accumulated.
+    Twenty-two fleet receipts sat at six or more cycles with no terminal handling state,
+    one of them at twenty-five, all of it a working seat's unanswered mail.
+
+    A terminal cap would consume that mail - it is the 18 Nov wedge with a new name - so
+    the watcher path is capped twice instead and never retires anything: one alarm per
+    message id at MAX_WAKE_OFFERS, and an offer rate that doubles per cycle from the sixth
+    cycle to a twelve-hour ceiling. Most tests here drive the function boundary with the
+    scan's own budget object, because a second watcher scan cannot re-trip the same receipt
+    (the first cool-off hands it a fresh budget); the two that assert mail movement and the
+    terminal-state control go through `scan_seats`, which is where a fleet would see it.
+    """
+
+    # -- A10 -------------------------------------------------------------
+    def test_cap_raises_one_alarm(self):
+        mid = self.churning("<a10@node.helm>", offers=self.cap("MAX_WAKE_OFFERS") - 1)
+        sent: list[dict] = []
+        with mock.patch.object(self.watcher, "herald_notify",
+                               side_effect=lambda event: sent.append(event) or True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.cool_off(mid), 0)
+        self.assertEqual(len(sent), 1, "reaching the offer cap raises exactly one alarm")
+        event = sent[0]
+        self.assertEqual(event["kind"], "mail_wake_defer_exhausted")
+        self.assertEqual(event["schema"], "timeark.fleet-incident.v1")
+        self.assertEqual(event["identity"]["agent"], SEAT, "the alarm names the seat")
+        self.assertTrue(event["evidence"]["source_ref"].endswith(mid),
+                        "and names the full message id it is about")
+        self.assertIn(str(self.cap("MAX_WAKE_OFFERS")), event["summary"],
+                      "the event body carries the offer count a person has to read")
+        self.assertIn("busy", event["summary"], "and the last reason")
+        receipt = self.read(mid)
+        self.assertEqual(receipt[self.guard_field()], NOW,
+                         "the guard records the one alarm, on the injected clock")
+        self.assertEqual(receipt["wake_state"], "queued",
+                         "an alarm is a threshold, not a terminal transition")
+        self.assertEqual(receipt["defer_cycles"], self.cap("MAX_DEFER_CYCLES"))
+        self.assertEqual(receipt[self.offers_field()], self.cap("MAX_WAKE_OFFERS"),
+                         "the offer count is stored, so the next scan reads it not derives it")
+        self.assertEqual(receipt["wake_defer_until"],
+                         NOW + self.watcher.DEFERRED_RETRY_SECONDS,
+                         "the window at the cap is still the flat cool-off")
+        self.assertEqual((self.in_new(), self.in_cur()), (1, 0),
+                         "and no mail moved")
+
+    # -- A10, once --------------------------------------------
+    def test_cap_alarm_is_not_repeated(self):
+        mid = self.churning("<a10b@node.helm>", offers=self.cap("MAX_WAKE_OFFERS") - 1)
+        sent: list[dict] = []
+        with mock.patch.object(self.watcher, "herald_notify",
+                               side_effect=lambda event: sent.append(event) or True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.cool_off(mid)
+            self.receipt(mid, reason="busy", wake_deferred=True,
+                         wake_attempts=self.watcher.REQUEUE_MAX_ATTEMPTS,
+                         wake_updated_at=NOW + 1000)
+            self.cool_off(mid, now=NOW + 1000)
+        self.assertEqual(len(sent), 1, "at most one cap alarm per message id")
+        self.assertEqual(self.read(mid)["defer_cycles"], self.cap("MAX_DEFER_CYCLES") + 1,
+                         "the second cool-off still happens; only the alarm is spent")
+
+        refused = self.churning("<a10c@node.helm>", offers=self.cap("MAX_WAKE_OFFERS") - 1)
+        with mock.patch.object(self.watcher, "herald_notify", return_value=False), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.cool_off(refused)
+        receipt = self.read(refused)
+        self.assertNotIn(self.guard_field(), receipt,
+                         "a refused Herald writes no guard, so the next scan retries")
+        self.assertEqual(receipt["wake_state"], "queued",
+                         "and the failed alarm never becomes a terminal state")
+        retried: list[dict] = []
+        with mock.patch.object(self.watcher, "herald_notify",
+                               side_effect=lambda event: retried.append(event) or True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.receipt(refused, reason="busy", wake_deferred=True,
+                         wake_attempts=self.watcher.REQUEUE_MAX_ATTEMPTS,
+                         wake_updated_at=NOW + 2000)
+            self.cool_off(refused, now=NOW + 2000)
+        self.assertEqual(len(retried), 1, "the next scan retries instead of silencing it")
+        self.assertEqual(self.read(refused)[self.guard_field()], NOW + 2000)
+
+    # -- A15 / A21 -------------------------------------------------------
+    def test_cap_alarm_burst_is_bounded(self):
+        per_scan = self.cap("DEFER_CAP_ALARMS_PER_SCAN")
+        ids = [self.churning(f"<a15burst{i}@node.helm>",
+                            offers=self.cap("MAX_WAKE_OFFERS") - 1)
+              for i in range(per_scan + 1)]
+        sent: list[dict] = []
+        scan_one = self.budget()
+        with mock.patch.object(self.watcher, "herald_notify",
+                               side_effect=lambda event: sent.append(event) or True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            for mid in ids:  # scan one: ONE budget for the whole scan, not one per receipt
+                self.cool_off(mid, budget=scan_one)
+            self.assertEqual(len(sent), per_scan,
+                             f"one scan raises at most {per_scan} cap alarms")
+            first = {event["evidence"]["source_ref"].rsplit(":", 1)[-1] for event in sent}
+            self.assertEqual(first, set(ids[:per_scan]),
+                             "the first five in scan order are the ones raised")
+            scan_two = self.budget()
+            for mid in ids:  # scan two: a fresh budget, the guarded ones consume nothing
+                self.receipt(mid, reason="busy", wake_deferred=True,
+                             wake_attempts=self.watcher.REQUEUE_MAX_ATTEMPTS,
+                             wake_updated_at=NOW + 100000)
+                self.cool_off(mid, now=NOW + 100000, budget=scan_two)
+        self.assertEqual(len(sent), per_scan + 1,
+                         "the sixth is reached on the following scan rather than starved: a "
+                         "guarded receipt consumes no scan budget")
+        self.assertEqual(sent[-1]["evidence"]["source_ref"].rsplit(":", 1)[-1], ids[-1])
+
+    # -- A11 / A20 -------------------------------------------------------
+    def test_offer_rate_decays_and_ceils(self):
+        window = self.consumer(self.watcher, "defer_next_window", "the watcher")
+        base = self.watcher.DEFERRED_RETRY_SECONDS
+        ceiling = self.cap("DEFERR_RETRY_CEILING_SECONDS")
+        cap = self.cap("MAX_DEFER_CYCLES")
+        self.assertEqual(window(cap), base, "at the cap the window is still the flat cool-off")
+        self.assertEqual(window(cap + 1), base * 2, "one cycle past it, the window doubles")
+        self.assertEqual(window(cap + 2), base * 4, "and doubles again")
+        self.assertEqual(window(20), ceiling, "past twenty cycles it sits at the ceiling")
+        self.assertEqual(window(60), ceiling, "and stays there however long a seat is away")
+        self.assertEqual(ceiling, self.watcher.REQUEUE_MAX_AGE_SECONDS,
+                         "the decay ceiling and the age bound read as one policy")
+        for cycles in range(0, 60):
+            self.assertLessEqual(window(cycles), ceiling)
+            if cycles:
+                self.assertGreaterEqual(window(cycles), window(cycles - 1),
+                                        "the window never shrinks back")
+
+        mid = self.churning("<a11@node.helm>", cycles=cap, offers=100)
+        seen = []
+        with mock.patch.object(self.watcher, "herald_notify", return_value=True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            for step in range(3):
+                at = NOW + step * 100000
+                self.cool_off(mid, now=at)
+                receipt = self.read(mid)
+                seen.append((receipt["defer_cycles"], receipt[self.offers_field()],
+                             round(receipt["wake_defer_until"] - at)))
+                self.receipt(mid, reason="busy", wake_deferred=True,
+                             wake_attempts=self.watcher.REQUEUE_MAX_ATTEMPTS,
+                             wake_updated_at=at)
+        self.assertEqual([row[0] for row in seen], [cap + 1, cap + 2, cap + 3],
+                         "the cycle count is monotonic and never reset by the backoff")
+        self.assertEqual([row[1] for row in seen], [101, 102, 103],
+                         "and so is the offer count: the cool-off resets attempts, not offers")
+        self.assertEqual([row[2] for row in seen], [1800, 3600, 7200],
+                         "the window doubles once per cycle")
+
+    def test_cap_boundary_at_47_48_and_49_offers(self):
+        threshold = self.cap("MAX_WAKE_OFFERS")
+        outcomes: dict[int, tuple[int, int, int, int]] = {}
+        # The boundary is read on the count WRITTEN, so each case is seeded one offer short
+        # of the count it will record: 46 stored becomes 47 written, and so on.
+        for written in (threshold - 1, threshold, threshold + 1):
+            mid = self.churning(f"<a20{written}@node.helm>", offers=written - 1)
+            sent: list[dict] = []
+            with mock.patch.object(self.watcher, "herald_notify",
+                                   side_effect=lambda event: sent.append(event) or True), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.cool_off(mid)
+            receipt = self.read(mid)
+            self.assertEqual(receipt[self.offers_field()], written,
+                             "the count recorded is the one this offer spends")
+            outcomes[written] = (len(sent), receipt["defer_cycles"],
+                                 receipt[self.offers_field()],
+                                 round(receipt["wake_defer_until"] - NOW))
+        self.assertEqual(outcomes[threshold - 1][0], 0,
+                         f"{threshold - 1} offers is one short of the cap: no alarm")
+        self.assertEqual(outcomes[threshold][0], 1, f"{threshold} offers IS the cap: one alarm")
+        self.assertEqual(outcomes[threshold + 1][0], 1,
+                         "a receipt that arrives past the cap still alarms, once")
+        for written, (_sent, cycles, _offers, window) in outcomes.items():
+            self.assertEqual(cycles, self.cap("MAX_DEFER_CYCLES"),
+                             "the window's cycle count advances beside the offer count")
+            self.assertEqual(window, self.watcher.DEFERRED_RETRY_SECONDS,
+                             "at six cycles the elapsed bound is the stated flat cool-off, "
+                             "derived rather than a fixed hour asserted as universal")
+
+    # -- A18 -------------------------------------------------------------
+    def test_legacy_receipts_are_backfilled(self):
+        offers_of = self.consumer(self.watcher, "wake_offers_of", "the watcher")
+        threshold = self.cap("MAX_WAKE_OFFERS")
+        self.assertGreaterEqual(
+            offers_of({"message_id": "<x>", "defer_cycles": 25, "wake_attempts": 0}),
+            threshold,
+            "a legacy receipt at 25 cycles arrives already over the threshold; a derivation "
+            "that answered zero would make this round a no-op on exactly the live receipts "
+            "it exists for")
+        self.assertEqual(offers_of({"defer_cycles": 25, "wake_attempts": 8,
+                                    self.offers_field(): 3}), 3,
+                         "a stored count is believed, including a small one")
+        self.assertEqual(offers_of({}), 0, "a receipt that has spent nothing has spent nothing")
+        mid = self.churning("<a18@node.helm>", cycles=25, offers=None)
+        sent: list[dict] = []
+        with mock.patch.object(self.watcher, "herald_notify",
+                               side_effect=lambda event: sent.append(event) or True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.cool_off(mid)
+        self.assertEqual(len(sent), 1,
+                         "the 25-cycle row alarms on its first cool-off after landing")
+        receipt = self.read(mid)
+        self.assertGreaterEqual(receipt[self.offers_field()], threshold)
+        self.assertEqual(receipt["wake_defer_until"], NOW + self.cap("DEFERR_RETRY_CEILING_SECONDS"),
+                         "and its window is already at the ceiling")
+
+    # -- A19 -------------------------------------------------------------
+    def test_cap_atomicity_from_both_sides(self):
+        mid = self.churning("<a19a@node.helm>", offers=self.cap("MAX_WAKE_OFFERS") - 1)
+        before = self.mailcortex.receipt_path(SEAT, mid).read_bytes()
+        order: list[str] = []
+        sent: list[dict] = []
+
+        def notify(event: dict) -> bool:
+            order.append("notify")
+            sent.append(event)
+            return True
+
+        def failing_write(*_args, **_kwargs):
+            order.append("write")
+            raise OSError("receipt store is not writable")
+
+        with mock.patch.object(self.watcher, "herald_notify", side_effect=notify), \
+                mock.patch.object(self.mailcortex, "write_wake_receipt",
+                                  side_effect=failing_write), \
+                contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(OSError):
+                self.cool_off(mid)
+        self.assertEqual(order, ["notify", "write"],
+                         "the notification is attempted BEFORE the receipt write; writing "
+                         "the receipt first is a refusal, not a variation (A17)")
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(self.mailcortex.receipt_path(SEAT, mid).read_bytes(), before,
+                         "a failed write leaves no guard and no window on disk")
+        self.assertEqual((self.in_new(), self.in_cur()), (1, 0), "and moves no mail")
+        again: list[dict] = []
+        with mock.patch.object(self.watcher, "herald_notify",
+                               side_effect=lambda event: again.append(event) or True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.cool_off(mid)
+        self.assertEqual(len(again), 1,
+                         "the duplicate notification is permitted on the next scan")
+        self.assertEqual(self.read(mid)[self.guard_field()], NOW,
+                         "and the accepted write that follows spends the guard")
+        third: list[dict] = []
+        with mock.patch.object(self.watcher, "herald_notify",
+                               side_effect=lambda event: third.append(event) or True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.receipt(mid, reason="busy", wake_deferred=True,
+                         wake_attempts=self.watcher.REQUEUE_MAX_ATTEMPTS,
+                         wake_updated_at=NOW + 3000)
+            self.cool_off(mid, now=NOW + 3000)
+        self.assertEqual(third, [], "but never a third: the guard is what halts the repeat")
+
+        refused = self.churning("<a19b@node.helm>", offers=self.cap("MAX_WAKE_OFFERS") - 1)
+        with mock.patch.object(self.watcher, "herald_notify", return_value=False), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.cool_off(refused)
+        receipt = self.read(refused)
+        self.assertNotIn(self.guard_field(), receipt,
+                         "a refused notification writes nothing that claims an alarm")
+        self.assertEqual(receipt["defer_cycles"], self.cap("MAX_DEFER_CYCLES"),
+                         "while the cool-off and its window still land")
+
+    # -- A12 -------------------------------------------------------------
+    def test_terminal_handling_is_untouched_by_the_cap(self):
+        mid = self.churning("<a12@node.helm>", cycles=99, offers=999,
+                            handling_state="handling_completed",
+                            handling_updated_at=NOW - 600)
+        before = self.mailcortex.receipt_path(SEAT, mid).read_bytes()
+        sent: list[dict] = []
+        budget = self.budget()
+        with mock.patch.object(self.watcher, "herald_notify",
+                               side_effect=lambda event: sent.append(event) or True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.cool_off(mid, budget=budget), 0)
+        self.assertEqual(self.mailcortex.receipt_path(SEAT, mid).read_bytes(), before,
+                         "a terminal receipt is byte-identical across the cap: no write at all")
+        self.assertEqual(sent, [], "and no alarm: the cap never speaks for a settled receipt")
+        self.assertEqual(budget.remaining, self.cap("DEFER_CAP_ALARMS_PER_SCAN"),
+                         "nor does a settled receipt consume scan budget")
+
+    # -- A14 -------------------------------------------------------------
+    def test_transient_refusal_is_never_terminated(self):
+        mid = self.churning("<a14@node.helm>", cycles=999, offers=9999)
+        with mock.patch.object(self.watcher, "herald_notify", return_value=True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            for step in range(2):
+                transport = FakeTransport()
+                transport.resolve_idle_pane = lambda record: None
+                self.scan(transport, NOW + step * 200000)
+                self.assertEqual(self.read(mid)["wake_state"], "queued",
+                                 "a transient refusal at any cycle count stays queued")
+        states = {receipt.get("wake_state") for receipt in self.all_receipts()}
+        self.assertNotIn("observed", states,
+                         "nothing on this path may write a terminal wake state (the 18 Nov rule)")
+        reasons = {receipt.get("reason") for receipt in self.all_receipts()}
+        self.assertNotIn("defer_exhausted", reasons,
+                         "and the watcher never retires a lane's mail")
+        self.assertEqual((self.in_new(), self.in_cur()), (1, 0),
+                         "two scans and the mail is exactly where it started")
+
+    # -- A13 -------------------------------------------------------------
+    def test_cap_never_moves_mail(self):
+        for index in range(3):
+            self.churning(f"<a13mail{index}@node.helm>",
+                         offers=self.cap("MAX_WAKE_OFFERS") - 1)
+        self.deliver("<a13cur@node.helm>", "cur", seen=True)
+        names = lambda folder: sorted(path.name.split(":2,", 1)[0]
+                                      for path in (self.mailbox / folder).iterdir())
+        before = (names("new"), names("cur"))
+        with mock.patch.object(self.watcher, "herald_notify", return_value=True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            for step in range(2):
+                transport = FakeTransport()
+                transport.resolve_idle_pane = lambda record: None
+                self.scan(transport, NOW + step * 200000)
+        after = (names("new"), names("cur"))
+        self.assertEqual(before[0], after[0],
+                         "the cap never moves a message into new/")
+        self.assertEqual(before[1], after[1],
+                         "and never moves one out of cur/: a seat's unread state is not a "
+                         "scanner's to change")
+
+
+class RetireExhaustedTest(DeferCapHelpers, WakeFixture):
+    """The operator-only retirement: explicit, additive, and never a default."""
+
+    def test_retire_exhausted_is_operator_only(self):
+        reconciler = self.reconciler()
+        capped = self.churning("<a22capped@node.helm>", cycles=9, offers=None,
+                               folder="cur")
+        fresh = self.churning("<a22fresh@node.helm>", cycles=1, offers=0, folder="cur")
+        settled = self.churning("<a22settled@node.helm>", cycles=99, offers=999,
+                                folder="cur", handling_state="handling_completed",
+                                handling_updated_at=NOW - 600)
+        directory = self.mailcortex.runtime_root() / "receipts" / SEAT
+        before = {path.name: path.read_bytes() for path in sorted(directory.glob("*.json"))}
+        self.assertNotEqual(reconciler.main(["--retire-exhausted", "--now", str(NOW)]), 0,
+                            "--retire-exhausted is refused unless --apply is also given: "
+                            "retiring a lane's mail is a decision, never a default")
+        after = {path.name: path.read_bytes() for path in sorted(directory.glob("*.json"))}
+        self.assertEqual(before, after, "a refused invocation writes nothing")
+        rows = reconciler.survey(self.watcher, NOW)
+        retired = reconciler.retire_exhausted(self.watcher, NOW)
+        self.assertEqual(retired, {"retired": {SEAT: [capped]}},
+                         "retirement reports the IDS, and retires exactly the capped receipt")
+        self.assertIn(capped, reconciler.render(rows, reconciler.counts(rows),
+                                                retired, NOW),
+                      "and the report a person reads carries the id")
+        state = self.read(capped)
+        self.assertEqual(state["wake_state"], "observed",
+                         "retirement uses the schema's existing terminal state")
+        self.assertEqual(state["reason"], "defer_exhausted",
+                         "with an additive reason: neither rejected nor failed, because those "
+                         "are the seat's statement and this is the watcher's")
+        self.assertEqual(self.read(settled)["handling_state"], "handling_completed",
+                         "a settled receipt is never retired by a cap")
+        self.assertEqual(self.read(fresh)["wake_state"], "queued",
+                         "nor is anything below the cap")
+        self.assertEqual((self.in_new(), self.in_cur()), (0, 3),
+                         "and retirement moves no mail: all three stay in cur/")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
