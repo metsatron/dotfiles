@@ -1627,9 +1627,12 @@ WAKE_OFFERS_FIELD = "wake_offers"
 # threshold. Same rule as LOST_WAKE_ALARM_FIELD: written only after the notification is
 # accepted, so a Herald failure retries on the next scan instead of being silenced.
 DEFER_CAP_ALARM_FIELD = "defer_cap_alarm_at"
-# One scan may raise at most this many cap alarms; the rest wait for the next scan.
-# Twenty-two fleet receipts are at or past the threshold today, and twenty-two incidents
-# raised in one pass is an operator's queue flooded by one rule.
+# One scan may raise at most this many mail_wake incidents, and the allowance is SHARED by
+# both incident shapes - the defer cap alarm and a wake_lost settlement - rather than two
+# independent fives (Ecco, 2026-11-30 16:46). Twenty-two fleet receipts are at or past the
+# cap today, and 282 spent-budget receipts would settle at once on the first scan of this
+# build: 304 incidents in one pass is an operator's queue flooded by one rule, and "true"
+# does not make an unusable alert stream safe.
 DEFER_CAP_ALARMS_PER_SCAN = 5
 # The operator-only retirement reason (mailcortex-wake-reconcile --apply
 # --retire-exhausted). Additive, and deliberately neither `rejected` nor `failed`: those
@@ -2168,7 +2171,8 @@ def scan_seats(registry: dict, adapter: object, now: float | None = None) -> int
                     # never delivered at all. Only the second settles as wake_lost, and
                     # only once.
                     if injection_reinjection_exhausted(old, now):
-                        settle_wake_lost(seat, record, mid, old, now, filename=path.name)
+                        settle_wake_lost(seat, record, mid, old, now, filename=path.name,
+                                         budget=alarm_budget)
                     continue
                 # Rev 4 (Bunta): a wake is re-injected only when it was LOST. Evidence
                 # that a turn ran while the mail stayed unhandled is an alarm, raised at
@@ -2513,7 +2517,8 @@ def raise_lost_wake_alarm(seat: str, record: dict, mid: str, receipt: dict, now:
 
 
 def settle_wake_lost(seat: str, record: dict, mid: str, receipt: dict, now: float,
-                     filename: str | None = None, notify=None) -> bool:
+                     filename: str | None = None, notify=None,
+                     budget: "DeferCapAlarmBudget | None" = None) -> bool:
     """Settle a spent-reinjection wake as `wake_lost` and alarm ONCE; never move mail.
 
     Rev 5b, Ecco's three rules in this order:
@@ -2529,6 +2534,14 @@ def settle_wake_lost(seat: str, record: dict, mid: str, receipt: dict, now: floa
        A receipt that already carries that guard was alarmed by the other path; the state
        is still recorded, and no second incident is raised for it.
 
+    Rev 5c (Ecco, 2026-11-30 16:46): the incident draws from the scan's ONE mail_wake
+    allowance, shared with the defer cap alarm. A spent allowance writes NO state and NO
+    guard and leaves the receipt `injected`, so the next scan settles it - the order is
+    fixed, the tail advances because a guarded receipt spends nothing, and a burst cannot
+    outrun five per scan. Recording the state is only safe once the incident that explains
+    it has been accepted: a settled receipt with no alarm is the silence this round exists
+    to remove.
+
     The mail is never touched. `new/` is where a seat finds its unread mail, and a lane
     that files a message out from under a seat is the original defect with a new name.
     """
@@ -2541,9 +2554,16 @@ def settle_wake_lost(seat: str, record: dict, mid: str, receipt: dict, now: floa
         extra["filename"] = filename
     guard = receipt.get(LOST_WAKE_ALARM_FIELD)
     if isinstance(guard, (int, float)) and not isinstance(guard, bool):
+        # No incident is raised here, so this settlement spends no allowance: the budget
+        # bounds the alert stream, and a state write that announces nothing is not in it.
         MAILCORTEX.write_wake_receipt(seat, mid, WAKE_LOST_STATE, **extra)
         print(f"mailcortex-seat-watcher: seat={seat} id={mid}: reinjection budget spent; "
               f"wake_lost recorded, alarm already raised for this id", file=sys.stderr)
+        return False
+    if budget is not None and not budget.take():
+        print(f"mailcortex-seat-watcher: seat={seat} id={mid}: reinjection budget spent; "
+              f"incident allowance spent for this scan, settlement deferred to the next",
+              file=sys.stderr)
         return False
     notify = herald_notify if notify is None else notify
     accepted = False
@@ -2665,12 +2685,18 @@ def defer_exhausted_event(seat: str, record: dict, mid: str, receipt: dict,
 
 
 class DeferCapAlarmBudget:
-    """How many cap alarms ONE scan may raise - per scan, not per seat.
+    """How many mail_wake incidents ONE scan may raise - per scan, not per seat, not per shape.
 
-    Ecco's no-starvation condition (SPEC rev 5): the scan order is fixed, so a receipt
-    that already carries the guard must not spend budget. Six guarded receipts ahead of a
-    fresh one would otherwise starve it forever. The guard test therefore lives in
-    `raise_defer_cap_alarm` BEFORE `take()` is reached.
+    Ecco's no-starvation condition (SPEC rev 5): the scan order is fixed, so a receipt that
+    already carries its guard must not spend budget. Six guarded receipts ahead of a fresh
+    one would otherwise starve it forever. The guard test therefore lives in
+    `raise_defer_cap_alarm` and in `settle_wake_lost` BEFORE `take()` is reached.
+
+    Rev 5c (Ecco, 2026-11-30 16:46): one allowance covers BOTH incident shapes. The cap
+    alarm and the wake_lost settlement draw from the same object, so a scan can raise five
+    mail_wake incidents in total, whatever the mix. The name stays for its history; the
+    docstring says what it now bounds. The class is unchanged in behaviour - a counter with
+    a take-and-refuse rule - because the sharing is a property of who holds the object.
     """
 
     def __init__(self, remaining: int = DEFER_CAP_ALARMS_PER_SCAN):
