@@ -2410,6 +2410,20 @@ INJECTION_MAX_PER_SCAN = 1
 # turn_ran_since_delivery.
 INJECTION_REPLAY_STATES = frozenset({"injected", "delivery_unknown", "injecting"})
 
+# Rev 5b (Ecco, 2026-11-30 15:33). The THIRD terminal shape: a wake that was delivered,
+# was re-injected once, and is then never handled and never re-offered, because
+# `injection_stranded` returns False the moment the reattempt budget is spent. Nothing
+# alarmed, the receipt stayed `injected` forever and the mail sat in new/ silently - the
+# shape Hermes measured on his own message, 83 minutes after delivery.
+#
+# `wake_lost` is terminal on the WAKE lane only. It is not a handling state: the seat said
+# nothing, so nothing is written as the seat's statement, and the mail is not moved out of
+# new/. A receipt in this state is never offered again by the scan, never re-injected, and
+# never re-alarmed; `mailcortex-wake-reconcile --retire-exhausted` is the operator's route
+# if the mail must be filed away.
+WAKE_LOST_STATE = "wake_lost"
+WAKE_LOST_REASON = "reinjection_exhausted"
+
 
 def injection_stranded(receipt: dict | None, now: float) -> bool:
     """True when a wake was recorded as delivered but the mail is demonstrably unconsumed."""
@@ -2428,6 +2442,44 @@ def injection_stranded(receipt: dict | None, now: float) -> bool:
         return False
     attempts = receipt.get("reinject_attempts", 0)
     return isinstance(attempts, int) and attempts < INJECTION_MAX_REATTEMPTS
+
+
+def injection_reinjection_exhausted(receipt: dict | None, now: float) -> bool:
+    """True when a wake was delivered, re-injected to its budget, and is still unhandled.
+
+    Rev 5b (Ecco). The gap `injection_stranded` leaves open: that predicate answers
+    "should this be re-offered", and its answer at the reattempt ceiling is a permanent
+    no. A permanent no with no alarm is the silent lane this whole round exists to close.
+
+    The tests are the stranded test's, with the reattempt ceiling inverted:
+      * the wake is in a replay state, so it was delivered at least once;
+      * no delivered mail-back, so the seat has not answered it;
+      * no terminal handling state - checked by the caller first, and again here so the
+        predicate is true of the receipt rather than of one call site;
+      * the reattempt budget is spent (`wake_lost_event` is the complement of the
+        re-offer branch's `injection_stranded`);
+      * the bound has elapsed since the last delivery. Without that clause a receipt that
+        was just re-injected would alarm seconds later, on a wake that is legitimately
+        alive - the budget is only spent over time, so the elapsed test costs nothing and
+        stops a false alarm on a live pane.
+    """
+    if not isinstance(receipt, dict):
+        return False
+    if receipt.get("wake_state") not in INJECTION_REPLAY_STATES:
+        return False
+    if receipt.get("reply_state") == "delivered":
+        return False
+    if receipt.get("handling_state") in TERMINAL_HANDLING_STATES:
+        return False
+    attempts = receipt.get("reinject_attempts", 0)
+    if not isinstance(attempts, int) or isinstance(attempts, bool):
+        return False
+    if attempts < INJECTION_MAX_REATTEMPTS:
+        return False
+    updated = receipt.get("delivered_at", receipt.get("wake_updated_at"))
+    if not isinstance(updated, (int, float)) or isinstance(updated, bool):
+        return False
+    return now - updated >= LOST_WAKE_SECONDS
 
 
 INJECTED_WAKE_STATES = frozenset({"injecting", "injected", "delivery_unknown"})
@@ -2807,6 +2859,11 @@ def scan_seats(registry: dict, adapter: object, now: float | None = None) -> int
             # Reconciled queued/manual mail must not reenter transport admission.
             if old and old.get("handling_state") in TERMINAL_HANDLING_STATES:
                 continue
+            # Rev 5b: a wake-lost receipt is settled on the wake lane. No injection, no
+            # second alarm, and the mail stays exactly where it is - it was never offered
+            # successfully and the seat may still open it by hand.
+            if old and old.get("wake_state") == WAKE_LOST_STATE:
+                continue
             # A deferred transient refusal is a cool-off, not a verdict: skip the mail
             # until its window closes, then offer it again with a fresh budget.
             try:
@@ -2839,6 +2896,13 @@ def scan_seats(registry: dict, adapter: object, now: float | None = None) -> int
             seen.add((seat, mid))
             if old and old["wake_state"] in {"injecting", "injected", "delivery_unknown"}:
                 if not injection_stranded(old, now):
+                    # Rev 5b (Ecco): the re-offer predicate is false. Two reasons are not
+                    # the same fact: a mail-back or a terminal handling state means the
+                    # question is answered, and a spent reattempt budget means it was
+                    # never delivered at all. Only the second settles as wake_lost, and
+                    # only once.
+                    if injection_reinjection_exhausted(old, now):
+                        settle_wake_lost(seat, record, mid, old, now, filename=path.name)
                     continue
                 # Rev 4 (Bunta): a wake is re-injected only when it was LOST. Evidence
                 # that a turn ran while the mail stayed unhandled is an alarm, raised at
@@ -3180,6 +3244,72 @@ def raise_lost_wake_alarm(seat: str, record: dict, mid: str, receipt: dict, now:
     MAILCORTEX.write_wake_receipt(seat, mid, receipt.get("wake_state") or "injected",
                                   **{LOST_WAKE_ALARM_FIELD: now})
     return True
+
+
+def settle_wake_lost(seat: str, record: dict, mid: str, receipt: dict, now: float,
+                     filename: str | None = None, notify=None) -> bool:
+    """Settle a spent-reinjection wake as `wake_lost` and alarm ONCE; never move mail.
+
+    Rev 5b, Ecco's three rules in this order:
+
+    1. Notification first. A refused or raising Herald writes NOTHING and returns False,
+       so the same receipt is scanned again and the alarm is retried - the failure
+       direction that repeats a notification rather than silencing one.
+    2. The one accepted notification writes the terminal wake state AND its guard in ONE
+       receipt write (state, reason, `lost_wake_alarm_at`, `wake_updated_at`). There is no
+       window in which a settled receipt has no guard, or a guard has no settled state.
+    3. `lost_wake_alarm_at` is the same field the turn-ran alarm uses, because the event id
+       is keyed on (seat, message id) and one message may only produce one such incident.
+       A receipt that already carries that guard was alarmed by the other path; the state
+       is still recorded, and no second incident is raised for it.
+
+    The mail is never touched. `new/` is where a seat finds its unread mail, and a lane
+    that files a message out from under a seat is the original defect with a new name.
+    """
+    if not isinstance(receipt, dict):
+        return False
+    if receipt.get("wake_state") == WAKE_LOST_STATE:
+        return False
+    extra = {"reason": WAKE_LOST_REASON, "wake_updated_at": now}
+    if filename:
+        extra["filename"] = filename
+    guard = receipt.get(LOST_WAKE_ALARM_FIELD)
+    if isinstance(guard, (int, float)) and not isinstance(guard, bool):
+        MAILCORTEX.write_wake_receipt(seat, mid, WAKE_LOST_STATE, **extra)
+        print(f"mailcortex-seat-watcher: seat={seat} id={mid}: reinjection budget spent; "
+              f"wake_lost recorded, alarm already raised for this id", file=sys.stderr)
+        return False
+    notify = herald_notify if notify is None else notify
+    accepted = False
+    try:
+        accepted = bool(notify(reinjection_exhausted_event(seat, record, mid, receipt, now)))
+    except Exception:  # an alarm must never stop the wake loop
+        accepted = False
+    print(f"mailcortex-seat-watcher: seat={seat} id={mid}: reinjection budget spent; "
+          f"wake_lost alarm {'raised' if accepted else 'NOT delivered, will retry'}",
+          file=sys.stderr)
+    if not accepted:
+        return False
+    extra[LOST_WAKE_ALARM_FIELD] = now
+    MAILCORTEX.write_wake_receipt(seat, mid, WAKE_LOST_STATE, **extra)
+    return True
+
+
+def reinjection_exhausted_event(seat: str, record: dict, mid: str, receipt: dict,
+                               now: float) -> dict:
+    """One `mail_wake_lost_unhandled` incident for a wake whose reattempt budget is spent.
+
+    Same kind, same id key and same key set as `lost_wake_event`: to an operator this is
+    the same fact - mail that was woken for and never handled - reached by the other
+    route, and a second event kind would only split the answer across two names. The
+    summary carries the route so the two are still distinguishable in the text.
+    """
+    event = lost_wake_event(seat, record, mid, receipt, now)
+    attempts = receipt.get("reinject_attempts", 0)
+    event["summary"] = (f"wake delivered and re-injected {attempts}x, mail still unhandled "
+                        f"after {INJECTION_MAX_REATTEMPTS} reattempts; wake_lost, NOT "
+                        f"retired")[:180]
+    return event
 
 
 def wake_offers_of(receipt: dict | None) -> int:
@@ -3700,7 +3830,7 @@ APPLY_LOG = "wake-reconcile.log"
 # `hand_completed_read`; a read stamp is now reporting-only, never a classifier, and the
 # buckets name the two terminal shapes an operator has been watching by name.
 BUCKETS = ("recoverable", "waiting_defer_until", "exhausted", "stale", "handled",
-           "premature_held", "terminal_read", "other")
+           "premature_held", "terminal_read", "wake_lost", "other")
 
 
 def load_watcher(path: Path = WATCHER):
@@ -3806,6 +3936,11 @@ def classify(watcher, receipt: dict, now: float,
     base, deferred = watcher.MAILCORTEX.wake_reason(receipt)
     if watcher.recoverable_deferred_wake(receipt, now):
         return ("recoverable", base)
+    # Rev 5b: a spent-reinjection wake settled by the watcher is terminal on the wake lane
+    # and never movable. It is named rather than left in `other`, because an operator has
+    # to be able to count the shape and find the ids behind it.
+    if receipt.get("wake_state") == watcher.WAKE_LOST_STATE:
+        return ("wake_lost", base)
     if receipt.get("handling_state") in watcher.TERMINAL_HANDLING_STATES:
         if (receipt.get("handling_state") == "handling_completed"
                 and receipt.get("wake_state") not in watcher.INJECTED_WAKE_STATES):
@@ -3991,6 +4126,19 @@ def render(rows: list[dict], summary: dict, applied: dict, now: float,
     lines.append(f"  class terminal_read: {terminal_read} "
                  f"(read then completed; terminal, never moved; read stamps: "
                  f"read_at={explicit}, ctime backfill={backfilled})")
+    # Rev 5b: the third terminal shape, by name. A wake_lost receipt has no handling state
+    # and no answer behind it: the mail is still in the seat's box, unread as far as any
+    # ledger knows, and the ids are printed below so a person can act on it.
+    wake_lost = sum(1 for row in rows if row["bucket"] == "wake_lost")
+    lines.append(f"  class wake_lost: {wake_lost} "
+                 f"(delivered, re-injected to budget, never handled; terminal on the wake "
+                 f"lane, mail left in new/)")
+    lost_ids = [(row["seat"], row["message_id"]) for row in rows
+                if row["bucket"] == "wake_lost"]
+    if lost_ids:
+        shown = ", ".join(f"{seat}:{mid}" for seat, mid in lost_ids[:20])
+        more = "" if len(lost_ids) <= 20 else f" (+{len(lost_ids) - 20} more)"
+        lines.append(f"  wake_lost set ({len(lost_ids)}): {shown}{more}")
     recovery = [(row["seat"], row["message_id"]) for row in rows
                 if row["bucket"] == "recoverable"]
     if recovery:
@@ -5395,6 +5543,144 @@ class RetireExhaustedTest(DeferCapHelpers, WakeFixture):
                          "nor is anything below the cap")
         self.assertEqual((self.in_new(), self.in_cur()), (0, 3),
                          "and retirement moves no mail: all three stay in cur/")
+
+
+class WakeLostTest(WakeFixture):
+    """Rev 5b (Ecco, 2026-11-30 15:33): the THIRD terminal shape.
+
+    A wake delivered, re-injected once, and never handled used to go silent: the re-offer
+    predicate is false at the reattempt ceiling, so the receipt stayed `injected` forever,
+    no alarm was reachable and the mail sat in new/. Hermes's own message was still sitting
+    there 83 minutes after delivery when he measured it.
+
+    The agreed shape is the smallest one that ends the silence: a wake-only terminal
+    `wake_lost`, one `mail_wake_lost_unhandled` incident keyed (seat, message id), its
+    guard written only after the notification is accepted, no third injection, and the
+    mail left in new/. A terminal handling state still outranks all of it, and an answered
+    mail is never swept up by it.
+    """
+
+    def spent(self, mid: str, **fields) -> str:
+        self.deliver(mid, "new", seen=False)
+        payload = {"wake_state": "injected", "delivered_at": NOW - 3600,
+                   "wake_updated_at": NOW - 3600, "reinject_attempts": 2}
+        payload.update(fields)
+        self.receipt(mid, **payload)
+        return mid
+
+    def recoil(self):
+        """The watcher's stated state name and guard, or a failure naming what is absent."""
+        state = getattr(self.watcher, "WAKE_LOST_STATE", None)
+        if not isinstance(state, str) or not state:
+            self.fail("the watcher names no WAKE_LOST_STATE; the third terminal shape is "
+                      "not implemented on this tree (Ecco's rev-5 blocker)")
+        field = self.consumer(self.watcher, "LOST_WAKE_ALARM_FIELD", "the watcher")
+        return state, field
+
+    def test_spent_reinjection_settles_once_and_never_reinjects(self):
+        state, field = self.recoil()
+        mid = self.spent("<r5blost@node.helm>")
+        sent: list[dict] = []
+
+        def notify(event: dict) -> bool:
+            sent.append(event)
+            return True
+
+        transport = FakeTransport()
+        with mock.patch.object(self.watcher, "herald_notify", side_effect=notify), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.scan(transport, NOW), 0,
+                             "a spent wake is settled, not re-offered")
+            receipt = self.read(mid)
+            self.assertEqual(receipt["wake_state"], state,
+                             "the receipt is terminal on the wake lane")
+            self.assertEqual(receipt["reason"], self.watcher.WAKE_LOST_REASON,
+                             "with a reason of its own, not a handling verdict")
+            self.assertIsNone(receipt.get("handling_state"),
+                              "nothing is written as the seat's statement: it said nothing")
+            self.assertEqual(receipt[field], NOW,
+                             "the guard is written in the same receipt write as the state")
+            self.assertEqual(len(sent), 1, "exactly one incident, never a burst")
+            event = sent[0]
+            self.assertEqual(event["kind"], "mail_wake_lost_unhandled",
+                             "the kind that already existed is the kind used")
+            self.assertEqual(event["identity"]["agent"], SEAT, "the incident names the seat")
+            self.assertTrue(event["evidence"]["source_ref"].endswith(mid),
+                            "and the message id a person can find")
+            self.assertEqual(transport.prompts, [], "and there is no third injection")
+            # A second scan finds a settled receipt and must do nothing at all.
+            self.assertEqual(self.scan(transport, NOW + 60), 0)
+            self.assertEqual(len(sent), 1, "one incident per message id, not one per scan")
+            self.assertEqual(transport.prompts, [], "still no injection")
+        self.assertEqual((self.in_new(), self.in_cur()), (1, 0),
+                         "the mail stays in new/, where the seat finds its unread mail")
+
+    def test_a_refused_herald_retries_instead_of_silencing(self):
+        state, field = self.recoil()
+        mid = self.spent("<r5bretry@node.helm>")
+        before = self.read(mid)
+        transport = FakeTransport()
+        with mock.patch.object(self.watcher, "herald_notify", return_value=False), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.scan(transport, NOW), 0)
+        after = self.read(mid)
+        self.assertEqual(after["wake_state"], "injected",
+                         "a refused notification writes nothing: no state, no guard")
+        self.assertNotIn(field, after,
+                         "the guard is spent only by an accepted notification")
+        self.assertEqual({k: after.get(k) for k in before},
+                         {k: before.get(k) for k in before},
+                         "the receipt a failed alarm leaves behind is the one it found")
+        self.assertEqual(transport.prompts, [], "and a failed alarm never re-injects")
+        sent: list[dict] = []
+        with mock.patch.object(self.watcher, "herald_notify",
+                               side_effect=lambda event: sent.append(event) or True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.scan(transport, NOW + 60), 0)
+        self.assertEqual(len(sent), 1, "the next scan raises the alarm it could not raise")
+        self.assertEqual(self.read(mid)["wake_state"], state,
+                         "and only then does the receipt settle")
+        self.assertEqual(self.in_new(), 1, "mail never moved through any of it")
+
+    def test_terminal_handling_and_answered_mail_are_never_settled_as_lost(self):
+        """A12 before A10, and the mail-back control: the state is for silence, not for
+        every receipt that happens to be past the reattempt ceiling."""
+        handled = self.spent("<r5bhandled@node.helm>", handling_state="handling_completed",
+                             handling_updated_at=NOW - 600)
+        answered = self.spent("<r5banswered@node.helm>", reply_state="delivered")
+        sent: list[dict] = []
+        transport = FakeTransport()
+        with mock.patch.object(self.watcher, "herald_notify",
+                               side_effect=lambda event: sent.append(event) or True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.scan(transport, NOW), 0)
+        self.assertEqual(sent, [], "neither a settled receipt nor an answered one is an incident")
+        for mid in (handled, answered):
+            self.assertEqual(self.read(mid)["wake_state"], "injected",
+                             f"{mid} keeps the wake state it had")
+        self.assertEqual(self.read(handled)["handling_state"], "handling_completed",
+                         "the seat's own verdict is untouched")
+
+    def test_the_reconciler_names_the_shape_and_never_moves_it(self):
+        state, _field = self.recoil()
+        mid = self.spent("<r5breport@node.helm>")
+        reconciler = self.reconciler()
+        with mock.patch.object(self.watcher, "herald_notify", return_value=True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.scan(FakeTransport(), NOW)
+        receipt = self.read(mid)
+        bucket, _reason = reconciler.classify(self.watcher, receipt, NOW)
+        self.assertEqual(bucket, "wake_lost",
+                         "a settled-to-lost row is named, not left in other")
+        self.assertFalse(self.watcher.recoverable_deferred_wake(receipt, NOW),
+                         "and the mover's own predicate can never re-offer it")
+        self.assertIn("class wake_lost: 1", reconciler.render(
+            [{"seat": SEAT, "message_id": mid, "bucket": bucket, "reason": None,
+              "handling_state": None, "wake_state": state, "read_evidence": None,
+              "read_at": None}],
+            {"by_seat": {}, "by_reason": {}, "totals": {"wake_lost": 1}}, {}, NOW,
+            watcher=self.watcher),
+                      "the report says the shape by name")
 
 
 if __name__ == "__main__":

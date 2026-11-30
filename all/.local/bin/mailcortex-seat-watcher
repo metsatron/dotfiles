@@ -1676,6 +1676,20 @@ INJECTION_MAX_PER_SCAN = 1
 # turn_ran_since_delivery.
 INJECTION_REPLAY_STATES = frozenset({"injected", "delivery_unknown", "injecting"})
 
+# Rev 5b (Ecco, 2026-11-30 15:33). The THIRD terminal shape: a wake that was delivered,
+# was re-injected once, and is then never handled and never re-offered, because
+# `injection_stranded` returns False the moment the reattempt budget is spent. Nothing
+# alarmed, the receipt stayed `injected` forever and the mail sat in new/ silently - the
+# shape Hermes measured on his own message, 83 minutes after delivery.
+#
+# `wake_lost` is terminal on the WAKE lane only. It is not a handling state: the seat said
+# nothing, so nothing is written as the seat's statement, and the mail is not moved out of
+# new/. A receipt in this state is never offered again by the scan, never re-injected, and
+# never re-alarmed; `mailcortex-wake-reconcile --retire-exhausted` is the operator's route
+# if the mail must be filed away.
+WAKE_LOST_STATE = "wake_lost"
+WAKE_LOST_REASON = "reinjection_exhausted"
+
 
 def injection_stranded(receipt: dict | None, now: float) -> bool:
     """True when a wake was recorded as delivered but the mail is demonstrably unconsumed."""
@@ -1694,6 +1708,44 @@ def injection_stranded(receipt: dict | None, now: float) -> bool:
         return False
     attempts = receipt.get("reinject_attempts", 0)
     return isinstance(attempts, int) and attempts < INJECTION_MAX_REATTEMPTS
+
+
+def injection_reinjection_exhausted(receipt: dict | None, now: float) -> bool:
+    """True when a wake was delivered, re-injected to its budget, and is still unhandled.
+
+    Rev 5b (Ecco). The gap `injection_stranded` leaves open: that predicate answers
+    "should this be re-offered", and its answer at the reattempt ceiling is a permanent
+    no. A permanent no with no alarm is the silent lane this whole round exists to close.
+
+    The tests are the stranded test's, with the reattempt ceiling inverted:
+      * the wake is in a replay state, so it was delivered at least once;
+      * no delivered mail-back, so the seat has not answered it;
+      * no terminal handling state - checked by the caller first, and again here so the
+        predicate is true of the receipt rather than of one call site;
+      * the reattempt budget is spent (`wake_lost_event` is the complement of the
+        re-offer branch's `injection_stranded`);
+      * the bound has elapsed since the last delivery. Without that clause a receipt that
+        was just re-injected would alarm seconds later, on a wake that is legitimately
+        alive - the budget is only spent over time, so the elapsed test costs nothing and
+        stops a false alarm on a live pane.
+    """
+    if not isinstance(receipt, dict):
+        return False
+    if receipt.get("wake_state") not in INJECTION_REPLAY_STATES:
+        return False
+    if receipt.get("reply_state") == "delivered":
+        return False
+    if receipt.get("handling_state") in TERMINAL_HANDLING_STATES:
+        return False
+    attempts = receipt.get("reinject_attempts", 0)
+    if not isinstance(attempts, int) or isinstance(attempts, bool):
+        return False
+    if attempts < INJECTION_MAX_REATTEMPTS:
+        return False
+    updated = receipt.get("delivered_at", receipt.get("wake_updated_at"))
+    if not isinstance(updated, (int, float)) or isinstance(updated, bool):
+        return False
+    return now - updated >= LOST_WAKE_SECONDS
 
 
 INJECTED_WAKE_STATES = frozenset({"injecting", "injected", "delivery_unknown"})
@@ -2073,6 +2125,11 @@ def scan_seats(registry: dict, adapter: object, now: float | None = None) -> int
             # Reconciled queued/manual mail must not reenter transport admission.
             if old and old.get("handling_state") in TERMINAL_HANDLING_STATES:
                 continue
+            # Rev 5b: a wake-lost receipt is settled on the wake lane. No injection, no
+            # second alarm, and the mail stays exactly where it is - it was never offered
+            # successfully and the seat may still open it by hand.
+            if old and old.get("wake_state") == WAKE_LOST_STATE:
+                continue
             # A deferred transient refusal is a cool-off, not a verdict: skip the mail
             # until its window closes, then offer it again with a fresh budget.
             try:
@@ -2105,6 +2162,13 @@ def scan_seats(registry: dict, adapter: object, now: float | None = None) -> int
             seen.add((seat, mid))
             if old and old["wake_state"] in {"injecting", "injected", "delivery_unknown"}:
                 if not injection_stranded(old, now):
+                    # Rev 5b (Ecco): the re-offer predicate is false. Two reasons are not
+                    # the same fact: a mail-back or a terminal handling state means the
+                    # question is answered, and a spent reattempt budget means it was
+                    # never delivered at all. Only the second settles as wake_lost, and
+                    # only once.
+                    if injection_reinjection_exhausted(old, now):
+                        settle_wake_lost(seat, record, mid, old, now, filename=path.name)
                     continue
                 # Rev 4 (Bunta): a wake is re-injected only when it was LOST. Evidence
                 # that a turn ran while the mail stayed unhandled is an alarm, raised at
@@ -2446,6 +2510,72 @@ def raise_lost_wake_alarm(seat: str, record: dict, mid: str, receipt: dict, now:
     MAILCORTEX.write_wake_receipt(seat, mid, receipt.get("wake_state") or "injected",
                                   **{LOST_WAKE_ALARM_FIELD: now})
     return True
+
+
+def settle_wake_lost(seat: str, record: dict, mid: str, receipt: dict, now: float,
+                     filename: str | None = None, notify=None) -> bool:
+    """Settle a spent-reinjection wake as `wake_lost` and alarm ONCE; never move mail.
+
+    Rev 5b, Ecco's three rules in this order:
+
+    1. Notification first. A refused or raising Herald writes NOTHING and returns False,
+       so the same receipt is scanned again and the alarm is retried - the failure
+       direction that repeats a notification rather than silencing one.
+    2. The one accepted notification writes the terminal wake state AND its guard in ONE
+       receipt write (state, reason, `lost_wake_alarm_at`, `wake_updated_at`). There is no
+       window in which a settled receipt has no guard, or a guard has no settled state.
+    3. `lost_wake_alarm_at` is the same field the turn-ran alarm uses, because the event id
+       is keyed on (seat, message id) and one message may only produce one such incident.
+       A receipt that already carries that guard was alarmed by the other path; the state
+       is still recorded, and no second incident is raised for it.
+
+    The mail is never touched. `new/` is where a seat finds its unread mail, and a lane
+    that files a message out from under a seat is the original defect with a new name.
+    """
+    if not isinstance(receipt, dict):
+        return False
+    if receipt.get("wake_state") == WAKE_LOST_STATE:
+        return False
+    extra = {"reason": WAKE_LOST_REASON, "wake_updated_at": now}
+    if filename:
+        extra["filename"] = filename
+    guard = receipt.get(LOST_WAKE_ALARM_FIELD)
+    if isinstance(guard, (int, float)) and not isinstance(guard, bool):
+        MAILCORTEX.write_wake_receipt(seat, mid, WAKE_LOST_STATE, **extra)
+        print(f"mailcortex-seat-watcher: seat={seat} id={mid}: reinjection budget spent; "
+              f"wake_lost recorded, alarm already raised for this id", file=sys.stderr)
+        return False
+    notify = herald_notify if notify is None else notify
+    accepted = False
+    try:
+        accepted = bool(notify(reinjection_exhausted_event(seat, record, mid, receipt, now)))
+    except Exception:  # an alarm must never stop the wake loop
+        accepted = False
+    print(f"mailcortex-seat-watcher: seat={seat} id={mid}: reinjection budget spent; "
+          f"wake_lost alarm {'raised' if accepted else 'NOT delivered, will retry'}",
+          file=sys.stderr)
+    if not accepted:
+        return False
+    extra[LOST_WAKE_ALARM_FIELD] = now
+    MAILCORTEX.write_wake_receipt(seat, mid, WAKE_LOST_STATE, **extra)
+    return True
+
+
+def reinjection_exhausted_event(seat: str, record: dict, mid: str, receipt: dict,
+                               now: float) -> dict:
+    """One `mail_wake_lost_unhandled` incident for a wake whose reattempt budget is spent.
+
+    Same kind, same id key and same key set as `lost_wake_event`: to an operator this is
+    the same fact - mail that was woken for and never handled - reached by the other
+    route, and a second event kind would only split the answer across two names. The
+    summary carries the route so the two are still distinguishable in the text.
+    """
+    event = lost_wake_event(seat, record, mid, receipt, now)
+    attempts = receipt.get("reinject_attempts", 0)
+    event["summary"] = (f"wake delivered and re-injected {attempts}x, mail still unhandled "
+                        f"after {INJECTION_MAX_REATTEMPTS} reattempts; wake_lost, NOT "
+                        f"retired")[:180]
+    return event
 
 
 def wake_offers_of(receipt: dict | None) -> int:
