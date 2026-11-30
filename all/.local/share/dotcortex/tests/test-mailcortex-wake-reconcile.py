@@ -1314,7 +1314,42 @@ class RetireExhaustedTest(DeferCapHelpers, WakeFixture):
                          "and retirement moves no mail: all three stay in cur/")
 
 
-class WakeLostTest(WakeFixture):
+class WakeLostHelpers(DeferCapHelpers):
+    """Fixtures for a spent-reinjection wake, shared by the shape tests and the allowance tests.
+
+    Shared rather than inherited through one test class: a control that has to exist for two
+    properties must live in a helper, or the second class inherits the first's tests and the
+    suite counts the same assertion twice - which reads as coverage and is not.
+    """
+
+    def spent(self, mid: str, **fields) -> str:
+        self.deliver(mid, "new", seen=False)
+        payload = {"wake_state": "injected", "delivered_at": NOW - 3600,
+                   "wake_updated_at": NOW - 3600, "reinject_attempts": 2}
+        payload.update(fields)
+        self.receipt(mid, **payload)
+        return mid
+
+    def recoil(self):
+        """The watcher's stated state name and guard, or a failure naming what is absent."""
+        state = getattr(self.watcher, "WAKE_LOST_STATE", None)
+        if not isinstance(state, str) or not state:
+            self.fail("the watcher names no WAKE_LOST_STATE; the third terminal shape is "
+                      "not implemented on this tree (Ecco's rev-5 blocker)")
+        field = self.consumer(self.watcher, "LOST_WAKE_ALARM_FIELD", "the watcher")
+        return state, field
+
+    def allowance(self) -> int:
+        return self.cap("DEFER_CAP_ALARMS_PER_SCAN")
+
+    def scan_with(self, transport, now: float, sent: list[dict]):
+        with mock.patch.object(self.watcher, "herald_notify",
+                               side_effect=lambda event: sent.append(event) or True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            return self.scan(transport, now)
+
+
+class WakeLostTest(WakeLostHelpers, WakeFixture):
     """Rev 5b (Ecco, 2026-11-30 15:33): the THIRD terminal shape.
 
     A wake delivered, re-injected once, and never handled used to go silent: the re-offer
@@ -1328,6 +1363,23 @@ class WakeLostTest(WakeFixture):
     mail left in new/. A terminal handling state still outranks all of it, and an answered
     mail is never swept up by it.
     """
+
+    def spent(self, mid: str, **fields) -> str:
+        self.deliver(mid, "new", seen=False)
+        payload = {"wake_state": "injected", "delivered_at": NOW - 3600,
+                   "wake_updated_at": NOW - 3600, "reinject_attempts": 2}
+        payload.update(fields)
+        self.receipt(mid, **payload)
+        return mid
+
+    def recoil(self):
+        """The watcher's stated state name and guard, or a failure naming what is absent."""
+        state = getattr(self.watcher, "WAKE_LOST_STATE", None)
+        if not isinstance(state, str) or not state:
+            self.fail("the watcher names no WAKE_LOST_STATE; the third terminal shape is "
+                      "not implemented on this tree (Ecco's rev-5 blocker)")
+        field = self.consumer(self.watcher, "LOST_WAKE_ALARM_FIELD", "the watcher")
+        return state, field
 
     def spent(self, mid: str, **fields) -> str:
         self.deliver(mid, "new", seen=False)
@@ -1450,6 +1502,100 @@ class WakeLostTest(WakeFixture):
             {"by_seat": {}, "by_reason": {}, "totals": {"wake_lost": 1}}, {}, NOW,
             watcher=self.watcher),
                       "the report says the shape by name")
+
+
+class WakeIncidentAllowanceTest(WakeLostHelpers, WakeFixture):
+    """Rev 5c (Ecco, 2026-11-30 16:46): one scan-wide allowance for ALL mail_wake incidents.
+
+    Measured 2026-11-30 16:35 over the fleet's receipts: 490 spent-budget receipts, 282 of
+    them with their mail still in new/. Unbudgeted, the first scan of the rev-5b build would
+    raise 282 incidents in one pass - true, and unusable. The allowance is five for the
+    whole scan and it is SHARED with the defer cap alarm rather than a second independent
+    five, so no mix of the two shapes can exceed five.
+
+    Deterministic precedence, and the order is the requirement: terminal handling first (a
+    settled receipt never reaches the budget), then eligible settlements in receipt order. A
+    receipt whose notification was accepted spends one; a guarded receipt spends none, so the
+    tail advances instead of starving. A spent allowance writes no state and no guard, leaves
+    the receipt injected, and the next scan settles it.
+    """
+
+    def spent_many(self, count: int, prefix: str = "r5c") -> list[str]:
+        return [self.spent(f"<{prefix}-{n}@node.helm>") for n in range(count)]
+
+    def test_five_per_scan_and_the_sixth_waits_for_the_next(self):
+        state, field = self.recoil()
+        allowance = self.allowance()
+        mids = self.spent_many(allowance + 1)
+        sent: list[dict] = []
+        transport = FakeTransport()
+        self.scan_with(transport, NOW, sent)
+        self.assertEqual(len(sent), allowance,
+                         "one scan raises no more incidents than the allowance")
+        settled = [mid for mid in mids if self.read(mid)["wake_state"] == state]
+        waiting = [mid for mid in mids if self.read(mid)["wake_state"] != state]
+        self.assertEqual((len(settled), len(waiting)), (allowance, 1),
+                         "five settle and exactly one is left for the next scan")
+        self.assertNotIn(field, self.read(waiting[0]),
+                         "a deferred settlement writes no guard: nothing was announced")
+        self.assertEqual(transport.prompts, [], "and no receipt was re-injected while waiting")
+        self.assertEqual(self.in_new(), len(mids), "no mail moved at any point")
+        sent.clear()
+        self.scan_with(transport, NOW + 60, sent)
+        self.assertEqual(len(sent), 1, "the next scan settles the tail, one incident")
+        self.assertEqual(self.read(waiting[0])["wake_state"], state,
+                         "and only then is the sixth settled")
+        self.assertTrue(all(self.read(mid)["wake_state"] == state for mid in mids),
+                        "the backlog drains rather than being starved")
+
+    def test_a_guarded_receipt_spends_no_allowance(self):
+        state, field = self.recoil()
+        allowance = self.allowance()
+        guarded = self.spent("<r5c-guarded@node.helm>")
+        self.receipt(guarded, wake_state="injected", delivered_at=NOW - 3600,
+                     wake_updated_at=NOW - 3600, reinject_attempts=2, **{field: NOW - 30})
+        mids = self.spent_many(allowance, prefix="r5c-fresh")
+        sent: list[dict] = []
+        self.scan_with(FakeTransport(), NOW, sent)
+        self.assertEqual(len(sent), allowance,
+                         "a guarded receipt consumes nothing, so the fresh ones still all alarm")
+        self.assertEqual(self.read(guarded)["wake_state"], state,
+                         "the guarded receipt is still settled, without a second incident")
+        self.assertTrue(all(self.read(mid)["wake_state"] == state for mid in mids))
+        self.assertEqual([e["evidence"]["source_ref"] for e in sent].count(
+                             f"mailcortex:receipt:{guarded}"), 0,
+                         "and it is not the subject of any incident")
+
+    def test_cap_and_lost_incidents_cannot_exceed_the_allowance_together(self):
+        allowance = self.allowance()
+        state, field = self.recoil()
+        sent: list[dict] = []
+        budget = self.budget()
+        cap_receipts = [self.churning(f"<r5c-cap-{n}@node.helm>",
+                                      offers=self.cap("MAX_WAKE_OFFERS") - 1)
+                        for n in range(3)]
+        with mock.patch.object(self.watcher, "herald_notify",
+                               side_effect=lambda event: sent.append(event) or True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            for mid in cap_receipts:
+                self.cool_off(mid, budget=budget)
+            spent_receipts = [f"<r5c-spent-{n}@node.helm>" for n in range(4)]
+            for mid in spent_receipts:
+                self.deliver(mid, "new", seen=False)
+                self.receipt(mid, wake_state="injected", delivered_at=NOW - 3600,
+                             wake_updated_at=NOW - 3600, reinject_attempts=2)
+                self.watcher.settle_wake_lost(SEAT, DELIVERY_RECORD, mid, self.read(mid),
+                                              NOW, budget=budget)
+        self.assertEqual(len(sent), allowance,
+                         "three cap alarms plus a settlement tail still total five incidents")
+        settled = [mid for mid in spent_receipts if self.read(mid)["wake_state"] == state]
+        self.assertEqual(len(settled), allowance - len(cap_receipts),
+                         "the remainder of the allowance goes to the settlements")
+        for mid in spent_receipts:
+            if mid not in settled:
+                self.assertNotIn(field, self.read(mid), "a receipt past the allowance gets nothing")
+                self.assertEqual(self.read(mid)["wake_state"], "injected",
+                                 "and stays injected for the next scan")
 
 
 if __name__ == "__main__":
