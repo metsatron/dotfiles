@@ -3346,6 +3346,27 @@ class Round12BusyReadingsAndTimingTests(AlarmLeakGuard):
             }) + "\n")
         self.assertFalse(self.warm.transcript_has_open_tool_use(Path(harness.transcript)))
 
+    def test_parallel_tool_use_group_stays_open_when_one_sibling_lacks_result(self):
+        harness = self.harness(mode="deterministic", tokens=300_000)
+        with open(harness.transcript, "a", encoding="utf-8") as handle:
+            for tool_id in ("toolu_old", "toolu_new"):
+                handle.write(json.dumps({
+                    "type": "assistant", "uuid": "assistant-" + tool_id,
+                    "sessionId": "s",
+                    "message": {
+                        "role": "assistant", "id": "msg-parallel",
+                        "content": [{"type": "tool_use", "id": tool_id,
+                                     "name": "Bash", "input": {}}],
+                    },
+                }) + "\n")
+            handle.write(json.dumps({
+                "type": "user", "uuid": "result-new", "sessionId": "s",
+                "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_new", "content": "ok"}
+                ]},
+            }) + "\n")
+        self.assertTrue(self.warm.transcript_has_open_tool_use(Path(harness.transcript)))
+
     def test_subagent_sidechain_write_keeps_a_quiet_turn_active(self):
         # Round 14: a foreground subagent writes only to its own sidechain
         # file beside the main transcript; a recent write there is activity.
@@ -3640,6 +3661,48 @@ class AppendedTailDuringPassTests(AlarmLeakGuard):
             for row in self.tail_rows:
                 handle.write(json.dumps(row) + "\n")
 
+    def append_parallel_mail(self, transcript):
+        parent = self.harness.rows[-1]["uuid"]
+        assistant = {
+            "type": "assistant",
+            "uuid": str(uuid.uuid4()),
+            "parentUuid": parent,
+            "sessionId": SESSION,
+            "message": {
+                "role": "assistant",
+                "id": "msg-busy-parallel",
+                "content": [
+                    {"type": "tool_use", "id": "toolu_busy_%d" % index,
+                     "name": "Bash", "input": {"command": "busy-%d" % index}}
+                    for index in range(3)
+                ],
+            },
+        }
+        results = [
+            {
+                "type": "user",
+                "uuid": str(uuid.uuid4()),
+                "parentUuid": assistant["uuid"],
+                "sessionId": SESSION,
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "toolu_busy_%d" % index,
+                                 "content": "busy-result-%d" % index}],
+                },
+            }
+            for index in range(3)
+        ]
+        progress = {
+            "type": "progress",
+            "parentUuid": assistant["uuid"],
+            "sessionId": SESSION,
+            "data": {"status": "working"},
+        }
+        self.tail_rows = [assistant, *results, progress]
+        with transcript.open("a", encoding="utf-8") as handle:
+            for row in self.tail_rows:
+                handle.write(json.dumps(row) + "\n")
+
     def test_appended_records_install_with_the_tail_byte_exact_and_a_valid_chain(self):
         self.mutate_during_pass(self.append_mail)
         self.assertTrue(self.harness.obj.attempt(command="/compact", purpose="compact"))
@@ -3680,6 +3743,38 @@ class AppendedTailDuringPassTests(AlarmLeakGuard):
         self.assertEqual(failures[-1]["reason"], "source-or-input-changed")
         self.assertNotIn("offline-compact:appended-tail", self.harness.obj.guard.names())
         self.assertEqual(self.harness.stops, 0)
+
+    def test_parallel_tool_tail_is_adopted_during_the_real_pass(self):
+        self.mutate_during_pass(self.append_parallel_mail)
+        self.assertTrue(self.harness.obj.attempt(command="/compact", purpose="compact"))
+        installed = self.harness.installed_sessions()
+        self.assertEqual(len(installed), 1, installed)
+        records = [
+            json.loads(line) for line in installed[0].read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(len(records), len(self.harness.rows) + len(self.tail_rows))
+        prefix = records[:-len(self.tail_rows)]
+        compacted_tail = next(
+            row["uuid"] for row in reversed(prefix)
+            if isinstance(row.get("uuid"), str) and row["uuid"]
+        )
+        expected = [dict(row) for row in self.tail_rows]
+        for row in expected:
+            if row.get("parentUuid") == self.harness.rows[-1]["uuid"]:
+                row["parentUuid"] = compacted_tail
+        for actual, wanted in zip(records[-len(expected):], expected):
+            self.assertEqual(actual.get("uuid"), wanted.get("uuid"))
+            self.assertEqual(actual.get("parentUuid"), wanted.get("parentUuid"))
+            self.assertEqual(actual.get("type"), wanted.get("type"))
+            self.assertEqual(actual.get("message"), wanted.get("message"))
+        self.assertNotIn("uuid", records[-1])
+        chain = self.module.parent_chain(records)
+        prefix_chain = self.module.parent_chain(prefix)
+        self.assertEqual(chain[-len(prefix_chain):], prefix_chain)
+        self.assertIn(self.tail_rows[0]["uuid"], chain)
+        self.assertIn(self.tail_rows[3]["uuid"], chain)
+        self.assertIn("offline-compact:appended-tail", self.harness.obj.guard.names())
 
 
 if __name__ == "__main__":

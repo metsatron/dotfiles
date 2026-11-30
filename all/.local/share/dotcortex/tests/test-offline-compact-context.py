@@ -1572,7 +1572,7 @@ class AppendedTailTests(unittest.TestCase):
             # the tail is carried UNCHANGED, byte-exact in its text
             self.assertEqual(actual["message"]["content"], expected["message"]["content"])
             self.assertEqual(actual["type"], expected["type"])
-            self.assertEqual(actual["sessionId"], self.SESSION)
+            self.assertEqual(actual["sessionId"], expected["sessionId"])
         # linked to the compacted chain's last record
         self.assertEqual(written[len(kept)]["parentUuid"], kept[-1]["uuid"])
         chain = oc.parent_chain(written)
@@ -1600,6 +1600,71 @@ class AppendedTailTests(unittest.TestCase):
         self.assertTrue(check["ok"], check["reason"])
         self.assertEqual(check["appended"], 0)
         self.assertEqual(check["reason"], "source-unchanged")
+
+    def test_parallel_tool_tail_with_uuidless_progress_is_adopted(self):
+        rows, source, copy, out = self.compacted()
+        kept = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
+        attachment = rows[-1]["uuid"]
+        assistant = record(
+            "assistant",
+            "assistant",
+            [
+                {"type": "tool_use", "id": "toolu_parallel_%d" % index,
+                 "name": "Bash", "input": {"command": "work-%d" % index}}
+                for index in range(3)
+            ],
+            attachment,
+            sessionId="tail-session",
+        )
+        assistant["message"]["id"] = "msg_parallel"
+        results = [
+            record(
+                "user",
+                "user",
+                [{"type": "tool_result", "tool_use_id": "toolu_parallel_%d" % index,
+                  "content": "result-%d" % index}],
+                assistant["uuid"],
+                sessionId="tail-session",
+            )
+            for index in range(3)
+        ]
+        progress = {
+            "type": "progress",
+            "parentUuid": assistant["uuid"],
+            "sessionId": "tail-session",
+            "data": {"status": "working"},
+        }
+        tail = [assistant, *results, progress]
+        with source.open("a", encoding="utf-8") as handle:
+            for row in tail:
+                handle.write(json.dumps(row) + "\n")
+
+        check = oc.extend_compacted_with_appended_tail(out, copy, source)
+        self.assertTrue(check["ok"], check["reason"])
+        self.assertEqual(check["appended"], 5)
+        self.assertEqual(check["appended_uuids"], [assistant["uuid"]] + [row["uuid"] for row in results])
+        written = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
+        expected = [dict(row) for row in tail]
+        compacted_tail = next(
+            row["uuid"] for row in reversed(kept)
+            if isinstance(row.get("uuid"), str) and row["uuid"]
+        )
+        for row in expected:
+            if row.get("parentUuid") == attachment:
+                row["parentUuid"] = compacted_tail
+        self.assertEqual(written[-len(expected):], expected)
+        self.assertNotIn("uuid", written[-1])
+        self.assertTrue(all(row["parentUuid"] == assistant["uuid"] for row in written[-4:-1]))
+        chain = oc.parent_chain(written)
+        existing_chain = oc.parent_chain(kept)
+        self.assertEqual(chain[-len(existing_chain):], existing_chain)
+        self.assertIn(assistant["uuid"], chain)
+        self.assertIn(results[-1]["uuid"], chain)
+
+        again = oc.extend_compacted_with_appended_tail(out, copy, source)
+        self.assertTrue(again["ok"], again["reason"])
+        self.assertEqual(again["appended"], 0)
+        self.assertEqual(len(oc.load_records(out)), len(kept) + len(tail))
 
 
 if __name__ == "__main__":

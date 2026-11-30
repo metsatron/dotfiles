@@ -2675,9 +2675,11 @@ class PreservationFederationClient:
 # Source continuation; this column-zero comment preserves Python indentation.
 
 def transcript_has_open_tool_use(path: pathlib.Path, tail_bytes: int = 2_000_000) -> bool:
-    """Round 14: True when the transcript's newest assistant tool_use has no
-    tool_result after it, i.e. a tool is still running.  Reads only the tail;
-    an unreadable transcript answers False (the backstop's other evidence
+    """Round 14: True when the newest assistant tool-use group has an
+    unanswered tool.  Claude Code can write parallel tool uses as separate
+    assistant records sharing one ``message.id``; the group stays open until
+    every one of its tool-use ids has a result.  Reads only the tail; an
+    unreadable transcript answers False (the backstop's other evidence
     decides)."""
     try:
         with open(path, "rb") as handle:
@@ -2690,8 +2692,9 @@ def transcript_has_open_tool_use(path: pathlib.Path, tail_bytes: int = 2_000_000
     lines = data.split(b"\n")
     if size > tail_bytes and lines:
         lines = lines[1:]  # the first line may be cut mid-record
-    open_ids: set[str] = set()
     answered: set[str] = set()
+    newest_message_id: str | None = None
+    group_ids: set[str] = set()
     for raw in reversed(lines):
         raw = raw.strip()
         if not raw:
@@ -2717,11 +2720,20 @@ def transcript_has_open_tool_use(path: pathlib.Path, tail_bytes: int = 2_000_000
                 if isinstance(block, dict) and block.get("type") == "tool_use"
             ]
             if ids:
-                open_ids = {i for i in ids if i not in answered}
-                return bool(open_ids)
+                message_id = message.get("id")
+                if newest_message_id is None:
+                    if not isinstance(message_id, str) or not message_id:
+                        # Records without a message id cannot be grouped safely;
+                        # retain the old single-record behaviour for them.
+                        return bool(set(ids) - answered)
+                    newest_message_id = message_id
+                if message_id == newest_message_id:
+                    group_ids.update(ids)
+                    continue
+                return bool(group_ids - answered)
             if any(isinstance(b, dict) and b.get("type") == "text" for b in content):
-                return False
-    return False
+                return bool(group_ids - answered) if newest_message_id is not None else False
+    return bool(group_ids - answered)
 
 
 def newest_sidechain_write(path: pathlib.Path) -> float | None:
@@ -5199,7 +5211,8 @@ class Supervisor:
         # truncate the history the agent resumes into.
         try:
             chain_source = module.parent_chain(module.load_records(copy_path))
-            chain_installed = module.parent_chain(module.load_records(installed))
+            installed_records = module.load_records(installed)
+            chain_installed = module.parent_chain(installed_records)
         except Exception as error:
             try:
                 installed.unlink()
@@ -5208,10 +5221,35 @@ class Supervisor:
             self._guard_offline("failed", reason="chain-check-error", detail=type(error).__name__)
             return "failed", "chain-check-error"
         dropped = set(report.get("dropped_ledger_uuids") or [])
-        expected_chain = list(reversed(appended_uuids)) + [
+        expected_source_chain = [
             item for item in chain_source if item not in dropped
         ]
-        if chain_installed != expected_chain:
+        installed_uuids = {
+            record.get("uuid") for record in installed_records
+            if isinstance(record.get("uuid"), str) and record.get("uuid")
+        }
+        parents_resolve = all(
+            record.get("parentUuid") in (None, "")
+            or record.get("parentUuid") in installed_uuids
+            for record in installed_records
+        )
+        source_chain_kept = (
+            not expected_source_chain
+            or chain_installed[-len(expected_source_chain):] == expected_source_chain
+        )
+        # A parallel tail is a graph, not a linear list: every appended UUID
+        # must be present and resolve, while only the newest branch is expected
+        # on parent_chain's foreground walk.
+        appended_present = all(value in installed_uuids for value in appended_uuids)
+        newest_appended_on_chain = (
+            not appended_uuids or appended_uuids[-1] in chain_installed
+        )
+        if not (
+            source_chain_kept
+            and parents_resolve
+            and appended_present
+            and newest_appended_on_chain
+        ):
             try:
                 installed.unlink()
             except OSError:
