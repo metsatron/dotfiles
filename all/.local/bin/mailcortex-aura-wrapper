@@ -8,8 +8,17 @@ It serves exactly four verbs for ONE mailbox, aura@honey.helm (consorts/aura), a
   read FILENAME | read next | read N        (next = oldest unread; N = Nth row of inbox, from 1)
   reply                                      (body on stdin) answer the message last read: recipient, subject,
                                              thread and the handling receipt all come from that read; once per read
-  send --to ADDRESS|last --subject SUBJECT [--in-reply-to '<Message-ID>'|last]   (body on stdin, max 8000 bytes)
+  send --to ADDRESS|last --subject SUBJECT [--in-reply-to '<Message-ID>'|last] [--body TEXT]
+                                             (body on stdin or --body, max 8000 bytes; --key=value also works)
   receipt '<Message-ID>'|last handling_completed|handling_deferred|handling_failed|handling_rejected
+  contacts                                   list the mailboxes she can write to
+
+Outcomes that are not failures exit 0 with a plain "nothing to do" line instead of a refusal: no
+unread mail, a second reply to a message already answered, and a receipt after her reply already
+recorded handling_completed. A model that sees "refused" for a finished task tells the story as a
+failure (Aura, 2026-11-30), so only a real problem refuses. A recipient written the way a model
+naturally writes it (capitals, quotes, "Name <addr>", or a bare mailbox name) is normalised before
+the same validation; a refusal echoes what was received and shows a working example.
 
 "last" always means the message this lane most recently read: its sender for --to, its Message-ID for
 --in-reply-to and receipt. Aura's model mis-copies the long Maildir filenames and Message-IDs (lane log,
@@ -42,6 +51,75 @@ LAST = os.path.expanduser("~/.local/state/mailcortex/aura-lane-last.json")
 REPLIED = os.path.expanduser("~/.local/state/mailcortex/aura-lane-replied.json")
 FENCE_LOCK = os.path.expanduser("~/.local/state/mailcortex/aura-lane-replied.lock")
 ENV = {"PATH": "/home/metsatron/.local/bin:/usr/local/bin:/usr/bin:/bin", "HOME": "/home/metsatron"}
+CONSORTS = os.path.expanduser("~/Mail/consorts")
+MAILBOX = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+SEND_EXAMPLE = 'echo "your text" | mailcortex-aura send --to bunta@honey.helm --subject "Your subject"'
+
+
+def shown(value):
+    """A caller-supplied value, made safe to echo back in a refusal."""
+    value = "".join(ch if ch.isprintable() else "?" for ch in str(value))
+    return repr(value[:80] + ("..." if len(value) > 80 else ""))
+
+
+def nothing_to_do(message):
+    """Nothing is wrong and nothing is left to do: say so and exit 0."""
+    log("NOOP", message)
+    print(f"mailcortex-aura: {message}")
+    sys.exit(0)
+
+
+def mailboxes():
+    try:
+        return sorted(n for n in os.listdir(CONSORTS)
+                      if MAILBOX.match(n) and os.path.isdir(os.path.join(CONSORTS, n)))
+    except OSError:
+        return []
+
+
+def normalise_address(raw):
+    """One validated fleet address from the forms a model writes, or "" if none."""
+    value = raw.strip().strip("\"'").strip()
+    if "<" in value and value.endswith(">"):
+        value = value.rsplit("<", 1)[1][:-1]
+    value = value.strip("<> ").lower()
+    if "@" not in value and value in mailboxes():
+        value = f"{value}@kikin.helm"
+    return value if ADDR.match(value) else ""
+
+
+def parse_opts(rest, allowed):
+    """--key VALUE or --key=VALUE, each allowed key at most once; None on anything else."""
+    opts, i = {}, 0
+    while i < len(rest):
+        key, value = rest[i], None
+        if key.startswith("--") and "=" in key:
+            key, value = key.split("=", 1)
+            i += 1
+        elif i + 1 < len(rest):
+            value = rest[i + 1]
+            i += 2
+        if key not in allowed or value is None or key in opts:
+            return None
+        opts[key] = value
+    return opts
+
+
+def body_from(opts):
+    if "--body" in opts:
+        return opts["--body"].encode("utf-8", "replace")[:MAX_BODY + 1]
+    return sys.stdin.buffer.read(MAX_BODY + 1)
+
+
+def replied_state(mid):
+    """The reply fence's state for this Message-ID, or None. Read-only and tolerant: it only
+    decides whether a receipt is already done, never whether a send may happen."""
+    try:
+        with open(REPLIED) as fh:
+            entry = json.load(fh).get(mid)
+    except (OSError, ValueError, AttributeError):
+        return None
+    return entry.get("state") if isinstance(entry, dict) else None
 
 
 def inbox_rows():
@@ -56,7 +134,7 @@ def resolve_filename(token):
     if token == "next":
         unread = [r[1] for r in rows if r[0] == "new" and len(r) > 1]
         if not unread:
-            refuse("no unread mail")
+            nothing_to_do("no unread mail; your inbox is clear")
         return unread[0]
     if token.isdigit():
         n = int(token)
@@ -147,7 +225,7 @@ def main():
     except ValueError:
         refuse("unparseable command")
     if not argv:
-        refuse("no command; verbs are inbox, read, reply, send, receipt")
+        refuse("no command; verbs are inbox, read, reply, send, receipt, contacts")
     verb, rest = argv[0], argv[1:]
 
     if verb == "inbox":
@@ -176,35 +254,47 @@ def main():
             remember(out.stdout, name)
         sys.exit(out.returncode)
 
+    if verb == "contacts":
+        if rest:
+            refuse("contacts takes no arguments")
+        log("contacts")
+        print("Mailboxes you can write to. The part before @ picks the mailbox; any .helm domain works:")
+        for name in mailboxes():
+            print(f"  {name}@kikin.helm")
+        print(f"Example: {SEND_EXAMPLE}")
+        sys.exit(0)
+
     if verb == "receipt":
-        if len(rest) == 2 and rest[0] == "last":
-            rest = [last("message-id"), rest[1]]
+        if rest and rest[0] == "last":
+            rest = [last("message-id"), *rest[1:]]
+        if (1 <= len(rest) <= 2 and MSGID.match(rest[0]) and rest[1:] in ([], ["handling_completed"])
+                and replied_state(rest[0]) == "sent"):
+            nothing_to_do("your reply already recorded handling_completed for this message; nothing to do")
         if len(rest) != 2 or not MSGID.match(rest[0]) or rest[1] not in STATES:
-            refuse("usage: receipt '<Message-ID>' " + "|".join(sorted(STATES)))
+            refuse("usage: receipt '<Message-ID>'|last " + "|".join(sorted(STATES))
+                   + ". After `reply` there is nothing to record: reply already did it")
         log("receipt", f"{rest[0]} {rest[1]}")
         run(["receipt", SEAT, rest[0], rest[1]])
 
     if verb == "send":
-        opts, i = {}, 0
-        while i < len(rest):
-            key = rest[i]
-            if key not in ("--to", "--subject", "--in-reply-to") or i + 1 >= len(rest) or key in opts:
-                refuse("usage: send --to ADDRESS --subject SUBJECT [--in-reply-to '<Message-ID>'] (body on stdin)")
-            opts[key] = rest[i + 1]
-            i += 2
-        if opts.get("--to") == "last":
-            opts["--to"] = last("from")
+        opts = parse_opts(rest, ("--to", "--subject", "--in-reply-to", "--body"))
+        if opts is None:
+            refuse("usage: send --to ADDRESS --subject SUBJECT [--in-reply-to '<Message-ID>'|last] "
+                   f"[--body TEXT] (or the body on stdin). Received {shown(' '.join(rest))}. "
+                   f"Example: {SEND_EXAMPLE}")
         if opts.get("--in-reply-to") == "last":
             opts["--in-reply-to"] = last("message-id")
-        to, subject = opts.get("--to", ""), opts.get("--subject", "")
+        to_raw, subject = opts.get("--to", ""), opts.get("--subject", "")
+        to = last("from") if to_raw == "last" else normalise_address(to_raw)
         if not ADDR.match(to):
-            refuse("recipient must be a fleet address like name@host.helm")
+            refuse(f"recipient {shown(to_raw)} is not a fleet address. Write name@host.helm, for example "
+                   "bunta@honey.helm; `mailcortex-aura contacts` lists every mailbox")
         if not subject or len(subject) > 200 or "\n" in subject or "\r" in subject:
             refuse("subject must be 1-200 characters on one line")
         reply = opts.get("--in-reply-to")
         if reply is not None and not MSGID.match(reply):
             refuse("in-reply-to must be a '<Message-ID>'")
-        body = sys.stdin.buffer.read(MAX_BODY + 1)
+        body = body_from(opts)
         if not body.strip():
             refuse("empty body")
         if len(body) > MAX_BODY:
@@ -225,8 +315,10 @@ def main():
             sys.exit(subprocess.run([MAILCORTEX, *args], env=env).returncode)
 
     if verb == "reply":
-        if rest:
-            refuse("usage: echo TEXT | mailcortex-aura reply   (no arguments; answers the message last read)")
+        opts = parse_opts(rest, ("--body",))
+        if opts is None:
+            refuse("usage: echo TEXT | mailcortex-aura reply   (or reply --body TEXT; it answers the message "
+                   "last read, and fills in the recipient, subject, thread and receipt)")
         try:
             with open(LAST) as fh:
                 meta = json.load(fh)
@@ -242,7 +334,7 @@ def main():
         if not subject.lower().startswith("re:"):
             subject = "Re: " + subject
         subject = subject[:200].replace("\n", " ").replace("\r", " ")
-        body = sys.stdin.buffer.read(MAX_BODY + 1)
+        body = body_from(opts)
         if not body.strip():
             refuse("empty body")
         if len(body) > MAX_BODY:
@@ -263,7 +355,8 @@ def main():
                 prior = fence[mid]
                 state = prior.get("state") if isinstance(prior, dict) else None
                 if state == "sent":
-                    refuse("you already replied to this message; run `mailcortex-aura read next` for the next one")
+                    nothing_to_do("you already replied to this message and its receipt is recorded; nothing to do. "
+                         "`mailcortex-aura read next` opens the next one")
                 refuse("a reply to this message was already attempted and may have been delivered; "
                        "do not resend, tell Mètsàtron instead")
             fence[mid] = {"state": "dispatching", "to": to, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
@@ -296,7 +389,7 @@ def main():
         print(f"replied to {to} and recorded handling_completed for the message you last read")
         sys.exit(0)
 
-    refuse("unknown verb; verbs are inbox, read, reply, send, receipt")
+    refuse("unknown verb; verbs are inbox, read, reply, send, receipt, contacts")
 
 
 if __name__ == "__main__":
