@@ -280,6 +280,20 @@ class WrapperTests(unittest.TestCase):
         self.assertIn("mailcortex-aura read 3", err)
         self.assertIn("2 unread", err)
 
+    def test_a_row_past_the_end_opens_the_only_unread_mail(self):
+        global INBOX
+        saved = INBOX
+        INBOX = INBOX.replace("new\t333.3_c", "seen\t333.3_c")
+        fake = Fake()
+        try:
+            code, out = run(self.mod, fake, "read 9")
+        finally:
+            INBOX = saved
+        self.assertEqual(code, 0)
+        self.assertIn(["read", "aura@honey.helm", "222.2_b.kikin-kushi"], fake.calls)
+        self.assertIn("no row 9", out)
+        self.assertIn("only unread mail, row 2", out)
+
     def test_a_message_id_opens_its_message(self):
         global INBOX
         fake = Fake()
