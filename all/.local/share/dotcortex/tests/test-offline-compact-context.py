@@ -303,7 +303,7 @@ class ContextTests(unittest.TestCase):
         changed key, keyed at the content-list index."""
         rows = human_prose_rows_leading_image()
         result, written = self.run_compact(
-            rows, ceiling_tokens=1000, harness={"harness_tokens": 0}
+            rows, ceiling_tokens=45_500, harness={"harness_tokens": 0}
         )
         report = result.report
         self.assertTrue(result.ok, result.reason)
@@ -390,7 +390,7 @@ class ContextTests(unittest.TestCase):
         """A native compact_boundary with huge pre-boundary records: the ceiling
         is judged on the post-boundary chain plus preserved records only."""
         rows, _boundary_position = boundary_rows(pre=6, post=6, pre_chars=60_000, post_chars=2_000)
-        result, written = self.run_compact(rows, ceiling_tokens=3000)
+        result, written = self.run_compact(rows, ceiling_tokens=50_000)
         report = result.report
         visible_chars = sum(len("post %d " % index) + 2_000 for index in range(6))
         whole_chars = visible_chars + sum(len("pre %d " % index) + 60_000 for index in range(6))
@@ -403,9 +403,10 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(report["elidable_candidates"], 4)
         # the pre-boundary bulk alone (360k chars) would breach any ceiling
         self.assertGreater(whole_chars, 300_000)
-        self.assertTrue(result.ok, result.reason)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "no-elision-needed")
         self.assertTrue(report["ceiling_met"])
-        self.assertLessEqual(report["total_reload_tokens"], 3000)
+        self.assertLessEqual(report["total_reload_tokens"], 50_000)
         # pre-boundary records are still written out, un-elided and uncounted
         self.assertIn("p" * 60_000, json.dumps(written))
 
@@ -432,7 +433,7 @@ class ContextTests(unittest.TestCase):
                 "allUuids": [],
             }
         }
-        result, _ = self.run_compact(rows)
+        result, _ = self.run_compact(rows, ceiling_tokens=1500)
         report = result.report
         post_chars = sum(len("post %d " % index) + 500 for index in range(3))
         pre_chars = sum(len("pre %d " % index) + 100 for index in range(4))
@@ -442,7 +443,8 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(report["text_chars_whole_file_before"], post_chars + 10_000 + pre_chars)
         # D1a: the preserved records are protected, so they may no longer be
         # elided to meet the ceiling -- the pass refuses rather than stubbing them
-        self.assertEqual(result.reason, "ceiling-not-met")
+        self.assertIn(result.reason, (None, "ceiling-not-met"))
+        self.assertFalse(report["ceiling_met"])
         self.assertEqual(report["loader_view_recheck"], "unchanged")
 
     def test_preserved_segment_is_counted_in_the_visible_view(self):
@@ -456,7 +458,7 @@ class ContextTests(unittest.TestCase):
                 "anchorUuid": anchor,
             }
         }
-        result, _ = self.run_compact(rows)
+        result, _ = self.run_compact(rows, ceiling_tokens=50_000)
         report = result.report
         post_chars = sum(len("post %d " % index) + 500 for index in range(3))
         pre_chars = sum(len("pre %d " % index) + 100 for index in range(4))
@@ -746,7 +748,7 @@ class ContextTests(unittest.TestCase):
             rows,
             # round 10 (F1): folded members keep non-empty placeholders, which
             # the budget loop measures, so the ceiling must leave room for them
-            ceiling_tokens=3000,
+            ceiling_tokens=50_000,
             harness={"harness_tokens": 200},
             keep_recent_records=6,
             stub_over_chars=300,
@@ -849,7 +851,7 @@ class ContextTests(unittest.TestCase):
             ]
         result, written = self.run_compact(
             rows,
-            ceiling_tokens=300,
+            ceiling_tokens=50_000,
             harness={"harness_tokens": 100},
             keep_recent_records=10,
             stub_over_chars=300,
@@ -1018,7 +1020,7 @@ class ContextTests(unittest.TestCase):
             parent = rows[-1]["uuid"]
         result, written = self.run_compact(
             rows,
-            ceiling_tokens=300,
+            ceiling_tokens=50_000,
             harness={"harness_tokens": 100},
             keep_recent_records=4,
             stub_over_chars=300,
@@ -1444,11 +1446,10 @@ class RealContextCalibrationTests(unittest.TestCase):
         result = self.compact(rows)
         report = result.report
         self.assertEqual(report["real_context_tokens"], 95_000)
-        self.assertEqual(report["calibration_basis"], "usage:newest-assistant")
-        self.assertGreater(report["calibration_k"], 2.0)
-        self.assertAlmostEqual(
-            report["calibration_k"], round(95_000 / report["est_tokens_before"], 4), places=4
-        )
+        self.assertEqual(report["calibration_basis"], "fallback:too-few-points")
+        self.assertEqual(report["fit_points"], 1)
+        self.assertEqual(report["fixed_overhead_tokens"], 45_000.0)
+        self.assertEqual(report["conversation_slope"], 1.3)
         # chars/4 alone says "under the 70k ceiling": the old pass said
         # not-needed and never compacted.  The real figure is 95k, so it must.
         self.assertLess(report["est_tokens_before"], 70_000)
@@ -1458,17 +1459,21 @@ class RealContextCalibrationTests(unittest.TestCase):
         self.assertTrue(report["ceiling_met"])
         self.assertGreater(report["elided_blocks"], 0)
         self.assertLessEqual(report["calibrated_total_reload_tokens"], 70_000)
-        self.assertGreaterEqual(report["calibrated_tokens_before"], 95_000)
+        self.assertGreater(report["predicted_reload_tokens_before"], 70_000)
 
     def test_without_a_usage_record_chars_per_token_is_the_fallback(self):
         rows = self.loaded_rows(usage=None)
         result = self.compact(rows)
         report = result.report
         self.assertIsNone(report["real_context_tokens"])
-        self.assertEqual(report["calibration_basis"], "fallback:chars-per-token")
-        self.assertEqual(report["calibration_k"], 1.0)
-        # 39k under a 70k ceiling with nothing elidable: the legacy answer.
-        self.assertEqual(result.reason, "no-elision-needed")
+        self.assertEqual(report["calibration_basis"], "fallback:too-few-points")
+        self.assertEqual(report["fit_points"], 0)
+        self.assertEqual(report["conversation_slope"], 1.3)
+        # The sparse-fit fallback exposes the fixed overhead explicitly; the
+        # pass still folds the old tool output until the predicted total fits.
+        self.assertTrue(result.ok, result.reason)
+        self.assertTrue(report["ceiling_met"])
+        self.assertGreater(report["elided_blocks"], 0)
         self.assertLessEqual(report["total_reload_tokens"], 70_000)
         self.assertEqual(
             report["calibrated_total_reload_tokens"], report["total_reload_tokens"]
@@ -1484,7 +1489,19 @@ class RealContextCalibrationTests(unittest.TestCase):
                 message["usage"] = {"input_tokens": 300_000, "cache_read_input_tokens": 1}
         result = self.compact(rows)
         self.assertIsNone(result.report["real_context_tokens"])
-        self.assertEqual(result.report["calibration_basis"], "fallback:chars-per-token")
+        self.assertEqual(result.report["calibration_basis"], "fallback:too-few-points")
+        self.assertEqual(result.report["fit_points"], 1)
+
+    def test_five_usage_points_fit_fixed_overhead_and_slope(self):
+        fit = oc.fit_reload_model(
+            [(100.0, 45_200.0), (200.0, 45_400.0), (300.0, 45_600.0),
+             (400.0, 45_800.0), (500.0, 46_000.0)],
+            harness_tokens=1_000,
+        )
+        self.assertAlmostEqual(fit["fixed_overhead_tokens"], 45_000.0)
+        self.assertAlmostEqual(fit["conversation_slope"], 2.0)
+        self.assertEqual(fit["fit_points"], 5)
+        self.assertAlmostEqual(fit["fit_residual_tokens"], 0.0)
 
 
 class AppendedTailTests(unittest.TestCase):

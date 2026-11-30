@@ -171,7 +171,7 @@ class DeciderWarmTests(AlarmLeakGuard):
                 "--plugin-dir",
                 directory,
                 "--settings",
-                '{"autoCompactEnabled": false, "env": {"DISABLE_AUTO_COMPACT": "1", "DISABLE_COMPACT": "1"}, "idleCompaction": false, "precomputeCompactionEnabled": false}',
+                '{"idleCompaction":false}',
             ]
             self.assertEqual(obj._child_argv(), expected)
             obj.argv = expected
