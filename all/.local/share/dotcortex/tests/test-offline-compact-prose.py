@@ -96,6 +96,23 @@ def build_prose_transcript(path: Path, turns: int = 20, chars: int = 6000, tail:
             }
         )
         previous = uid
+    # Round 16 (R-0069) predicts the reload as F + a * est, fitted from the
+    # assistant usage records.  A fixture with no usage falls back to
+    # F = max(harness, 45k), which is over this suite's 12k ceiling, so every
+    # cut became one maximal range and the prose-folding behaviour under test
+    # was never reached.  Give each assistant record the usage a seat with this
+    # HARNESS would report (harness + chars/4 of the chain so far), so the fit
+    # recovers F ~= harness and a ~= 1 and the suite tests prose folding again.
+    cumulative = 0
+    for row in rows:
+        cumulative += oc.all_text(row) + oc.attachment_chars(row)
+        if row["message"]["role"] == "assistant":
+            row["message"]["usage"] = {
+                "input_tokens": HARNESS["harness_tokens"]
+                + oc.estimate_tokens(cumulative, oc.DEFAULT_CHARS_PER_TOKEN),
+                "cache_read_input_tokens": 0,
+                "cache_creation_input_tokens": 0,
+            }
     path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
     return rows
 

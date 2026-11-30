@@ -2766,6 +2766,11 @@ class Round11QueuedItemsTests(AlarmLeakGuard):
                 os.close(self.fd)
 
         master, slave = pty.openpty()
+        # Claude Code's TUI holds its tty raw, so it reads Enter as "\r". A
+        # cooked slave would turn the supervisor's "\r" into "\n" (ICRNL), and
+        # the tests would assert on the line discipline, not on what was sent.
+        import tty
+        tty.setraw(slave)
         pane, fake = PtyEnd(master), PtyEnd(slave)
         self.addCleanup(pane.close)
         self.addCleanup(fake.close)
@@ -3773,6 +3778,11 @@ class Round12BusyReadingsAndTimingTests(AlarmLeakGuard):
                 os.close(self.fd)
 
         master, slave = pty.openpty()
+        # Claude Code's TUI holds its tty raw, so it reads Enter as "\r". A
+        # cooked slave would turn the supervisor's "\r" into "\n" (ICRNL), and
+        # the tests would assert on the line discipline, not on what was sent.
+        import tty
+        tty.setraw(slave)
         pane, fake = PtyEnd(master), PtyEnd(slave)
         self.addCleanup(pane.close)
         self.addCleanup(fake.close)

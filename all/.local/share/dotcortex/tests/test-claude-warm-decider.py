@@ -171,7 +171,18 @@ class DeciderWarmTests(AlarmLeakGuard):
                 "--plugin-dir",
                 directory,
                 "--settings",
-                '{"idleCompaction":false}',
+                # R-0069 (4): native compaction stays off on every seat, so the
+                # child gets every key merge_settings_argv forces, not just
+                # idleCompaction.
+                json.dumps(
+                    {
+                        "autoCompactEnabled": False,
+                        "env": {"DISABLE_AUTO_COMPACT": "1", "DISABLE_COMPACT": "1"},
+                        "idleCompaction": False,
+                        "precomputeCompactionEnabled": False,
+                    },
+                    sort_keys=True,
+                ),
             ]
             self.assertEqual(obj._child_argv(), expected)
             obj.argv = expected
