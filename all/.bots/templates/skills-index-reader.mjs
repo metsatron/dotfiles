@@ -1,27 +1,25 @@
 /**
- * helmcortex-skills-index - the seat-side reader for compile's per-(scope, substrate) index.
+ * helmcortex-skills-index - a skill PROVIDER over compile's per-(scope, substrate) index.
  *
- * It reads ONE index file (`<workspace>/<substrate-dir>/skills.index.v1.json`), offers its entries,
- * and never parses SKILLS.md. Freshness is checked by hashing the source file - read to hash, not to
- * parse - and an unverifiable source is a log line, not an outage.
+ * Integration shape, corrected after a load-time crash: this plugin must NOT provide the
+ * `skills` service. `@deepseek-ai/dsh-skill` already owns that name, and
+ * `@deepseek-ai/dsh-skill-filesystem` contributes through it. A provider registers with
+ * `ctx.skills.registerProvider(factory)` and answers list()/get(), so the four index skills
+ * appear beside the built-in filesystem provider instead of replacing the service.
  *
- * Contract: ctx.get("skills").list(options?) -> summaries with name, description, whenToUse?,
- * source, provider, invocation {model,user}. Body text is never returned; the harness loads it from
- * body_path when a skill is invoked.
- *
- * Behaviour, exhaustively (rev 5 §Provider behaviour):
- *   1. missing or malformed index -> empty catalogue + one log line, never throw;
- *   2. floor entries are always offered, whatever `only:` says; naming one in `only:` warns;
- *   3. `only:` names the index does not hold are dropped and logged;
- *   4. source unreadable -> "source unverifiable", serve the index;
- *   5. never writes, never parses SKILLS.md.
+ * The index is the catalogue; the body is loaded from the compiled SKILL.md the index names, so
+ * the seat reads exactly what the compile emitted and never parses SKILLS.md.
  */
 
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 
 export const name = 'helmcortex-skills-index';
 export const SCHEMA = 'helmcortex.skills-index.v1';
+export const PROVIDER_NAME = 'helmcortex-skills-index';
+export const PROVIDER_SOURCE = 'custom';
+export const BUNDLED_RANK = 600;
 
 export function parseIndex(text) {
   let data;
@@ -43,7 +41,7 @@ export function parseIndex(text) {
   return { ok: true, index: { ...data, entries } };
 }
 
-/** Floor first? No: catalogue order is file order, so two loads are byte-identical and diffable. */
+/** Floor entries always survive `only:`; naming one is a warning, never a removal. */
 export function select(index, only) {
   const floor = index.entries.filter((entry) => entry.floor === true);
   const floorNames = new Set(floor.map((entry) => entry.name));
@@ -51,108 +49,155 @@ export function select(index, only) {
   let offered = index.entries;
   if (Array.isArray(only) && only.length > 0) {
     const wanted = new Set(only);
-    for (const wantedName of wanted) {
-      if (floorNames.has(wantedName)) warnings.push(`"${wantedName}" is a floor entry and is offered regardless of only:`);
-    }
-    const present = new Set(index.entries.map((entry) => entry.name));
-    for (const wantedName of wanted) {
-      if (!present.has(wantedName)) warnings.push(`"${wantedName}" named in only: is not in the index`);
+    presentCheck: {
+      const present = new Set(index.entries.map((entry) => entry.name));
+      for (const wantedName of wanted) {
+        if (floorNames.has(wantedName)) warnings.push(`"${wantedName}" is a floor entry and is offered regardless of only:`);
+        if (!present.has(wantedName)) warnings.push(`"${wantedName}" named in only: is not in the index`);
+      }
     }
     offered = index.entries.filter((entry) => wanted.has(entry.name) || entry.floor === true);
   }
   return { entries: offered, warnings };
 }
 
-function sha256(text) {
-  return createHash('sha256').update(text, 'utf8').digest('hex');
+function sha256OfFile(path) {
+  try {
+    return createHash('sha256').update(readFileSync(path)).digest('hex');
+  } catch {
+    return null;
+  }
 }
 
-export function createRegistry({ indexPath, sourcePath, source, only, provider = 'helmcortex', log = () => console.warn } = {}) {
-  // `source` is the config name and `sourcePath` the internal one; accept either so a caller that
-  // mirrors apply()'s config keys gets the same behaviour as the deployed plugin.
-  sourcePath = sourcePath ?? source;
-  let loaded = null;
-  let logged = new Set();
+/** One candidate per offered entry: the registry merges these, it does not read bodies. */
+export function candidatesFrom(index, { only, provider = PROVIDER_NAME } = {}) {
+  const { entries, warnings } = select(index, only);
+  const candidates = entries.map((entry) => ({
+    name: entry.name,
+    description: typeof entry.description === 'string' ? entry.description : '',
+    ...(typeof entry.when_to_use === 'string' && entry.when_to_use ? { whenToUse: entry.when_to_use } : {}),
+    invocation: {
+      modelInvocable: entry.model_invocable !== false,
+      userInvocable: entry.user_invocable !== false,
+    },
+    source: PROVIDER_SOURCE,
+    provider,
+    rank: BUNDLED_RANK,
+    locator: { bodyPath: entry.body_path, bodySha256: entry.body_sha256 ?? null },
+    path: entry.body_path,
+  }));
+  return { candidates, warnings };
+}
 
-  function once(key, message) {
-    if (logged.has(key)) return;
-    logged.add(key);
-    log(message);
-  }
+export function workspaceOf(indexPath) {
+  // The index sits at <workspace>/<substrate-dir>/skills/skills.index.v1.json, and every body_path
+  // is relative to that workspace root. Deriving it here keeps the anchor in one place.
+  if (typeof indexPath !== 'string' || indexPath === '') return undefined;
+  return resolve(dirname(indexPath), '..', '..');
+}
 
-  function loadIndex() {
-    if (loaded !== null) return loaded;
+export function createProvider({ indexPath, sourcePath, only, workspace, provider = PROVIDER_NAME, log = () => console.warn } = {}) {
+  const root = workspace ?? workspaceOf(indexPath);
+  const resolveBody = (bodyPath) => (isAbsolute(bodyPath) ? bodyPath : join(root ?? '.', bodyPath));
+  const logged = new Set();
+  const once = (key, message) => { if (!logged.has(key)) { logged.add(key); log(message); } };
+
+  function readIndex() {
     if (typeof indexPath !== 'string' || indexPath === '') {
-      once('no-index', 'skills-index: no index path configured; catalogue is empty');
-      loaded = { entries: [] };
-      return loaded;
+      once('no-index', 'skills-index: no index path configured; provider contributes nothing');
+      return null;
     }
     let text;
     try {
       text = readFileSync(indexPath, 'utf8');
-    } catch (error) {
-      once('index-missing', `skills-index: cannot read ${indexPath}; catalogue is empty`);
-      loaded = { entries: [] };
-      return loaded;
+    } catch {
+      once('index-missing', `skills-index: cannot read ${indexPath}; provider contributes nothing`);
+      return null;
     }
     const parsed = parseIndex(text);
     if (!parsed.ok) {
-      once('index-bad', `skills-index: ${indexPath} is not usable (${parsed.reason}); catalogue is empty`);
-      loaded = { entries: [] };
-      return loaded;
+      once('index-bad', `skills-index: ${indexPath} is not usable (${parsed.reason}); provider contributes nothing`);
+      return null;
     }
-    const { entries, warnings } = select(parsed.index, only);
-    for (const warning of warnings) once('warn:' + warning, 'skills-index: ' + warning);
-    loaded = { entries, index: parsed.index, warnings };
-    return loaded;
+    return parsed.index;
   }
 
   function checkFreshness(index) {
     const recorded = index?.source?.sha256;
     if (typeof recorded !== 'string' || recorded === '') return;
-    let live;
-    try {
-      live = sha256(readFileSync(sourcePath ?? index?.source?.path ?? '', 'utf8'));
-    } catch {
-      once('unverifiable', 'skills-index: source unverifiable' + (sourcePath ? ` (${sourcePath})` : ''));
+    const live = sourcePath ? sha256OfFile(sourcePath) : null;
+    if (live === null) {
+      once('unverifiable', 'skills-index: source unverifiable');
       return;
     }
     if (live !== recorded) {
-      once('stale:' + live, `skills-index: stale index - source ${sourcePath ?? index?.source?.path} no longer matches the recorded sha256; serving the index anyway`);
+      once('stale:' + live, `skills-index: stale index - ${sourcePath} no longer matches the recorded sha256; serving the index anyway`);
     }
   }
 
   return {
+    name: provider,
     async list() {
       try {
-        const { entries, index } = loadIndex();
-        if (index) checkFreshness(index);
-        return entries.map((entry) => ({
-          name: entry.name,
-          description: typeof entry.description === 'string' ? entry.description : '',
-          ...(typeof entry.when_to_use === 'string' && entry.when_to_use ? { whenToUse: entry.when_to_use } : {}),
-          source: typeof entry.body_path === 'string' ? entry.body_path : '',
-          provider,
-          invocation: {
-            model: entry.model_invocable !== false,
-            user: entry.user_invocable !== false,
-          },
-        }));
+        const index = readIndex();
+        if (index === null) return [];
+        checkFreshness(index);
+        const { candidates, warnings } = candidatesFrom(index, { only, provider });
+        for (const warning of warnings) once('warn:' + warning, 'skills-index: ' + warning);
+        return candidates;
       } catch (error) {
         once('list-failed', 'skills-index: list failed: ' + (error instanceof Error ? error.message : String(error)));
         return [];
       }
     },
+    async get(candidate) {
+      try {
+        const bodyPath = candidate?.locator?.bodyPath;
+        if (typeof bodyPath !== 'string' || bodyPath === '') return undefined;
+        const absolute = resolveBody(bodyPath);
+        const content = readFileSync(absolute, 'utf8');
+        const expected = candidate?.locator?.bodySha256;
+        if (typeof expected === 'string' && expected !== '') {
+          const actual = createHash('sha256').update(content, 'utf8').digest('hex');
+          if (actual !== expected) {
+            once('body-drift:' + bodyPath, `skills-index: body no longer matches the index entry for ${candidate.name}; refusing to load it`);
+            return undefined;
+          }
+        }
+        return {
+          name: candidate.name,
+          description: candidate.description,
+          ...(candidate.whenToUse ? { whenToUse: candidate.whenToUse } : {}),
+          invocation: candidate.invocation,
+          source: candidate.source,
+          provider: candidate.provider,
+          content,
+          path: absolute,
+        };
+      } catch (error) {
+        once('get-failed:' + String(candidate?.name), `skills-index: get failed for ${candidate?.name}: ${error instanceof Error ? error.message : String(error)}`);
+        return undefined;
+      }
+    },
   };
 }
 
+/** Cordis plugin entry: register a PROVIDER on the existing service; never provide `skills`. */
 export function apply(ctx, config = {}) {
-  const registry = createRegistry({
+  const provider = createProvider({
     indexPath: config.index,
     sourcePath: config.source,
     only: config.only,
-    provider: config.provider ?? 'helmcortex',
+    workspace: config.workspace,
+    // Forwarded so a configured provider name or logger is not silently ignored.
+    provider: config.provider,
+    log: config.log,
   });
-  ctx.provide('skills', registry);
-  return registry;
+  const skills = ctx?.get ? ctx.get('skills') : ctx?.skills;
+  if (!skills || typeof skills.registerProvider !== 'function') {
+    throw new Error('helmcortex-skills-index: ctx.get(\'skills\').registerProvider is unavailable; '
+      + '@deepseek-ai/dsh-skill must be loaded before this provider');
+  }
+  skills.registerProvider(() => provider);
+  return provider;
 }
