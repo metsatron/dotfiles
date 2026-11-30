@@ -327,7 +327,7 @@ def validate_inject_command(
     """Allow only fixed governor commands and the session's watched reconnect."""
     if not isinstance(command, str) or len(command) > 256:
         return False
-    if command in {"/compact", "/compact decider-local-only", "/reload-plugins"}:
+    if command in {"/compact", "/reload-plugins"}:
         return True
     if command == reconnect_command:
         return True
@@ -491,46 +491,9 @@ MIN_TOKENS = env_int("CLAUDE_IDLE_COMPACT_MIN_TOKENS", 70000)
 # prose summary over the engine's stubs-and-pointers index, so a configured
 # "native" -- or any unrecognised value -- is refused, never selected.
 OFFLINE_COMPACT_MODES = frozenset({"deterministic"})
-# Official per-seat native-compaction fallback (Mètsàtron, Telegram 11326-11351,
-# 30 Nov 2026; see 43a67f6dc): a seat named (CLAUDE_WARM_HERDR_AGENT, one name
-# per line, case-insensitive) in ~/.config/dotcortex/native-compaction-fallback
-# -- or with CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK=1 -- launches WITHOUT the
-# native-compaction blockers and its offline attempts refuse quietly as
-# "native-fallback".  Off by default; the nurse-joy (or Caddy) one-click
-# toggles the name in that file, and the daily and status passes list the
-# names.  Every other seat keeps the deterministic engine as the only
-# compaction.
-NATIVE_COMPACTION_FALLBACK_FILE = (
-    pathlib.Path.home() / ".config/dotcortex/native-compaction-fallback"
-)
-
-
-def native_compaction_fallback_names() -> list[str]:
-    """The seat names listed in the fallback file (daily/status passes)."""
-    try:
-        text = NATIVE_COMPACTION_FALLBACK_FILE.read_text(encoding="utf-8")
-    except OSError:
-        return []
-    return sorted({name.strip().lower() for name in text.split() if name.strip()})
-
-
-def _native_compaction_fallback() -> bool:
-    if os.environ.get("CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK", "") == "1":
-        return True
-    agent = os.environ.get("CLAUDE_WARM_HERDR_AGENT", "").strip().lower()
-    if not agent:
-        return False
-    return agent in set(native_compaction_fallback_names())
-
-
-NATIVE_COMPACTION_FALLBACK = _native_compaction_fallback()
-# "native-fallback" is the official per-seat fallback refusal: no path may
-# answer it with a supervisor-issued /compact.  Round 13 (R-0070, Telegram
-# 11456): "no-elision-needed" is NOT in this set any more -- an under-ceiling
-# session is answered with one offline-compact:not-needed event, a SUCCESS
-# that never reaches the refusal-recheck, retry or stalled paths, and its
-# transcript copy is deleted.
-OFFLINE_COMPACT_REFUSALS = frozenset({"native-fallback"})
+# An under-ceiling session is answered with one offline-compact:not-needed
+# event, a SUCCESS that never reaches the refusal-recheck, retry or stalled
+# paths, and its transcript copy is deleted.
 OFFLINE_COMPACT_CEILING_TOKENS = env_int(
     "CLAUDE_IDLE_COMPACT_CEILING_TOKENS", 70_000, 1_000
 )
@@ -637,8 +600,7 @@ def argv_with_session(argv: list[str], session_id: str) -> list[str]:
 
     Rewrites an existing ``--resume``/``-r`` value, replaces ``--continue``/``-c``
     (which cannot name a session), or inserts ``--resume <id>`` when the launcher
-    named no session at all.  Only the offline-compaction swap calls this; the
-    native path keeps the launcher's argv byte for byte.
+    named no session at all.  Only the offline-compaction swap calls this.
     """
     out = list(argv)
     for index, token in enumerate(out):
@@ -823,6 +785,7 @@ OPERATOR_ALERT_EVENTS = frozenset({
     # the tail alone still exceeds the ceiling -- the large cut installs anyway
     # and pages the operator exactly once per Stop.
     "offline-compact:over-ceiling",
+    "offline-compact:overhead-exceeds-ceiling",
     # Round 12 (Bunta T3): the /exit background-work menu showed the marker but
     # not the pinned option text, so nothing was answered; one alarm, seat left
     # running.
@@ -3081,15 +3044,6 @@ class Supervisor:
             "channel_guard_log": str(self.guard_log_path),
             "channel_debug_log": str(self.debug_log_path) if self.watched_servers else None,
             "status": self.status,
-            # Round 11 (queue): the status pass (claude-warmctl list/show) and
-            # the daily pass that reads these state files list the official
-            # per-seat native-compaction fallback names.
-            "native_compaction_fallback": (
-                (os.environ.get("CLAUDE_WARM_HERDR_AGENT", "").strip().lower() or None)
-                if NATIVE_COMPACTION_FALLBACK
-                else None
-            ),
-            "native_compaction_fallback_seats": native_compaction_fallback_names(),
             "current_input_context_tokens": self.current_tokens,
             "context_window_tokens": getattr(self, "current_context_window_tokens", None),
             "offline_size_trigger_fraction": 0.8,
@@ -4010,12 +3964,6 @@ class Supervisor:
             return
         self.offline_stall_due_at = None  # one alarm per fired timer
         reason = self.last_gate_rejection_reason or "unrun"
-        if reason == "native-fallback":
-            # Round 11 (queue): the official per-seat native-compaction
-            # fallback is exempt from the stalled alarm -- the seat is on
-            # Claude's own compaction on purpose, so an unrun offline pass is
-            # not a stall.
-            return
         self.last_state_transition = f"offline-compact:stalled:{reason}"
         self._guard_log(
             "offline-compact:stalled",
@@ -4188,23 +4136,6 @@ class Supervisor:
                 self._handle_attachment_delta(entry["attachment"])
                 self._record_transcript_observation("internal-attachment")
                 continue
-            # Round 11 (queue): on a native-fallback seat a
-            # system/compact_boundary record is written by Claude's OWN
-            # compaction.  It is expected, never a tripwire: it never
-            # gate-blocks the seat, it refreshes the PostCompact baseline, and
-            # it is logged once per process.
-            if (
-                NATIVE_COMPACTION_FALLBACK
-                and not self.compacting
-                and entry.get("type") == "system"
-                and entry.get("subtype") == "compact_boundary"
-            ):
-                if not getattr(self, "_native_fallback_boundary_logged", False):
-                    self._native_fallback_boundary_logged = True
-                    self._guard_log("native-fallback:compact-boundary", seat=self.channel)
-                self._load_latest_compaction_baseline(require_recent=True)
-                self._record_transcript_observation("native-fallback-boundary")
-                continue
             # A compacting session is expected to append system/boundary lines.
             # PostCompact clears the governor state; these lines must not look
             # like a remote Telegram turn in the meantime.
@@ -4373,16 +4304,10 @@ class Supervisor:
                 "DISABLE_COMPACT": "1",
             }
         )
-        if NATIVE_COMPACTION_FALLBACK:
-            # Official per-seat fallback (Telegram 11326-11351): this seat is
-            # handed back to Claude's own compaction on purpose.
-            environment.pop("DISABLE_AUTO_COMPACT", None)
-            environment.pop("DISABLE_COMPACT", None)
         # A per-seat native token window would let Claude compact behind the
         # engine's back and overwrite the stubs-and-pointers index with a prose
         # summary, so it is removed from the child env when inherited.
         environment.pop("CLAUDE_CODE_AUTO_COMPACT_WINDOW", None)
-        self._log_native_fallback_launch()
         child_argv = self._child_argv()  # before the fork: D3a may raise here
         pid, master_fd = pty.fork()
         if pid == 0:
@@ -4408,24 +4333,6 @@ class Supervisor:
         self.herdr.child_pid = pid
         self._register_herdr()
         self._write_state()
-
-    def _log_native_fallback_launch(self) -> None:
-        """Round 11 (queue): the launch guard line -- "native-fallback ON for
-        <seat>" -- so a fallback seat is visible in the guard log and every
-        listing.  Emitted once per launch, only on a fallback seat."""
-        if not NATIVE_COMPACTION_FALLBACK:
-            return
-        herdr = getattr(self, "herdr", None)
-        agent = (getattr(herdr, "agent", "") or "") if herdr is not None else ""
-        self._guard_log(
-            "native-fallback:on",
-            seat=self.channel,
-            agent=agent,
-            source=(
-                "env" if os.environ.get("CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK", "") == "1"
-                else "names-file"
-            ),
-        )
 
     def _read_child_tty(self) -> str | None:
         """Return the child stdin terminal path from the live process table."""
@@ -4607,17 +4514,17 @@ class Supervisor:
             argument == "--debug" or argument.startswith("--debug-") for argument in argv
         ):
             argv.extend(["--debug-file", str(self.debug_log_path)])
-        # D3a: verify the --settings (never skip it): inline JSON is merged in
-        # place, a FILE is only read and verified -- never copied -- and an
-        # unreadable or non-compliant source raises and refuses the launch.
-        if NATIVE_COMPACTION_FALLBACK:
-            # Official per-seat fallback: the child keeps the launcher's argv
-            # byte for byte, no forced compaction-keys settings.
+        # Every child must disable Claude's idle compaction.  A launcher that
+        # already supplied --settings owns that complete settings payload; do
+        # not rewrite it behind the launcher's back, but make the exception
+        # visible in the guard log for operator review.
+        if any(
+            argument == "--settings" or argument.startswith("--settings=")
+            for argument in argv
+        ):
+            self._guard_log("idle-compaction-settings-present")
             return argv
-        mod = _compaction_settings_module()
-        if mod is None:
-            raise RuntimeError("compaction_settings lib missing; refusing to launch")
-        return mod.apply_child_settings(self, argv)
+        return [*argv, "--settings", '{"idleCompaction":false}']
 
     def _read_snapshot(self) -> tuple[dict | None, str | None]:
         """Read a session-bound snapshot valid for the governed Stop epoch."""
@@ -5044,15 +4951,7 @@ class Supervisor:
         with "Exit and stop tasks" (pinned by option TEXT, round 12 T3) is
         the path that ends them.
         """
-        if NATIVE_COMPACTION_FALLBACK:
-            # Official per-seat fallback (Telegram 11326-11351): this seat is
-            # handed to Claude's own compaction on purpose; the offline pass
-            # refuses quietly.  "native-fallback" is in OFFLINE_COMPACT_REFUSALS,
-            # so no path answers it with a supervisor-issued /compact, and it
-            # is exempt from the refusal recheck, the stalled alarm and the
-            # compact_boundary tripwire.
-            return "refused", "native-fallback"
-        if self.offline_compact_stage not in (None, "failed", "relaunched", "waiting"):
+        if self.offline_compact_stage not in (None, "failed", "relaunched"):
             return "refused", "already-running"
         if not self.enabled:
             return "refused", "session-disabled"
@@ -5172,6 +5071,11 @@ class Supervisor:
             tokenizer=report.get("tokenizer"),
             real_context_tokens=report.get("real_context_tokens"),
             calibration_k=report.get("calibration_k"),
+            fixed_overhead_tokens=report.get("fixed_overhead_tokens"),
+            conversation_slope=report.get("conversation_slope"),
+            fit_points=report.get("fit_points"),
+            fit_residual_tokens=report.get("fit_residual_tokens"),
+            predicted_reload_tokens=report.get("predicted_reload_tokens"),
             calibrated_total_reload_tokens=report.get("calibrated_total_reload_tokens"),
         )
         if not getattr(result, "ok", False):
@@ -5189,8 +5093,6 @@ class Supervisor:
                 )
                 return "not-needed", None
             self._guard_offline("failed", step="compactor", reason=refusal)
-            if refusal in OFFLINE_COMPACT_REFUSALS:
-                return "refused", refusal
             return "failed", refusal
         # Operator ruling (Telegram 10666): a moved human word is accepted only
         # as a byte-exact relocation, never an edit (gate in compaction_settings.py).
@@ -5221,15 +5123,24 @@ class Supervisor:
             or judged > self.offline_compact_ceiling
         )
         if over_ceiling:
-            if report.get("ceiling_reason") == "tail-exceeds-ceiling":
+            if report.get("ceiling_reason") in {"tail-exceeds-ceiling", "overhead-exceeds-ceiling"}:
                 # Round 8: a large cut always installs.  The fold ran out of
                 # levers with the tail at its floor, so the smallest result
                 # ships and ONE operator alarm is raised (deduped per Stop).
+                # A fixed overhead over the ceiling uses its own explicit
+                # alarm and carries F so the operator can see why folding
+                # cannot meet the total.
+                alarm = (
+                    "offline-compact:overhead-exceeds-ceiling"
+                    if report.get("ceiling_reason") == "overhead-exceeds-ceiling"
+                    else "offline-compact:over-ceiling"
+                )
                 self._guard_log(
-                    "offline-compact:over-ceiling",
-                    reason="tail-exceeds-ceiling",
+                    alarm,
+                    reason=report.get("ceiling_reason"),
                     est_tokens_after=after,
                     harness_tokens=report.get("harness_tokens"),
+                    fixed_overhead_tokens=report.get("fixed_overhead_tokens"),
                     total_reload_tokens=total,
                     ceiling_tokens=self.offline_compact_ceiling,
                     range_folds=report.get("range_folds"),
@@ -5695,18 +5606,10 @@ class Supervisor:
                 # one size check, and a seat still unrun past
                 # OFFLINE_STALL_SECONDS raises one OPERATOR_ALERT.
                 if expected_generation is not None:
-                    if offline_reason == "native-fallback":
-                        # Round 11 (queue): the official per-seat fallback is
-                        # EXEMPT from the 60 s refusal recheck and from the
-                        # offline-compact:stalled alarm -- the seat is on
-                        # Claude's own compaction on purpose; re-checking or
-                        # paging about it would be noise.
-                        self.offline_stall_due_at = None
-                    else:
-                        self.offline_stall_due_at = getattr(self, "offline_stall_due_at", None) or now()
-                        _s = _compaction_settings_module()
-                        if _s is not None:
-                            _s.schedule_offline_refusal_recheck(self)
+                    self.offline_stall_due_at = getattr(self, "offline_stall_due_at", None) or now()
+                    _s = _compaction_settings_module()
+                    if _s is not None:
+                        _s.schedule_offline_refusal_recheck(self)
                     self._write_state()
                 return False
             # outcome == "failed": the deterministic pass is the ONLY compaction
@@ -5715,23 +5618,26 @@ class Supervisor:
             # _guard_offline, and that event is in OPERATOR_ALERT_EVENTS, which
             # _guard_log routes to operator_alert -- that is how the failure
             # reaches the operator; no /compact is ever injected from here.
-            # D4a: bounded retries (60 s, 600 s) via the same branch.
+            # A deterministic failure is terminal for this fired attempt.  The
+            # next Stop event owns the next opportunity; never re-arm a timer
+            # here, or a broken pass would loop without a new turn.
             self.last_gate_rejection_reason = offline_reason
             self.last_state_transition = f"offline-compact:failed:{offline_reason}"
             # Round 7: the failure already alarmed (offline-compact:failed is
             # in OPERATOR_ALERT_EVENTS); it must not also raise the stall alarm.
             self.offline_stall_due_at = None
-            _s = _compaction_settings_module()
-            if _s is not None:
-                _s.schedule_offline_retry(self, OFFLINE_COMPACT_RETRY_DELAYS)
             self._write_state()
             return False
-        # Every governor caller, including the idle timer and preservation,
-        # takes this same local path once the native mod confirms its load.
-        # (Unreachable in production: the deterministic branch above returns for
-        # every outcome, because compaction_mode() never yields anything else.)
-        if purpose == "compact" and command == "/compact" and self._decider_summary_ready():
-            command, purpose = "/compact decider-local-only", "decider-compact"
+        # No compaction purpose may fall through to the generic PTY injector.
+        # The deterministic branch above is the only compaction path; a caller
+        # that names another compaction command is refused without touching the
+        # child.
+        if purpose in {"compact", "decider-compact"}:
+            self.last_gate_rejection_reason = "offline-compact-only"
+            self.last_state_transition = "offline-compact:refused:offline-compact-only"
+            self._guard_log("offline-compact:refused", reason="offline-compact-only")
+            self._write_state()
+            return False
         if expected_generation is not None and expected_generation != self.timer_generation:
             self.last_gate_rejection_reason = "stale-timer"
             self.last_state_transition = "gate-refused:stale-timer"
@@ -5771,13 +5677,6 @@ class Supervisor:
             self.last_cancellation_reason = "inject-command-refused"
             self.last_gate_rejection_reason = "inject-command-refused"
             self.last_state_transition = "gate-refused:inject-command-refused"
-            self._guard_log("inject-refused", purpose=purpose)
-            self._write_state()
-            return False
-        if command == "/compact decider-local-only" and purpose != "decider-compact":
-            self.last_cancellation_reason = "inject-command-refused"
-            self.last_gate_rejection_reason = "decider-purpose-required"
-            self.last_state_transition = "gate-refused:decider-purpose-required"
             self._guard_log("inject-refused", purpose=purpose)
             self._write_state()
             return False
@@ -6950,9 +6849,6 @@ def main(argv: list[str]) -> int:
         print("  the cache window -- no deferral for background shells or agents.  Long-running work")
         print("  goes detached (setsid nohup ... > out.log 2>&1 & disown) so it survives the relaunch;")
         print("  the relaunch's /exit dialog is always answered 'Exit and stop tasks', never background")
-        print("CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK=1 or a name in ~/.config/dotcortex/native-compaction-fallback")
-        print("  = the official per-seat native-compaction fallback (nurse-joy/Caddy one-click toggles")
-        print("  the name there); it logs native-fallback:on at launch and refuses offline passes quietly)")
         print("CLAUDE_IDLE_COMPACT_CEILING_TOKENS (total cold reload), CLAUDE_IDLE_COMPACT_CHARS_PER_TOKEN,")
         print("CLAUDE_IDLE_COMPACT_KEEP_RECENT_RECORDS, CLAUDE_IDLE_COMPACT_STUB_OVER_CHARS,")
         print("CLAUDE_IDLE_COMPACT_GROUP_POINTERS=1|0 (group elisions by task into one")

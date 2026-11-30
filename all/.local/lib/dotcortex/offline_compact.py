@@ -43,15 +43,13 @@ to enforce:
 
 Token accounting is explicit: ``chars / chars_per_token`` over message text,
 with the assumption printed in the report.  No provider tokenizer is invoked.
-That estimate is NOT the truth, though (round 15, R-0069): measured against
-real turns it runs about 2.4x LOW, because the system prompt, the tool schemas,
-the harness and dense code/JSON all tokenise above four characters per token.
-So the ceiling is judged against the REAL context -- ``input_tokens +
-cache_read_input_tokens + cache_creation_input_tokens`` of the newest assistant
-record's ``message.usage`` after the last ``compact_boundary`` -- and the
-chars/4 figure is calibrated by ``k = real / estimate`` for the same loaded
-chain.  An output ships only when ``est_after * k + harness`` is over the
-ceiling's other side; chars/4 alone is the fallback when no usage exists.
+That estimate is NOT the truth, though (round 16, R-0069): measured against
+real turns it carries a fixed seat overhead for the system prompt, tool schemas,
+MCP and harness, plus a conversation-dependent slope.  Each assistant usage
+record supplies one point; a least-squares fit predicts ``F + a * est`` after
+the fold.  With too few points the safe fallback is ``F = max(harness, 45k)``
+and ``a = 1.3``.  An output ships only when that predicted cold reload is under
+the total ceiling; chars/4 remains the conversation estimate used by the fit.
 
   4. **The ceiling is a COLD-RELOAD total, not a transcript budget.**  A resume
      re-reads the harness -- one global instruction file, exactly ONE scope file
@@ -380,18 +378,14 @@ def newest_usage_tokens(
 ) -> tuple[int | None, str]:
     """The REAL context the seat was billed for on its newest assistant turn.
 
-    R-0069 (round 15, Bunta's audit): ``chars / 4`` over message text runs about
-    2.3-2.5x LOW against a measured seat, because the harness, the tool schemas
-    and dense code/JSON tokenise above four characters per token.  The honest
-    figure is the newest assistant record's ``message.usage``: input tokens plus
-    both cache counters (a warm seat reads its history from the cache, so
-    ``input_tokens`` alone says almost nothing).
+    R-0069 (round 15, Bunta's audit): ``chars / 4`` over message text omits the
+    fixed system/tool/harness overhead.  The newest assistant record remains a
+    useful real-context receipt, but fitting uses every usable assistant usage
+    point below.
 
     Only loader-visible positions are searched (the caller passes the resume
-    view), so a usage record from BEFORE the last native ``compact_boundary`` --
-    which a resume does not reload -- never calibrates the ceiling.  Returns
-    (tokens, basis); tokens is None when no usage exists and the caller must
-    fall back to chars/4.
+    view), so a usage record from before the last ``compact_boundary`` is not
+    used as the newest real-context receipt.  Returns (tokens, basis).
     """
     positions = sorted(visible) if visible is not None else list(range(len(records)))
     for position in reversed(positions):
@@ -414,6 +408,98 @@ def newest_usage_tokens(
         if seen:
             return total, "usage:newest-assistant"
     return None, "fallback:chars-per-token"
+
+
+def usage_fit_points(
+    records: list[dict], chain: list[str], chars_per_token: float,
+) -> tuple[list[tuple[float, float]], str]:
+    """Return (estimated conversation, real usage) points for the reload fit.
+
+    Claude's usage counters include a fixed seat overhead as well as the
+    transcript.  Fit that relationship from the assistant records in this
+    transcript instead of multiplying the whole estimate by the newest ratio.
+    Points after the newest foreground compact boundary are preferred because
+    those are the records a fresh resume loads.  If there are fewer than five
+    such points, all available assistant usage points are used, preserving the
+    evidence rather than pretending a sparse fit is precise.
+    """
+    by_uuid = {
+        record.get("uuid"): position
+        for position, record in enumerate(records)
+        if isinstance(record.get("uuid"), str) and record.get("uuid")
+    }
+    ordered = [by_uuid[uuid] for uuid in reversed(chain) if uuid in by_uuid]
+    boundary_index = None
+    for index, position in enumerate(ordered):
+        record = records[position]
+        if record.get("type") == "system" and record.get("subtype") == "compact_boundary":
+            boundary_index = index
+    cumulative_all = 0
+    cumulative_after_boundary = 0
+    all_points: list[tuple[float, float]] = []
+    post_points: list[tuple[float, float]] = []
+    for index, position in enumerate(ordered):
+        record = records[position]
+        chars = all_text(record) + attachment_chars(record)
+        cumulative_all += chars
+        if boundary_index is None or index >= boundary_index:
+            cumulative_after_boundary += chars
+        message = record.get("message")
+        usage = message.get("usage") if isinstance(message, dict) else None
+        if not isinstance(message, dict) or message.get("role") != "assistant" or not isinstance(usage, dict):
+            continue
+        real = 0
+        seen = False
+        for key in USAGE_TOKEN_KEYS:
+            value = usage.get(key)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                continue
+            real += value
+            seen = True
+        if not seen:
+            continue
+        estimate_all = float(estimate_tokens(cumulative_all, chars_per_token))
+        all_points.append((estimate_all, float(real)))
+        if boundary_index is None or index >= boundary_index:
+            estimate_after = float(estimate_tokens(cumulative_after_boundary, chars_per_token))
+            post_points.append((estimate_after, float(real)))
+    if len(post_points) >= 5:
+        return post_points, "post-boundary"
+    if all_points:
+        return all_points, "all-points-sparse-post-boundary"
+    return [], "fallback:no-usage-points"
+
+
+def fit_reload_model(
+    points: list[tuple[float, float]], harness_tokens: int,
+) -> dict[str, object]:
+    """Fit ``real = F + a * estimated`` or return the mandated sparse fallback."""
+    fallback = {
+        "fixed_overhead_tokens": float(max(int(harness_tokens), 45_000)),
+        "conversation_slope": 1.3,
+        "fit_points": len(points),
+        "fit_residual_tokens": None,
+        "fit_basis": "fallback:too-few-points",
+    }
+    if len(points) < 2:
+        return fallback
+    mean_x = sum(point[0] for point in points) / len(points)
+    mean_y = sum(point[1] for point in points) / len(points)
+    denominator = sum((point[0] - mean_x) ** 2 for point in points)
+    if denominator <= 0:
+        return fallback
+    slope = sum((x - mean_x) * (y - mean_y) for x, y in points) / denominator
+    fixed = mean_y - slope * mean_x
+    residual = math.sqrt(
+        sum((y - (fixed + slope * x)) ** 2 for x, y in points) / len(points)
+    )
+    return {
+        "fixed_overhead_tokens": fixed,
+        "conversation_slope": slope,
+        "fit_points": len(points),
+        "fit_residual_tokens": residual,
+        "fit_basis": "least-squares",
+    }
 
 
 # --------------------------------------------------------------------------
@@ -2650,19 +2736,24 @@ def compact(
         if position in visible
     )
     tokens_before = estimate_tokens(chars_before, chars_per_token)
-    # R-0069 (round 15): the ceiling is judged against REAL context.  k is the
-    # measured ratio between what the provider billed for the newest turn of
-    # this very chain and what chars/4 says about the same chain, so
-    # ``est * k + harness`` is the calibrated reload.  Without a usage record
-    # the estimate is all there is: k = 1.0 and the legacy arithmetic stands.
-    real_tokens, calibration_basis = newest_usage_tokens(records, visible)
-    calibration_k = 1.0
-    if real_tokens is not None and real_tokens > 0 and tokens_before > 0:
-        calibration_k = real_tokens / float(tokens_before)
-    calibrated_tokens_before = int(math.ceil(tokens_before * calibration_k)) + harness_tokens
-    # The conversation budget in ESTIMATE units: whatever k the seat really
-    # costs, the fold must bring est_after * k back inside the ceiling.
-    calibrated_budget_tokens = int(conversation_budget_tokens / calibration_k)
+    # R-0069: fit the measured seat overhead separately from conversation size.
+    # Multiplying the entire transcript by the newest ratio incorrectly scales
+    # the fixed system/tool/harness prompt as if it were conversation text.
+    real_tokens, _newest_usage_basis = newest_usage_tokens(records, visible)
+    fit_points, points_basis = usage_fit_points(records, chain_before, chars_per_token)
+    fit = fit_reload_model(fit_points, harness_tokens)
+    fixed_overhead = float(fit["fixed_overhead_tokens"])
+    conversation_slope = float(fit["conversation_slope"])
+    predicted_before = fixed_overhead + conversation_slope * tokens_before
+    if conversation_slope > 0:
+        calibrated_budget_tokens = max(
+            0, int((float(ceiling_tokens) - fixed_overhead) / conversation_slope)
+        )
+    else:
+        calibrated_budget_tokens = 0
+    calibrated_tokens_before = int(math.ceil(predicted_before))
+    calibration_basis = str(fit["fit_basis"])
+    calibration_k = conversation_slope  # compatibility alias; no longer a ratio
     report.update(
         {
             "records": len(records),
@@ -2675,6 +2766,16 @@ def compact(
             "real_context_tokens": real_tokens,
             "calibration_basis": calibration_basis,
             "calibration_k": round(calibration_k, 4),
+            "fit_points": int(fit["fit_points"]),
+            "fit_points_basis": points_basis,
+            "fixed_overhead_tokens": fixed_overhead,
+            "conversation_slope": conversation_slope,
+            "fit_residual_tokens": fit["fit_residual_tokens"],
+            "fit_F": fixed_overhead,
+            "fit_a": conversation_slope,
+            "fit_point_count": int(fit["fit_points"]),
+            "fit_residual": fit["fit_residual_tokens"],
+            "predicted_reload_tokens_before": int(math.ceil(predicted_before)),
             "calibrated_tokens_before": calibrated_tokens_before,
             "conversation_budget_tokens_calibrated": calibrated_budget_tokens,
         }
@@ -3075,7 +3176,11 @@ def compact(
         before_map = dict(before)
         after_map = dict(operator_blocks_indexed(record))
         uuid = record.get("uuid") if isinstance(record, dict) else None
-        for block_index in set(before_map) | set(after_map):
+        # Only a text block that existed in the source can represent a human
+        # word that moved.  A folded image/attachment may be represented by a
+        # text placeholder at the same content-list index; that synthetic text
+        # must not become a spurious changed-human key.
+        for block_index in before_map:
             if before_map.get(block_index) != after_map.get(block_index):
                 human_changed_keys.append("{}:{}".format(uuid, block_index))
     # Every elision stub and group description must sit in a record the model
@@ -3133,13 +3238,13 @@ def compact(
     mismatched_keys = {item.get("key") for item in pointer_mismatches}
     pointers_verified = sum(1 for pointer in pointers if pointer.get("key") not in mismatched_keys)
 
-    total_reload_tokens = harness_tokens + tokens_after
-    # R-0069: the calibrated figure is what the seat will really bill, so the
-    # ceiling is judged on est_after * k + harness.  With no usage record k is
-    # 1.0 and this is exactly the legacy total.
-    calibrated_tokens_after = int(math.ceil(tokens_after * calibration_k)) + harness_tokens
+    predicted_after = fixed_overhead + conversation_slope * tokens_after
+    total_reload_tokens = int(math.ceil(predicted_after))
+    # R-0069: the fitted fixed overhead plus fitted conversation component is
+    # the cold-reload total the seat will really pay.
+    calibrated_tokens_after = total_reload_tokens
     ceiling_met = (
-        calibrated_tokens_after <= int(ceiling_tokens)
+        predicted_after <= int(ceiling_tokens)
         and tokens_after <= calibrated_budget_tokens
         and chars_after <= calibrated_budget_tokens * float(chars_per_token)
     )
@@ -3149,7 +3254,9 @@ def compact(
     # range fold at all (fold_prose off) -- the smallest result ships anyway
     # and claude-warm raises one OPERATOR_ALERT.
     report["ceiling_reason"] = None
-    if not ceiling_met and chars_after < chars_before:
+    if fixed_overhead >= int(ceiling_tokens):
+        report["ceiling_reason"] = "overhead-exceeds-ceiling"
+    elif not ceiling_met and chars_after < chars_before:
         report["ceiling_reason"] = "tail-exceeds-ceiling"
     report.update(
         {
@@ -3159,7 +3266,9 @@ def compact(
             "text_chars_whole_file_after": chars_whole_file_after,
             "est_tokens_after": tokens_after,
             "total_reload_tokens": total_reload_tokens,
-            "calibrated_tokens_after": int(math.ceil(tokens_after * calibration_k)),
+            "predicted_reload_tokens": total_reload_tokens,
+            "predicted_reload": total_reload_tokens,
+            "calibrated_tokens_after": total_reload_tokens,
             "calibrated_total_reload_tokens": calibrated_tokens_after,
             "size_after_bytes": out.stat().st_size,
             "ceiling_met": ceiling_met,
@@ -3272,9 +3381,11 @@ def compact(
         except OSError:
             pass
     elif not ceiling_met:
-        if report.get("ceiling_reason") == "tail-exceeds-ceiling":
+        if report.get("ceiling_reason") in {"tail-exceeds-ceiling", "overhead-exceeds-ceiling"}:
             # Round 8: the fold cut, but the tail alone still exceeds the
-            # ceiling -- install anyway (the caller alarms over-ceiling).
+            # ceiling -- install anyway (the caller alarms over-ceiling).  A
+            # fixed overhead over the ceiling likewise installs the maximal
+            # fold and raises one explicit overhead alarm.
             reason = None
         else:
             # the folded result is not smaller than the source: refuse
