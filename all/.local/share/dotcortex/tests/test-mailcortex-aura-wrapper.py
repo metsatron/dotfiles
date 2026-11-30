@@ -55,19 +55,22 @@ def run(mod, fake, command, stdin=b""):
     env = {"SSH_ORIGINAL_COMMAND": command}
     buf = mock.Mock(buffer=io.BytesIO(stdin))
     with mock.patch.dict(os.environ, env), mock.patch.object(mod.subprocess, "run", fake), \
-            mock.patch.object(sys, "stdin", buf), mock.patch("sys.stdout", new_callable=io.StringIO), \
+            mock.patch.object(sys, "stdin", buf), mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
             mock.patch("sys.stderr", new_callable=io.StringIO) as err:
         try:
             mod.main()
         except SystemExit as stop:
-            return stop.code, err.getvalue()
-    return 0, err.getvalue()
+            return stop.code, err.getvalue() + out.getvalue()
+    return 0, err.getvalue() + out.getvalue()
 
 
 class WrapperTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="aura-wrapper-test-")
         self.mod = load(self.tmp)
+        self.mod.CONSORTS = os.path.join(self.tmp, "consorts")
+        for name in ("aura", "bunta", "honey-badger"):
+            os.makedirs(os.path.join(self.mod.CONSORTS, name))
 
     def test_read_next_opens_oldest_unread_and_remembers_it(self):
         fake = Fake()
@@ -99,8 +102,9 @@ class WrapperTests(unittest.TestCase):
         run(self.mod, fake, "read next")
         run(self.mod, fake, "reply", b"one\n")
         code, err = run(self.mod, fake, "reply", b"two\n")
-        self.assertEqual(code, 2)
+        self.assertEqual(code, 0)
         self.assertIn("already replied", err)
+        self.assertIn("nothing to do", err)
         self.assertEqual(len([c for c in fake.calls if c[0] == "send"]), 1)
 
     def test_uncertain_send_keeps_the_fence_and_records_no_receipt(self):
@@ -118,8 +122,9 @@ class WrapperTests(unittest.TestCase):
         run(self.mod, fake, "read next")
         run(self.mod, fake, "reply", b"first\n")
         run(self.mod, fake, "read 2")
-        code, _ = run(self.mod, fake, "reply", b"second\n")
-        self.assertEqual(code, 2)
+        code, out = run(self.mod, fake, "reply", b"second\n")
+        self.assertEqual(code, 0)
+        self.assertIn("already replied", out)
         self.assertEqual(len([c for c in fake.calls if c[0] == "send"]), 1)
 
     def test_a_concurrent_dispatch_in_flight_blocks_a_second_reply(self):
@@ -167,6 +172,97 @@ class WrapperTests(unittest.TestCase):
         json.dump({"from": "aura@honey.helm", "message-id": "<1.2@kikin.helm>", "subject": "s"},
                   open(self.mod.LAST, "w"))
         self.assertEqual(run(self.mod, Fake(), "reply", b"x\n")[0], 2)
+
+    def sent_to(self, fake):
+        send = [c for c in fake.calls if c[0] == "send"]
+        return send[-1][send[-1].index("--to") + 1] if send else None
+
+    def test_send_normalises_the_recipient_forms_a_model_writes(self):
+        for written, expected in (("Bunta <Bunta@Honey.helm>", "bunta@honey.helm"),
+                                  ("'bunta@honey.helm'", "bunta@honey.helm"),
+                                  ("<bunta@honey.helm>", "bunta@honey.helm"),
+                                  ("bunta", "bunta@kikin.helm")):
+            fake = Fake()
+            code, err = run(self.mod, fake, f'send --to "{written}" --subject Hi', b"hello\n")
+            self.assertEqual(code, 0, (written, err))
+            self.assertEqual(self.sent_to(fake), expected, written)
+
+    def test_send_accepts_equals_forms_and_a_body_argument(self):
+        fake = Fake()
+        code, err = run(self.mod, fake, 'send --to=bunta@honey.helm --subject="Hi there" --body="hello Bunta"')
+        self.assertEqual(code, 0, err)
+        send = [c for c in fake.calls if c[0] == "send"][0]
+        self.assertEqual(send[send.index("--subject") + 1], "Hi there")
+        self.assertEqual(send[send.index("--from") + 1], "aura@honey.helm")
+
+    def test_a_bad_recipient_is_refused_with_what_was_received_and_the_way_out(self):
+        for written in ("bunta@honey", "nobody", "bunta@example.com"):
+            fake = Fake()
+            code, err = run(self.mod, fake, f"send --to {written} --subject Hi", b"x\n")
+            self.assertEqual(code, 2, written)
+            self.assertIn(written, err)
+            self.assertIn("contacts", err)
+            self.assertFalse([c for c in fake.calls if c[0] == "send"], written)
+
+    def test_a_bad_send_usage_shows_a_working_example(self):
+        code, err = run(self.mod, Fake(), "send --recipient bunta@honey.helm", b"x\n")
+        self.assertEqual(code, 2)
+        self.assertIn("Example:", err)
+
+    def test_the_sender_still_cannot_be_chosen(self):
+        fake = Fake()
+        code, _ = run(self.mod, fake, "send --to bunta@honey.helm --subject Hi --from x@kikin.helm", b"x\n")
+        self.assertEqual(code, 2)
+        self.assertFalse([c for c in fake.calls if c[0] == "send"])
+
+    def test_contacts_lists_mailboxes_and_an_example(self):
+        code, out = run(self.mod, Fake(), "contacts")
+        self.assertEqual(code, 0)
+        self.assertIn("bunta@kikin.helm", out)
+        self.assertIn("Example:", out)
+
+    def test_no_unread_mail_is_not_a_failure(self):
+        fake = Fake()
+        run(self.mod, fake, "read next")
+        with mock.patch.object(self.mod, "inbox_rows", return_value=[["seen", "222.2_b.kikin-kushi"]]):
+            code, out = run(self.mod, fake, "read next")
+        self.assertEqual(code, 0)
+        self.assertIn("inbox is clear", out)
+
+    def test_receipt_after_a_reply_is_already_done(self):
+        for command in ("receipt last", "receipt last handling_completed",
+                        "receipt '<222.2.99@kikin.helm>' handling_completed"):
+            fake = Fake()
+            run(self.mod, fake, "read next")
+            if not os.path.exists(self.mod.REPLIED):
+                run(self.mod, fake, "reply", b"ok\n")
+            fake.calls.clear()
+            code, out = run(self.mod, fake, command)
+            self.assertEqual(code, 0, command)
+            self.assertIn("nothing to do", out)
+            self.assertFalse([c for c in fake.calls if c[0] == "receipt"], command)
+
+    def test_a_different_receipt_state_after_a_reply_still_goes_through(self):
+        fake = Fake()
+        run(self.mod, fake, "read next")
+        run(self.mod, fake, "reply", b"ok\n")
+        code, _ = run(self.mod, fake, "receipt last handling_deferred")
+        self.assertEqual(code, 0)
+        self.assertIn(["receipt", "aura", "<222.2.99@kikin.helm>", "handling_deferred"], fake.calls)
+
+    def test_receipt_without_a_reply_still_needs_a_state(self):
+        fake = Fake()
+        run(self.mod, fake, "read next")
+        code, err = run(self.mod, fake, "receipt last")
+        self.assertEqual(code, 2)
+        self.assertIn("usage: receipt", err)
+
+    def test_reply_accepts_a_body_argument(self):
+        fake = Fake()
+        run(self.mod, fake, "read next")
+        code, err = run(self.mod, fake, 'reply --body "received ABC"')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len([c for c in fake.calls if c[0] == "send"]), 1)
 
 
 if __name__ == "__main__":
