@@ -1314,5 +1314,143 @@ class RetireExhaustedTest(DeferCapHelpers, WakeFixture):
                          "and retirement moves no mail: all three stay in cur/")
 
 
+class WakeLostTest(WakeFixture):
+    """Rev 5b (Ecco, 2026-11-30 15:33): the THIRD terminal shape.
+
+    A wake delivered, re-injected once, and never handled used to go silent: the re-offer
+    predicate is false at the reattempt ceiling, so the receipt stayed `injected` forever,
+    no alarm was reachable and the mail sat in new/. Hermes's own message was still sitting
+    there 83 minutes after delivery when he measured it.
+
+    The agreed shape is the smallest one that ends the silence: a wake-only terminal
+    `wake_lost`, one `mail_wake_lost_unhandled` incident keyed (seat, message id), its
+    guard written only after the notification is accepted, no third injection, and the
+    mail left in new/. A terminal handling state still outranks all of it, and an answered
+    mail is never swept up by it.
+    """
+
+    def spent(self, mid: str, **fields) -> str:
+        self.deliver(mid, "new", seen=False)
+        payload = {"wake_state": "injected", "delivered_at": NOW - 3600,
+                   "wake_updated_at": NOW - 3600, "reinject_attempts": 2}
+        payload.update(fields)
+        self.receipt(mid, **payload)
+        return mid
+
+    def recoil(self):
+        """The watcher's stated state name and guard, or a failure naming what is absent."""
+        state = getattr(self.watcher, "WAKE_LOST_STATE", None)
+        if not isinstance(state, str) or not state:
+            self.fail("the watcher names no WAKE_LOST_STATE; the third terminal shape is "
+                      "not implemented on this tree (Ecco's rev-5 blocker)")
+        field = self.consumer(self.watcher, "LOST_WAKE_ALARM_FIELD", "the watcher")
+        return state, field
+
+    def test_spent_reinjection_settles_once_and_never_reinjects(self):
+        state, field = self.recoil()
+        mid = self.spent("<r5blost@node.helm>")
+        sent: list[dict] = []
+
+        def notify(event: dict) -> bool:
+            sent.append(event)
+            return True
+
+        transport = FakeTransport()
+        with mock.patch.object(self.watcher, "herald_notify", side_effect=notify), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.scan(transport, NOW), 0,
+                             "a spent wake is settled, not re-offered")
+            receipt = self.read(mid)
+            self.assertEqual(receipt["wake_state"], state,
+                             "the receipt is terminal on the wake lane")
+            self.assertEqual(receipt["reason"], self.watcher.WAKE_LOST_REASON,
+                             "with a reason of its own, not a handling verdict")
+            self.assertIsNone(receipt.get("handling_state"),
+                              "nothing is written as the seat's statement: it said nothing")
+            self.assertEqual(receipt[field], NOW,
+                             "the guard is written in the same receipt write as the state")
+            self.assertEqual(len(sent), 1, "exactly one incident, never a burst")
+            event = sent[0]
+            self.assertEqual(event["kind"], "mail_wake_lost_unhandled",
+                             "the kind that already existed is the kind used")
+            self.assertEqual(event["identity"]["agent"], SEAT, "the incident names the seat")
+            self.assertTrue(event["evidence"]["source_ref"].endswith(mid),
+                            "and the message id a person can find")
+            self.assertEqual(transport.prompts, [], "and there is no third injection")
+            # A second scan finds a settled receipt and must do nothing at all.
+            self.assertEqual(self.scan(transport, NOW + 60), 0)
+            self.assertEqual(len(sent), 1, "one incident per message id, not one per scan")
+            self.assertEqual(transport.prompts, [], "still no injection")
+        self.assertEqual((self.in_new(), self.in_cur()), (1, 0),
+                         "the mail stays in new/, where the seat finds its unread mail")
+
+    def test_a_refused_herald_retries_instead_of_silencing(self):
+        state, field = self.recoil()
+        mid = self.spent("<r5bretry@node.helm>")
+        before = self.read(mid)
+        transport = FakeTransport()
+        with mock.patch.object(self.watcher, "herald_notify", return_value=False), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.scan(transport, NOW), 0)
+        after = self.read(mid)
+        self.assertEqual(after["wake_state"], "injected",
+                         "a refused notification writes nothing: no state, no guard")
+        self.assertNotIn(field, after,
+                         "the guard is spent only by an accepted notification")
+        self.assertEqual({k: after.get(k) for k in before},
+                         {k: before.get(k) for k in before},
+                         "the receipt a failed alarm leaves behind is the one it found")
+        self.assertEqual(transport.prompts, [], "and a failed alarm never re-injects")
+        sent: list[dict] = []
+        with mock.patch.object(self.watcher, "herald_notify",
+                               side_effect=lambda event: sent.append(event) or True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.scan(transport, NOW + 60), 0)
+        self.assertEqual(len(sent), 1, "the next scan raises the alarm it could not raise")
+        self.assertEqual(self.read(mid)["wake_state"], state,
+                         "and only then does the receipt settle")
+        self.assertEqual(self.in_new(), 1, "mail never moved through any of it")
+
+    def test_terminal_handling_and_answered_mail_are_never_settled_as_lost(self):
+        """A12 before A10, and the mail-back control: the state is for silence, not for
+        every receipt that happens to be past the reattempt ceiling."""
+        handled = self.spent("<r5bhandled@node.helm>", handling_state="handling_completed",
+                             handling_updated_at=NOW - 600)
+        answered = self.spent("<r5banswered@node.helm>", reply_state="delivered")
+        sent: list[dict] = []
+        transport = FakeTransport()
+        with mock.patch.object(self.watcher, "herald_notify",
+                               side_effect=lambda event: sent.append(event) or True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.scan(transport, NOW), 0)
+        self.assertEqual(sent, [], "neither a settled receipt nor an answered one is an incident")
+        for mid in (handled, answered):
+            self.assertEqual(self.read(mid)["wake_state"], "injected",
+                             f"{mid} keeps the wake state it had")
+        self.assertEqual(self.read(handled)["handling_state"], "handling_completed",
+                         "the seat's own verdict is untouched")
+
+    def test_the_reconciler_names_the_shape_and_never_moves_it(self):
+        state, _field = self.recoil()
+        mid = self.spent("<r5breport@node.helm>")
+        reconciler = self.reconciler()
+        with mock.patch.object(self.watcher, "herald_notify", return_value=True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.scan(FakeTransport(), NOW)
+        receipt = self.read(mid)
+        bucket, _reason = reconciler.classify(self.watcher, receipt, NOW)
+        self.assertEqual(bucket, "wake_lost",
+                         "a settled-to-lost row is named, not left in other")
+        self.assertFalse(self.watcher.recoverable_deferred_wake(receipt, NOW),
+                         "and the mover's own predicate can never re-offer it")
+        self.assertIn("class wake_lost: 1", reconciler.render(
+            [{"seat": SEAT, "message_id": mid, "bucket": bucket, "reason": None,
+              "handling_state": None, "wake_state": state, "read_evidence": None,
+              "read_at": None}],
+            {"by_seat": {}, "by_reason": {}, "totals": {"wake_lost": 1}}, {}, NOW,
+            watcher=self.watcher),
+                      "the report says the shape by name")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
