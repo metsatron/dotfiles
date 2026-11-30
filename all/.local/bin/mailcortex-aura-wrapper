@@ -5,7 +5,8 @@ Reached only through Aura's dedicated ssh key (authorized_keys: restrict + comma
 It serves exactly four verbs for ONE mailbox, aura@honey.helm (consorts/aura), and nothing else:
 
   inbox
-  read FILENAME | read next | read N        (next = oldest unread; N = Nth row of inbox, from 1)
+  read | read next | read N | read FILENAME  (bare read = next = oldest unread; N = Nth inbox row, from 1;
+                                             a Message-ID or a unique fragment of a file name also opens it)
   reply                                      (body on stdin) answer the message last read: recipient, subject,
                                              thread and the handling receipt all come from that read; once per read
   send --to ADDRESS|last --subject SUBJECT [--in-reply-to '<Message-ID>'|last] [--body TEXT]
@@ -20,6 +21,10 @@ failure (Aura, 2026-11-30), so only a real problem refuses. A recipient written 
 naturally writes it (capitals, quotes, "Name <addr>", or a bare mailbox name) is normalised before
 the same validation; a refusal echoes what was received and shows a working example.
 
+Every miss names the next action (Operator ruling 11545): a row past the end gives the valid range,
+the newest row and the unread count; an unknown name gives the nearest real matches with their rows.
+An empty body sends nothing and asks for the text (exit 0). Refusals log the call's shape only.
+
 "last" always means the message this lane most recently read: its sender for --to, its Message-ID for
 --in-reply-to and receipt. Aura's model mis-copies the long Maildir filenames and Message-IDs (lane log,
 2026-11-07 01:44), so she never has to retype one (Admiral 11199).
@@ -28,6 +33,7 @@ The sender is always aura@honey.helm and the seat/mailbox is always aura: neithe
 No shell is ever involved: arguments are validated and passed as an argument list. Every call is logged
 (verb and metadata only, never message bodies) to ~/.local/state/mailcortex/aura-lane.log.
 """
+import difflib
 import os
 import re
 import shlex
@@ -54,6 +60,32 @@ ENV = {"PATH": "/home/metsatron/.local/bin:/usr/local/bin:/usr/bin:/bin", "HOME"
 CONSORTS = os.path.expanduser("~/Mail/consorts")
 MAILBOX = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 SEND_EXAMPLE = 'echo "your text" | mailcortex-aura send --to bunta@honey.helm --subject "Your subject"'
+SHAPE = ""
+VERBS = ("inbox", "read", "reply", "send", "receipt", "contacts")
+
+
+def call_shape(argv):
+    """The verb, the flags, and the length of every other argument: enough to study a failed call
+    from the log, never its content."""
+    out = []
+    for i, tok in enumerate(argv[:16]):
+        if i == 0 and tok in VERBS:
+            out.append(tok)
+        elif tok.startswith("--"):
+            key, eq, val = tok.partition("=")
+            out.append(f"{key}=<{len(val)}>" if eq else key)
+        else:
+            out.append(f"<{len(tok)}>")
+    return " ".join(out)
+
+
+def ask_for_body(what, command):
+    """An empty body is a half-finished call, not a failure: say what is ready and how to finish it."""
+    log("PROMPT", f"empty body [{SHAPE}]")
+    print(f"mailcortex-aura: nothing sent yet. {what} is ready and only needs your text. Run:\n"
+          f"  mailcortex-aura {command} --body \"your text\"\n"
+          f"or pipe the text in:  echo \"your text\" | mailcortex-aura {command}")
+    sys.exit(0)
 
 
 def shown(value):
@@ -129,19 +161,65 @@ def inbox_rows():
     return [line.split("\t") for line in out.stdout.splitlines() if line.count("\t") >= 1]
 
 
+def describe(rows, i):
+    row = rows[i] + [""] * 5
+    state = "unread" if row[0] == "new" else "read"
+    return f"row {i + 1} ({state}, from {row[3]}: {row[4][:60]})"
+
+
+def where_to_go(rows):
+    """The valid range, the newest row and what `read next` would do: the next action, named."""
+    if not rows:
+        return "Your inbox is empty."
+    newest = max(range(len(rows)), key=lambda i: rows[i][1] if len(rows[i]) > 1 else "")
+    unread = sum(1 for r in rows if r[0] == "new")
+    tail = (f"{unread} unread: `mailcortex-aura read` opens the oldest unread." if unread
+            else "No unread mail.")
+    return (f"The inbox has rows 1-{len(rows)}; the newest is {describe(rows, newest)}, "
+            f"open it with `mailcortex-aura read {newest + 1}`. {tail}")
+
+
 def resolve_filename(token):
     rows = inbox_rows()
+    names = [r[1] if len(r) > 1 else "" for r in rows]
     if token == "next":
         unread = [r[1] for r in rows if r[0] == "new" and len(r) > 1]
         if not unread:
             nothing_to_do("no unread mail; your inbox is clear")
         return unread[0]
-    if token.isdigit():
+    if token.isdigit() and len(token) <= 4:
         n = int(token)
-        if not 1 <= n <= len(rows) or len(rows[n - 1]) < 2:
-            refuse(f"no row {n}; inbox has {len(rows)}")
-        return rows[n - 1][1]
-    return token
+        if 1 <= n <= len(rows) and names[n - 1]:
+            return names[n - 1]
+        refuse(f"there is no row {n}. " + where_to_go(rows))
+    if token in names:
+        return token
+    key = token.strip("<>")
+    hits = []
+    if "@" in key:
+        # A MailCortex Message-ID is <first 12 digits of the file name>.<pid>.<random>@host.
+        parts = key.split("@", 1)[0].split(".")
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            hits = [n for n in names if n.startswith(parts[0])
+                    and n.split(".", 1)[-1].split("_", 1)[0] == parts[1]]
+    elif len(key) >= 6:
+        hits = [n for n in names if key in n]
+    if len(hits) == 1:
+        log("read-matched", f"<{len(token)}> -> {hits[0]}")
+        return hits[0]
+    if len(hits) > 1:
+        rows_hit = [describe(rows, names.index(h)) for h in hits[:5]]
+        refuse(f"{shown(token)} matches {len(hits)} messages: " + "; ".join(rows_hit)
+               + ". Open one by its row number, for example `mailcortex-aura read "
+               + str(names.index(hits[0]) + 1) + "`.")
+    # Compare against the same-length head of each name: models drop or swap characters
+    # near the start of a long name far more often than they invent a whole new one.
+    scored = sorted(((difflib.SequenceMatcher(None, key, n[:max(len(key), 12)]).ratio(), n)
+                     for n in names if n), reverse=True)
+    close = [n for score, n in scored[:3] if score >= 0.6]
+    nearest = ("Nearest: " + "; ".join(describe(rows, names.index(c)) for c in close) + ". ") if close else ""
+    refuse(f"no message called {shown(token)}. " + nearest + where_to_go(rows)
+           + " Do not retype file names: use `mailcortex-aura read next` or `mailcortex-aura read N`.")
 
 
 def remember(stdout, name=""):
@@ -208,7 +286,7 @@ def log(verb, detail=""):
 
 
 def refuse(why):
-    log("REFUSED", why)
+    log("REFUSED", f"{why[:200]} [{SHAPE}]")
     print(f"mailcortex-aura: refused: {why}", file=sys.stderr)
     sys.exit(2)
 
@@ -224,6 +302,8 @@ def main():
         argv = shlex.split(raw)
     except ValueError:
         refuse("unparseable command")
+    global SHAPE
+    SHAPE = call_shape(argv)
     if not argv:
         refuse("no command; verbs are inbox, read, reply, send, receipt, contacts")
     verb, rest = argv[0], argv[1:]
@@ -232,15 +312,17 @@ def main():
         if rest:
             refuse("inbox takes no arguments")
         log("inbox")
-        print("hint: open mail with `mailcortex-aura read next` or `mailcortex-aura read N`; "
+        print("hint: open mail with `mailcortex-aura read` (oldest unread) or `mailcortex-aura read N`; "
               "never retype a file name. Answer it with `echo TEXT | mailcortex-aura reply` (it fills in everything else).",
               file=sys.stderr)
         run(["inbox", ME])
 
     if verb == "read":
-        if len(rest) != 1 or not FILENAME.match(rest[0]):
-            refuse("usage: read FILENAME | read next | read N (no paths)")
-        name = resolve_filename(rest[0])
+        token = rest[0].strip().strip("'\"") if rest else "next"
+        if len(rest) > 1 or not (FILENAME.match(token) or MSGID.match(token) or MSGID.match(f"<{token}>")):
+            refuse(f"read takes one thing: nothing (oldest unread), a row number, or a name. Received "
+                   f"{shown(' '.join(rest))}. Try `mailcortex-aura read`")
+        name = resolve_filename(token)
         if not FILENAME.match(name):
             refuse("bad file name")
         if name not in {r[1] for r in inbox_rows() if len(r) > 1}:
@@ -296,7 +378,9 @@ def main():
             refuse("in-reply-to must be a '<Message-ID>'")
         body = body_from(opts)
         if not body.strip():
-            refuse("empty body")
+            command = shlex.join(["send", "--to", to, "--subject", subject]
+                                 + (["--in-reply-to", reply] if reply else []))
+            ask_for_body(f"Your message to {to} about {shown(subject)}", command)
         if len(body) > MAX_BODY:
             refuse(f"body over {MAX_BODY} bytes")
         try:
@@ -336,7 +420,10 @@ def main():
         subject = subject[:200].replace("\n", " ").replace("\r", " ")
         body = body_from(opts)
         if not body.strip():
-            refuse("empty body")
+            if replied_state(mid) == "sent":
+                nothing_to_do("you already replied to this message and its receipt is recorded; nothing to do. "
+                              "`mailcortex-aura read` opens the next one")
+            ask_for_body(f"Your reply to {to} about {shown(subject)}", "reply")
         if len(body) > MAX_BODY:
             refuse(f"body over {MAX_BODY} bytes")
         try:

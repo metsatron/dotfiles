@@ -158,7 +158,9 @@ class WrapperTests(unittest.TestCase):
     def test_validation_failures_stay_retryable(self):
         fake = Fake()
         run(self.mod, fake, "read next")
-        self.assertEqual(run(self.mod, fake, "reply", b"   \n")[0], 2)
+        code, out = run(self.mod, fake, "reply", b"   \n")
+        self.assertEqual(code, 0)
+        self.assertIn("nothing sent yet", out)
         self.assertEqual(run(self.mod, fake, "reply", b"real\n")[0], 0)
         self.assertEqual(len([c for c in fake.calls if c[0] == "send"]), 1)
 
@@ -263,6 +265,62 @@ class WrapperTests(unittest.TestCase):
         code, err = run(self.mod, fake, 'reply --body "received ABC"')
         self.assertEqual(code, 0, err)
         self.assertEqual(len([c for c in fake.calls if c[0] == "send"]), 1)
+
+    def test_bare_read_is_read_next(self):
+        fake = Fake()
+        code, _ = run(self.mod, fake, "read")
+        self.assertEqual(code, 0)
+        self.assertIn(["read", "aura@honey.helm", "222.2_b.kikin-kushi"], fake.calls)
+
+    def test_a_row_past_the_end_names_the_range_and_the_newest_row(self):
+        code, err = run(self.mod, Fake(), "read 7")
+        self.assertEqual(code, 2)
+        self.assertIn("rows 1-3", err)
+        self.assertIn("row 3", err)
+        self.assertIn("mailcortex-aura read 3", err)
+        self.assertIn("2 unread", err)
+
+    def test_a_message_id_opens_its_message(self):
+        global INBOX
+        fake = Fake()
+        saved = INBOX
+        INBOX = INBOX.replace("222.2_b.kikin-kushi", "222222222222333.4242_b.kikin-kushi")
+        try:
+            run(self.mod, fake, "read '<222222222222.4242.99@kikin.helm>'")
+        finally:
+            INBOX = saved
+        self.assertIn(["read", "aura@honey.helm", "222222222222333.4242_b.kikin-kushi"], fake.calls)
+
+    def test_a_unique_fragment_opens_and_an_ambiguous_one_lists_rows(self):
+        fake = Fake()
+        run(self.mod, fake, "read 2.2_b.k")
+        self.assertIn(["read", "aura@honey.helm", "222.2_b.kikin-kushi"], fake.calls)
+        code, err = run(self.mod, Fake(), "read kikin-kushi")
+        self.assertEqual(code, 2)
+        self.assertIn("matches 3 messages", err)
+
+    def test_an_unknown_name_offers_the_nearest_match(self):
+        fake = Fake()
+        run(self.mod, fake, "read 333.3_c.kikin-kush")
+        self.assertIn(["read", "aura@honey.helm", "333.3_c.kikin-kushi"], fake.calls)
+        code, err = run(self.mod, Fake(), "read 333.4_c")
+        self.assertEqual(code, 2)
+        self.assertIn("Nearest: row 3", err)
+
+    def test_an_empty_send_asks_for_the_text_and_sends_nothing(self):
+        fake = Fake()
+        code, out = run(self.mod, fake, "send --to bunta@honey.helm --subject Hi", b"")
+        self.assertEqual(code, 0)
+        self.assertIn("nothing sent yet", out)
+        self.assertIn("--body", out)
+        self.assertFalse([c for c in fake.calls if c[0] == "send"])
+
+    def test_refusals_log_the_shape_never_the_content(self):
+        run(self.mod, Fake(), "send --to nobody --subject secret-words --body hidden-text")
+        logged = open(self.mod.LOG).read()
+        self.assertIn("[send --to <6> --subject <12> --body <11>]", logged)
+        self.assertNotIn("hidden-text", logged)
+        self.assertNotIn("secret-words", logged)
 
 
 if __name__ == "__main__":
