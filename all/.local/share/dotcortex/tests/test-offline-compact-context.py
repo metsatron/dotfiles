@@ -1368,5 +1368,222 @@ class FleetAcceptanceRegressionTests(unittest.TestCase):
             self.assertFalse(mod.source_still_current(owner, src, digest, epoch))
 
 
+class RealContextCalibrationTests(unittest.TestCase):
+    """R-0069 (round 15): judge the ceiling against the REAL context.
+
+    Bunta's audit: chars/4 over message text ran 2.3-2.5x low against measured
+    seats, so a seat the engine called 39k could really be about 95k -- over the
+    70k ceiling -- and round 13 would answer "not-needed" forever.
+    """
+
+    BODY = 14_000
+    HUMAN = 16_000
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.runs = 0
+
+    def loaded_rows(self, usage=None, records=10):
+        rows = []
+        parent = None
+        for index in range(records):
+            role = "user" if index % 2 == 0 else "assistant"
+            content = [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_%d" % index,
+                    "content": "output %d\n" % index + "x" * self.BODY,
+                }
+            ]
+            rows.append(record(role, role, content, parent, sessionId="123e4567-e89b-42d3-a456-426614174000"))
+            parent = rows[-1]["uuid"]
+        rows.append(
+            record(
+                "user", "user",
+                [{"type": "text", "text": "operator " + "y" * self.HUMAN}],
+                parent, sessionId="123e4567-e89b-42d3-a456-426614174000",
+            )
+        )
+        parent = rows[-1]["uuid"]
+        last = record(
+            "assistant", "assistant", [{"type": "text", "text": "done"}],
+            parent, sessionId="123e4567-e89b-42d3-a456-426614174000",
+        )
+        if usage is not None:
+            last["message"]["usage"] = usage
+        rows.append(last)
+        return rows
+
+    def compact(self, rows, ceiling_tokens=70_000, harness_tokens=0):
+        self.runs += 1
+        source = self.dir / "src{}.jsonl".format(self.runs)
+        source.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        out = self.dir / "out{}.jsonl".format(self.runs)
+        archive = self.dir / "arch{}".format(self.runs)
+        result = oc.compact(
+            source, out, archive,
+            ceiling_tokens=ceiling_tokens,
+            harness={"harness_tokens": harness_tokens},
+            keep_recent_records=1,
+            stub_over_chars=300,
+            fold_prose=True,
+            pointer_source=str(source),
+        )
+        return result
+
+    def test_a_39k_estimate_with_a_95k_usage_is_not_not_needed(self):
+        rows = self.loaded_rows(
+            usage={
+                "input_tokens": 5_000,
+                "cache_read_input_tokens": 90_000,
+                "cache_creation_input_tokens": 0,
+            }
+        )
+        result = self.compact(rows)
+        report = result.report
+        self.assertEqual(report["real_context_tokens"], 95_000)
+        self.assertEqual(report["calibration_basis"], "usage:newest-assistant")
+        self.assertGreater(report["calibration_k"], 2.0)
+        self.assertAlmostEqual(
+            report["calibration_k"], round(95_000 / report["est_tokens_before"], 4), places=4
+        )
+        # chars/4 alone says "under the 70k ceiling": the old pass said
+        # not-needed and never compacted.  The real figure is 95k, so it must.
+        self.assertLess(report["est_tokens_before"], 70_000)
+        self.assertGreater(report["est_tokens_before"], 35_000)
+        self.assertNotEqual(result.reason, "no-elision-needed")
+        self.assertTrue(result.ok, result.reason)
+        self.assertTrue(report["ceiling_met"])
+        self.assertGreater(report["elided_blocks"], 0)
+        self.assertLessEqual(report["calibrated_total_reload_tokens"], 70_000)
+        self.assertGreaterEqual(report["calibrated_tokens_before"], 95_000)
+
+    def test_without_a_usage_record_chars_per_token_is_the_fallback(self):
+        rows = self.loaded_rows(usage=None)
+        result = self.compact(rows)
+        report = result.report
+        self.assertIsNone(report["real_context_tokens"])
+        self.assertEqual(report["calibration_basis"], "fallback:chars-per-token")
+        self.assertEqual(report["calibration_k"], 1.0)
+        # 39k under a 70k ceiling with nothing elidable: the legacy answer.
+        self.assertEqual(result.reason, "no-elision-needed")
+        self.assertLessEqual(report["total_reload_tokens"], 70_000)
+        self.assertEqual(
+            report["calibrated_total_reload_tokens"], report["total_reload_tokens"]
+        )
+
+    def test_a_usage_before_the_last_boundary_never_calibrates(self):
+        rows, boundary_position = boundary_rows(pre=2, post=2, pre_chars=400, post_chars=200)
+        for index, row in enumerate(rows):
+            message = row.get("message")
+            if index >= boundary_position:
+                continue
+            if isinstance(message, dict) and message.get("role") == "assistant":
+                message["usage"] = {"input_tokens": 300_000, "cache_read_input_tokens": 1}
+        result = self.compact(rows)
+        self.assertIsNone(result.report["real_context_tokens"])
+        self.assertEqual(result.report["calibration_basis"], "fallback:chars-per-token")
+
+
+class AppendedTailTests(unittest.TestCase):
+    """R-0070 (round 15): a pass finishes over records APPENDED mid-pass.
+
+    A mail-woken seat writes new records while the local pass runs.  When the
+    copy is still a byte-exact prefix of the source the new tail is carried
+    unchanged; a modified prefix still abandons.
+    """
+
+    SESSION = "123e4567-e89b-42d3-a456-426614174000"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+
+    def write(self, rows, name):
+        path = self.dir / name
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        return path
+
+    def compacted(self):
+        rows = chain_rows(length=10)
+        for row in rows:
+            row["sessionId"] = self.SESSION
+        source = self.write(rows, "src.jsonl")
+        copy = self.dir / "copy.jsonl"
+        copy.write_bytes(source.read_bytes())
+        out = self.dir / "compacted.jsonl"
+        result = oc.compact(
+            source, out, self.dir / "archive",
+            ceiling_tokens=1500, harness={"harness_tokens": 1000},
+            keep_recent_records=1, stub_over_chars=300, fold_prose=True,
+            pointer_source=str(source),
+        )
+        self.assertTrue(result.ok, result.reason)
+        return rows, source, copy, out
+
+    def appended(self, rows, count=3, session_id="99999999-9999-4999-8999-999999999999"):
+        tail = []
+        parent = rows[-1]["uuid"]
+        for index in range(count):
+            row = record(
+                "user" if index % 2 == 0 else "assistant",
+                "user" if index % 2 == 0 else "assistant",
+                [{"type": "text", "text": "appended %d " % index + "z" * 200}],
+                parent, sessionId=session_id,
+            )
+            tail.append(row)
+            parent = row["uuid"]
+        return tail
+
+    def test_appended_records_are_carried_unchanged_and_linked(self):
+        rows, source, copy, out = self.compacted()
+        kept = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
+        tail = self.appended(rows)
+        with source.open("a", encoding="utf-8") as handle:
+            for row in tail:
+                handle.write(json.dumps(row) + "\n")
+        check = oc.extend_compacted_with_appended_tail(out, copy, source)
+        self.assertTrue(check["ok"], check["reason"])
+        self.assertEqual(check["appended"], 3)
+        written = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(written[: len(kept)], kept)
+        self.assertEqual([row["uuid"] for row in written[len(kept):]], [row["uuid"] for row in tail])
+        for actual, expected in zip(written[len(kept):], tail):
+            # the tail is carried UNCHANGED, byte-exact in its text
+            self.assertEqual(actual["message"]["content"], expected["message"]["content"])
+            self.assertEqual(actual["type"], expected["type"])
+            self.assertEqual(actual["sessionId"], self.SESSION)
+        # linked to the compacted chain's last record
+        self.assertEqual(written[len(kept)]["parentUuid"], kept[-1]["uuid"])
+        chain = oc.parent_chain(written)
+        self.assertEqual(len(chain), len({row["uuid"] for row in written}))
+        self.assertEqual(chain[0], tail[-1]["uuid"])
+        # a second call for the same pass appends nothing twice
+        again = oc.extend_compacted_with_appended_tail(out, copy, source)
+        self.assertTrue(again["ok"], again["reason"])
+        self.assertEqual(again["appended"], 0)
+        self.assertEqual(len(oc.load_records(out)), len(kept) + 3)
+
+    def test_a_modified_prefix_still_abandons(self):
+        rows, source, copy, out = self.compacted()
+        before = out.read_bytes()
+        text = source.read_text(encoding="utf-8")
+        source.write_text("X" + text[1:], encoding="utf-8")
+        check = oc.extend_compacted_with_appended_tail(out, copy, source)
+        self.assertFalse(check["ok"])
+        self.assertEqual(check["reason"], "source-prefix-differs")
+        self.assertEqual(out.read_bytes(), before)
+
+    def test_an_unchanged_source_reports_nothing_to_carry(self):
+        _rows, source, copy, out = self.compacted()
+        check = oc.extend_compacted_with_appended_tail(out, copy, source)
+        self.assertTrue(check["ok"], check["reason"])
+        self.assertEqual(check["appended"], 0)
+        self.assertEqual(check["reason"], "source-unchanged")
+
+
 if __name__ == "__main__":
     unittest.main()

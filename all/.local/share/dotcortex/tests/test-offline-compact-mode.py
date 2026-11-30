@@ -3851,5 +3851,104 @@ class Round12BusyReadingsAndTimingTests(AlarmLeakGuard):
         self.assertIsNone(owner.last_exit_dialog["choice"])
 
 
+class AppendedTailDuringPassTests(AlarmLeakGuard):
+    """R-0070 (round 15): records that arrive mid-pass no longer void the pass.
+
+    Bunta installed, verified and swapped three passes in one day, and every one
+    died at source-or-input-changed-before-stop because new mail landed while
+    the local pass ran.  When the copy is still a byte-exact prefix of the
+    source the tail is carried; a modified prefix still abandons.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "claude_warm_appended_tail")
+        cls.module = cls.warm._offline_compact_module()
+        assert cls.module is not None and cls.module.__file__ == str(MODULE)
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.tmp = Path(self.directory.name)
+        self.harness = Harness(
+            self.warm, self.tmp, mode="deterministic", usage_limit_until=time.time() + 600
+        )
+        self.addCleanup(self.harness.close)
+        self.tail_rows = []
+
+    def mutate_during_pass(self, mutate):
+        """Run the real engine, then let the seat's mail land mid-pass."""
+        real_compact = self.module.compact
+
+        def compact_with_new_mail(source, out, archive, **kwargs):
+            result = real_compact(source, out, archive, **kwargs)
+            mutate(self.harness.transcript)
+            return result
+
+        self.module.compact = compact_with_new_mail
+        self.addCleanup(lambda: setattr(self.module, "compact", real_compact))
+
+    def append_mail(self, transcript):
+        parent = self.harness.rows[-1]["uuid"]
+        for index in range(3):
+            uid = str(uuid.uuid4())
+            row = {
+                "type": "user" if index % 2 == 0 else "assistant",
+                "uuid": uid,
+                "parentUuid": parent,
+                "sessionId": SESSION,
+                "message": {
+                    "role": "user" if index % 2 == 0 else "assistant",
+                    "content": [{"type": "text", "text": "new mail %d " % index + "m" * 300}],
+                },
+            }
+            parent = uid
+            self.tail_rows.append(row)
+        with transcript.open("a", encoding="utf-8") as handle:
+            for row in self.tail_rows:
+                handle.write(json.dumps(row) + "\n")
+
+    def test_appended_records_install_with_the_tail_byte_exact_and_a_valid_chain(self):
+        self.mutate_during_pass(self.append_mail)
+        self.assertTrue(self.harness.obj.attempt(command="/compact", purpose="compact"))
+        installed = self.harness.installed_sessions()
+        self.assertEqual(len(installed), 1, installed)
+        new_session = installed[0].stem
+        records = [
+            json.loads(line) for line in installed[0].read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(len(records), len(self.harness.rows) + 3)
+        for actual, expected in zip(records[-3:], self.tail_rows):
+            self.assertEqual(actual["uuid"], expected["uuid"])
+            self.assertEqual(actual["message"]["content"], expected["message"]["content"])
+            self.assertEqual(actual["sessionId"], new_session)
+        self.assertEqual(records[-3]["parentUuid"], records[-4]["uuid"])
+        chain = self.module.parent_chain(records)
+        self.assertEqual(len(chain), len(records))
+        self.assertEqual(chain[0], self.tail_rows[-1]["uuid"])
+        self.assertIn("offline-compact:appended-tail", self.harness.obj.guard.names())
+        self.assertEqual(self.harness.obj.session_id, new_session)
+        self.assertEqual(self.harness.stops, 1)
+        self.assertEqual(read_written(self.harness.read_fd), b"")
+
+    def test_a_modified_prefix_abandons_as_before(self):
+        def tamper(transcript):
+            text = transcript.read_text(encoding="utf-8")
+            transcript.write_text(
+                text.replace("first line of output 0", "TAMPERED line of output 0", 1),
+                encoding="utf-8",
+            )
+
+        self.mutate_during_pass(tamper)
+        self.assertFalse(self.harness.obj.attempt(command="/compact", purpose="compact"))
+        self.assertEqual(self.harness.installed_sessions(), [])
+        failures = self.harness.obj.guard.find("offline-compact:failed")
+        self.assertTrue(failures, self.harness.obj.guard.events)
+        self.assertEqual(failures[-1]["reason"], "source-or-input-changed")
+        self.assertNotIn("offline-compact:appended-tail", self.harness.obj.guard.names())
+        self.assertEqual(self.harness.stops, 0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

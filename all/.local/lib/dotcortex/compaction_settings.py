@@ -492,6 +492,72 @@ def source_still_current(owner, source, digest, epoch):
         return False
 
 
+def source_adoption_permitted(owner, epoch):
+    """Every source_still_current condition EXCEPT the byte digest itself.
+
+    R-0070 (round 15): a pass is re-applied over appended records, never
+    abandoned, but only while the seat is otherwise unchanged -- same session,
+    pid and timer generation, idle for compaction, no queued input, no draft and
+    a quiet PTY.  A seat in a live turn still abandons.
+    """
+    try:
+        if epoch != (owner.session_id, owner.pid, owner.timer_generation, owner._idle_anchor()):
+            return False
+        if not seat_idle_for_compaction(owner) or getattr(owner, "mailcortex_input_dirty", False):
+            return False
+        classifier = getattr(owner, "screen_classifier", None)
+        if classifier is None or classifier.prompt_input_state() != "empty":
+            return False
+        if not owner._pty_still_owned():
+            return False
+        selector = getattr(owner, "selector", None)
+        return selector is None or not selector.select(0)
+    except (OSError, ValueError):
+        return False
+
+
+def adopt_appended_tail(owner, module, source, copy_path, target, digest, epoch):
+    """Finish a pass whose only source change is APPENDED records (R-0070).
+
+    Bunta's seats installed, verified and swapped three passes in one day and
+    threw every one away at ``source-or-input-changed-before-stop`` because new
+    mail landed mid-pass.  When the copy is still a byte-exact prefix of the
+    source the cut is simply re-applied: the engine appends the new tail to
+    ``target`` (the compacted copy before install, the installed session after),
+    links it to the compacted chain and re-runs the identity and chain checks.
+
+    ``epoch`` None means "no owner gate" -- used after the child has already
+    been stopped for the relaunch, where no input can be admitted any more.
+    Returns (ok, new_digest, detail); a changed prefix still abandons.
+    """
+    detail = {"appended": 0, "reason": None}
+    import hashlib
+    try:
+        current = hashlib.sha256(pathlib.Path(source).read_bytes()).digest()
+    except OSError:
+        detail["reason"] = "source-unreadable"
+        return False, digest, detail
+    if current == digest:
+        # The gate said "changed" but the bytes have not: there is nothing to
+        # adopt, and the caller keeps its original refusal.
+        detail["reason"] = "digest-unchanged"
+        return False, digest, detail
+    if epoch is not None and not source_adoption_permitted(owner, epoch):
+        detail["reason"] = "gate-veto"
+        return False, digest, detail
+    try:
+        check = module.extend_compacted_with_appended_tail(target, copy_path, source)
+    except Exception as error:  # a broken adoption must never take the seat down
+        detail["reason"] = "extend-error:{}".format(type(error).__name__)
+        return False, digest, detail
+    detail["appended"] = int(check.get("appended") or 0)
+    detail["reason"] = check.get("reason")
+    detail["appended_uuids"] = list(check.get("appended_uuids") or [])
+    if not check.get("ok"):
+        return False, digest, detail
+    return True, current, detail
+
+
 def human_relocation_accepted(report) -> bool:
     """Operator ruling (Telegram 10666, 2026-11-28): a changed human word is
     accepted ONLY when it was relocated into the index, never edited.

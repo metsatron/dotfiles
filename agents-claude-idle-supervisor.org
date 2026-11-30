@@ -5437,6 +5437,9 @@ class Supervisor:
             ceiling_tokens=report.get("ceiling_tokens"),
             ceiling_met=report.get("ceiling_met"),
             tokenizer=report.get("tokenizer"),
+            real_context_tokens=report.get("real_context_tokens"),
+            calibration_k=report.get("calibration_k"),
+            calibrated_total_reload_tokens=report.get("calibrated_total_reload_tokens"),
         )
         if not getattr(result, "ok", False):
             refusal = str(getattr(result, "reason", None) or "compactor-refused")
@@ -5469,12 +5472,20 @@ class Supervisor:
             return "failed", "identity-not-preserved"
         after = report.get("est_tokens_after")
         total = report.get("total_reload_tokens")
+        # R-0069 (round 15): the ceiling is judged on the CALIBRATED reload --
+        # est_after * k + the measured harness -- because chars/4 alone runs
+        # about 2.4x low and would ship a seat far above its ceiling.
+        judged = report.get("calibrated_total_reload_tokens")
+        if not isinstance(judged, int):
+            judged = total
         over_ceiling = (
             not report.get("ceiling_met")
             or not isinstance(after, int)
             or not isinstance(total, int)
+            or not isinstance(judged, int)
             or after > self.offline_compact_ceiling
             or total > self.offline_compact_ceiling
+            or judged > self.offline_compact_ceiling
         )
         if over_ceiling:
             if report.get("ceiling_reason") == "tail-exceeds-ceiling":
@@ -5501,10 +5512,32 @@ class Supervisor:
                     ceiling_tokens=self.offline_compact_ceiling,
                 )
                 return "failed", "ceiling-not-met"
+        appended_uuids: list[str] = []
+
+        def adopt_tail(target, where, epoch_source):
+            """R-0070: a source that only gained APPENDED records still lands."""
+            nonlocal source_digest
+            settings_module = _compaction_settings_module()
+            ok, source_digest, detail = settings_module.adopt_appended_tail(
+                self, module, source, copy_path, target, source_digest, epoch_source
+            )
+            if ok:
+                appended_uuids.extend(detail.get("appended_uuids") or [])
+                self._guard_offline(
+                    "appended-tail",
+                    at=where,
+                    appended=detail.get("appended"),
+                    appended_total=len(appended_uuids),
+                )
+            else:
+                self._debug(f"appended-tail-refused stage={where} reason={detail.get('reason')}")
+            return ok
+
         if not _compaction_settings_module().source_still_current(
                 self, source, source_digest, source_epoch):
-            self._guard_offline("failed", reason="source-or-input-changed")
-            return "failed", "source-or-input-changed"
+            if not adopt_tail(out_path, "pre-install", source_epoch):
+                self._guard_offline("failed", reason="source-or-input-changed")
+                return "failed", "source-or-input-changed"
         project_dir = self.transcript_project_dir or source.parent
         new_session = str(uuid.uuid4())
         try:
@@ -5531,7 +5564,9 @@ class Supervisor:
             self._guard_offline("failed", reason="chain-check-error", detail=type(error).__name__)
             return "failed", "chain-check-error"
         dropped = set(report.get("dropped_ledger_uuids") or [])
-        expected_chain = [item for item in chain_source if item not in dropped]
+        expected_chain = list(reversed(appended_uuids)) + [
+            item for item in chain_source if item not in dropped
+        ]
         if chain_installed != expected_chain:
             try:
                 installed.unlink()
@@ -5553,8 +5588,9 @@ class Supervisor:
         )
         if not _compaction_settings_module().source_still_current(
                 self, source, source_digest, source_epoch):
-            self._guard_offline("failed", reason="source-or-input-changed-before-stop")
-            return "failed", "source-or-input-changed-before-stop"
+            if not adopt_tail(installed, "post-install", source_epoch):
+                self._guard_offline("failed", reason="source-or-input-changed-before-stop")
+                return "failed", "source-or-input-changed-before-stop"
         # Round 7 + round 11: a live background Bash child / Monitor task /
         # background agent never blocks the run (compaction ALWAYS runs inside
         # the cache window -- there is no deferral for background shells or
@@ -5576,26 +5612,27 @@ class Supervisor:
             self._guard_offline("failed", reason="child-stop-failed")
             return "failed", "child-stop-failed"
         if not _compaction_settings_module().source_digest_matches(source, source_digest):
-            # Round 5 (item 3 defect): the restore path must unlink the
-            # installed new-session JSONL before relaunching the old session,
-            # like every other post-install failure path -- a stray JSONL would
-            # be pickable by --continue or the resume picker.
-            try:
-                installed.unlink()
-            except OSError:
-                pass
-            self.session_id = previous_session
-            self.session_override = previous_session
-            self.transcript_path = source
-            self.transcript_project_dir = source.parent
-            try:
-                self.launch()
-            except Exception as restore_error:
-                self._guard_offline("failed", reason="restore-failed",
-                                    detail=type(restore_error).__name__)
-                return "failed", "restore-failed"
-            self._guard_offline("failed", reason="source-changed-at-stop")
-            return "failed", "source-changed-at-stop"
+            if not adopt_tail(installed, "post-stop", None):
+                # Round 5 (item 3 defect): the restore path must unlink the
+                # installed new-session JSONL before relaunching the old session,
+                # like every other post-install failure path -- a stray JSONL would
+                # be pickable by --continue or the resume picker.
+                try:
+                    installed.unlink()
+                except OSError:
+                    pass
+                self.session_id = previous_session
+                self.session_override = previous_session
+                self.transcript_path = source
+                self.transcript_project_dir = source.parent
+                try:
+                    self.launch()
+                except Exception as restore_error:
+                    self._guard_offline("failed", reason="restore-failed",
+                                        detail=type(restore_error).__name__)
+                    return "failed", "restore-failed"
+                self._guard_offline("failed", reason="source-changed-at-stop")
+                return "failed", "source-changed-at-stop"
         self.session_id = new_session
         self.session_override = new_session
         self.transcript_path = installed
@@ -5606,9 +5643,10 @@ class Supervisor:
         self.compaction_requested_at = None
         self.compaction_ignore_next_stop = False
         # The CLI will re-read the harness AND the conversation, so the size it
-        # reports after the relaunch is the total reload, not the conversation.
-        self.current_tokens = total
-        self.post_compact_baseline_tokens = total
+        # reports after the relaunch is the total reload, not the conversation --
+        # and the CALIBRATED total is the one that matches what it will bill.
+        self.current_tokens = judged
+        self.post_compact_baseline_tokens = judged
         self.post_compact_baseline_at = now()
         self.last_cancellation_reason = "offline-compaction-landed"
         self.last_injection_result = "requested"
@@ -8549,6 +8587,15 @@ to enforce:
 
 Token accounting is explicit: ``chars / chars_per_token`` over message text,
 with the assumption printed in the report.  No provider tokenizer is invoked.
+That estimate is NOT the truth, though (round 15, R-0069): measured against
+real turns it runs about 2.4x LOW, because the system prompt, the tool schemas,
+the harness and dense code/JSON all tokenise above four characters per token.
+So the ceiling is judged against the REAL context -- ``input_tokens +
+cache_read_input_tokens + cache_creation_input_tokens`` of the newest assistant
+record's ``message.usage`` after the last ``compact_boundary`` -- and the
+chars/4 figure is calibrated by ``k = real / estimate`` for the same loaded
+chain.  An output ships only when ``est_after * k + harness`` is over the
+ceiling's other side; chars/4 alone is the fallback when no usage exists.
 
   4. **The ceiling is a COLD-RELOAD total, not a transcript budget.**  A resume
      re-reads the harness -- one global instruction file, exactly ONE scope file
@@ -8863,6 +8910,54 @@ def estimate_tokens(chars: int, chars_per_token: float = DEFAULT_CHARS_PER_TOKEN
 
 def tokenizer_label(chars_per_token: float) -> str:
     return "chars/{:g}".format(chars_per_token)
+
+
+USAGE_TOKEN_KEYS = (
+    "input_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+)
+
+
+def newest_usage_tokens(
+    records: list[dict], visible=None,
+) -> tuple[int | None, str]:
+    """The REAL context the seat was billed for on its newest assistant turn.
+
+    R-0069 (round 15, Bunta's audit): ``chars / 4`` over message text runs about
+    2.3-2.5x LOW against a measured seat, because the harness, the tool schemas
+    and dense code/JSON tokenise above four characters per token.  The honest
+    figure is the newest assistant record's ``message.usage``: input tokens plus
+    both cache counters (a warm seat reads its history from the cache, so
+    ``input_tokens`` alone says almost nothing).
+
+    Only loader-visible positions are searched (the caller passes the resume
+    view), so a usage record from BEFORE the last native ``compact_boundary`` --
+    which a resume does not reload -- never calibrates the ceiling.  Returns
+    (tokens, basis); tokens is None when no usage exists and the caller must
+    fall back to chars/4.
+    """
+    positions = sorted(visible) if visible is not None else list(range(len(records)))
+    for position in reversed(positions):
+        if position < 0 or position >= len(records):
+            continue
+        message = records[position].get("message")
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        usage = message.get("usage")
+        if not isinstance(usage, dict):
+            continue
+        total = 0
+        seen = False
+        for key in USAGE_TOKEN_KEYS:
+            value = usage.get(key)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                continue
+            total += value
+            seen = True
+        if seen:
+            return total, "usage:newest-assistant"
+    return None, "fallback:chars-per-token"
 
 
 # --------------------------------------------------------------------------
@@ -11099,6 +11194,19 @@ def compact(
         if position in visible
     )
     tokens_before = estimate_tokens(chars_before, chars_per_token)
+    # R-0069 (round 15): the ceiling is judged against REAL context.  k is the
+    # measured ratio between what the provider billed for the newest turn of
+    # this very chain and what chars/4 says about the same chain, so
+    # ``est * k + harness`` is the calibrated reload.  Without a usage record
+    # the estimate is all there is: k = 1.0 and the legacy arithmetic stands.
+    real_tokens, calibration_basis = newest_usage_tokens(records, visible)
+    calibration_k = 1.0
+    if real_tokens is not None and real_tokens > 0 and tokens_before > 0:
+        calibration_k = real_tokens / float(tokens_before)
+    calibrated_tokens_before = int(math.ceil(tokens_before * calibration_k)) + harness_tokens
+    # The conversation budget in ESTIMATE units: whatever k the seat really
+    # costs, the fold must bring est_after * k back inside the ceiling.
+    calibrated_budget_tokens = int(conversation_budget_tokens / calibration_k)
     report.update(
         {
             "records": len(records),
@@ -11108,6 +11216,11 @@ def compact(
             "text_chars_whole_file_before": chars_whole_file_before,
             "loader_visible_records": len(visible),
             "est_tokens_before": tokens_before,
+            "real_context_tokens": real_tokens,
+            "calibration_basis": calibration_basis,
+            "calibration_k": round(calibration_k, 4),
+            "calibrated_tokens_before": calibrated_tokens_before,
+            "conversation_budget_tokens_calibrated": calibrated_budget_tokens,
         }
     )
 
@@ -11157,7 +11270,7 @@ def compact(
     chosen, _projected = choose_elisions(
         candidates,
         chars_before,
-        conversation_budget_tokens,
+        calibrated_budget_tokens,
         float(chars_per_token),
         scores,
         pointer_name=pointer_name,
@@ -11357,7 +11470,7 @@ def compact(
         # loader-visible records become ONE range pointer each, oldest first,
         # until the reload is under the ceiling.  Protected records split a
         # range; the recent tail shrinks only step by step, down to the floor.
-        budget_chars = conversation_budget_tokens * float(chars_per_token)
+        budget_chars = calibrated_budget_tokens * float(chars_per_token)
         chars_now = visible_text_chars(records, visible)
         # The range stub names the source file by its BASENAME: with hundreds of
         # small stretches (protected records split the chain) the full path in
@@ -11565,10 +11678,14 @@ def compact(
     pointers_verified = sum(1 for pointer in pointers if pointer.get("key") not in mismatched_keys)
 
     total_reload_tokens = harness_tokens + tokens_after
+    # R-0069: the calibrated figure is what the seat will really bill, so the
+    # ceiling is judged on est_after * k + harness.  With no usage record k is
+    # 1.0 and this is exactly the legacy total.
+    calibrated_tokens_after = int(math.ceil(tokens_after * calibration_k)) + harness_tokens
     ceiling_met = (
-        total_reload_tokens <= int(ceiling_tokens)
-        and tokens_after <= conversation_budget_tokens
-        and chars_after <= conversation_budget_tokens * float(chars_per_token)
+        calibrated_tokens_after <= int(ceiling_tokens)
+        and tokens_after <= calibrated_budget_tokens
+        and chars_after <= calibrated_budget_tokens * float(chars_per_token)
     )
     # Round 8 + round 10 (F2): a large cut always installs.  When the result IS
     # smaller than the source but the ceiling is still not met -- every older
@@ -11586,9 +11703,11 @@ def compact(
             "text_chars_whole_file_after": chars_whole_file_after,
             "est_tokens_after": tokens_after,
             "total_reload_tokens": total_reload_tokens,
+            "calibrated_tokens_after": int(math.ceil(tokens_after * calibration_k)),
+            "calibrated_total_reload_tokens": calibrated_tokens_after,
             "size_after_bytes": out.stat().st_size,
             "ceiling_met": ceiling_met,
-            "ceiling_headroom_tokens": int(ceiling_tokens) - total_reload_tokens,
+            "ceiling_headroom_tokens": int(ceiling_tokens) - calibrated_tokens_after,
             "chain_length_after": len(chain_after),
             "attachment_records_dropped": len(ledger_positions),
             "dropped_ledger_uuids": sorted(dropped_parent),
@@ -11763,6 +11882,184 @@ def install_as_session(compacted: Path, project_dir: Path, session_id: str) -> P
             pass
         raise
     return target
+
+
+# --------------------------------------------------------------------------
+# a busy seat's pass completes (R-0070, round 15)
+# --------------------------------------------------------------------------
+
+
+def appended_tail_records(copy_path: Path, source: Path) -> tuple[list[dict] | None, str | None]:
+    """The complete records a source gained by APPEND since the copy was taken.
+
+    R-0070 (round 15, Bunta's seats): a mail-woken seat writes new records
+    while the local pass runs, so the source's sha256 changes mid-pass and every
+    pass was thrown away.  The change is benign exactly when the copy is still a
+    byte-exact PREFIX of the source: then the pass can be re-applied by carrying
+    the new tail unchanged.
+
+    Returns (records, reason).  ``records`` is None when the change is NOT
+    append-only (the prefix bytes differ) -- the caller must abandon.  A
+    trailing incomplete line is not a record yet and is ignored; the source
+    still holds it.
+    """
+    copy_bytes = Path(copy_path).read_bytes()
+    source_bytes = Path(source).read_bytes()
+    if len(source_bytes) < len(copy_bytes) or not source_bytes.startswith(copy_bytes):
+        return None, "source-prefix-differs"
+    suffix = source_bytes[len(copy_bytes):]
+    if not suffix:
+        return [], "source-unchanged"
+    if not suffix.endswith(b"\n"):
+        cut = suffix.rfind(b"\n")
+        if cut < 0:
+            return [], "incomplete-tail-record"
+        suffix = suffix[: cut + 1]
+    records: list[dict] = []
+    for line in suffix.decode("utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            value = json.loads(line)
+        except ValueError:
+            return None, "tail-not-jsonl"
+        if not isinstance(value, dict):
+            return None, "tail-not-jsonl"
+        records.append(value)
+    return records, None
+
+
+def extend_compacted_with_appended_tail(
+    compacted: Path, copy_path: Path, source: Path,
+) -> dict:
+    """Re-apply a finished cut to records APPENDED after the copy (R-0070).
+
+    The compacted file keeps every uuid it had: the new tail is appended
+    UNCHANGED, oldest first, and its first record's ``parentUuid`` is pointed at
+    the compacted chain's last record, so a resume walks one continuous chain.
+    ``sessionId`` is rewritten to the compacted session's id, exactly as
+    ``install_as_session`` does.  The result is re-read and the chain, the
+    identity of the compacted prefix and uuid uniqueness are verified before
+    this returns ok; a broken result is reported, never shipped.
+
+    Returns {"ok", "reason", "appended", "appended_uuids", "chain_length"}.
+    A record already carried by the compacted file (a second call for the same
+    pass) is skipped, not duplicated.
+    """
+    compacted = Path(compacted)
+    report: dict = {
+        "ok": False,
+        "reason": None,
+        "appended": 0,
+        "appended_uuids": [],
+        "chain_length": 0,
+    }
+    tail, reason = appended_tail_records(copy_path, source)
+    if tail is None:
+        report["reason"] = reason
+        return report
+    try:
+        existing = load_records(compacted)
+    except (OSError, ValueError) as error:
+        report["reason"] = "compacted-unreadable:{}".format(type(error).__name__)
+        return report
+    existing_uuids = [
+        record.get("uuid") for record in existing
+        if isinstance(record.get("uuid"), str) and record.get("uuid")
+    ]
+    existing_set = set(existing_uuids)
+    tail_uuids = [record.get("uuid") for record in tail]
+    already = 0
+    for value in tail_uuids:
+        if value in existing_set:
+            already += 1
+        else:
+            break
+    if already:
+        # What is already carried must be the compacted file's last records, in
+        # the source's order; anything else is a reordered source, not an append.
+        if existing_uuids[-already:] != tail_uuids[:already]:
+            report["reason"] = "tail-not-contiguous"
+            return report
+    pending = [dict(record) for record in tail[already:]]
+    if not pending:
+        report.update(
+            {
+                "ok": True,
+                "reason": reason or "no-new-complete-records",
+                "chain_length": len(existing_uuids),
+            }
+        )
+        return report
+    pending_uuids = [record.get("uuid") for record in pending]
+    if any(not isinstance(value, str) or not value for value in pending_uuids):
+        report["reason"] = "tail-record-without-uuid"
+        return report
+    if existing_set & set(pending_uuids):
+        report["reason"] = "duplicate-uuid"
+        return report
+    for index in range(1, len(pending)):
+        if pending[index].get("parentUuid") != pending[index - 1].get("uuid"):
+            report["reason"] = "tail-chain-broken"
+            return report
+    if existing_uuids:
+        pending[0]["parentUuid"] = existing_uuids[-1]
+    session_id = None
+    for record in reversed(existing):
+        value = record.get("sessionId")
+        if isinstance(value, str) and value:
+            session_id = value
+            break
+    if session_id:
+        rewrite_session_id(pending, session_id)
+    identities_before = identity_snapshot(existing)
+    temporary = compacted.with_name("." + compacted.name + ".tail.tmp")
+    try:
+        fd = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            for record in existing + pending:
+                handle.write(json.dumps(record) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, compacted)
+        os.chmod(compacted, 0o600)
+    except OSError as error:
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+        report["reason"] = "tail-write-failed:{}".format(type(error).__name__)
+        return report
+    # The identity checks are RE-RUN on what now sits on disk: the compacted
+    # prefix must be byte-for-byte what it was, every uuid must appear once and
+    # the chain must run from the new tail through the whole compacted file.
+    try:
+        written = load_records(compacted)
+        written_chain = parent_chain(written)
+        existing_chain = parent_chain(existing)
+    except (OSError, ValueError, ChainError) as error:
+        report["reason"] = "tail-chain-unverifiable:{}".format(type(error).__name__)
+        return report
+    if identity_snapshot(written[: len(existing)]) != identities_before:
+        report["reason"] = "compacted-prefix-changed"
+        return report
+    if not written_chain or written_chain[-len(existing_chain):] != existing_chain:
+        report["reason"] = "tail-chain-not-linked"
+        return report
+    if written_chain[: len(pending)] != list(reversed(pending_uuids)):
+        report["reason"] = "tail-chain-mismatch"
+        return report
+    report.update(
+        {
+            "ok": True,
+            "reason": None,
+            "appended": len(pending),
+            "appended_uuids": list(pending_uuids),
+            "chain_length": len(written_chain),
+        }
+    )
+    return report
 #+END_SRC
 
 * Deterministic offline compaction regression tests
@@ -13136,6 +13433,223 @@ class FleetAcceptanceRegressionTests(unittest.TestCase):
             owner.timer_generation=2
             owner.selector=types.SimpleNamespace(select=lambda timeout:["pending input"])
             self.assertFalse(mod.source_still_current(owner, src, digest, epoch))
+
+
+class RealContextCalibrationTests(unittest.TestCase):
+    """R-0069 (round 15): judge the ceiling against the REAL context.
+
+    Bunta's audit: chars/4 over message text ran 2.3-2.5x low against measured
+    seats, so a seat the engine called 39k could really be about 95k -- over the
+    70k ceiling -- and round 13 would answer "not-needed" forever.
+    """
+
+    BODY = 14_000
+    HUMAN = 16_000
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.runs = 0
+
+    def loaded_rows(self, usage=None, records=10):
+        rows = []
+        parent = None
+        for index in range(records):
+            role = "user" if index % 2 == 0 else "assistant"
+            content = [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_%d" % index,
+                    "content": "output %d\n" % index + "x" * self.BODY,
+                }
+            ]
+            rows.append(record(role, role, content, parent, sessionId="123e4567-e89b-42d3-a456-426614174000"))
+            parent = rows[-1]["uuid"]
+        rows.append(
+            record(
+                "user", "user",
+                [{"type": "text", "text": "operator " + "y" * self.HUMAN}],
+                parent, sessionId="123e4567-e89b-42d3-a456-426614174000",
+            )
+        )
+        parent = rows[-1]["uuid"]
+        last = record(
+            "assistant", "assistant", [{"type": "text", "text": "done"}],
+            parent, sessionId="123e4567-e89b-42d3-a456-426614174000",
+        )
+        if usage is not None:
+            last["message"]["usage"] = usage
+        rows.append(last)
+        return rows
+
+    def compact(self, rows, ceiling_tokens=70_000, harness_tokens=0):
+        self.runs += 1
+        source = self.dir / "src{}.jsonl".format(self.runs)
+        source.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        out = self.dir / "out{}.jsonl".format(self.runs)
+        archive = self.dir / "arch{}".format(self.runs)
+        result = oc.compact(
+            source, out, archive,
+            ceiling_tokens=ceiling_tokens,
+            harness={"harness_tokens": harness_tokens},
+            keep_recent_records=1,
+            stub_over_chars=300,
+            fold_prose=True,
+            pointer_source=str(source),
+        )
+        return result
+
+    def test_a_39k_estimate_with_a_95k_usage_is_not_not_needed(self):
+        rows = self.loaded_rows(
+            usage={
+                "input_tokens": 5_000,
+                "cache_read_input_tokens": 90_000,
+                "cache_creation_input_tokens": 0,
+            }
+        )
+        result = self.compact(rows)
+        report = result.report
+        self.assertEqual(report["real_context_tokens"], 95_000)
+        self.assertEqual(report["calibration_basis"], "usage:newest-assistant")
+        self.assertGreater(report["calibration_k"], 2.0)
+        self.assertAlmostEqual(
+            report["calibration_k"], round(95_000 / report["est_tokens_before"], 4), places=4
+        )
+        # chars/4 alone says "under the 70k ceiling": the old pass said
+        # not-needed and never compacted.  The real figure is 95k, so it must.
+        self.assertLess(report["est_tokens_before"], 70_000)
+        self.assertGreater(report["est_tokens_before"], 35_000)
+        self.assertNotEqual(result.reason, "no-elision-needed")
+        self.assertTrue(result.ok, result.reason)
+        self.assertTrue(report["ceiling_met"])
+        self.assertGreater(report["elided_blocks"], 0)
+        self.assertLessEqual(report["calibrated_total_reload_tokens"], 70_000)
+        self.assertGreaterEqual(report["calibrated_tokens_before"], 95_000)
+
+    def test_without_a_usage_record_chars_per_token_is_the_fallback(self):
+        rows = self.loaded_rows(usage=None)
+        result = self.compact(rows)
+        report = result.report
+        self.assertIsNone(report["real_context_tokens"])
+        self.assertEqual(report["calibration_basis"], "fallback:chars-per-token")
+        self.assertEqual(report["calibration_k"], 1.0)
+        # 39k under a 70k ceiling with nothing elidable: the legacy answer.
+        self.assertEqual(result.reason, "no-elision-needed")
+        self.assertLessEqual(report["total_reload_tokens"], 70_000)
+        self.assertEqual(
+            report["calibrated_total_reload_tokens"], report["total_reload_tokens"]
+        )
+
+    def test_a_usage_before_the_last_boundary_never_calibrates(self):
+        rows, boundary_position = boundary_rows(pre=2, post=2, pre_chars=400, post_chars=200)
+        for index, row in enumerate(rows):
+            message = row.get("message")
+            if index >= boundary_position:
+                continue
+            if isinstance(message, dict) and message.get("role") == "assistant":
+                message["usage"] = {"input_tokens": 300_000, "cache_read_input_tokens": 1}
+        result = self.compact(rows)
+        self.assertIsNone(result.report["real_context_tokens"])
+        self.assertEqual(result.report["calibration_basis"], "fallback:chars-per-token")
+
+
+class AppendedTailTests(unittest.TestCase):
+    """R-0070 (round 15): a pass finishes over records APPENDED mid-pass.
+
+    A mail-woken seat writes new records while the local pass runs.  When the
+    copy is still a byte-exact prefix of the source the new tail is carried
+    unchanged; a modified prefix still abandons.
+    """
+
+    SESSION = "123e4567-e89b-42d3-a456-426614174000"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+
+    def write(self, rows, name):
+        path = self.dir / name
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        return path
+
+    def compacted(self):
+        rows = chain_rows(length=10)
+        for row in rows:
+            row["sessionId"] = self.SESSION
+        source = self.write(rows, "src.jsonl")
+        copy = self.dir / "copy.jsonl"
+        copy.write_bytes(source.read_bytes())
+        out = self.dir / "compacted.jsonl"
+        result = oc.compact(
+            source, out, self.dir / "archive",
+            ceiling_tokens=1500, harness={"harness_tokens": 1000},
+            keep_recent_records=1, stub_over_chars=300, fold_prose=True,
+            pointer_source=str(source),
+        )
+        self.assertTrue(result.ok, result.reason)
+        return rows, source, copy, out
+
+    def appended(self, rows, count=3, session_id="99999999-9999-4999-8999-999999999999"):
+        tail = []
+        parent = rows[-1]["uuid"]
+        for index in range(count):
+            row = record(
+                "user" if index % 2 == 0 else "assistant",
+                "user" if index % 2 == 0 else "assistant",
+                [{"type": "text", "text": "appended %d " % index + "z" * 200}],
+                parent, sessionId=session_id,
+            )
+            tail.append(row)
+            parent = row["uuid"]
+        return tail
+
+    def test_appended_records_are_carried_unchanged_and_linked(self):
+        rows, source, copy, out = self.compacted()
+        kept = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
+        tail = self.appended(rows)
+        with source.open("a", encoding="utf-8") as handle:
+            for row in tail:
+                handle.write(json.dumps(row) + "\n")
+        check = oc.extend_compacted_with_appended_tail(out, copy, source)
+        self.assertTrue(check["ok"], check["reason"])
+        self.assertEqual(check["appended"], 3)
+        written = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(written[: len(kept)], kept)
+        self.assertEqual([row["uuid"] for row in written[len(kept):]], [row["uuid"] for row in tail])
+        for actual, expected in zip(written[len(kept):], tail):
+            # the tail is carried UNCHANGED, byte-exact in its text
+            self.assertEqual(actual["message"]["content"], expected["message"]["content"])
+            self.assertEqual(actual["type"], expected["type"])
+            self.assertEqual(actual["sessionId"], self.SESSION)
+        # linked to the compacted chain's last record
+        self.assertEqual(written[len(kept)]["parentUuid"], kept[-1]["uuid"])
+        chain = oc.parent_chain(written)
+        self.assertEqual(len(chain), len({row["uuid"] for row in written}))
+        self.assertEqual(chain[0], tail[-1]["uuid"])
+        # a second call for the same pass appends nothing twice
+        again = oc.extend_compacted_with_appended_tail(out, copy, source)
+        self.assertTrue(again["ok"], again["reason"])
+        self.assertEqual(again["appended"], 0)
+        self.assertEqual(len(oc.load_records(out)), len(kept) + 3)
+
+    def test_a_modified_prefix_still_abandons(self):
+        rows, source, copy, out = self.compacted()
+        before = out.read_bytes()
+        text = source.read_text(encoding="utf-8")
+        source.write_text("X" + text[1:], encoding="utf-8")
+        check = oc.extend_compacted_with_appended_tail(out, copy, source)
+        self.assertFalse(check["ok"])
+        self.assertEqual(check["reason"], "source-prefix-differs")
+        self.assertEqual(out.read_bytes(), before)
+
+    def test_an_unchanged_source_reports_nothing_to_carry(self):
+        _rows, source, copy, out = self.compacted()
+        check = oc.extend_compacted_with_appended_tail(out, copy, source)
+        self.assertTrue(check["ok"], check["reason"])
+        self.assertEqual(check["appended"], 0)
+        self.assertEqual(check["reason"], "source-unchanged")
 
 
 if __name__ == "__main__":
@@ -16996,6 +17510,105 @@ class Round12BusyReadingsAndTimingTests(AlarmLeakGuard):
         self.assertIsNone(owner.last_exit_dialog["choice"])
 
 
+class AppendedTailDuringPassTests(AlarmLeakGuard):
+    """R-0070 (round 15): records that arrive mid-pass no longer void the pass.
+
+    Bunta installed, verified and swapped three passes in one day, and every one
+    died at source-or-input-changed-before-stop because new mail landed while
+    the local pass ran.  When the copy is still a byte-exact prefix of the
+    source the tail is carried; a modified prefix still abandons.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "claude_warm_appended_tail")
+        cls.module = cls.warm._offline_compact_module()
+        assert cls.module is not None and cls.module.__file__ == str(MODULE)
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.tmp = Path(self.directory.name)
+        self.harness = Harness(
+            self.warm, self.tmp, mode="deterministic", usage_limit_until=time.time() + 600
+        )
+        self.addCleanup(self.harness.close)
+        self.tail_rows = []
+
+    def mutate_during_pass(self, mutate):
+        """Run the real engine, then let the seat's mail land mid-pass."""
+        real_compact = self.module.compact
+
+        def compact_with_new_mail(source, out, archive, **kwargs):
+            result = real_compact(source, out, archive, **kwargs)
+            mutate(self.harness.transcript)
+            return result
+
+        self.module.compact = compact_with_new_mail
+        self.addCleanup(lambda: setattr(self.module, "compact", real_compact))
+
+    def append_mail(self, transcript):
+        parent = self.harness.rows[-1]["uuid"]
+        for index in range(3):
+            uid = str(uuid.uuid4())
+            row = {
+                "type": "user" if index % 2 == 0 else "assistant",
+                "uuid": uid,
+                "parentUuid": parent,
+                "sessionId": SESSION,
+                "message": {
+                    "role": "user" if index % 2 == 0 else "assistant",
+                    "content": [{"type": "text", "text": "new mail %d " % index + "m" * 300}],
+                },
+            }
+            parent = uid
+            self.tail_rows.append(row)
+        with transcript.open("a", encoding="utf-8") as handle:
+            for row in self.tail_rows:
+                handle.write(json.dumps(row) + "\n")
+
+    def test_appended_records_install_with_the_tail_byte_exact_and_a_valid_chain(self):
+        self.mutate_during_pass(self.append_mail)
+        self.assertTrue(self.harness.obj.attempt(command="/compact", purpose="compact"))
+        installed = self.harness.installed_sessions()
+        self.assertEqual(len(installed), 1, installed)
+        new_session = installed[0].stem
+        records = [
+            json.loads(line) for line in installed[0].read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(len(records), len(self.harness.rows) + 3)
+        for actual, expected in zip(records[-3:], self.tail_rows):
+            self.assertEqual(actual["uuid"], expected["uuid"])
+            self.assertEqual(actual["message"]["content"], expected["message"]["content"])
+            self.assertEqual(actual["sessionId"], new_session)
+        self.assertEqual(records[-3]["parentUuid"], records[-4]["uuid"])
+        chain = self.module.parent_chain(records)
+        self.assertEqual(len(chain), len(records))
+        self.assertEqual(chain[0], self.tail_rows[-1]["uuid"])
+        self.assertIn("offline-compact:appended-tail", self.harness.obj.guard.names())
+        self.assertEqual(self.harness.obj.session_id, new_session)
+        self.assertEqual(self.harness.stops, 1)
+        self.assertEqual(read_written(self.harness.read_fd), b"")
+
+    def test_a_modified_prefix_abandons_as_before(self):
+        def tamper(transcript):
+            text = transcript.read_text(encoding="utf-8")
+            transcript.write_text(
+                text.replace("first line of output 0", "TAMPERED line of output 0", 1),
+                encoding="utf-8",
+            )
+
+        self.mutate_during_pass(tamper)
+        self.assertFalse(self.harness.obj.attempt(command="/compact", purpose="compact"))
+        self.assertEqual(self.harness.installed_sessions(), [])
+        failures = self.harness.obj.guard.find("offline-compact:failed")
+        self.assertTrue(failures, self.harness.obj.guard.events)
+        self.assertEqual(failures[-1]["reason"], "source-or-input-changed")
+        self.assertNotIn("offline-compact:appended-tail", self.harness.obj.guard.names())
+        self.assertEqual(self.harness.stops, 0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 #+END_SRC
@@ -18357,6 +18970,72 @@ def source_still_current(owner, source, digest, epoch):
         return selector is None or not selector.select(0)
     except (OSError, ValueError):
         return False
+
+
+def source_adoption_permitted(owner, epoch):
+    """Every source_still_current condition EXCEPT the byte digest itself.
+
+    R-0070 (round 15): a pass is re-applied over appended records, never
+    abandoned, but only while the seat is otherwise unchanged -- same session,
+    pid and timer generation, idle for compaction, no queued input, no draft and
+    a quiet PTY.  A seat in a live turn still abandons.
+    """
+    try:
+        if epoch != (owner.session_id, owner.pid, owner.timer_generation, owner._idle_anchor()):
+            return False
+        if not seat_idle_for_compaction(owner) or getattr(owner, "mailcortex_input_dirty", False):
+            return False
+        classifier = getattr(owner, "screen_classifier", None)
+        if classifier is None or classifier.prompt_input_state() != "empty":
+            return False
+        if not owner._pty_still_owned():
+            return False
+        selector = getattr(owner, "selector", None)
+        return selector is None or not selector.select(0)
+    except (OSError, ValueError):
+        return False
+
+
+def adopt_appended_tail(owner, module, source, copy_path, target, digest, epoch):
+    """Finish a pass whose only source change is APPENDED records (R-0070).
+
+    Bunta's seats installed, verified and swapped three passes in one day and
+    threw every one away at ``source-or-input-changed-before-stop`` because new
+    mail landed mid-pass.  When the copy is still a byte-exact prefix of the
+    source the cut is simply re-applied: the engine appends the new tail to
+    ``target`` (the compacted copy before install, the installed session after),
+    links it to the compacted chain and re-runs the identity and chain checks.
+
+    ``epoch`` None means "no owner gate" -- used after the child has already
+    been stopped for the relaunch, where no input can be admitted any more.
+    Returns (ok, new_digest, detail); a changed prefix still abandons.
+    """
+    detail = {"appended": 0, "reason": None}
+    import hashlib
+    try:
+        current = hashlib.sha256(pathlib.Path(source).read_bytes()).digest()
+    except OSError:
+        detail["reason"] = "source-unreadable"
+        return False, digest, detail
+    if current == digest:
+        # The gate said "changed" but the bytes have not: there is nothing to
+        # adopt, and the caller keeps its original refusal.
+        detail["reason"] = "digest-unchanged"
+        return False, digest, detail
+    if epoch is not None and not source_adoption_permitted(owner, epoch):
+        detail["reason"] = "gate-veto"
+        return False, digest, detail
+    try:
+        check = module.extend_compacted_with_appended_tail(target, copy_path, source)
+    except Exception as error:  # a broken adoption must never take the seat down
+        detail["reason"] = "extend-error:{}".format(type(error).__name__)
+        return False, digest, detail
+    detail["appended"] = int(check.get("appended") or 0)
+    detail["reason"] = check.get("reason")
+    detail["appended_uuids"] = list(check.get("appended_uuids") or [])
+    if not check.get("ok"):
+        return False, digest, detail
+    return True, current, detail
 
 
 def human_relocation_accepted(report) -> bool:
