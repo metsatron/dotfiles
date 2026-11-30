@@ -294,6 +294,13 @@ class WrapperTests(unittest.TestCase):
         self.assertIn("no row 9", out)
         self.assertIn("only unread mail, row 2", out)
 
+    def test_read_last_reopens_the_message_last_read(self):
+        fake = Fake()
+        run(self.mod, fake, "read next")
+        code, _ = run(self.mod, fake, "read last")
+        self.assertEqual(code, 0)
+        self.assertEqual([c for c in fake.calls if c[0] == "read"][-1], ["read", "aura@honey.helm", "222.2_b.kikin-kushi"])
+
     def test_a_message_id_opens_its_message(self):
         global INBOX
         fake = Fake()
