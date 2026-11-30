@@ -3501,13 +3501,14 @@ def extend_compacted_with_appended_tail(
 ) -> dict:
     """Re-apply a finished cut to records APPENDED after the copy (R-0070).
 
-    The compacted file keeps every uuid it had: the new tail is appended
-    UNCHANGED, oldest first, and its first record's ``parentUuid`` is pointed at
-    the compacted chain's last record, so a resume walks one continuous chain.
-    ``sessionId`` is rewritten to the compacted session's id, exactly as
-    ``install_as_session`` does.  The result is re-read and the chain, the
-    identity of the compacted prefix and uuid uniqueness are verified before
-    this returns ok; a broken result is reported, never shipped.
+    The compacted file keeps every record it had: the new tail is appended
+    verbatim, oldest first.  Every tail record attached to the copy's last
+    uuid is rewired to the compacted chain's tail; links between tail records
+    are left alone, so parallel tool records remain parallel.  UUID-less
+    non-message records are carried too.  The result is re-read and the chain,
+    parent resolution, identity of the compacted prefix and uuid uniqueness
+    are verified before this returns ok; a broken result is reported, never
+    shipped.
 
     Returns {"ok", "reason", "appended", "appended_uuids", "chain_length"}.
     A record already carried by the compacted file (a second call for the same
@@ -3527,6 +3528,7 @@ def extend_compacted_with_appended_tail(
         return report
     try:
         existing = load_records(compacted)
+        copied = load_records(copy_path)
     except (OSError, ValueError) as error:
         report["reason"] = "compacted-unreadable:{}".format(type(error).__name__)
         return report
@@ -3535,50 +3537,102 @@ def extend_compacted_with_appended_tail(
         if isinstance(record.get("uuid"), str) and record.get("uuid")
     ]
     existing_set = set(existing_uuids)
-    tail_uuids = [record.get("uuid") for record in tail]
-    already = 0
-    for value in tail_uuids:
-        if value in existing_set:
-            already += 1
-        else:
-            break
-    if already:
-        # What is already carried must be the compacted file's last records, in
-        # the source's order; anything else is a reordered source, not an append.
-        if existing_uuids[-already:] != tail_uuids[:already]:
-            report["reason"] = "tail-not-contiguous"
+    if len(existing_uuids) != len(existing_set):
+        report["reason"] = "compacted-duplicate-uuid"
+        return report
+    attachment_uuid = next(
+        (
+            record.get("uuid")
+            for record in reversed(copied)
+            if isinstance(record.get("uuid"), str) and record.get("uuid")
+        ),
+        None,
+    )
+    if attachment_uuid is None:
+        report["reason"] = "copy-no-uuid"
+        return report
+    if attachment_uuid not in existing_set:
+        report["reason"] = "attachment-not-in-compacted"
+        return report
+    try:
+        existing_chain = parent_chain(existing)
+    except ChainError as error:
+        report["reason"] = "compacted-chain-unverifiable:{}".format(error)
+        return report
+    if not existing_chain:
+        report["reason"] = "compacted-chain-empty"
+        return report
+    compacted_tail = existing_chain[0]
+
+    tail_uuids = [
+        record.get("uuid")
+        for record in tail
+        if isinstance(record.get("uuid"), str) and record.get("uuid")
+    ]
+    tail_uuid_set = set(tail_uuids)
+    if len(tail_uuids) != len(tail_uuid_set):
+        report["reason"] = "duplicate-tail-uuid"
+        return report
+    # On a second invocation, the current chain tail is already in the
+    # appended records.  Recover the original compacted-prefix tail from the
+    # first adopted attachment record so the suffix comparison is idempotent.
+    for record in tail:
+        value = record.get("uuid")
+        if (
+            record.get("parentUuid") == attachment_uuid
+            and isinstance(value, str)
+            and value in existing_set
+        ):
+            adopted = next(item for item in existing if item.get("uuid") == value)
+            parent = adopted.get("parentUuid")
+            if isinstance(parent, str) and parent in existing_set:
+                compacted_tail = parent
+                break
+    for record in tail:
+        if "parentUuid" not in record:
+            continue
+        parent = record.get("parentUuid")
+        if parent in (None, ""):
+            continue
+        if not isinstance(parent, str) or (
+            parent != attachment_uuid and parent not in tail_uuid_set
+        ):
+            report["reason"] = "tail-parent-unresolved"
             return report
-    pending = [dict(record) for record in tail[already:]]
+
+    # Build the exact form that will be written.  The only permitted mutation
+    # is the attachment-point rewire; session ids and uuid-less records remain
+    # as the source wrote them.
+    tail_output = [dict(record) for record in tail]
+    for record in tail_output:
+        if record.get("parentUuid") == attachment_uuid:
+            record["parentUuid"] = compacted_tail
+
+    # A second call must not duplicate a uuid-less progress/system record.  An
+    # exact suffix comparison handles those records as well as UUID-bearing
+    # siblings, while also proving the carried prefix stayed in source order.
+    already = 0
+    for count in range(min(len(tail_output), len(existing)), 0, -1):
+        if existing[-count:] == tail_output[:count]:
+            already = count
+            break
+    pending = tail_output[already:]
     if not pending:
         report.update(
             {
                 "ok": True,
                 "reason": reason or "no-new-complete-records",
-                "chain_length": len(existing_uuids),
+                "chain_length": len(existing_chain),
             }
         )
         return report
     pending_uuids = [record.get("uuid") for record in pending]
-    if any(not isinstance(value, str) or not value for value in pending_uuids):
-        report["reason"] = "tail-record-without-uuid"
-        return report
-    if existing_set & set(pending_uuids):
+    pending_uuid_set = {
+        value for value in pending_uuids if isinstance(value, str) and value
+    }
+    if existing_set & pending_uuid_set:
         report["reason"] = "duplicate-uuid"
         return report
-    for index in range(1, len(pending)):
-        if pending[index].get("parentUuid") != pending[index - 1].get("uuid"):
-            report["reason"] = "tail-chain-broken"
-            return report
-    if existing_uuids:
-        pending[0]["parentUuid"] = existing_uuids[-1]
-    session_id = None
-    for record in reversed(existing):
-        value = record.get("sessionId")
-        if isinstance(value, str) and value:
-            session_id = value
-            break
-    if session_id:
-        rewrite_session_id(pending, session_id)
     identities_before = identity_snapshot(existing)
     temporary = compacted.with_name("." + compacted.name + ".tail.tmp")
     try:
@@ -3604,17 +3658,35 @@ def extend_compacted_with_appended_tail(
     try:
         written = load_records(compacted)
         written_chain = parent_chain(written)
-        existing_chain = parent_chain(existing)
     except (OSError, ValueError, ChainError) as error:
         report["reason"] = "tail-chain-unverifiable:{}".format(type(error).__name__)
         return report
     if identity_snapshot(written[: len(existing)]) != identities_before:
         report["reason"] = "compacted-prefix-changed"
         return report
+    written_uuids = [
+        record.get("uuid")
+        for record in written
+        if isinstance(record.get("uuid"), str) and record.get("uuid")
+    ]
+    if len(written_uuids) != len(set(written_uuids)):
+        report["reason"] = "duplicate-uuid-after-write"
+        return report
     if not written_chain or written_chain[-len(existing_chain):] != existing_chain:
         report["reason"] = "tail-chain-not-linked"
         return report
-    if written_chain[: len(pending)] != list(reversed(pending_uuids)):
+    if not tail_output or written[-len(tail_output):] != tail_output:
+        report["reason"] = "tail-not-verbatim"
+        return report
+    written_uuid_set = set(written_uuids)
+    for record in written[-len(tail_output):]:
+        if "parentUuid" not in record:
+            continue
+        parent = record.get("parentUuid")
+        if parent not in (None, "") and parent not in written_uuid_set:
+            report["reason"] = "tail-parent-unresolved-after-write"
+            return report
+    if compacted_tail not in written_chain:
         report["reason"] = "tail-chain-mismatch"
         return report
     report.update(
@@ -3622,7 +3694,10 @@ def extend_compacted_with_appended_tail(
             "ok": True,
             "reason": None,
             "appended": len(pending),
-            "appended_uuids": list(pending_uuids),
+            "appended_uuids": [
+                value for value in pending_uuids
+                if isinstance(value, str) and value
+            ],
             "chain_length": len(written_chain),
         }
     )
