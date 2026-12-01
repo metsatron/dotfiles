@@ -3722,6 +3722,16 @@ def extend_compacted_with_appended_tail(
     if len(tail_uuids) != len(tail_uuid_set):
         report["reason"] = "duplicate-tail-uuid"
         return report
+    # A UUID from the immutable source copy cannot be a newly appended record.
+    # Reject it before overlap matching can mistake a repeated prefix row for
+    # an already-adopted tail and advance the supervisor's source fingerprint.
+    copied_uuid_set = {
+        record.get("uuid") for record in copied
+        if isinstance(record.get("uuid"), str) and record.get("uuid")
+    }
+    if copied_uuid_set & tail_uuid_set:
+        report["reason"] = "tail-uuid-reused-from-copy"
+        return report
     # On a second invocation, the current chain tail is already in the
     # appended records.  Recover the original compacted-prefix tail from the
     # first adopted attachment record so the suffix comparison is idempotent.
@@ -3772,6 +3782,17 @@ def extend_compacted_with_appended_tail(
     already = 0
     for count in range(min(len(tail_output), len(existing)), 0, -1):
         if existing[-count:] == tail_output[:count]:
+            # Equality alone cannot distinguish a new UUID-less progress row
+            # from a prior identical observation. Require an already-adopted
+            # tail-only UUID as a witness; ambiguous overlap must not silently
+            # discard input or certify a new source fingerprint as adopted.
+            if not any(
+                record.get("uuid") in tail_uuid_set
+                for record in tail_output[:count]
+                if isinstance(record.get("uuid"), str) and record.get("uuid")
+            ):
+                report["reason"] = "ambiguous-uuidless-tail-overlap"
+                return report
             already = count
             break
     pending = tail_output[already:]
