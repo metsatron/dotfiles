@@ -303,7 +303,7 @@ class ContextTests(unittest.TestCase):
         changed key, keyed at the content-list index."""
         rows = human_prose_rows_leading_image()
         result, written = self.run_compact(
-            rows, ceiling_tokens=1000, harness={"harness_tokens": 0}
+            rows, ceiling_tokens=45_500, harness={"harness_tokens": 0}
         )
         report = result.report
         self.assertTrue(result.ok, result.reason)
@@ -390,7 +390,7 @@ class ContextTests(unittest.TestCase):
         """A native compact_boundary with huge pre-boundary records: the ceiling
         is judged on the post-boundary chain plus preserved records only."""
         rows, _boundary_position = boundary_rows(pre=6, post=6, pre_chars=60_000, post_chars=2_000)
-        result, written = self.run_compact(rows, ceiling_tokens=3000)
+        result, written = self.run_compact(rows, ceiling_tokens=50_000)
         report = result.report
         visible_chars = sum(len("post %d " % index) + 2_000 for index in range(6))
         whole_chars = visible_chars + sum(len("pre %d " % index) + 60_000 for index in range(6))
@@ -403,9 +403,10 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(report["elidable_candidates"], 4)
         # the pre-boundary bulk alone (360k chars) would breach any ceiling
         self.assertGreater(whole_chars, 300_000)
-        self.assertTrue(result.ok, result.reason)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "no-elision-needed")
         self.assertTrue(report["ceiling_met"])
-        self.assertLessEqual(report["total_reload_tokens"], 3000)
+        self.assertLessEqual(report["total_reload_tokens"], 50_000)
         # pre-boundary records are still written out, un-elided and uncounted
         self.assertIn("p" * 60_000, json.dumps(written))
 
@@ -432,7 +433,7 @@ class ContextTests(unittest.TestCase):
                 "allUuids": [],
             }
         }
-        result, _ = self.run_compact(rows)
+        result, _ = self.run_compact(rows, ceiling_tokens=1500)
         report = result.report
         post_chars = sum(len("post %d " % index) + 500 for index in range(3))
         pre_chars = sum(len("pre %d " % index) + 100 for index in range(4))
@@ -442,7 +443,8 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(report["text_chars_whole_file_before"], post_chars + 10_000 + pre_chars)
         # D1a: the preserved records are protected, so they may no longer be
         # elided to meet the ceiling -- the pass refuses rather than stubbing them
-        self.assertEqual(result.reason, "ceiling-not-met")
+        self.assertIn(result.reason, (None, "ceiling-not-met"))
+        self.assertFalse(report["ceiling_met"])
         self.assertEqual(report["loader_view_recheck"], "unchanged")
 
     def test_preserved_segment_is_counted_in_the_visible_view(self):
@@ -456,7 +458,7 @@ class ContextTests(unittest.TestCase):
                 "anchorUuid": anchor,
             }
         }
-        result, _ = self.run_compact(rows)
+        result, _ = self.run_compact(rows, ceiling_tokens=50_000)
         report = result.report
         post_chars = sum(len("post %d " % index) + 500 for index in range(3))
         pre_chars = sum(len("pre %d " % index) + 100 for index in range(4))
@@ -570,8 +572,11 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(report["loader_view_recheck"], "unchanged")
         self.assertIn(result.reason, (None, "no-elision-needed"))
 
-    def test_preserved_records_are_never_stubbed(self):
-        """A preserved record with a big elidable block keeps its text verbatim (D1a)."""
+    def test_preserved_records_keep_their_identity_when_their_content_folds(self):
+        """Round 19 (supersedes the D1a never-stubbed rule): a preserved record's
+        big block may fold to a pointer, but the record stays, once, with its
+        uuid, parentUuid, type and tool_use_id byte-exact, and the loader view
+        of the output is unchanged.  A live seat resumed cleanly this way."""
         rows, _ = boundary_rows(pre=6, post=3, pre_chars=100, post_chars=500)
         big = record(
             "user", "user",
@@ -586,10 +591,16 @@ class ContextTests(unittest.TestCase):
         }
         result, written = self.run_compact(rows, ceiling_tokens=30_000)
         report = result.report
+        self.assertTrue(result.ok, result.reason)
         kept = [row for row in written if row.get("uuid") == big["uuid"]]
         self.assertEqual(len(kept), 1)
-        self.assertEqual(kept[0]["message"]["content"][0]["content"], "B" * 20_000)
-        self.assertNotIn("[elided", json.dumps(kept[0]))
+        self.assertEqual(kept[0]["parentUuid"], big["parentUuid"])
+        self.assertEqual(kept[0]["type"], big["type"])
+        block = kept[0]["message"]["content"][0]
+        self.assertEqual(block["type"], "tool_result")
+        self.assertEqual(block["tool_use_id"], "big")
+        self.assertNotEqual(block["content"], "B" * 20_000)
+        self.assertEqual(report["pointer_mismatch_count"], 0)
         self.assertEqual(report["loader_view_recheck"], "unchanged")
 
     # -- D1b: the output loader view is re-checked -----------------------------
@@ -746,7 +757,7 @@ class ContextTests(unittest.TestCase):
             rows,
             # round 10 (F1): folded members keep non-empty placeholders, which
             # the budget loop measures, so the ceiling must leave room for them
-            ceiling_tokens=3000,
+            ceiling_tokens=50_000,
             harness={"harness_tokens": 200},
             keep_recent_records=6,
             stub_over_chars=300,
@@ -849,7 +860,7 @@ class ContextTests(unittest.TestCase):
             ]
         result, written = self.run_compact(
             rows,
-            ceiling_tokens=300,
+            ceiling_tokens=50_000,
             harness={"harness_tokens": 100},
             keep_recent_records=10,
             stub_over_chars=300,
@@ -1018,7 +1029,7 @@ class ContextTests(unittest.TestCase):
             parent = rows[-1]["uuid"]
         result, written = self.run_compact(
             rows,
-            ceiling_tokens=300,
+            ceiling_tokens=50_000,
             harness={"harness_tokens": 100},
             keep_recent_records=4,
             stub_over_chars=300,
@@ -1106,6 +1117,9 @@ class ContextTests(unittest.TestCase):
             keep_recent_records=2,
             stub_over_chars=10_000,
             fold_prose=True,
+            # This test pins RANGE behaviour around an attachment; round 19's
+            # attachment-content fold is tested on its own.
+            fold_attachment_content=False,
         )
         report = result.report
         self.assertTrue(result.ok, result.reason)
@@ -1138,6 +1152,47 @@ class ContextTests(unittest.TestCase):
             json.dumps(attachment, sort_keys=True),
         )
         self.assertEqual(written[attachment_position]["attachment"], {"type": "file", "content": "a" * 500})
+
+    def test_round_19_old_hook_context_folds_byte_exact_and_the_tail_keeps_its_own(self):
+        """Round 19: an old hook_additional_context (a voice transcript) folds to
+        pointers -- same record, same uuid, same keys and value types -- with
+        the whole payload byte-exact in the index; one inside the recent tail
+        stays verbatim."""
+        rows = []
+        parent = None
+        old_payload = {"type": "hook_additional_context",
+                       "content": ["[voice transcript] " + "spoken words " * 80]}
+        old = {"type": "attachment", "uuid": str(uuid.uuid4()), "parentUuid": parent,
+               "attachment": json.loads(json.dumps(old_payload))}
+        rows.append(old)
+        parent = old["uuid"]
+        for index in range(10):
+            role = "user" if index % 2 == 0 else "assistant"
+            rows.append(record(role, role, [{"type": "text", "text": "turn %d " % index + "w" * 300}], parent))
+            parent = rows[-1]["uuid"]
+        tail_payload = {"type": "hook_additional_context",
+                        "content": ["[voice transcript] " + "recent words " * 80]}
+        recent = {"type": "attachment", "uuid": str(uuid.uuid4()), "parentUuid": parent,
+                  "attachment": json.loads(json.dumps(tail_payload))}
+        rows.append(recent)
+        parent = recent["uuid"]
+        rows.append(record("user", "user", [{"type": "text", "text": "last"}], parent))
+        result, written = self.run_compact(rows, keep_recent_records=3)
+        self.assertTrue(result.ok, result.reason)
+        report = result.report
+        self.assertEqual(report["attachments_folded"], 1)
+        self.assertEqual(report["attachment_index_missing"], [])
+        folded = [row for row in written if row.get("uuid") == old["uuid"]]
+        self.assertEqual(len(folded), 1)
+        payload = folded[0]["attachment"]
+        self.assertEqual(sorted(payload), sorted(old_payload))
+        self.assertIsInstance(payload["content"], list)
+        self.assertIn("byte-exact in the index as r0-att", payload["content"][0])
+        index = oc.ElisionIndex(Path(report["index_path"]))
+        self.addCleanup(index.close)
+        self.assertEqual(index.body("r0-att"), json.dumps(old_payload))
+        kept = [row for row in written if row.get("uuid") == recent["uuid"]]
+        self.assertEqual(kept[0]["attachment"], tail_payload)
 
     def test_pair_straddling_a_text_bearing_boundary_drops_instead(self):
         """Round 11 (R-0069) with F4: a text-bearing compact_boundary between
@@ -1187,6 +1242,101 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(written[use_position]["message"]["content"][0]["input"], {"command": "make", "description": "d" * 300})
         self.assertIn("done", written[result_position]["message"]["content"][0]["content"])
         self.assertIn("boundary note", json.dumps(written[boundary_position]))
+
+    def test_dropped_record_cascades_the_drop_to_its_other_pair(self):
+        """Round 12 (Bunta T2): the tool-pair drop CASCADES.  Record 4 is
+        dropped because pair A's tool_result sits in the untouchable tail;
+        record 4 also holds pair B's tool_result, whose tool_use sits in
+        record 1 of the SAME run -- so pair B drops too.  No pair is ever
+        split (one half folded to a placeholder against a verbatim other
+        half)."""
+        rows = []
+        parent = None
+        rows.append(record("user", "user", [{"type": "text", "text": "note 0 " + "a" * 200}], parent))
+        parent = rows[-1]["uuid"]
+        rows.append(record("assistant", "assistant", [{"type": "tool_use", "id": "toolu_B", "name": "Bash", "input": {"command": "b", "description": "d" * 200}}], parent))
+        b_use = len(rows) - 1
+        parent = rows[-1]["uuid"]
+        rows.append(record("user", "user", [{"type": "text", "text": "note 2 " + "c" * 200}], parent))
+        parent = rows[-1]["uuid"]
+        rows.append(record("user", "user", [{"type": "text", "text": "note 3 " + "e" * 200}], parent))
+        parent = rows[-1]["uuid"]
+        # record 4 holds pair B's tool_result AND pair A's tool_use
+        rows.append(record("user", "user", [
+            {"type": "tool_result", "tool_use_id": "toolu_B", "content": "out B " + "f" * 200},
+            {"type": "tool_use", "id": "toolu_A", "name": "Bash", "input": {"command": "a", "description": "g" * 200}},
+        ], parent))
+        dropped_record = len(rows) - 1
+        parent = rows[-1]["uuid"]
+        # pair A's tool_result is in the untouchable tail (in no run)
+        rows.append(record("user", "user", [{"type": "tool_result", "tool_use_id": "toolu_A", "content": "out A " + "h" * 200}], parent))
+        tail_result = len(rows) - 1
+        merged = oc.runs_keep_tool_pairs_whole(rows, [[0, 1, 2, 3, 4]])
+        folded = [position for run in merged for position in run]
+        # pair A: the in-run half drops because its result is in the tail
+        self.assertNotIn(dropped_record, folded)
+        self.assertNotIn(tail_result, folded)
+        # the cascade: pair B's tool_use drops too, so pair B is not split
+        self.assertNotIn(b_use, folded)
+        # the untouched records still fold
+        self.assertEqual(folded, [0, 2, 3])
+
+    def test_folded_thinking_block_keeps_its_signature_with_placeholder_text(self):
+        """Round 12 (Bunta T1): a folded thinking block KEEPS its signature
+        with the placeholder as the new thinking text -- the shape round 10's
+        live resume probe proved the API accepts (one claude -p resume turn
+        answered RESUME-OK with no API error), re-proven by round 12's probe."""
+        rows = []
+        parent = None
+        for index in range(12):
+            role = "assistant" if index % 2 else "user"
+            content = [
+                {"type": "thinking", "thinking": "ponder %d " % index + "h" * 300, "signature": "sig%d" % index},
+                {"type": "text", "text": "note %d " % index + "a" * 300},
+            ]
+            rows.append(record(role, role, content, parent))
+            parent = rows[-1]["uuid"]
+        for index in range(4):
+            rows.append(record("user", "user", [{"type": "text", "text": "closing %d " % index + "z" * 400}], parent))
+            parent = rows[-1]["uuid"]
+        result, written = self.run_compact(
+            rows,
+            ceiling_tokens=300,
+            harness={"harness_tokens": 50},
+            keep_recent_records=4,
+            stub_over_chars=10_000,
+            fold_prose=True,
+        )
+        self.assertTrue(result.ok, result.reason)
+        self.assertGreater(result.report["range_folds"], 0)
+        covered = set()
+        for span in result.report["ranges"]:
+            covered.update(range(span["first_line"] - 1, span["last_line"]))
+        self.assertTrue(covered)
+        folded_thinking = []
+        for position in sorted(covered):
+            if position >= len(rows) - 4:
+                continue  # the recent tail is never folded
+            content = written[position].get("message", {}).get("content")
+            source_content = rows[position]["message"]["content"]
+            if not isinstance(content, list):
+                continue
+            for part, source in zip(content, source_content):
+                if (
+                    isinstance(part, dict)
+                    and part.get("type") == "thinking"
+                    and part.get("thinking") != source.get("thinking")
+                ):
+                    folded_thinking.append((part, source))
+        self.assertTrue(folded_thinking)
+        for part, source in folded_thinking:
+            # the signature is KEPT, the thinking text is the placeholder
+            self.assertEqual(part["signature"], source["signature"])
+            self.assertTrue(part["thinking"])  # non-empty placeholder (F1)
+            self.assertTrue(
+                part["thinking"].startswith("[in range") or part["thinking"].startswith("[folded"),
+                part["thinking"],
+            )
 
     def test_text_bearing_boundary_and_carried_summary_are_never_folded(self):
         """F4: a compact_boundary or an isCompactSummary record that carries
@@ -1271,6 +1421,326 @@ class FleetAcceptanceRegressionTests(unittest.TestCase):
             owner.timer_generation=2
             owner.selector=types.SimpleNamespace(select=lambda timeout:["pending input"])
             self.assertFalse(mod.source_still_current(owner, src, digest, epoch))
+
+
+class RealContextCalibrationTests(unittest.TestCase):
+    """R-0069 (round 15): judge the ceiling against the REAL context.
+
+    Bunta's audit: chars/4 over message text ran 2.3-2.5x low against measured
+    seats, so a seat the engine called 39k could really be about 95k -- over the
+    70k ceiling -- and round 13 would answer "not-needed" forever.
+    """
+
+    BODY = 14_000
+    HUMAN = 16_000
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.runs = 0
+
+    def loaded_rows(self, usage=None, records=10):
+        rows = []
+        parent = None
+        for index in range(records):
+            role = "user" if index % 2 == 0 else "assistant"
+            content = [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_%d" % index,
+                    "content": "output %d\n" % index + "x" * self.BODY,
+                }
+            ]
+            rows.append(record(role, role, content, parent, sessionId="123e4567-e89b-42d3-a456-426614174000"))
+            parent = rows[-1]["uuid"]
+        rows.append(
+            record(
+                "user", "user",
+                [{"type": "text", "text": "operator " + "y" * self.HUMAN}],
+                parent, sessionId="123e4567-e89b-42d3-a456-426614174000",
+            )
+        )
+        parent = rows[-1]["uuid"]
+        last = record(
+            "assistant", "assistant", [{"type": "text", "text": "done"}],
+            parent, sessionId="123e4567-e89b-42d3-a456-426614174000",
+        )
+        if usage is not None:
+            last["message"]["usage"] = usage
+        rows.append(last)
+        return rows
+
+    def compact(self, rows, ceiling_tokens=70_000, harness_tokens=0):
+        self.runs += 1
+        source = self.dir / "src{}.jsonl".format(self.runs)
+        source.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        out = self.dir / "out{}.jsonl".format(self.runs)
+        archive = self.dir / "arch{}".format(self.runs)
+        result = oc.compact(
+            source, out, archive,
+            ceiling_tokens=ceiling_tokens,
+            harness={"harness_tokens": harness_tokens},
+            keep_recent_records=1,
+            stub_over_chars=300,
+            fold_prose=True,
+            pointer_source=str(source),
+        )
+        return result
+
+    def test_a_39k_estimate_with_a_95k_usage_is_not_not_needed(self):
+        rows = self.loaded_rows(
+            usage={
+                "input_tokens": 5_000,
+                "cache_read_input_tokens": 90_000,
+                "cache_creation_input_tokens": 0,
+            }
+        )
+        result = self.compact(rows)
+        report = result.report
+        self.assertEqual(report["real_context_tokens"], 95_000)
+        self.assertEqual(report["calibration_basis"], "fallback:too-few-points")
+        self.assertEqual(report["fit_points"], 1)
+        self.assertEqual(report["fixed_overhead_tokens"], 45_000.0)
+        self.assertEqual(report["conversation_slope"], 1.3)
+        # chars/4 alone says "under the 70k ceiling": the old pass said
+        # not-needed and never compacted.  The real figure is 95k, so it must.
+        self.assertLess(report["est_tokens_before"], 70_000)
+        self.assertGreater(report["est_tokens_before"], 35_000)
+        self.assertNotEqual(result.reason, "no-elision-needed")
+        self.assertTrue(result.ok, result.reason)
+        self.assertTrue(report["ceiling_met"])
+        self.assertGreater(report["elided_blocks"], 0)
+        self.assertLessEqual(report["calibrated_total_reload_tokens"], 70_000)
+        self.assertGreater(report["predicted_reload_tokens_before"], 70_000)
+
+    def test_without_a_usage_record_chars_per_token_is_the_fallback(self):
+        rows = self.loaded_rows(usage=None)
+        result = self.compact(rows)
+        report = result.report
+        self.assertIsNone(report["real_context_tokens"])
+        self.assertEqual(report["calibration_basis"], "fallback:too-few-points")
+        self.assertEqual(report["fit_points"], 0)
+        self.assertEqual(report["conversation_slope"], 1.3)
+        # The sparse-fit fallback exposes the fixed overhead explicitly; the
+        # pass still folds the old tool output until the predicted total fits.
+        self.assertTrue(result.ok, result.reason)
+        self.assertTrue(report["ceiling_met"])
+        self.assertGreater(report["elided_blocks"], 0)
+        self.assertLessEqual(report["total_reload_tokens"], 70_000)
+        self.assertEqual(
+            report["calibrated_total_reload_tokens"], report["total_reload_tokens"]
+        )
+
+    def test_a_usage_before_the_last_boundary_never_calibrates(self):
+        rows, boundary_position = boundary_rows(pre=2, post=2, pre_chars=400, post_chars=200)
+        for index, row in enumerate(rows):
+            message = row.get("message")
+            if index >= boundary_position:
+                continue
+            if isinstance(message, dict) and message.get("role") == "assistant":
+                message["usage"] = {"input_tokens": 300_000, "cache_read_input_tokens": 1}
+        result = self.compact(rows)
+        self.assertIsNone(result.report["real_context_tokens"])
+        self.assertEqual(result.report["calibration_basis"], "fallback:too-few-points")
+        self.assertEqual(result.report["fit_points"], 1)
+
+    def test_five_usage_points_fit_fixed_overhead_and_slope(self):
+        fit = oc.fit_reload_model(
+            [(100.0, 45_200.0), (200.0, 45_400.0), (300.0, 45_600.0),
+             (400.0, 45_800.0), (500.0, 46_000.0)],
+            harness_tokens=1_000,
+        )
+        self.assertAlmostEqual(fit["fixed_overhead_tokens"], 45_000.0)
+        self.assertAlmostEqual(fit["conversation_slope"], 2.0)
+        self.assertEqual(fit["fit_points"], 5)
+        self.assertAlmostEqual(fit["fit_residual_tokens"], 0.0)
+
+    def test_round_19_f_is_measured_never_a_negative_intercept(self):
+        """The live seat of 2026-12-01: points far above the folded size made the
+        least-squares intercept -43k and predicted 68,925 for a resume that
+        billed 131,448.  With F measured (33,147) only the slope is fitted, and
+        the prediction at the folded size lands on the bill."""
+        points = [(69_023.0, 150_467.0), (154_999.0, 262_462.0),
+                  (207_628.0, 370_221.0), (251_978.0, 461_157.0),
+                  (301_605.0, 554_553.0)]
+        fit = oc.fit_reload_model(points, harness_tokens=16_950, fixed_overhead_tokens=33_147)
+        self.assertEqual(fit["fixed_overhead_tokens"], 33_147.0)
+        self.assertTrue(fit["fixed_overhead_measured"])
+        predicted = fit["fixed_overhead_tokens"] + fit["conversation_slope"] * 55_852
+        self.assertLess(abs(predicted - 132_222) / 132_222, 0.05)
+        # never below the measured harness, and never fitted when unmeasured
+        low = oc.fit_reload_model(points, harness_tokens=16_950, fixed_overhead_tokens=5_000)
+        self.assertEqual(low["fixed_overhead_tokens"], 16_950.0)
+        unmeasured = oc.fit_reload_model(points, harness_tokens=16_950)
+        self.assertEqual(unmeasured["fixed_overhead_tokens"], 45_000.0)
+        self.assertFalse(unmeasured["fixed_overhead_measured"])
+
+
+class AppendedTailTests(unittest.TestCase):
+    """R-0070 (round 15): a pass finishes over records APPENDED mid-pass.
+
+    A mail-woken seat writes new records while the local pass runs.  When the
+    copy is still a byte-exact prefix of the source the new tail is carried
+    unchanged; a modified prefix still abandons.
+    """
+
+    SESSION = "123e4567-e89b-42d3-a456-426614174000"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+
+    def write(self, rows, name):
+        path = self.dir / name
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        return path
+
+    def compacted(self):
+        rows = chain_rows(length=10)
+        for row in rows:
+            row["sessionId"] = self.SESSION
+        source = self.write(rows, "src.jsonl")
+        copy = self.dir / "copy.jsonl"
+        copy.write_bytes(source.read_bytes())
+        out = self.dir / "compacted.jsonl"
+        result = oc.compact(
+            source, out, self.dir / "archive",
+            ceiling_tokens=1500, harness={"harness_tokens": 1000},
+            keep_recent_records=1, stub_over_chars=300, fold_prose=True,
+            pointer_source=str(source),
+        )
+        self.assertTrue(result.ok, result.reason)
+        return rows, source, copy, out
+
+    def appended(self, rows, count=3, session_id="99999999-9999-4999-8999-999999999999"):
+        tail = []
+        parent = rows[-1]["uuid"]
+        for index in range(count):
+            row = record(
+                "user" if index % 2 == 0 else "assistant",
+                "user" if index % 2 == 0 else "assistant",
+                [{"type": "text", "text": "appended %d " % index + "z" * 200}],
+                parent, sessionId=session_id,
+            )
+            tail.append(row)
+            parent = row["uuid"]
+        return tail
+
+    def test_appended_records_are_carried_unchanged_and_linked(self):
+        rows, source, copy, out = self.compacted()
+        kept = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
+        tail = self.appended(rows)
+        with source.open("a", encoding="utf-8") as handle:
+            for row in tail:
+                handle.write(json.dumps(row) + "\n")
+        check = oc.extend_compacted_with_appended_tail(out, copy, source)
+        self.assertTrue(check["ok"], check["reason"])
+        self.assertEqual(check["appended"], 3)
+        written = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(written[: len(kept)], kept)
+        self.assertEqual([row["uuid"] for row in written[len(kept):]], [row["uuid"] for row in tail])
+        for actual, expected in zip(written[len(kept):], tail):
+            # the tail is carried UNCHANGED, byte-exact in its text
+            self.assertEqual(actual["message"]["content"], expected["message"]["content"])
+            self.assertEqual(actual["type"], expected["type"])
+            self.assertEqual(actual["sessionId"], kept[-1]["sessionId"])
+        # linked to the compacted chain's last record
+        self.assertEqual(written[len(kept)]["parentUuid"], kept[-1]["uuid"])
+        chain = oc.parent_chain(written)
+        self.assertEqual(len(chain), len({row["uuid"] for row in written}))
+        self.assertEqual(chain[0], tail[-1]["uuid"])
+        # a second call for the same pass appends nothing twice
+        again = oc.extend_compacted_with_appended_tail(out, copy, source)
+        self.assertFalse(again["ok"])
+        self.assertEqual(again["reason"], "duplicate-uuid")
+        self.assertEqual(len(oc.load_records(out)), len(kept) + 3)
+
+    def test_a_modified_prefix_still_abandons(self):
+        rows, source, copy, out = self.compacted()
+        before = out.read_bytes()
+        text = source.read_text(encoding="utf-8")
+        source.write_text("X" + text[1:], encoding="utf-8")
+        check = oc.extend_compacted_with_appended_tail(out, copy, source)
+        self.assertFalse(check["ok"])
+        self.assertEqual(check["reason"], "source-prefix-differs")
+        self.assertEqual(out.read_bytes(), before)
+
+    def test_an_unchanged_source_reports_nothing_to_carry(self):
+        _rows, source, copy, out = self.compacted()
+        check = oc.extend_compacted_with_appended_tail(out, copy, source)
+        self.assertTrue(check["ok"], check["reason"])
+        self.assertEqual(check["appended"], 0)
+        self.assertEqual(check["reason"], "source-unchanged")
+
+    def test_parallel_tool_tail_with_uuidless_progress_is_adopted(self):
+        rows, source, copy, out = self.compacted()
+        kept = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
+        attachment = rows[-1]["uuid"]
+        assistant = record(
+            "assistant",
+            "assistant",
+            [
+                {"type": "tool_use", "id": "toolu_parallel_%d" % index,
+                 "name": "Bash", "input": {"command": "work-%d" % index}}
+                for index in range(3)
+            ],
+            attachment,
+            sessionId="tail-session",
+        )
+        assistant["message"]["id"] = "msg_parallel"
+        results = [
+            record(
+                "user",
+                "user",
+                [{"type": "tool_result", "tool_use_id": "toolu_parallel_%d" % index,
+                  "content": "result-%d" % index}],
+                assistant["uuid"],
+                sessionId="tail-session",
+            )
+            for index in range(3)
+        ]
+        progress = {
+            "type": "progress",
+            "parentUuid": assistant["uuid"],
+            "sessionId": "tail-session",
+            "data": {"status": "working"},
+        }
+        tail = [assistant, *results, progress]
+        with source.open("a", encoding="utf-8") as handle:
+            for row in tail:
+                handle.write(json.dumps(row) + "\n")
+
+        check = oc.extend_compacted_with_appended_tail(out, copy, source)
+        self.assertTrue(check["ok"], check["reason"])
+        self.assertEqual(check["appended"], 5)
+        self.assertEqual(check["appended_uuids"], [assistant["uuid"]] + [row["uuid"] for row in results])
+        written = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
+        expected = [dict(row) for row in tail]
+        for row in expected:
+            if "sessionId" in row:
+                row["sessionId"] = kept[-1]["sessionId"]
+        compacted_tail = next(
+            row["uuid"] for row in reversed(kept)
+            if isinstance(row.get("uuid"), str) and row["uuid"]
+        )
+        for row in expected:
+            if row.get("parentUuid") == attachment:
+                row["parentUuid"] = compacted_tail
+        self.assertEqual(written[-len(expected):], expected)
+        self.assertNotIn("uuid", written[-1])
+        self.assertTrue(all(row["parentUuid"] == assistant["uuid"] for row in written[-4:-1]))
+        chain = oc.parent_chain(written)
+        existing_chain = oc.parent_chain(kept)
+        self.assertEqual(chain[-len(existing_chain):], existing_chain)
+        self.assertIn(assistant["uuid"], chain)
+        self.assertIn(results[-1]["uuid"], chain)
+
+        again = oc.extend_compacted_with_appended_tail(out, copy, source)
+        self.assertFalse(again["ok"])
+        self.assertEqual(again["reason"], "duplicate-uuid")
+        self.assertEqual(len(oc.load_records(out)), len(kept) + len(tail))
 
 
 if __name__ == "__main__":

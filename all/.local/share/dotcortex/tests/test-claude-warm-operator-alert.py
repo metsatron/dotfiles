@@ -128,7 +128,7 @@ class OperatorAlertTests(unittest.TestCase):
         for event in ("offline-compact:failed",
                       "compaction-failed", "decider-compact-backoff", "channel-attach-failed"):
             self.assertIn(event, warm.OPERATOR_ALERT_EVENTS)
-        # the native fallback is gone: the offline engine is the only compaction
+        # The native fallback refuses quietly; it is not an operator alarm.
         self.assertNotIn("offline-compact:native-fallback", warm.OPERATOR_ALERT_EVENTS)
 
     def test_an_identical_repeat_is_ledgered_but_not_resent(self):
