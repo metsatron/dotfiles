@@ -1380,11 +1380,70 @@ class WatcherTests(unittest.TestCase):
         old = now - 5 * 86400
         os.utime(self.mailbox / "new" / "abandoned-1", (old, old))
         self.watcher.MAILCORTEX.write_handling_receipt("builder", mid, "handling_expired")
+        path = self.watcher.MAILCORTEX.receipt_path("builder", mid)
+        record = json.loads(path.read_text())
+        record.update(expired_at=old)
+        path.write_text(json.dumps(record))
         sent = []
         self.assertEqual(self.watcher.check_stale_lanes(self.registry, now,
                                                         lambda e: sent.append(e) or True), ["builder"])
         self.assertIn("expired without a reply", sent[0]["summary"])
         self.assertEqual(sent[0]["kind"], "mail_closure_stale")
+
+    def test_closure_counts_a_failed_reply_as_abandoned_mail(self):
+        # reply_state "failed" is an attempt, not an answer; the mail was never delivered to.
+        self.fresh_lane_state()
+        mid = "<failed-reply@test-host.helm>"
+        self.mail(mid, "failed-1")
+        now = 1_800_000_000
+        old = now - 5 * 86400
+        os.utime(self.mailbox / "new" / "failed-1", (old, old))
+        self.watcher.MAILCORTEX.write_handling_receipt("builder", mid, "handling_expired")
+        path = self.watcher.MAILCORTEX.receipt_path("builder", mid)
+        record = json.loads(path.read_text())
+        record.update(reply_state="failed", reply_body="", expired_at=old)
+        path.write_text(json.dumps(record))
+        sent = []
+        self.assertEqual(self.watcher.check_stale_lanes(self.registry, now,
+                                                        lambda e: sent.append(e) or True), ["builder"])
+        self.assertEqual(sent[0]["kind"], "mail_closure_stale")
+        self.assertIn("oldest 120h", sent[0]["summary"])
+
+    def test_closure_oldest_uses_expired_mail_too(self):
+        # A seat with only abandoned expired mail must not report "oldest 0h".
+        self.fresh_lane_state()
+        mid = "<expired-only@test-host.helm>"
+        self.mail(mid, "exp-only-1")
+        now = 1_800_000_000
+        old = now - 4 * 86400
+        os.utime(self.mailbox / "new" / "exp-only-1", (old, old))
+        self.watcher.MAILCORTEX.write_handling_receipt("builder", mid, "handling_expired")
+        path = self.watcher.MAILCORTEX.receipt_path("builder", mid)
+        record = json.loads(path.read_text())
+        record.update(expired_at=old)
+        path.write_text(json.dumps(record))
+        report = self.watcher.closure_report("builder", self.registry["seats"]["builder"], now)
+        self.assertEqual(report["expired_without_reply"], 1)
+        self.assertEqual(report["oldest"], 4 * 86400)
+
+    def test_pre_provenance_expired_batch_is_reported_once_not_per_seat(self):
+        # The one-off 2 Dec settlement wrote no expired_at; it is history, not new abandonment.
+        self.fresh_lane_state()
+        now = 1_800_000_000
+        old = now - 5 * 86400
+        for name, mid in (("legacy-1", "<legacy1@test-host.helm>"), ("legacy-2", "<legacy2@test-host.helm>")):
+            self.mail(mid, name)
+            os.utime(self.mailbox / "new" / name, (old, old))
+            self.watcher.MAILCORTEX.write_handling_receipt("builder", mid, "handling_expired")
+        sent = []
+        self.assertEqual(self.watcher.check_stale_lanes(self.registry, now, lambda e: sent.append(e) or True), [])
+        self.assertEqual(sent, [])
+        report = self.watcher.closure_report("builder", self.registry["seats"]["builder"], now)
+        self.assertEqual(report["legacy_expired"], 2)
+        self.assertEqual(report["expired_without_reply"], 0)
+        stored = json.loads((self.runtime / "stale-lanes.json").read_text())
+        self.assertEqual(stored["seats"]["builder"]["legacy"], 2)
+        self.assertEqual(stored["legacy_reported"], 2)
 
     def test_closure_state_is_cleared_when_the_seat_is_clean(self):
         # zero -> positive -> same count must alert again, so a clean pass forgets the episode.
@@ -1430,6 +1489,10 @@ class WatcherTests(unittest.TestCase):
             self.mail(mid, name)
             os.utime(self.mailbox / "new" / name, (old, old))
         self.watcher.MAILCORTEX.write_handling_receipt("builder", "<exp@test-host.helm>", "handling_expired")
+        expired_path = self.watcher.MAILCORTEX.receipt_path("builder", "<exp@test-host.helm>")
+        expired_record = json.loads(expired_path.read_text())
+        expired_record.update(expired_at=old)
+        expired_path.write_text(json.dumps(expired_record))
         self.watcher.MAILCORTEX.write_handling_receipt("builder", "<done2@test-host.helm>", "handling_completed")
         report = self.watcher.closure_report("builder", self.registry["seats"]["builder"], now)
         self.assertEqual(report["unclosed"], 1)
