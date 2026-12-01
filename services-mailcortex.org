@@ -824,7 +824,7 @@ def wake_reason(receipt: dict | None) -> tuple[str | None, bool]:
 
 
 def write_handling_receipt(seat: str, message_id: str, state: str,
-                           *, read_at: float | None = None) -> None:
+                           *, read_at: float | None = None, **extra: object) -> None:
     if state not in HANDLING_STATES:
         raise MailCortexError(f"unknown handling state: {state}")
     path = receipt_path(seat, message_id)
@@ -833,6 +833,11 @@ def write_handling_receipt(seat: str, message_id: str, state: str,
         "message_id": message_id, "wake_state": "manual",
     }
     current.update({"handling_state": state, "handling_updated_at": time.time()})
+    # Provenance for a policy settlement: when it happened and by which cutoff, so an
+    # audit can tell "a seat closed this" from "the fleet retired it".
+    for key, value in extra.items():
+        if value is not None:
+            current[key] = value
     # Rev 3 (wake-lane-defer-orphan A8, Ecco): the read transition is stamped as its own
     # fact, because a Maildir seen flag is current state and can never order a completion
     # against a read. First read wins: reading IS handling here, so a later re-read must
@@ -852,6 +857,7 @@ def receipt(args: argparse.Namespace) -> int:
     mailbox = mail_root() / "consorts" / args.seat
     wanted = args.message_id.strip().strip("<>").lower()
     match = None
+    filed_as = None
 
     def carried_header_id(path):
         # Header folding is legal and every seat's auto-reply writes it that
@@ -872,40 +878,51 @@ def receipt(args: argparse.Namespace) -> int:
             value = ""
         return str(value).strip().strip("<>").lower()
 
+    def receipt_for(identifier: str) -> dict:
+        return load_receipt(args.seat, f"<{identifier}>") or {}
+
     if wanted == "last":
-        # The short form every seat is told to use was documented from rev 3 and never
-        # implemented: it fell through to the id matcher and failed with "no mail with
-        # Message-ID 'last'", so a seat that followed its own wake prompt could close
-        # nothing and its mail was re-offered until the budget ran out. Maildir order is
-        # not a reading order, so "last" means the newest unhandled message by mtime.
-        chosen = None
+        # `read` already records handling_completed and moves the mail to cur/, so a seat
+        # that follows the wake exactly -- read, then close -- used to be told there was
+        # nothing to close, by a matcher that only looked in new/. Search both, prefer the
+        # message the seat actually read last, and answer "already closed" as success
+        # rather than as an error, because a second close of a closed mail is not a fault.
         candidates = []
-        for candidate in (mailbox / "new").glob("*"):
-            if candidate.name.startswith("."):
-                continue
-            try:
-                candidates.append((candidate.stat().st_mtime, candidate))
-            except OSError:
-                continue
-        for _, candidate in sorted(candidates, key=lambda pair: pair[0], reverse=True):
-            identifier = carried_header_id(candidate)
-            if not identifier:
-                continue
-            existing = load_receipt(args.seat, f"<{identifier}>") or {}
-            if existing.get("handling_state") in HANDLING_STATES:
-                continue
-            chosen = (candidate, identifier)
-            break
-        if chosen is None:
+        for sub in ("new", "cur"):
+            for candidate in (mailbox / sub).glob("*"):
+                if candidate.name.startswith("."):
+                    continue
+                identifier = carried_header_id(candidate)
+                if not identifier:
+                    continue
+                try:
+                    mtime = candidate.stat().st_mtime
+                except OSError:
+                    continue
+                receipt_row = receipt_for(identifier)
+                candidates.append({"path": candidate, "id": identifier, "mtime": mtime,
+                                   "state": receipt_row.get("handling_state"),
+                                   "read_at": receipt_row.get("read_at")})
+        unhandled = [row for row in candidates if row["state"] not in HANDLING_STATES]
+        if unhandled:
+            # mtime alone can pick a mail that arrived between the read and the close; the
+            # read transition is the better binding, and mtime breaks the tie.
+            unhandled.sort(key=lambda row: (row["read_at"] or 0, row["mtime"]), reverse=True)
+            chosen = unhandled[0]
+            match, filed_as = chosen["path"], f"<{chosen['id']}>"
+        else:
+            settled = [row for row in candidates if row["state"] in HANDLING_STATES]
+            if settled:
+                settled.sort(key=lambda row: row["mtime"], reverse=True)
+                newest = settled[0]
+                print(f"{args.seat}: mail {newest['id']} is already closed "
+                      f"({newest['state']}); nothing to do")
+                return 0
             raise MailCortexError(
-                f"no unhandled mail in {args.seat}'s new/ to receipt; "
-                "read the mailbox first, or pass the Message-ID"
+                f"no mail in {args.seat}'s mailbox to receipt; read the mailbox first, "
+                "or pass the Message-ID"
             )
-        match, wanted = chosen
-        filed_as = f"<{wanted}>"
-    else:
-        filed_as = args.message_id
-    if wanted and match is None:
+    elif wanted:
         for sub in ("new", "cur"):
             for candidate in (mailbox / sub).glob("*"):
                 if carried_header_id(candidate) == wanted:
@@ -917,21 +934,27 @@ def receipt(args: argparse.Namespace) -> int:
                     break
             if match:
                 break
-    if match is None:
-        raise MailCortexError(
-            f"no mail in {args.seat} with Message-ID {args.message_id!r}; "
-            "copy the id from the message header or file name, never rebuild it"
-        )
-    write_handling_receipt(args.seat, filed_as, args.state)
+        if match is None:
+            raise MailCortexError(
+                f"no mail in {args.seat} with Message-ID {args.message_id!r}; "
+                "copy the id from the message header or file name, never rebuild it"
+            )
+        filed_as = args.message_id
+    else:
+        raise MailCortexError("a receipt needs a Message-ID or the word last")
+
     if match.parent.name == "new":
-        # A receipt is evidence that the seat is done, so the mail leaves new/ at the
-        # same moment: otherwise the mailbox keeps advertising work that is finished and
-        # every human reading the inbox sees a backlog the ledger says is closed.
+        # A receipt claims the seat is done, so the mail leaves new/ in the same act. The
+        # move is part of the claim: if it fails, writing the receipt would leave a
+        # terminal record of work the mailbox still advertises, so report instead.
+        target = match.parent.parent / "cur" / (match.name + ":2,S")
         try:
-            seen = match.parent.parent / "cur" / (match.name + ":2,S")
-            os.replace(match, seen)
-        except OSError:
-            pass
+            os.replace(match, target)
+        except OSError as error:
+            raise MailCortexError(
+                f"cannot move {match.name} from new/ to cur/: {error}; receipt not written"
+            ) from error
+    write_handling_receipt(args.seat, filed_as, args.state)
     return 0
 
 
@@ -942,7 +965,13 @@ def expire(args: argparse.Namespace) -> int:
     newest of it: the queue never drains, and the operator watching a seat sees the same
     envelope arrive over and over. The alternative to deleting such mail is to record the
     truth -- it aged out unhandled -- move it out of new/, and stop waking anyone for it.
-    Dry run unless --apply, because this changes another seat's mailbox.
+
+    Expiry is terminal, so it also suppresses the lost-wake alarm that an unhandled
+    wake would otherwise raise. That is why it refuses three classes by default and
+    counts them instead of settling them silently: mail with an active wake (a delivery
+    in flight is not abandoned mail), mail with no parseable Date, and mail with no
+    Message-ID (which would move without any receipt to point at). Dry run unless
+    --apply, because this changes another seat's mailbox.
     """
     try:
         # `datetime` is the class in this module's namespace, not the module.
@@ -952,7 +981,8 @@ def expire(args: argparse.Namespace) -> int:
     mailbox = mail_root() / "consorts" / args.seat
     if not (mailbox / "new").is_dir():
         raise MailCortexError(f"maildir is not provisioned for {args.seat}: {mailbox}")
-    rows = []
+
+    settled_rows, active_rows, undated_rows, unidentified = [], [], [], []
     for path in sorted((mailbox / "new").glob("*")):
         if path.name.startswith("."):
             continue
@@ -960,34 +990,66 @@ def expire(args: argparse.Namespace) -> int:
             message = email.message_from_bytes(path.read_bytes(), policy=email.policy.compat32)
         except OSError:
             continue
-        stamp = message.get("Date")
+        identifier = str(message.get("Message-ID", "")).strip().strip("<>")
+        receipt_row = (load_receipt(args.seat, f"<{identifier}>") or {}) if identifier else {}
+        wake_state = receipt_row.get("wake_state")
         try:
-            when = email.utils.parsedate_to_datetime(str(stamp)).date()
+            when = email.utils.parsedate_to_datetime(str(message.get("Date"))).date()
         except (TypeError, ValueError):
             when = None
-        if when is None or when >= cutoff:
-            continue
-        rows.append((path, str(message.get("Message-ID", "")).strip().strip("<>"), when))
-    if not rows:
-        print(f"{args.seat}: nothing older than {cutoff.isoformat()} in new/")
-        return 0
-    for path, _mid, when in rows:
-        print(f"{when.isoformat()}  {path.name[:60]}")
-    print(f"{args.seat}: {len(rows)} message(s) older than {cutoff.isoformat()} would be settled")
+        row = (path, identifier, when, wake_state)
+        if not identifier:
+            unidentified.append(row)
+        elif wake_state in {"injected", "injecting", "delivery_unknown", "queued"} and not args.include_active:
+            active_rows.append(row)
+        elif when is None:
+            undated_rows.append(row)
+        elif when < cutoff:
+            settled_rows.append(row)
+
+    def describe(row):
+        path, _identifier, when, wake_state = row
+        stamp = when.isoformat() if when else "undated"
+        return f"{stamp}  wake={wake_state or 'none'}  {path.name[:56]}"
+
+    for row in settled_rows:
+        print(describe(row))
+    print(f"{args.seat}: {len(settled_rows)} message(s) older than {cutoff.isoformat()} would be settled")
+    if undated_rows:
+        print(f"{args.seat}: {len(undated_rows)} undated message(s) left in new/ "
+              + ("(settling: --undated)" if args.undated else "(skipped; pass --undated to settle by file mtime)"))
+        for row in undated_rows:
+            print("  " + describe(row))
+    if active_rows:
+        print(f"{args.seat}: {len(active_rows)} message(s) with an active wake left alone "
+              "(pass --include-active to settle a delivery already in flight)")
+        for row in active_rows:
+            print("  " + describe(row))
+    if unidentified:
+        print(f"{args.seat}: {len(unidentified)} message(s) with no Message-ID left in new/ "
+              "(a move would leave no receipt to point at)")
+        for row in unidentified:
+            print("  " + describe(row))
+
     if not args.apply:
         print("dry run; pass --apply to record handling_expired and move them to cur/")
         return 0
+
     settled = 0
-    for path, mid, _when in rows:
-        if mid:
-            write_handling_receipt(args.seat, f"<{mid}>", "handling_expired")
+    for path, identifier, when, _wake in settled_rows + (undated_rows if args.undated else []):
+        # Receipt first, then move: if the move fails the receipt is corrected by the next
+        # run, whereas a move with no receipt would be a silent settlement.
+        write_handling_receipt(args.seat, f"<{identifier}>", "handling_expired",
+                               expired_at=time.time(), expired_before=cutoff.isoformat(),
+                               expired_by_wake=(when.isoformat() if when else "file-mtime"))
         try:
             os.replace(path, mailbox / "cur" / (path.name + ":2,S"))
-        except OSError:
+        except OSError as error:
+            print(f"{args.seat}: cannot move {path.name}: {error}", file=sys.stderr)
             continue
         settled += 1
     print(f"{args.seat}: {settled} settled as handling_expired")
-    return 0
+    return 0 if settled == len(settled_rows) + (len(undated_rows) if args.undated else 0) else 1
 
 
 def address_maildir(address: str) -> Path:
@@ -1426,6 +1488,10 @@ def build_parser() -> argparse.ArgumentParser:
     expire_parser.add_argument("seat", type=validate_component)
     expire_parser.add_argument("--before", required=True, help="YYYY-MM-DD; mail dated before it")
     expire_parser.add_argument("--apply", action="store_true")
+    expire_parser.add_argument("--undated", action="store_true",
+                               help="also settle mail with no parseable Date, by file mtime")
+    expire_parser.add_argument("--include-active", action="store_true",
+                               help="also settle mail whose wake is still in flight")
     expire_parser.set_defaults(function=expire)
 
     bbs = subparsers.add_parser("bbs", help="read or post BBS records")
