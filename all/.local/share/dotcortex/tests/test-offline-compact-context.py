@@ -1194,6 +1194,88 @@ class ContextTests(unittest.TestCase):
         kept = [row for row in written if row.get("uuid") == recent["uuid"]]
         self.assertEqual(kept[0]["attachment"], tail_payload)
 
+    def _round_20_attachment_pass(self, payload):
+        """A native-shaped old attachment plus foldable prose, on a copy only."""
+        rows = [{"type": "attachment", "uuid": str(uuid.uuid4()),
+                 "parentUuid": None, "attachment": json.loads(json.dumps(payload))}]
+        for index in range(10):
+            role = "user" if index % 2 == 0 else "assistant"
+            rows.append(record(role, role, [{"type": "text", "text": "turn " + "w" * 600}], rows[-1]["uuid"]))
+        result, written = self.run_compact(
+            rows, keep_recent_records=2, fold_prose=True, fold_attachment_content=True,
+        )
+        self.assertTrue(result.ok or result.reason == "no-elision-needed", result.reason)
+        actual = next(row["attachment"] for row in written if row.get("uuid") == rows[0]["uuid"])
+        return result, actual
+
+    def test_round_20_native_image_and_pdf_attachments_keep_encoded_bytes(self):
+        """Native file content has type image/pdf and file.base64, not prose."""
+        import base64
+        import struct
+        import zlib
+        def chunk(kind, data):
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xffffffff)
+        pixels = b"".join(b"\0" + bytes((x * 37 + y * 17) % 256 for x in range(48)) for y in range(16))
+        png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 16, 16, 8, 2, 0, 0, 0))
+               + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b""))
+        pdf = b"%PDF-1.4\n%" + b"native-shape regression " * 40 + b"\n%%EOF\n"
+        for kind, data in (("image", png), ("pdf", pdf)):
+            with self.subTest(kind=kind):
+                encoded = base64.b64encode(data).decode("ascii")
+                self.assertGreater(len(encoded), oc.ATTACHMENT_FOLD_MIN_CHARS)
+                payload = {"type": "file", "filename": "/tmp/" + "path/" * 60 + "attachment",
+                           "displayPath": "display/" * 40,
+                           "content": {"type": kind, "file": {"base64": encoded,
+                               "type": "image/png" if kind == "image" else "application/pdf",
+                               "originalSize": len(data)}}}
+                result, actual = self._round_20_attachment_pass(payload)
+                self.assertEqual(actual, payload)
+                self.assertEqual(base64.b64decode(actual["content"]["file"]["base64"], validate=True), data)
+                self.assertEqual(result.report["attachments_folded"], 0)
+
+    def test_round_20_text_file_folds_only_documented_text(self):
+        payload = {"type": "file", "filename": "/tmp/" + "long/" * 60 + "notes.txt",
+                   "content": {"type": "text", "file": {"filePath": "/tmp/" + "long/" * 60 + "notes.txt",
+                       "content": "plain file words " * 100, "numLines": 100,
+                       "base64": "encoded-metadata" * 50}}, "identity": "id" * 150}
+        result, actual = self._round_20_attachment_pass(payload)
+        self.assertIn("byte-exact in the index", actual["content"]["file"]["content"])
+        restored = json.loads(json.dumps(actual))
+        restored["content"]["file"]["content"] = payload["content"]["file"]["content"]
+        self.assertEqual(restored, payload)
+        self.assertEqual(result.report["attachment_index_missing"], [])
+        index = oc.ElisionIndex(Path(result.report["index_path"]))
+        self.addCleanup(index.close)
+        self.assertEqual(index.body("r0-att"), json.dumps(payload))
+
+    def test_round_20_notebook_folds_source_and_output_text_only(self):
+        payload = {"type": "file", "filename": "notebook.ipynb", "content": {"type": "notebook", "file": {
+            "filePath": "/tmp/" + "long/" * 60 + "notebook.ipynb", "cells": [{
+                "source": "source words " * 100, "cell_type": "code", "id": "cell-id" * 50,
+                "outputs": [{"text": ["output words " * 100], "data": {"image/png": "encoded" * 100},
+                             "output_type": "display_data"}]}]}}}
+        result, actual = self._round_20_attachment_pass(payload)
+        cell = actual["content"]["file"]["cells"][0]
+        self.assertIn("byte-exact in the index", cell["source"])
+        self.assertIn("byte-exact in the index", cell["outputs"][0]["text"][0])
+        cell["source"] = payload["content"]["file"]["cells"][0]["source"]
+        cell["outputs"][0]["text"] = payload["content"]["file"]["cells"][0]["outputs"][0]["text"]
+        self.assertEqual(actual, payload)
+        self.assertEqual(result.report["attachments_folded"], 1)
+
+    def test_round_20_hook_metadata_and_unknown_shapes_stay_exact(self):
+        stub = "[folded known prose]"
+        payload = {"type": "hook_additional_context", "content": ["voice words " * 100],
+                   "hookName": "hook-name" * 50, "toolUseID": "identity" * 50}
+        actual = oc.fold_attachment_payload(payload, stub)
+        self.assertEqual(actual, {**payload, "content": [stub]})
+        for unknown in (
+            {"type": "file", "content": {"type": "new-format", "text": "keep" * 200}},
+            {"type": "hook_additional_context", "content": {"data": "keep" * 200}},
+            {"type": "future-attachment", "content": "keep" * 200},
+        ):
+            self.assertEqual(oc.fold_attachment_payload(unknown, stub), unknown)
+
     def test_pair_straddling_a_text_bearing_boundary_drops_instead(self):
         """Round 11 (R-0069) with F4: a text-bearing compact_boundary between
         the halves is a HARD barrier -- the edge never moves across it, so
@@ -1652,9 +1734,11 @@ class AppendedTailTests(unittest.TestCase):
         self.assertEqual(len(chain), len({row["uuid"] for row in written}))
         self.assertEqual(chain[0], tail[-1]["uuid"])
         # a second call for the same pass appends nothing twice
+        once = out.read_bytes()
         again = oc.extend_compacted_with_appended_tail(out, copy, source)
-        self.assertFalse(again["ok"])
-        self.assertEqual(again["reason"], "duplicate-uuid")
+        self.assertTrue(again["ok"], again["reason"])
+        self.assertEqual(again["appended"], 0)
+        self.assertEqual(out.read_bytes(), once)
         self.assertEqual(len(oc.load_records(out)), len(kept) + 3)
 
     def test_a_modified_prefix_still_abandons(self):
@@ -1737,9 +1821,11 @@ class AppendedTailTests(unittest.TestCase):
         self.assertIn(assistant["uuid"], chain)
         self.assertIn(results[-1]["uuid"], chain)
 
+        once = out.read_bytes()
         again = oc.extend_compacted_with_appended_tail(out, copy, source)
-        self.assertFalse(again["ok"])
-        self.assertEqual(again["reason"], "duplicate-uuid")
+        self.assertTrue(again["ok"], again["reason"])
+        self.assertEqual(again["appended"], 0)
+        self.assertEqual(out.read_bytes(), once)
         self.assertEqual(len(oc.load_records(out)), len(kept) + len(tail))
 
 
