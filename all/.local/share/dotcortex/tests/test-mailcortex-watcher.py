@@ -1382,6 +1382,18 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual(report["expired"], 1)
         self.assertEqual(report["handled"], 1)
 
+    def test_closure_alert_ignores_mail_from_before_the_closure_contract(self):
+        # No seat was told to write a handling receipt before the contract existed, so old mail
+        # with no receipt is not evidence of a fault. The floor keeps the alarm honest.
+        self.fresh_lane_state()
+        mid = "<ancient@test-host.helm>"
+        self.mail(mid, "ancient-1")
+        now = 1_800_000_000
+        ancient = self.watcher.CLOSURE_FLOOR - 10 * 86400
+        os.utime(self.mailbox / "new" / "ancient-1", (ancient, ancient))
+        self.watcher.MAILCORTEX.write_wake_receipt("builder", mid, "injected", wake_updated_at=ancient)
+        self.assertEqual(self.watcher.check_stale_lanes(self.registry, now, lambda e: True), [])
+
     def test_closure_alert_is_quiet_until_mail_is_three_days_old(self):
         self.fresh_lane_state()
         mid = "<fresh-unclosed@test-host.helm>"
