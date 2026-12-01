@@ -283,14 +283,10 @@ LEDGER_ATTACHMENT_TYPES = frozenset(
     }
 )
 
-# Round 19: attachments that can carry a human word or a file body are never
-# DROPPED (above), but outside the recent tail their long strings may be
-# FOLDED: the whole payload goes byte-exact into the index under r<pos>-att,
-# and each string longer than ATTACHMENT_FOLD_MIN_CHARS becomes one pointer.
-# The payload keeps its keys, nesting and value types, so Claude Code renders
-# it exactly as before, only shorter.  Measured on a real seat: old voice
-# transcripts in hook_additional_context and file bodies were about 45k chars
-# of an under-ceiling floor.
+# Only native plain-text fields may become archive pointers. File attachments
+# also carry image/PDF base64, paths and structural metadata: preserving JSON
+# value types alone does not preserve their native meaning (round-19 review).
+# Whole payloads are archived first; fields outside the allowlist stay exact.
 FOLDABLE_ATTACHMENT_TYPES = frozenset({"hook_additional_context", "file"})
 ATTACHMENT_FOLD_MIN_CHARS = 200
 ATTACHMENT_FOLD_STUB = (
@@ -300,15 +296,55 @@ ATTACHMENT_FOLD_STUB = (
 
 
 def fold_attachment_payload(payload, stub: str, min_chars: int = ATTACHMENT_FOLD_MIN_CHARS):
-    """A copy of ``payload`` with every string longer than ``min_chars`` replaced
-    by ``stub``; keys, nesting and value types are kept."""
-    if isinstance(payload, dict):
-        return {key: fold_attachment_payload(value, stub, min_chars) for key, value in payload.items()}
-    if isinstance(payload, list):
-        return [fold_attachment_payload(value, stub, min_chars) for value in payload]
-    if isinstance(payload, str) and len(payload) > min_chars:
-        return stub
-    return payload
+    """Copy and fold documented native text fields, never arbitrary strings.
+
+    Native paths: hook_additional_context.content[*], file.content.file.content
+    (text), and notebook file.cells[*].source / outputs[*].text. Encoded image,
+    PDF and notebook display data, identities, paths and unknown shapes remain
+    verbatim. The caller archives the complete original before using this copy.
+    """
+    def text(value):
+        if isinstance(value, str):
+            return stub if len(value) > min_chars else value
+        if isinstance(value, list) and all(isinstance(part, str) for part in value):
+            return [stub if len(part) > min_chars else part for part in value]
+        return value
+
+    if not isinstance(payload, dict):
+        return payload
+    if payload.get("type") == "hook_additional_context":
+        content = payload.get("content")
+        if not isinstance(content, list) or not all(isinstance(part, str) for part in content):
+            return payload
+        return {**payload, "content": text(content)}
+    if payload.get("type") != "file":
+        return payload
+    content = payload.get("content")
+    if not isinstance(content, dict) or not isinstance(content.get("file"), dict):
+        return payload
+    file = content["file"]
+    if content.get("type") == "text" and isinstance(file.get("content"), str):
+        folded_file = {**file, "content": text(file["content"])}
+    elif content.get("type") == "notebook" and isinstance(file.get("cells"), list):
+        cells = []
+        for cell in file["cells"]:
+            if not isinstance(cell, dict):
+                cells.append(cell)
+                continue
+            folded_cell = dict(cell)
+            if "source" in cell:
+                folded_cell["source"] = text(cell["source"])
+            if isinstance(cell.get("outputs"), list):
+                folded_cell["outputs"] = [
+                    {**output, "text": text(output["text"])}
+                    if isinstance(output, dict) and "text" in output else output
+                    for output in cell["outputs"]
+                ]
+            cells.append(folded_cell)
+        folded_file = {**file, "cells": cells}
+    else:
+        return payload
+    return {**payload, "content": {**content, "file": folded_file}}
 
 
 def attachment_payload(record: dict) -> dict | None:
@@ -2743,10 +2779,9 @@ def compact(
     # human words, so attachment folding follows fold_prose unless a caller
     # sets it explicitly.
     if fold_attachment_content is None:
-        # HelmAstra's round-19 land-safety FAIL (2026-12-02): the attachment
-        # fold replaces EVERY long string, including encoded image/PDF data
-        # and structural fields, which can break a resume.  Off by default
-        # until it folds only documented plain-text payload fields.
+        # Keep the round-19 emergency safeguard: the shape-safe implementation
+        # is available by explicit opt-in, but this repair alone does not enable
+        # it automatically on live seats. Adoption remains a separate gate.
         fold_attachment_content = False
 
     # Round 19: old FOLDABLE_ATTACHMENT_TYPES records outside the recent tail
@@ -3714,10 +3749,19 @@ def extend_compacted_with_appended_tail(
             report["reason"] = "tail-parent-unresolved"
             return report
 
-    # Build the exact form that will be written.  The only permitted mutation
-    # is the attachment-point rewire; session ids and uuid-less records remain
-    # as the source wrote them.
+    # Normalize the copied tail to the installed session BEFORE suffix
+    # comparison. Otherwise a safe retry compares old source ids with the new
+    # installed id and falsely reports duplicate-uuid. Source records and all
+    # non-session metadata remain untouched except the attachment-point rewire.
     tail_output = [dict(record) for record in tail]
+    session_id = None
+    for record in reversed(existing):
+        value = record.get("sessionId")
+        if isinstance(value, str) and value:
+            session_id = value
+            break
+    if session_id:
+        rewrite_session_id(tail_output, session_id)
     for record in tail_output:
         if record.get("parentUuid") == attachment_uuid:
             record["parentUuid"] = compacted_tail
@@ -3747,17 +3791,6 @@ def extend_compacted_with_appended_tail(
     if existing_set & pending_uuid_set:
         report["reason"] = "duplicate-uuid"
         return report
-    # Bunta's round-18 land-safety review: the installed file is a NEW
-    # session uuid, so the adopted tail must carry it too (metadata only;
-    # the chain is untouched).  Round 15 had this; round 17 dropped it.
-    session_id = None
-    for record in reversed(existing):
-        value = record.get("sessionId")
-        if isinstance(value, str) and value:
-            session_id = value
-            break
-    if session_id:
-        rewrite_session_id(pending, session_id)
     identities_before = identity_snapshot(existing)
     temporary = compacted.with_name("." + compacted.name + ".tail.tmp")
     try:
