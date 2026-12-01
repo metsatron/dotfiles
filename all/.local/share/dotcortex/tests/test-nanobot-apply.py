@@ -19,7 +19,8 @@ APPLY = REPO / "linux/.local/bin/nanobot-apply"
 HEALTH = REPO / "linux/.local/bin/nanobot-health"
 MANAGED = ("agent/autocompact.py", "channels/telegram/runtime.py", "agent/tools/execution.py",
            "agent/tools/registry.py", "agent/loop.py", "cli/gateway_runtime.py",
-           "providers/base.py", "agent/tools/search_isolation.py")
+           "providers/base.py", "providers/factory.py", "providers/openai_compat_provider.py",
+           "agent/tools/search_isolation.py")
 
 class ApplyTest(unittest.TestCase):
     def setUp(self):
@@ -46,7 +47,7 @@ class ApplyTest(unittest.TestCase):
         self.inputs = self.root / "inputs"
         self.inputs.mkdir()
         self.patches=[]
-        for name in ("cache-policy","voice-reply","tool-isolation","idle-prompt"):
+        for name in ("cache-policy","voice-reply","tool-isolation","idle-prompt","mistral-compat"):
             p=self.inputs / (name+".patch")
             shutil.copyfile(REPO / ("all/.bots/patches/nanobot-"+name+".patch"),p)
             self.patches.append(p)
@@ -88,6 +89,7 @@ class ApplyTest(unittest.TestCase):
             NANOBOT_CONFIG_DIR=str(self.config.parent),NANOBOT_CONFIG=str(self.config),NANOBOT_CONFIG_TEMPLATE=str(self.template),
             NANOBOT_SOURCE_ARCHIVE=str(ARCHIVE),NANOBOT_CACHE_POLICY_PATCH=str(self.patches[0]),NANOBOT_VOICE_REPLY_PATCH=str(self.patches[1]),
             NANOBOT_TOOL_PATCH=str(self.patches[2]),NANOBOT_IDLE_PROMPT_PATCH=str(self.patches[3]),
+            NANOBOT_MISTRAL_PATCH=str(self.patches[4]),
             NANOBOT_SEARCH_ISOLATION=str(self.seam),FIXTURE_SITE=str(self.site),
             FIXTURE_PRISTINE=str(self.package),FIXTURE_INSTALLER_LOG=str(self.log),PYTHONDONTWRITEBYTECODE="1")
         self.env.pop("FIXTURE_DRIFT_INPUT",None)
