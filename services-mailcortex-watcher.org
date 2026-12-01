@@ -3108,6 +3108,12 @@ STALE_AFTER_SECONDS = 6 * 3600
 STALE_QUEUED_SECONDS = 30 * 60
 STALE_CHECK_SECONDS = 300
 STALE_REALERT_SECONDS = 24 * 3600
+
+# Mail a seat has held this long with no terminal handling is not a delivery fault -- it was
+# delivered. It is a closure fault, and nothing watched for it: on 2026-12-01 Ecco had 182
+# unanswered mails whose wakes were all "injected" and whose handling state was null, while
+# every stale-lane check passed because an injected wake counted as delivery.
+CLOSURE_AFTER_SECONDS = 3 * 86400
 HERALD = Path.home() / "HelmCortex/FORGE/bin/timeark-herald-dispatch"
 
 
@@ -3212,6 +3218,78 @@ def stale_lane_event(seat: str, record: dict, stale: list[tuple[float, str]], re
         "evidence": {"basis": "mailbox_receipts", "source_ref": "mailcortex:seat-watcher", "sha256": condition},
         "summary": (f"{len(stale)} mail(s) waiting with no wake and no handling receipt; the oldest is "
                     f"{oldest_hours} hours old; transport {record['transport']}")[:180],
+        "severity": "warning",
+    }
+
+
+def closure_report(seat: str, record: dict, now: float) -> dict:
+    """Mail older than CLOSURE_AFTER_SECONDS with no terminal handling receipt.
+
+    Counts `new/` and `cur/`: a receipt moves mail to `cur/`, so a message a seat read and
+    never closed is only visible there. `handling_expired` is not unclosed mail -- it was
+    settled by policy -- but its share is reported, because a lane that only ever closes by
+    expiry is a lane that is not closing anything.
+    """
+    report = {"unclosed": 0, "expired": 0, "handled": 0, "oldest": 0.0, "ids": []}
+    mailbox = MAILCORTEX.mail_root() / record["mailbox"]
+    for sub in ("new", "cur"):
+        try:
+            paths = list((mailbox / sub).iterdir())
+        except OSError:
+            continue
+        for path in paths:
+            if not path.is_file() or path.is_symlink() or path.name.startswith("."):
+                continue
+            try:
+                mtime = path.stat().st_mtime
+            except OSError:
+                continue
+            if now - mtime < CLOSURE_AFTER_SECONDS:
+                continue
+            try:
+                mid = message_id(path)
+                receipt = safe_receipt(seat, mid)
+            except (OSError, WatcherError):
+                report["unclosed"] += 1
+                report["oldest"] = max(report["oldest"], now - mtime)
+                continue
+            state = (receipt or {}).get("handling_state")
+            if state in TERMINAL_HANDLING_STATES:
+                if state == "handling_expired":
+                    report["expired"] += 1
+                else:
+                    report["handled"] += 1
+                continue
+            report["unclosed"] += 1
+            report["oldest"] = max(report["oldest"], now - mtime)
+            if len(report["ids"]) < 5:
+                report["ids"].append(mid)
+    return report
+
+
+def closure_event(seat: str, record: dict, report: dict, revision: int, now: float) -> dict:
+    """One trusted timeark.fleet-incident.v1 record for unclosed mail (kind mail_lane_stale)."""
+    observed = datetime.fromtimestamp(now, timezone.utc).isoformat()
+    oldest_hours = int(report["oldest"] // 3600)
+    total = report["unclosed"] + report["expired"] + report["handled"]
+    expired_pct = int(round(100.0 * report["expired"] / total)) if total else 0
+    condition = hashlib.sha256(json.dumps([seat, report["unclosed"], report["ids"]]).encode()).hexdigest()
+    incident = "mail-closure-" + hashlib.sha256(seat.encode()).hexdigest()[:32]
+    return {
+        "schema": "timeark.fleet-incident.v1",
+        "event_id": f"{incident}-{revision}-{condition[:16]}",
+        "kind": "mail_lane_stale",
+        "occurred_at": observed,
+        "observed_at": observed,
+        "identity": {"host": record["host"], "owner": "metsatron", "agent": seat, "account": "mailcortex",
+                     "provider": record["harness"], "endpoint": "mailcortex:" + record["mailbox"],
+                     "model": "not-applicable", "auth_scope": "seat"},
+        "incident_id": incident,
+        "state_revision": revision,
+        "evidence": {"basis": "mailbox_receipts", "source_ref": "mailcortex:seat-watcher", "sha256": condition},
+        "summary": (f"{report['unclosed']} mail(s) unclosed for over 3 days, oldest {oldest_hours}h; "
+                    f"{report['expired']} settled by expiry ({expired_pct}% of settled); transport "
+                    f"{record['transport']}")[:180],
         "severity": "warning",
     }
 
@@ -3566,24 +3644,45 @@ def check_stale_lanes(registry: dict, now: float, notify=herald_notify) -> list[
     for seat, record in registry["seats"].items():
         if record.get("parked"):
             continue
+        # A seat is examined for both faults on every pass. Returning early when the lane is
+        # not stale is what hid closure faults: mail with an injected wake is by definition not
+        # a delivery fault, and it was the only fault anyone looked for.
         stale = stale_mail(seat, record, now)
-        if not stale:
-            continue
         prior = state["seats"].get(seat) if isinstance(state["seats"].get(seat), dict) else {}
         entry = dict(prior)
-        due = (prior.get("oldest") != stale[0][1]
-               or now - float(prior.get("alerted_at", 0) or 0) >= STALE_REALERT_SECONDS)
-        if due:
-            revision = int(prior.get("revision", 0) or 0) + 1
-            if notify(stale_lane_event(seat, record, stale, revision, now)):
-                entry = {"oldest": stale[0][1], "revision": revision, "alerted_at": now}
-                alerted.append(seat)
-            else:
-                # Spend the revision: the Herald may have archived this id before
-                # failing, and the same id with a newer payload is refused for ever.
-                entry["revision"] = revision
-                print(f"mailcortex-seat-watcher: seat={seat}: stale-lane alert not delivered; will retry",
-                      file=sys.stderr)
+        if stale:
+            due = (prior.get("oldest") != stale[0][1]
+                   or now - float(prior.get("alerted_at", 0) or 0) >= STALE_REALERT_SECONDS)
+            if due:
+                revision = int(prior.get("revision", 0) or 0) + 1
+                if notify(stale_lane_event(seat, record, stale, revision, now)):
+                    entry.update({"oldest": stale[0][1], "revision": revision, "alerted_at": now})
+                    alerted.append(seat)
+                else:
+                    # Spend the revision: the Herald may have archived this id before
+                    # failing, and the same id with a newer payload is refused for ever.
+                    entry["revision"] = revision
+                    print(f"mailcortex-seat-watcher: seat={seat}: stale-lane alert not delivered; will retry",
+                          file=sys.stderr)
+        # Closure is a separate question from delivery: this mail reached the seat and was
+        # never handled. It gets its own episode state so a closure alert cannot be suppressed
+        # by a lane-stale alert that was sent a minute earlier.
+        closure = closure_report(seat, record, now)
+        if closure["unclosed"]:
+            prior_closure = entry.get("closure") if isinstance(entry.get("closure"), dict) else {}
+            closure_due = (prior_closure.get("count") != closure["unclosed"]
+                           or now - float(prior_closure.get("alerted_at", 0) or 0) >= STALE_REALERT_SECONDS)
+            if closure_due:
+                closure_revision = int(prior_closure.get("revision", 0) or 0) + 1
+                if notify(closure_event(seat, record, closure, closure_revision, now)):
+                    entry["closure"] = {"count": closure["unclosed"], "revision": closure_revision,
+                                        "alerted_at": now}
+                    if seat not in alerted:
+                        alerted.append(seat)
+                else:
+                    entry["closure"] = dict(prior_closure, revision=closure_revision)
+                    print(f"mailcortex-seat-watcher: seat={seat}: closure alert not delivered; will retry",
+                          file=sys.stderr)
         seats[seat] = entry
     state = {"checked_at": now, "seats": seats}
     try:
