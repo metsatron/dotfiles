@@ -1339,7 +1339,7 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual(self.watcher.check_stale_lanes(self.registry, now,
                                                         lambda e: sent.append(e) or True), ["builder"])
         self.assertEqual(len(sent), 1)
-        self.assertEqual(sent[0]["kind"], "mail_lane_stale")
+        self.assertEqual(sent[0]["kind"], "mail_closure_stale")
         self.assertIn("unclosed", sent[0]["summary"])
         self.assertEqual(sent[0]["evidence"]["basis"], "mailbox_receipts")
 
@@ -1356,18 +1356,72 @@ class WatcherTests(unittest.TestCase):
                                                         lambda e: sent.append(e) or True), ["builder"])
         self.assertIn("unclosed", sent[0]["summary"])
 
+    def test_closure_alert_ignores_expired_mail_that_was_answered(self):
+        # Expiry after a delivered reply is settlement, not abandonment.
+        self.fresh_lane_state()
+        mid = "<answered-expired@test-host.helm>"
+        self.mail(mid, "answered-1")
+        now = 1_800_000_000
+        old = now - 5 * 86400
+        os.utime(self.mailbox / "new" / "answered-1", (old, old))
+        self.watcher.MAILCORTEX.write_handling_receipt("builder", mid, "handling_expired")
+        path = self.watcher.MAILCORTEX.receipt_path("builder", mid)
+        record = json.loads(path.read_text())
+        record.update(reply_state="delivered", reply_body="answered", reply_delivered_at=old)
+        path.write_text(json.dumps(record))
+        self.assertEqual(self.watcher.check_stale_lanes(self.registry, now, lambda e: True), [])
+
+    def test_closure_alert_counts_expired_mail_that_was_never_answered(self):
+        # 297 of the 431 settled receipts carry no reply; those are abandoned mail.
+        self.fresh_lane_state()
+        mid = "<abandoned@test-host.helm>"
+        self.mail(mid, "abandoned-1")
+        now = 1_800_000_000
+        old = now - 5 * 86400
+        os.utime(self.mailbox / "new" / "abandoned-1", (old, old))
+        self.watcher.MAILCORTEX.write_handling_receipt("builder", mid, "handling_expired")
+        sent = []
+        self.assertEqual(self.watcher.check_stale_lanes(self.registry, now,
+                                                        lambda e: sent.append(e) or True), ["builder"])
+        self.assertIn("expired without a reply", sent[0]["summary"])
+        self.assertEqual(sent[0]["kind"], "mail_closure_stale")
+
+    def test_closure_state_is_cleared_when_the_seat_is_clean(self):
+        # zero -> positive -> same count must alert again, so a clean pass forgets the episode.
+        self.fresh_lane_state()
+        now = 1_800_000_000
+        mid = "<episode@test-host.helm>"
+        self.mail(mid, "episode-1")
+        old = now - 5 * 86400
+        os.utime(self.mailbox / "new" / "episode-1", (old, old))
+        sent = []
+        notify = lambda e: sent.append(e) or True
+        self.assertEqual(self.watcher.check_stale_lanes(self.registry, now, notify), ["builder"])
+        (self.mailbox / "new" / "episode-1").unlink()
+        self.watcher.MAILCORTEX.write_handling_receipt("builder", mid, "handling_completed")
+        self.assertEqual(self.watcher.check_stale_lanes(self.registry, now + 400, notify), [])
+        self.assertNotIn("closure", json.loads((self.runtime / "stale-lanes.json").read_text())["seats"]["builder"])
+
+    def test_closure_floor_falls_back_instead_of_crashing_on_a_bad_value(self):
+        os.environ["MAILCORTEX_CLOSURE_FLOOR"] = "1 Dec 2026"
+        try:
+            expected = self.watcher.datetime.strptime("2026-12-01", "%Y-%m-%d").replace(
+                tzinfo=self.watcher.timezone.utc).timestamp()
+            self.assertEqual(self.watcher._closure_floor(), expected)
+        finally:
+            os.environ.pop("MAILCORTEX_CLOSURE_FLOOR", None)
+
     def test_closure_alert_leaves_closed_and_expired_mail_alone(self):
         self.fresh_lane_state()
         now = 1_800_000_000
         old = now - 5 * 86400
-        for name, mid, state in (("done-1", "<done@test-host.helm>", "handling_completed"),
-                                 ("expired-1", "<expired@test-host.helm>", "handling_expired")):
+        for name, mid, state in (("done-1", "<done@test-host.helm>", "handling_completed"),):
             self.mail(mid, name)
             os.utime(self.mailbox / "new" / name, (old, old))
             self.watcher.MAILCORTEX.write_handling_receipt("builder", mid, state)
         self.assertEqual(self.watcher.check_stale_lanes(self.registry, now, lambda e: True), [])
 
-    def test_closure_report_reports_the_expiry_rate_without_counting_it_as_unclosed(self):
+    def test_closure_report_splits_expired_by_whether_the_seat_replied(self):
         self.fresh_lane_state()
         now = 1_800_000_000
         old = now - 5 * 86400
@@ -1379,7 +1433,8 @@ class WatcherTests(unittest.TestCase):
         self.watcher.MAILCORTEX.write_handling_receipt("builder", "<done2@test-host.helm>", "handling_completed")
         report = self.watcher.closure_report("builder", self.registry["seats"]["builder"], now)
         self.assertEqual(report["unclosed"], 1)
-        self.assertEqual(report["expired"], 1)
+        self.assertEqual(report["expired_without_reply"], 1)
+        self.assertEqual(report["expired_with_reply"], 0)
         self.assertEqual(report["handled"], 1)
 
     def test_closure_alert_ignores_mail_from_before_the_closure_contract(self):
