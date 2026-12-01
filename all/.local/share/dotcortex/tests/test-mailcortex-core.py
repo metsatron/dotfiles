@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 
-MAILCORTEX = os.environ.get("MAILCORTEX", "mailcortex")
+MAILCORTEX = os.environ.get("MAILCORTEX", "/home/metsatron/DotCortex/all/.local/bin/mailcortex")
 OWNER = "owner@test.helm"
 FACE = "seat+xmpp-bridge@test.helm"
 
@@ -37,6 +37,14 @@ class MailCortexCoreTest(unittest.TestCase):
         rendered = self.mc(["read", FACE, filename]).stdout
         self.assertIn("In-Reply-To: <first@example.test>", rendered)
         self.assertIn("References: <first@example.test>", rendered)
+
+    def test_reply_expected_header_roundtrip(self):
+        sent = self.mc(["s" + "end", "--from", OWNER, "--to", FACE,
+                        "--subject", "question", "--body", "please answer",
+                        "--reply-expected", "--recipient-local-only", "--print-id"])
+        filename, _message_id = sent.stdout.strip().split("\t")
+        rendered = self.mc(["read", FACE, filename]).stdout
+        self.assertIn("X-MailCortex-Reply-Expected: yes", rendered)
 
     def test_malformed_parent_is_rejected(self):
         result = self.mc(["send", "--from", OWNER, "--to", FACE,

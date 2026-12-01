@@ -1176,6 +1176,15 @@ def message_id(path: Path) -> str:
     return value
 
 
+def reply_expected(path: Path) -> bool:
+    """True when the flag says this mail needs an answer."""
+    try:
+        message = BytesParser().parsebytes(path.read_bytes())
+    except (OSError, ValueError):
+        return False
+    return str(message.get("X-MailCortex-Reply-Expected", "")).strip().lower() in {"yes", "true", "required"}
+
+
 WAKE_BODY_LIMIT = 8000
 
 
@@ -3250,7 +3259,8 @@ def closure_report(seat: str, record: dict, now: float) -> dict:
     expiry is a lane that is not closing anything.
     """
     report = {"unclosed": 0, "expired_with_reply": 0, "expired_without_reply": 0,
-              "legacy_expired": 0, "handled": 0, "oldest": 0.0, "ids": []}
+              "legacy_expired": 0, "handled": 0, "completed_without_reply": 0,
+              "completed_reply_expected_missing": 0, "oldest": 0.0, "oldest_reply": 0.0, "ids": []}
     mailbox = MAILCORTEX.mail_root() / record["mailbox"]
     for sub in ("new", "cur"):
         try:
@@ -3293,7 +3303,17 @@ def closure_report(seat: str, record: dict, now: float) -> dict:
                         report["expired_without_reply"] += 1
                         report["oldest"] = max(report["oldest"], now - mtime)
                 else:
-                    report["handled"] += 1
+                    # A seat may close mail it never answered. Silence is a fault only where an
+                    # answer was asked for: the flag says so, and unflagged mail is a diagnostic.
+                    answered = ((receipt or {}).get("reply_state") == "delivered"
+                                and str((receipt or {}).get("reply_body") or "").strip() != "")
+                    if answered:
+                        report["handled"] += 1
+                    elif reply_expected(path):
+                        report["completed_reply_expected_missing"] += 1
+                        report["oldest_reply"] = max(report["oldest_reply"], now - mtime)
+                    else:
+                        report["completed_without_reply"] += 1
                 continue
             report["unclosed"] += 1
             report["oldest"] = max(report["oldest"], now - mtime)
@@ -3302,13 +3322,19 @@ def closure_report(seat: str, record: dict, now: float) -> dict:
     return report
 
 
-def alarmable(report: dict) -> int:
-    """Mail that reached a seat and was neither answered nor closed by the seat.
-
-    `handling_expired` with a delivered reply counts as handled; without one it is abandoned
-    mail that happens to have a terminal receipt, so it is alarmable alongside unclosed.
-    """
+def closure_alarmable(report: dict) -> int:
+    """Mail left unclosed or abandoned by expiry, excluding reply expectation."""
     return report["unclosed"] + report["expired_without_reply"]
+
+
+def reply_alarmable(report: dict) -> int:
+    """Completed mail explicitly marked as needing an answer but never answered."""
+    return report["completed_reply_expected_missing"]
+
+
+def alarmable(report: dict) -> int:
+    """All alarmable classes, retained as a diagnostic/test helper."""
+    return closure_alarmable(report) + reply_alarmable(report)
 
 
 def closure_event(seat: str, record: dict, report: dict, revision: int, now: float) -> dict:
@@ -3318,7 +3344,7 @@ def closure_event(seat: str, record: dict, report: dict, revision: int, now: flo
     total = report["unclosed"] + report["expired_with_reply"] + report["expired_without_reply"] + report["handled"]
     expired = report["expired_with_reply"] + report["expired_without_reply"]
     expired_pct = int(round(100.0 * expired / total)) if total else 0
-    condition = hashlib.sha256(json.dumps([seat, alarmable(report), report["ids"]]).encode()).hexdigest()
+    condition = hashlib.sha256(json.dumps([seat, closure_alarmable(report), report["ids"]]).encode()).hexdigest()
     incident = "mail-closure-" + hashlib.sha256(seat.encode()).hexdigest()[:32]
     return {
         "schema": "timeark.fleet-incident.v1",
@@ -3337,6 +3363,22 @@ def closure_event(seat: str, record: dict, report: dict, revision: int, now: flo
                     f"{record['transport']}")[:180],
         "severity": "warning",
     }
+
+
+def reply_expected_event(seat: str, record: dict, report: dict, revision: int, now: float) -> dict:
+    """Incident for completed mail explicitly marked as requiring an answer."""
+    observed = datetime.fromtimestamp(now, timezone.utc).isoformat()
+    oldest_hours = int(report["oldest_reply"] // 3600)
+    condition = hashlib.sha256(json.dumps([seat, reply_alarmable(report)]).encode()).hexdigest()
+    incident = "mail-reply-" + hashlib.sha256(seat.encode()).hexdigest()[:32]
+    return {"schema": "timeark.fleet-incident.v1", "event_id": f"{incident}-{revision}-{condition[:16]}",
+        "kind": "mail_reply_expected_missing", "occurred_at": observed, "observed_at": observed,
+        "identity": {"host": record["host"], "owner": "metsatron", "agent": seat, "account": "mailbox",
+                     "provider": record["harness"], "endpoint": "mailbox:" + record["mailbox"],
+                     "model": "not-applicable", "auth_scope": "seat"}, "incident_id": incident,
+        "state_revision": revision, "evidence": {"basis": "mailbox_receipts", "source_ref": "mailbox:seat-watcher", "sha256": condition},
+        "summary": (f"{report['completed_reply_expected_missing']} mail(s) marked reply-expected were closed without a delivered reply; oldest {oldest_hours}h; transport {record['transport']}")[:180],
+        "severity": "warning"}
 
 
 def herald_notify(event: dict) -> bool:
@@ -3714,26 +3756,32 @@ def check_stale_lanes(registry: dict, now: float, notify=herald_notify) -> list[
         # by a lane-stale alert that was sent a minute earlier.
         closure = closure_report(seat, record, now)
         entry["legacy"] = closure.pop("legacy_expired", 0)
-        pending = alarmable(closure)
-        if not pending:
-            # A clean pass must forget the episode, or zero -> positive -> same count inside
-            # one day looks like "already alerted" and is suppressed.
-            entry.pop("closure", None)
+        pending = closure_alarmable(closure)
+        if not pending: entry.pop("closure", None)
         if pending:
             prior_closure = entry.get("closure") if isinstance(entry.get("closure"), dict) else {}
-            closure_due = (prior_closure.get("count") != pending
-                           or now - float(prior_closure.get("alerted_at", 0) or 0) >= STALE_REALERT_SECONDS)
-            if closure_due:
-                closure_revision = int(prior_closure.get("revision", 0) or 0) + 1
-                if notify(closure_event(seat, record, closure, closure_revision, now)):
-                    entry["closure"] = {"count": pending, "revision": closure_revision,
-                                        "alerted_at": now}
-                    if seat not in alerted:
-                        alerted.append(seat)
+            due = (prior_closure.get("count") != pending or now - float(prior_closure.get("alerted_at", 0) or 0) >= STALE_REALERT_SECONDS)
+            if due:
+                revision = int(prior_closure.get("revision", 0) or 0) + 1
+                if notify(closure_event(seat, record, closure, revision, now)):
+                    entry["closure"] = {"count": pending, "revision": revision, "alerted_at": now}
+                    if seat not in alerted: alerted.append(seat)
                 else:
-                    entry["closure"] = dict(prior_closure, revision=closure_revision)
-                    print(f"mailcortex-seat-watcher: seat={seat}: closure alert not delivered; will retry",
-                          file=sys.stderr)
+                    entry["closure"] = dict(prior_closure, revision=revision)
+                    print(f"watcher: seat={seat}: closure alert not delivered; will retry", file=sys.stderr)
+        reply_pending = reply_alarmable(closure)
+        if not reply_pending: entry.pop("reply", None)
+        if reply_pending:
+            prior_reply = entry.get("reply") if isinstance(entry.get("reply"), dict) else {}
+            due = (prior_reply.get("count") != reply_pending or now - float(prior_reply.get("alerted_at", 0) or 0) >= STALE_REALERT_SECONDS)
+            if due:
+                revision = int(prior_reply.get("revision", 0) or 0) + 1
+                if notify(reply_expected_event(seat, record, closure, revision, now)):
+                    entry["reply"] = {"count": reply_pending, "revision": revision, "alerted_at": now}
+                    if seat not in alerted: alerted.append(seat)
+                else:
+                    entry["reply"] = dict(prior_reply, revision=revision)
+                    print(f"watcher: seat={seat}: reply-expectation alert not delivered; will retry", file=sys.stderr)
         seats[seat] = entry
     legacy_total = sum(int(entry.get("legacy", 0) or 0) for entry in seats.values())
     if legacy_total and state.get("legacy_reported") != legacy_total:
