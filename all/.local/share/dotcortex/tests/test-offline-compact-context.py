@@ -1177,7 +1177,7 @@ class ContextTests(unittest.TestCase):
         rows.append(recent)
         parent = recent["uuid"]
         rows.append(record("user", "user", [{"type": "text", "text": "last"}], parent))
-        result, written = self.run_compact(rows, keep_recent_records=3)
+        result, written = self.run_compact(rows, keep_recent_records=3, fold_attachment_content=True)
         self.assertTrue(result.ok, result.reason)
         report = result.report
         self.assertEqual(report["attachments_folded"], 1)
