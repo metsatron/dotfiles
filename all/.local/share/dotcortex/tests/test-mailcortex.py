@@ -463,9 +463,14 @@ class TangleVerifyTests(unittest.TestCase):
         self.temporary.cleanup()
 
     def verify(self) -> subprocess.CompletedProcess[str]:
+        # Hermetic: the verifier must find its tangle wrapper itself, not inherit one from
+        # the developer's PATH, or this test passes only on a machine that is already set up.
+        env = {k: v for k, v in os.environ.items()
+               if k not in {"TANGLE_ONE"} and k != "PATH"}
+        env["PATH"] = "/usr/bin:/bin"
         return subprocess.run(
             [str(ROOT / "all/.local/bin/tangle-verify"), "--repo", str(self.repo), "--quiet"],
-            text=True, capture_output=True, timeout=300)
+            text=True, capture_output=True, timeout=300, env=env)
 
     def test_clean_tree_passes(self) -> None:
         result = self.verify()
@@ -625,6 +630,9 @@ class ClosureTests(unittest.TestCase):
         undated = self.maildir / "new" / "1700000000.42.fixture"
         undated.write_text("From: writer@node.helm\nTo: reader@node.helm\n"
                            "Message-ID: <undated@node.helm>\nSubject: no date\n\nbody\n")
+        # Old on the filesystem, so the cutoff genuinely covers it.
+        old = time.time() - 30 * 86400
+        os.utime(undated, (old, old))
         dry = self.command("expire", "reader", "--before", "2026-12-01")
         self.assertEqual(dry.returncode, 0, dry.stderr)
         self.assertIn("undated", dry.stdout)
@@ -635,6 +643,26 @@ class ClosureTests(unittest.TestCase):
         settled = self.command("expire", "reader", "--before", "2026-12-01", "--apply", "--undated")
         self.assertEqual(settled.returncode, 0, settled.stderr)
         self.assertFalse(undated.exists())
+
+    def test_undated_mail_that_arrived_after_the_cutoff_is_never_settled(self) -> None:
+        # The flag settles mail by file age, not by absence of a Date header: a message that
+        # arrived a minute ago has no Date and must still survive --undated.
+        undated = self.maildir / "new" / "1700000000.43.fixture"
+        undated.write_text("From: writer@node.helm\nTo: reader@node.helm\n"
+                           "Message-ID: <fresh@node.helm>\nSubject: no date\n\nbody\n")
+        settled = self.command("expire", "reader", "--before", "2026-12-01", "--apply", "--undated")
+        self.assertEqual(settled.returncode, 0, settled.stderr)
+        self.assertIn("younger than the cutoff", settled.stdout)
+        self.assertTrue(undated.exists(), "a message that just arrived is not abandoned mail")
+
+    def test_receipt_by_file_name_is_filed_under_the_carried_message_id(self) -> None:
+        # The watcher looks receipts up by the header id; a receipt keyed by the filename is
+        # invisible to it and the mail is offered again.
+        path = self.deliver("named@node.helm", "Tue, 01 Dec 2026 10:00:00 +1100")
+        result = self.command("receipt", "reader", path.name, "handling_completed")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        key = hashlib.sha256("named@node.helm".encode("utf-8")).hexdigest()
+        self.assertTrue((self.state / f"receipts/reader/{key}.json").exists())
 
     def test_expire_is_a_dry_run_until_applied_and_records_the_truth(self) -> None:
         old = self.deliver("aged@node.helm", "Mon, 10 Nov 2026 09:00:00 +1100")
