@@ -243,8 +243,30 @@ HANDLING_STATES = {
 }
 
 
+SHARED_ROOT_FILE = Path("/etc/mailcortex/root")
+
+
 def mail_root() -> Path:
-    return Path(os.environ.get("MAILCORTEX_ROOT", "~/Mail")).expanduser()
+    """The Maildir tree this host shares between agents.
+
+    Resolution order matters more than it looks. A seat runs as its own unix user with its own HOME
+    (/home/agent-opencode, /home/agent-deepseek, ...), so a plain ~/Mail gives every seat a
+    different, empty tree: on 2026-12-01 Ecco reported that a reply could not be delivered because
+    the seat had no Maildir, and the error named /home/agent-opencode/Mail/consorts/ecco, while the
+    operator was told the lane itself was broken. One host, one tree: an explicit env var wins, then
+    the host-scoped root file (root-owned, readable by every seat), then the historical ~/Mail.
+    """
+    explicit = os.environ.get("MAILCORTEX_ROOT")
+    if explicit:
+        return Path(explicit).expanduser()
+    try:
+        if SHARED_ROOT_FILE.is_file():
+            declared = SHARED_ROOT_FILE.read_text(encoding="utf-8").strip()
+            if declared:
+                return Path(declared).expanduser()
+    except OSError:
+        pass
+    return Path("~/Mail").expanduser()
 
 
 def runtime_root() -> Path:
@@ -903,14 +925,84 @@ def provision(args: argparse.Namespace) -> int:
     old_umask = os.umask(0o077)
     try:
         for path in paths:
-            for directory in (root, path.parent, path, *(path / leaf for leaf in ("tmp", "new", "cur"))):
+            # The root and the consorts/ parent are shared infrastructure, not private mailboxes:
+            # chmod 0700 here used to reset them - and, through chmod, the ACL mask to `---` - every
+            # time a single mailbox was provisioned, which silently revoked every seat's delivery
+            # rights across the whole host (found 2026-12-01).
+            for directory in (root, path.parent):
+                directory.mkdir(mode=0o2770, parents=True, exist_ok=True)
+                if directory.is_symlink() or not directory.is_dir():
+                    raise MailCortexError(f"unsafe maildir path: {directory}")
+                share_directory(directory)
+            for directory in (path, *(path / leaf for leaf in ("tmp", "new", "cur"))):
                 directory.mkdir(mode=0o700, parents=True, exist_ok=True)
                 if directory.is_symlink() or not directory.is_dir():
                     raise MailCortexError(f"unsafe maildir path: {directory}")
                 directory.chmod(0o700)
+            share_maildir(path)
             print(path)
     finally:
         os.umask(old_umask)
+    return 0
+
+
+SHARED_GROUP = "cortex"
+
+
+def share_directory(directory: Path, shared: int | None = None) -> None:
+    """Group-own one directory for the fleet, keeping its owner and never widening files."""
+    if not directory.is_dir():
+        return
+    if shared is None:
+        try:
+            import grp
+            shared = grp.getgrnam(SHARED_GROUP).gr_gid
+        except (KeyError, OSError):
+            return
+    try:
+        owner = directory.stat().st_uid
+        os.chown(directory, owner, shared)
+        mode = directory.stat().st_mode
+        os.chmod(directory, (mode & 0o1000) | 0o2770)
+    except OSError:
+        pass
+    try:
+        import subprocess
+        subprocess.run(["setfacl", "-m", f"g:{SHARED_GROUP}:rwx,m::rwx", str(directory)],
+                       check=False, capture_output=True)
+    except OSError:
+        pass
+
+
+def share_maildir(path: Path) -> None:
+    """Let every seat on the host deliver into this mailbox, not just its owner.
+
+    Seats run as separate unix users (agent-opencode, agent-deepseek, ...) and deliver by
+    open()+rename() into the recipient's tmp/ and new/ - there is no privileged helper. So those
+    two directories must be writable by the shared group, and the directory ACL mask must allow it:
+    on 2026-12-01 the mask on every mailbox was `---`, which silently voided the granted
+    `user:agent-opencode:rwx` entries and left every seat unable to deliver to anyone, including
+    itself. Files stay owner-only; only directories are shared.
+    """
+    try:
+        import grp
+        shared = grp.getgrnam(SHARED_GROUP).gr_gid
+    except (KeyError, OSError):
+        return
+    for directory in (path, *(path / leaf for leaf in ("tmp", "new", "cur"))):
+        share_directory(directory, shared)
+
+
+def repair(args: argparse.Namespace) -> int:
+    """Re-apply the shared-maildir permissions across every mailbox on this host."""
+    root = mail_root()
+    boxes = sorted(p for p in (root / "consorts").glob("*") if p.is_dir()) if (root / "consorts").is_dir() else []
+    for parent in (root, root / "consorts"):
+        if parent.is_dir():
+            share_directory(parent)
+    for box in boxes:
+        share_maildir(box)
+    print(f"repaired {len(boxes)} mailbox(es) under {root / 'consorts'}")
     return 0
 
 
@@ -1186,6 +1278,9 @@ def build_parser() -> argparse.ArgumentParser:
     create = subparsers.add_parser("provision", help="create private Maildirs for validated addresses")
     create.add_argument("addresses", nargs="+", type=validate_address)
     create.set_defaults(function=provision)
+
+    fix = subparsers.add_parser("repair", help="re-apply shared maildir permissions across every mailbox")
+    fix.set_defaults(function=repair)
 
     send = subparsers.add_parser("send", help="atomically deliver one message")
     send.add_argument("--from", dest="sender", required=True, type=validate_address)
