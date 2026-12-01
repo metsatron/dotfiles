@@ -2079,13 +2079,90 @@ start_agent() {
                 echo "Existing OpenCode owner state is not healthy; validating and stopping only its owned processes..."
                 "$OPENCODE_OWNER_HELPER" stop --state "$OPENCODE_STATE_FILE" --project "$OPENCODE_PROJECT_ROOT" --host 127.0.0.1 --port "$OPENCODE_PORT" || true
             fi
+            # Stale owner pid files describe processes that no longer exist. Left in
+            # place they make the owner look wedged and hide who really holds the port
+            # (2026-12-01: files from 26 Sep beside a live, unowned listener).
+            for pid_file in "$OPENCODE_BACKEND_PID_FILE" "$OPENCODE_POLLER_PID_FILE"; do
+                if [ -r "$pid_file" ]; then
+                    stale_pid=$(cat "$pid_file" 2>/dev/null || true)
+                    case "$stale_pid" in
+                        ''|*[!0-9]*) ;;
+                        *)
+                            if ! kill -0 "$stale_pid" 2>/dev/null; then
+                                echo "Reaping stale $(basename "$pid_file"): pid $stale_pid is not running"
+                                rm -f "$pid_file"
+                            fi
+                            ;;
+                    esac
+                fi
+            done
             # The backend binds 127.0.0.1 only, so only that address can collide with
             # our start. A foreign listener on another local address (for example a
             # tailnet IP held by someone else's service) is not ours to stop and does
             # not prevent our bind; refusing on it made a restart impossible.
             if command -v ss >/dev/null 2>&1 && ss -Hln "sport = :$OPENCODE_PORT" 2>/dev/null | grep -q "127\.0\.0\.1:$OPENCODE_PORT"; then
-                echo "Refusing OpenCode start: 127.0.0.1:$OPENCODE_PORT is already occupied by an unowned listener" >&2
-                return 1
+                # Name the holder. "Unowned" is a real conflict, but the word alone cost
+                # an hour on 2026-12-01: the answer was an opencode serve started outside
+                # this owner at 03:33, visible only under sudo. A refusal that cannot say
+                # who holds the port is a puzzle, not a diagnosis.
+                holder_line=$(ss -Hltnp "sport = :$OPENCODE_PORT" 2>/dev/null | grep "127\.0\.0\.1:$OPENCODE_PORT" | head -n1)
+                if [ -z "$holder_line" ] && command -v sudo >/dev/null 2>&1; then
+                    holder_line=$(sudo -n ss -Hltnp "sport = :$OPENCODE_PORT" 2>/dev/null | grep "127\.0\.0\.1:$OPENCODE_PORT" | head -n1)
+                fi
+                holder_pid=$(printf '%s\n' "$holder_line" | sed -n 's/.*pid=\([0-9][0-9]*\).*/\1/p' | head -n1)
+                holder_name=$(printf '%s\n' "$holder_line" | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | head -n1)
+                holder_desc=""
+                if [ -n "$holder_name" ]; then holder_desc="$holder_name"; fi
+                if [ -n "$holder_pid" ]; then
+                    if [ -n "$holder_desc" ]; then holder_desc="$holder_desc, pid $holder_pid"
+                    else holder_desc="pid $holder_pid"; fi
+                fi
+                holder_cmd=$(tr '\0' ' ' < "/proc/$holder_pid/cmdline" 2>/dev/null || true)
+                # Reclaim first, refuse second. A stale server from an earlier start is
+                # OURS: same binary, same port, same agent home. Refusing on it was the
+                # 2026-12-01 fault — the operator's revive failed twice on a server that
+                # had been orphaned since 03:33 while the owner held no pid record for it.
+                case "$holder_name" in
+                    opencode)
+                        case "$holder_cmd" in
+                            *"opencode serve"*"--port $OPENCODE_PORT"*)
+                                echo "Reclaiming 127.0.0.1:$OPENCODE_PORT: stopping the unowned opencode serve this owner left behind ($holder_desc)"
+                                holder_uid=$(ps -o uid= -p "$holder_pid" 2>/dev/null | tr -d ' ')
+                                holder_uid=${holder_uid:-$(id -u)}
+                                if [ "$holder_uid" = "$(id -u)" ]; then
+                                    kill "$holder_pid" 2>/dev/null || true
+                                else
+                                    sudo -n kill "$holder_pid" 2>/dev/null || true
+                                fi
+                                for _ in 1 2 3 4 5 6 7 8 9 10; do
+                                    sleep 1
+                                    if ! ss -Hln "sport = :$OPENCODE_PORT" 2>/dev/null | grep -q "127\.0\.0\.1:$OPENCODE_PORT"; then
+                                        break
+                                    fi
+                                done
+                                ;;
+                        esac
+                        ;;
+                esac
+                if ss -Hln "sport = :$OPENCODE_PORT" 2>/dev/null | grep -q "127\.0\.0\.1:$OPENCODE_PORT"; then
+                    if [ -n "$holder_desc" ]; then
+                        echo "Refusing OpenCode start: 127.0.0.1:$OPENCODE_PORT is occupied by a listener this owner does not manage ($holder_desc)" >&2
+                    else
+                        echo "Refusing OpenCode start: 127.0.0.1:$OPENCODE_PORT is occupied by a listener this owner does not manage (holder not readable by this user)" >&2
+                    fi
+                else
+                    echo "Port reclaimed; continuing the start"
+                fi
+                if ss -Hln "sport = :$OPENCODE_PORT" 2>/dev/null | grep -q "127\.0\.0\.1:$OPENCODE_PORT"; then
+                    if [ -n "$holder_pid" ]; then
+                        echo "  holder command: $holder_cmd" >&2
+                        echo "  holder started: $(ps -o lstart= -p "$holder_pid" 2>/dev/null | sed 's/^ *//' || echo unknown)" >&2
+                        echo "  remedy: sudo -n kill $holder_pid   # then retry this start" >&2
+                    elif command -v sudo >/dev/null 2>&1; then
+                        echo "  run 'sudo -n ss -ltnp | grep $OPENCODE_PORT' to see the holder" >&2
+                    fi
+                    return 1
+                fi
             fi
             # Mistral credential for the agent's own server process. Read from the agent
             # home so the secret never rides a command line (visible in ps) and never sits
