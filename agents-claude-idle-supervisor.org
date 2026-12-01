@@ -12358,6 +12358,16 @@ def extend_compacted_with_appended_tail(
     if len(tail_uuids) != len(tail_uuid_set):
         report["reason"] = "duplicate-tail-uuid"
         return report
+    # A UUID from the immutable source copy cannot be a newly appended record.
+    # Reject it before overlap matching can mistake a repeated prefix row for
+    # an already-adopted tail and advance the supervisor's source fingerprint.
+    copied_uuid_set = {
+        record.get("uuid") for record in copied
+        if isinstance(record.get("uuid"), str) and record.get("uuid")
+    }
+    if copied_uuid_set & tail_uuid_set:
+        report["reason"] = "tail-uuid-reused-from-copy"
+        return report
     # On a second invocation, the current chain tail is already in the
     # appended records.  Recover the original compacted-prefix tail from the
     # first adopted attachment record so the suffix comparison is idempotent.
@@ -12408,6 +12418,17 @@ def extend_compacted_with_appended_tail(
     already = 0
     for count in range(min(len(tail_output), len(existing)), 0, -1):
         if existing[-count:] == tail_output[:count]:
+            # Equality alone cannot distinguish a new UUID-less progress row
+            # from a prior identical observation. Require an already-adopted
+            # tail-only UUID as a witness; ambiguous overlap must not silently
+            # discard input or certify a new source fingerprint as adopted.
+            if not any(
+                record.get("uuid") in tail_uuid_set
+                for record in tail_output[:count]
+                if isinstance(record.get("uuid"), str) and record.get("uuid")
+            ):
+                report["reason"] = "ambiguous-uuidless-tail-overlap"
+                return report
             already = count
             break
     pending = tail_output[already:]
@@ -14330,6 +14351,59 @@ class AppendedTailTests(unittest.TestCase):
         self.assertEqual(again["appended"], 0)
         self.assertEqual(out.read_bytes(), once)
         self.assertEqual(len(oc.load_records(out)), len(kept) + len(tail))
+
+
+    def _round_20_tail_fixture(self, with_progress=False):
+        old_id, new_id = str(uuid.uuid4()), str(uuid.uuid4())
+        message = record("user", "user", "sample", None, sessionId=old_id)
+        progress = {"type": "progress", "sessionId": old_id,
+                    "parentUuid": message["uuid"],
+                    "data": {"type": "bash_progress", "output": "same"}}
+        copied = [message, progress] if with_progress else [message]
+        source, copy, compacted = [self.dir / name for name in ("tail-source.jsonl", "tail-copy.jsonl", "tail-compacted.jsonl")]
+        for path in (source, copy, compacted):
+            path.write_text("".join(json.dumps(row) + "\n" for row in copied), encoding="utf-8")
+        installed = oc.install_as_session(compacted, self.dir, new_id)
+        return source, copy, installed, message, progress
+
+    def test_round_20_uuidless_prefix_overlap_refuses_without_losing_new_record(self):
+        source, copy, installed, message, progress = self._round_20_tail_fixture(with_progress=True)
+        with source.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(progress) + "\n")
+        before, original = installed.read_bytes(), source.read_bytes()
+        result = oc.extend_compacted_with_appended_tail(installed, copy, source)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "ambiguous-uuidless-tail-overlap")
+        self.assertEqual(installed.read_bytes(), before)
+        self.assertEqual(source.read_bytes(), original)
+
+    def test_round_20_tail_cannot_reuse_an_immutable_copy_uuid(self):
+        source, copy, installed, message, progress = self._round_20_tail_fixture()
+        with source.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(message) + "\n")
+        before, original = installed.read_bytes(), source.read_bytes()
+        result = oc.extend_compacted_with_appended_tail(installed, copy, source)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "tail-uuid-reused-from-copy")
+        self.assertEqual(installed.read_bytes(), before)
+        self.assertEqual(source.read_bytes(), original)
+
+    def test_round_20_new_uuidless_tail_is_kept_and_ambiguous_retry_refuses(self):
+        source, copy, installed, message, progress = self._round_20_tail_fixture()
+        with source.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(progress) + "\n")
+        first = oc.extend_compacted_with_appended_tail(installed, copy, source)
+        self.assertTrue(first["ok"], first["reason"])
+        self.assertEqual(first["appended"], 1)
+        before = installed.read_bytes()
+        written = oc.load_records(installed)
+        self.assertEqual(written[-1]["data"], progress["data"])
+        self.assertNotIn("uuid", written[-1])
+        again = oc.extend_compacted_with_appended_tail(installed, copy, source)
+        self.assertFalse(again["ok"])
+        self.assertEqual(again["reason"], "ambiguous-uuidless-tail-overlap")
+        self.assertEqual(installed.read_bytes(), before)
+
 
 
 if __name__ == "__main__":
