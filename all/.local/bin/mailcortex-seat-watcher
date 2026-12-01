@@ -2385,8 +2385,20 @@ CLOSURE_AFTER_SECONDS = 3 * 86400
 # receipt, so counting it as "unclosed" measures the absence of a rule, not a fault. Measured
 # 2026-12-02 without this floor: 1,024 "unclosed" messages across sixteen seats, almost all from
 # months before `receipt last` existed. Override with MAILCORTEX_CLOSURE_FLOOR=YYYY-MM-DD.
-CLOSURE_FLOOR = datetime.strptime(os.environ.get("MAILCORTEX_CLOSURE_FLOOR", "2026-12-01"),
-                                  "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
+def _closure_floor() -> float:
+    """The floor is an mtime floor: mail older than it is not counted, including mail restored
+    or copied with an old timestamp. A bad value must not take the watcher down with it -- one
+    check degrades, loudly, and everything else keeps running."""
+    configured = os.environ.get("MAILCORTEX_CLOSURE_FLOOR", "2026-12-01")
+    try:
+        return datetime.strptime(configured, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        print(f"mailcortex-seat-watcher: MAILCORTEX_CLOSURE_FLOOR={configured!r} is not YYYY-MM-DD; "
+              "using 2026-12-01", file=sys.stderr)
+        return datetime(2026, 12, 1, tzinfo=timezone.utc).timestamp()
+
+
+CLOSURE_FLOOR = _closure_floor()
 HERALD = Path.home() / "HelmCortex/FORGE/bin/timeark-herald-dispatch"
 
 
@@ -2503,7 +2515,8 @@ def closure_report(seat: str, record: dict, now: float) -> dict:
     settled by policy -- but its share is reported, because a lane that only ever closes by
     expiry is a lane that is not closing anything.
     """
-    report = {"unclosed": 0, "expired": 0, "handled": 0, "oldest": 0.0, "ids": []}
+    report = {"unclosed": 0, "expired_with_reply": 0, "expired_without_reply": 0,
+              "handled": 0, "oldest": 0.0, "ids": []}
     mailbox = MAILCORTEX.mail_root() / record["mailbox"]
     for sub in ("new", "cur"):
         try:
@@ -2529,7 +2542,13 @@ def closure_report(seat: str, record: dict, now: float) -> dict:
             state = (receipt or {}).get("handling_state")
             if state in TERMINAL_HANDLING_STATES:
                 if state == "handling_expired":
-                    report["expired"] += 1
+                    # Expiry by policy is only closure if the seat never answered. A receipt
+                    # with a delivered reply is a handled mail that was settled afterwards;
+                    # one without is mail that was abandoned, and belongs with unclosed.
+                    if (receipt or {}).get("reply_state") or (receipt or {}).get("reply_body"):
+                        report["expired_with_reply"] += 1
+                    else:
+                        report["expired_without_reply"] += 1
                 else:
                     report["handled"] += 1
                 continue
@@ -2540,18 +2559,28 @@ def closure_report(seat: str, record: dict, now: float) -> dict:
     return report
 
 
+def alarmable(report: dict) -> int:
+    """Mail that reached a seat and was neither answered nor closed by the seat.
+
+    `handling_expired` with a delivered reply counts as handled; without one it is abandoned
+    mail that happens to have a terminal receipt, so it is alarmable alongside unclosed.
+    """
+    return report["unclosed"] + report["expired_without_reply"]
+
+
 def closure_event(seat: str, record: dict, report: dict, revision: int, now: float) -> dict:
-    """One trusted timeark.fleet-incident.v1 record for unclosed mail (kind mail_lane_stale)."""
+    """One trusted timeark.fleet-incident.v1 record for unclosed mail (kind mail_closure_stale)."""
     observed = datetime.fromtimestamp(now, timezone.utc).isoformat()
     oldest_hours = int(report["oldest"] // 3600)
-    total = report["unclosed"] + report["expired"] + report["handled"]
-    expired_pct = int(round(100.0 * report["expired"] / total)) if total else 0
-    condition = hashlib.sha256(json.dumps([seat, report["unclosed"], report["ids"]]).encode()).hexdigest()
+    total = report["unclosed"] + report["expired_with_reply"] + report["expired_without_reply"] + report["handled"]
+    expired = report["expired_with_reply"] + report["expired_without_reply"]
+    expired_pct = int(round(100.0 * expired / total)) if total else 0
+    condition = hashlib.sha256(json.dumps([seat, alarmable(report), report["ids"]]).encode()).hexdigest()
     incident = "mail-closure-" + hashlib.sha256(seat.encode()).hexdigest()[:32]
     return {
         "schema": "timeark.fleet-incident.v1",
         "event_id": f"{incident}-{revision}-{condition[:16]}",
-        "kind": "mail_lane_stale",
+        "kind": "mail_closure_stale",
         "occurred_at": observed,
         "observed_at": observed,
         "identity": {"host": record["host"], "owner": "metsatron", "agent": seat, "account": "mailcortex",
@@ -2560,8 +2589,8 @@ def closure_event(seat: str, record: dict, report: dict, revision: int, now: flo
         "incident_id": incident,
         "state_revision": revision,
         "evidence": {"basis": "mailbox_receipts", "source_ref": "mailcortex:seat-watcher", "sha256": condition},
-        "summary": (f"{report['unclosed']} mail(s) unclosed for over 3 days, oldest {oldest_hours}h; "
-                    f"{report['expired']} settled by expiry ({expired_pct}% of settled); transport "
+        "summary": (f"{report['unclosed']} unclosed and {report['expired_without_reply']} expired without a "
+                    f"reply, oldest {oldest_hours}h; {expired_pct}% of settled mail expired; transport "
                     f"{record['transport']}")[:180],
         "severity": "warning",
     }
@@ -2941,14 +2970,19 @@ def check_stale_lanes(registry: dict, now: float, notify=herald_notify) -> list[
         # never handled. It gets its own episode state so a closure alert cannot be suppressed
         # by a lane-stale alert that was sent a minute earlier.
         closure = closure_report(seat, record, now)
-        if closure["unclosed"]:
+        pending = alarmable(closure)
+        if not pending:
+            # A clean pass must forget the episode, or zero -> positive -> same count inside
+            # one day looks like "already alerted" and is suppressed.
+            entry.pop("closure", None)
+        if pending:
             prior_closure = entry.get("closure") if isinstance(entry.get("closure"), dict) else {}
-            closure_due = (prior_closure.get("count") != closure["unclosed"]
+            closure_due = (prior_closure.get("count") != pending
                            or now - float(prior_closure.get("alerted_at", 0) or 0) >= STALE_REALERT_SECONDS)
             if closure_due:
                 closure_revision = int(prior_closure.get("revision", 0) or 0) + 1
                 if notify(closure_event(seat, record, closure, closure_revision, now)):
-                    entry["closure"] = {"count": closure["unclosed"], "revision": closure_revision,
+                    entry["closure"] = {"count": pending, "revision": closure_revision,
                                         "alerted_at": now}
                     if seat not in alerted:
                         alerted.append(seat)
