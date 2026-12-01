@@ -524,11 +524,16 @@ def _native_compaction_fallback() -> bool:
 
 
 NATIVE_COMPACTION_FALLBACK = _native_compaction_fallback()
-# Compactor verdicts that mean "nothing to do", not "the pass broke": they must
-# never be answered with a paid /compact on a session that is already small.
 # "native-fallback" is the official per-seat fallback refusal: no path may
-# answer it with a supervisor-issued /compact either.
-OFFLINE_COMPACT_REFUSALS = frozenset({"no-elision-needed", "native-fallback"})
+# answer it with a supervisor-issued /compact.  Round 13 (R-0070, Telegram
+# 11456): "no-elision-needed" is NOT in this set any more -- an under-ceiling
+# session is answered with one offline-compact:not-needed event, a SUCCESS
+# that never reaches the refusal-recheck, retry or stalled paths, and its
+# transcript copy is deleted.
+OFFLINE_COMPACT_REFUSALS = frozenset({"native-fallback"})
+# An under-ceiling session is answered with one offline-compact:not-needed
+# event, a SUCCESS that never reaches the refusal-recheck, retry or stalled
+# paths, and its transcript copy is deleted.
 OFFLINE_COMPACT_CEILING_TOKENS = env_int(
     "CLAUDE_IDLE_COMPACT_CEILING_TOKENS", 70_000, 1_000
 )
@@ -576,6 +581,16 @@ OFFLINE_COMPACT_HARNESS_INDEX_TOKENS = env_int(
 OFFLINE_COMPACT_HARNESS_OVERRIDE = env_int(
     "CLAUDE_IDLE_COMPACT_HARNESS_TOKENS", 0, 0
 )
+# Round 19 (R-0069): the seat's MEASURED fixed reload F -- what a fresh
+# one-turn session in this seat's own cwd and harness bills as input
+# (input + cache_read + cache_creation).  The env value wins; otherwise
+# <offline-compact root>/fixed-overhead.json {"fixed_overhead_tokens": N} is
+# read; otherwise the engine uses its fallback max(harness, 45k).  F is never
+# fitted from the transcript: the intercept extrapolates badly (-43k on a real
+# seat, where a fresh turn measured 33k).
+OFFLINE_COMPACT_FIXED_OVERHEAD = env_int(
+    "CLAUDE_IDLE_COMPACT_FIXED_OVERHEAD_TOKENS", 0, 0
+)
 
 
 def offline_compact_due(
@@ -608,6 +623,14 @@ def offline_compact_due(
     if idle_age < cache_idle_seconds:
         return False, "cache-warm"
     return True, "cache-cold"
+
+
+def compact_deadline(anchor: float, cache_idle_seconds: float) -> float:
+    """R-0070: the idle compaction fires inside the prompt-cache window --
+    about CACHE_WINDOW_COMPACT_SECONDS (55 min, env-overridable) after the
+    seat's last turn ended -- and never later than the measured cache
+    boundary."""
+    return anchor + min(cache_idle_seconds, CACHE_WINDOW_COMPACT_SECONDS)
 
 
 def compaction_mode() -> str:
@@ -676,6 +699,10 @@ OFFLINE_BACKGROUND_TASK_COMMAND_CHARS = 200
 # resume, FORBIDDEN for seats -- so the supervisor answers ONLY option 1.
 EXIT_DIALOG_MARKER = "background work is running"
 EXIT_DIALOG_STOP_TASKS_CHOICE = "1"  # "Exit and stop tasks"
+# Round 12 (Bunta T3): the dialog is answered by OPTION NUMBER, so the expected
+# option TEXT is pinned next to the marker; if the menu's text does not match,
+# nothing is sent, one alarm is raised and the seat is left running.
+EXIT_DIALOG_STOP_TASKS_TEXT = "Exit and stop tasks"
 EXIT_DIALOG_NEVER_CHOICE = "2"  # "Move to background and exit" -- never sent
 # The handover record also names the child's task output files under
 # ~/.claude/tasks, each with its path and the last tail lines.
@@ -712,6 +739,23 @@ TRANSCRIPT_QUIESCENCE_SECONDS = env_float(
 )
 TRANSCRIPT_POLL_SECONDS = env_int(
     "CLAUDE_IDLE_COMPACT_TRANSCRIPT_POLL_SECONDS", 2, 1
+)
+# Round 12 (R-0070): a seat whose transcript has had no new TURN record (a
+# user-turn or assistant-output line) for this many minutes cannot report
+# ``active`` -- busy readings must be true (Fable reported active for 13 h on
+# 30 Nov while its last transcript turn was 13 h old).
+TRANSCRIPT_TURN_QUIET_MINUTES = env_float(
+    "CLAUDE_WARM_TRANSCRIPT_TURN_QUIET_MINUTES", 30.0, 1.0
+)
+BUSY_BACKSTOP_CHECK_SECONDS = env_float(
+    "CLAUDE_WARM_BUSY_BACKSTOP_CHECK_SECONDS", 5.0, 0.5
+)
+# R-0070: idle offline compaction fires INSIDE the prompt-cache window, about
+# 55 minutes after the seat's last turn ended (named constant, env-overridable)
+# and never later than the measured cache boundary -- and it never defers for
+# background agents or shells (round 11's handover + /exit path ends those).
+CACHE_WINDOW_COMPACT_SECONDS = env_int(
+    "CLAUDE_WARM_CACHE_WINDOW_COMPACT_SECONDS", 55 * 60, 60
 )
 INPUT_ESCAPE_TIMEOUT_SECONDS = env_float(
     "CLAUDE_IDLE_INPUT_ESCAPE_TIMEOUT_SECONDS", 0.05, 0.01
@@ -792,6 +836,11 @@ OPERATOR_ALERT_EVENTS = frozenset({
     # the tail alone still exceeds the ceiling -- the large cut installs anyway
     # and pages the operator exactly once per Stop.
     "offline-compact:over-ceiling",
+    "offline-compact:overhead-exceeds-ceiling",
+    # Round 12 (Bunta T3): the /exit background-work menu showed the marker but
+    # not the pinned option text, so nothing was answered; one alarm, seat left
+    # running.
+    "exit-dialog:text-mismatch",
 })
 
 
@@ -2675,6 +2724,86 @@ class PreservationFederationClient:
             owner._write_state()
 
 # Source continuation; this column-zero comment preserves Python indentation.
+
+def transcript_has_open_tool_use(path: pathlib.Path, tail_bytes: int = 2_000_000) -> bool:
+    """Round 14: True when the newest assistant tool-use group has an
+    unanswered tool.  Claude Code can write parallel tool uses as separate
+    assistant records sharing one ``message.id``; the group stays open until
+    every one of its tool-use ids has a result.  Reads only the tail; an
+    unreadable transcript answers False (the backstop's other evidence
+    decides)."""
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - tail_bytes))
+            data = handle.read()
+    except OSError:
+        return False
+    lines = data.split(b"\n")
+    if size > tail_bytes and lines:
+        lines = lines[1:]  # the first line may be cut mid-record
+    answered: set[str] = set()
+    newest_message_id: str | None = None
+    group_ids: set[str] = set()
+    for raw in reversed(lines):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            record = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(record, dict) or record.get("isSidechain"):
+            continue
+        message = record.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            continue
+        if record.get("type") == "user":
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    answered.add(str(block.get("tool_use_id")))
+        elif record.get("type") == "assistant":
+            ids = [
+                str(block.get("id"))
+                for block in content
+                if isinstance(block, dict) and block.get("type") == "tool_use"
+            ]
+            if ids:
+                message_id = message.get("id")
+                if newest_message_id is None:
+                    if not isinstance(message_id, str) or not message_id:
+                        # Records without a message id cannot be grouped safely;
+                        # retain the old single-record behaviour for them.
+                        return bool(set(ids) - answered)
+                    newest_message_id = message_id
+                if message_id == newest_message_id:
+                    group_ids.update(ids)
+                    continue
+                return bool(group_ids - answered)
+            if any(isinstance(b, dict) and b.get("type") == "text" for b in content):
+                return bool(group_ids - answered) if newest_message_id is not None else False
+    return bool(group_ids - answered)
+
+
+def newest_sidechain_write(path: pathlib.Path) -> float | None:
+    """Round 14: mtime of the newest subagent sidechain file of this session
+    (``<session>/subagents/*.jsonl`` beside the main transcript), or None."""
+    folder = path.with_suffix("") / "subagents"
+    newest = None
+    try:
+        for child in folder.glob("*.jsonl"):
+            try:
+                stamp = child.stat().st_mtime
+            except OSError:
+                continue
+            if newest is None or stamp > newest:
+                newest = stamp
+    except OSError:
+        return None
+    return newest
+
 class Supervisor:
     """Own one Claude PTY, lifecycle socket, state file, and idle timer."""
 
@@ -2735,6 +2864,11 @@ class Supervisor:
         self.transcript_offset = 0
         self.transcript_partial = b""
         self.transcript_activity_at: float | None = None
+        # Round 12 (R-0070): wall time of the newest turn record (user-turn /
+        # assistant-output) seen in the transcript; the busy backstop counts
+        # from it, so a quiet transcript can never report ``active``.
+        self.last_transcript_turn_at: float | None = None
+        self.next_busy_backstop_check = 0.0
         self.transcript_quiescence_at: float | None = None
         self.transcript_quiescence_deadline: float | None = None
         self.transcript_gate_blocked = False
@@ -2852,6 +2986,9 @@ class Supervisor:
         self.offline_compact_chars_per_token = OFFLINE_COMPACT_CHARS_PER_TOKEN
         self.session_override: str | None = None
         self.offline_compact_stage: str | None = None
+        # Round 13 (R-0070, Telegram 11456): the run dir of the pass in flight;
+        # a run that installs nothing deletes it (no 2 MB copy left behind).
+        self._run_dir = None
         # Round 7 turn-end bookkeeping.  turn_open is True while a genuine
         # prompt turn runs (user-prompt-submit / an admitted mail wake); it
         # ends at every turn end, including the ones that fire no Stop.
@@ -3001,6 +3138,9 @@ class Supervisor:
             "last_rearm_reason": self.last_rearm_reason,
             "idle_anchor": self._idle_anchor(),
             "last_normal_stop": self.last_normal_stop,
+            # Round 12 (R-0070): when the newest transcript turn record was
+            # seen, for the busy backstop.
+            "last_transcript_turn_at": getattr(self, "last_transcript_turn_at", None),
             "transcript_quiescence_at": self.transcript_quiescence_at,
             "transcript_quiescence_deadline": self.transcript_quiescence_deadline,
             "transcript_gate_blocked": self.transcript_gate_blocked,
@@ -3214,7 +3354,10 @@ class Supervisor:
         )
         self.offline_retry_timer = False  # round 9: a normal arm is not a retry
         self.timer_generation += 1
-        self.timer_deadline = self.last_normal_stop + self.cache_idle_seconds
+        # R-0070: the deadline is capped at CACHE_WINDOW_COMPACT_SECONDS (about
+        # 55 min) after the last turn ended, so the pass always fires inside
+        # the prompt-cache window, never later than the measured boundary.
+        self.timer_deadline = compact_deadline(self.last_normal_stop, self.cache_idle_seconds)
         self.timer_kind = "compact"
         self.last_state_transition = "armed"
         self._debug(
@@ -3257,8 +3400,9 @@ class Supervisor:
             self.current_model if snapshot_error is None else None, self.cache_profile
         )
         anchor = self._idle_anchor()
+        # R-0070: same cache-window cap as arm()
         refreshed_deadline = (
-            anchor + self.cache_idle_seconds if anchor is not None else None
+            compact_deadline(anchor, self.cache_idle_seconds) if anchor is not None else None
         )
         fields = {
             "profile": self.cache_profile,
@@ -3335,7 +3479,8 @@ class Supervisor:
         anchor = self._idle_anchor()
         delay = float(COMPACT_RETRY_SECONDS)
         if anchor is not None:
-            delay = max(delay, anchor + self.cache_idle_seconds - now())
+            # R-0070: same cache-window cap as arm()
+            delay = max(delay, compact_deadline(anchor, self.cache_idle_seconds) - now())
         if self.decider_compact_hold_until and self._decider_summary_ready():
             delay = max(delay, self.decider_compact_hold_until - now())
         self.offline_retry_timer = False  # round 9: a rearm is not a retry
@@ -3374,8 +3519,9 @@ class Supervisor:
         ):
             anchor = self._idle_anchor()
             if anchor is not None:
+                # R-0070: same cache-window cap as arm()
                 self.timer_deadline = max(
-                    self.timer_deadline, anchor + self.cache_idle_seconds
+                    self.timer_deadline, compact_deadline(anchor, self.cache_idle_seconds)
                 )
             self._write_state()
             return
@@ -3604,6 +3750,9 @@ class Supervisor:
 
     def _reset_transcript_cursor(self) -> None:
         """Start tailing at the current end, never replaying old prompt data."""
+        # Round 12 (R-0070): everything up to the cursor is accounted turn
+        # history, so the busy backstop counts from the cursor reset.
+        self.last_transcript_turn_at = now()
         if not self.transcript_path:
             self.transcript_baseline = None
             self.transcript_inode = None
@@ -3705,6 +3854,46 @@ class Supervisor:
             self._guard_log("offline-compact:turn-ended", reason=reason)
             self._begin_transcript_quiescence()
             self._write_state()
+
+    def _busy_backstop(self) -> None:
+        """Round 12 (R-0070): transcript quiescence is the last word on busy.
+
+        ``active`` means a turn is genuinely running now.  Every setter has a
+        matching end (Stop, PostCompact, hold-denied, a failed compaction's
+        release), but a turn whose Stop never arrived -- or a stale
+        herdr/telegram/background Notification that set the flag with no turn
+        behind it -- left the seat reporting ``active`` for hours (Fable,
+        30 Nov: 13 h, never compacted).  A seat whose transcript has had no
+        new turn record for TRANSCRIPT_TURN_QUIET_MINUTES cannot be running a
+        turn, so end it here; the normal quiescence path re-arms the timer.
+        """
+        if self.status != "active":
+            return
+        if getattr(self, "compacting", False) or getattr(self, "recovery_awaiting", False):
+            return
+        if not self.transcript_path:
+            return
+        last = getattr(self, "last_transcript_turn_at", None)
+        if last is None or now() - last < TRANSCRIPT_TURN_QUIET_MINUTES * 60:
+            return
+        # Round 14 (Bunta's round-12 review, R-0070): a REAL turn can be this
+        # quiet.  A foreground subagent writes only to its own sidechain file
+        # until it returns, and a long tool call (a slow suite, a held
+        # approval) writes nothing until its result arrives.  Ending such a
+        # turn would let the 55-minute timer relaunch the seat mid-work --
+        # the harm R-0070 exists to stop -- so neither case ever fires.
+        transcript = pathlib.Path(self.transcript_path)
+        if transcript_has_open_tool_use(transcript):
+            return
+        sidechain = newest_sidechain_write(transcript)
+        if sidechain is not None and now() - sidechain < TRANSCRIPT_TURN_QUIET_MINUTES * 60:
+            return
+        self._guard_log(
+            "busy-backstop",
+            quiet_minutes=TRANSCRIPT_TURN_QUIET_MINUTES,
+            quiet_seconds=int(now() - last),
+        )
+        self._mark_turn_ended("transcript-turn-quiet")
 
     def _compaction_seat_idle(self) -> bool:
         """Idle for compaction: the Stop boundary plus safety checks, NOT
@@ -4068,6 +4257,10 @@ class Supervisor:
                 record_type=entry.get("type"),
                 record_subtype=entry.get("subtype"),
             )
+            if classification in ("user-turn", "assistant-output"):
+                # Round 12 (R-0070): a turn record proves a turn is running
+                # NOW; the busy backstop counts from the newest one.
+                self.last_transcript_turn_at = now()
             if classification != "user-turn":
                 continue
             self._close_development_channel_acceptance("transcript-user-turn")
@@ -4794,6 +4987,24 @@ class Supervisor:
                 continue
         return "unknown"
 
+    def fixed_overhead_tokens(self) -> int | None:
+        """The seat's measured fixed reload F, or None for the engine fallback.
+
+        CLAUDE_IDLE_COMPACT_FIXED_OVERHEAD_TOKENS wins; otherwise
+        <offline-compact root>/fixed-overhead.json.  An unreadable or absent
+        file is None, never an error: the engine's fallback still applies."""
+        if OFFLINE_COMPACT_FIXED_OVERHEAD > 0:
+            return int(OFFLINE_COMPACT_FIXED_OVERHEAD)
+        root = getattr(self, "offline_compact_root", None)
+        if root is None:
+            return None
+        try:
+            data = json.loads((pathlib.Path(root) / "fixed-overhead.json").read_text(encoding="utf-8"))
+            value = int(data.get("fixed_overhead_tokens") or 0)
+        except (OSError, ValueError, TypeError, AttributeError):
+            return None
+        return value if value > 0 else None
+
     def harness_baseline(self) -> dict:
         """The harness this seat reloads from cold: measured, cached per seat.
 
@@ -4834,12 +5045,26 @@ class Supervisor:
         return report
 
     def _offline_compact_attempt(self) -> tuple[str, str | None]:
+        """Round 13 (R-0070, Telegram 11456): an under-ceiling pass leaves no
+        run dir behind -- its transcript copy is deleted, so a seat that is
+        already small never accumulates copies.  A FAILED pass keeps its run
+        dir: the report and archive are the evidence the alarm points at."""
+        outcome, reason = Supervisor._offline_compact_pass(self)
+        run_dir = getattr(self, "_run_dir", None)
+        self._run_dir = None
+        if outcome == "not-needed" and run_dir is not None:
+            shutil.rmtree(run_dir, ignore_errors=True)
+        return outcome, reason
+
+    def _offline_compact_pass(self) -> tuple[str, str | None]:
         """Replace one /compact injection with a local pass over a transcript copy.
 
         Returns (outcome, reason) with outcome in {"landed", "refused", "not-due",
-        "failed"}: ``refused`` is an ordinary gate veto that changed nothing,
-        ``not-due`` means the cold-boundary rule says there is nothing to do (a
-        warm cache and a live seat: correct behaviour, never a failure), and
+        "not-needed", "failed"}: ``refused`` is an ordinary gate veto that changed
+        nothing, ``not-due`` means the cold-boundary rule says there is nothing to
+        do (a warm cache and a live seat: correct behaviour, never a failure),
+        ``not-needed`` (round 13, R-0070) means the session is ALREADY under the
+        ceiling -- a SUCCESS with nothing to do -- and
         ``failed`` is a loud local failure with NO fallback: the deterministic
         pass is the only compaction on every seat, so the caller returns False
         and lets the next Stop re-arm.
@@ -4853,6 +5078,15 @@ class Supervisor:
         Round 11 (queue): compaction ALWAYS runs inside the cache window --
         there is no deferral for background shells or agents (round 7 already
         treats a seat active only by non-turn activity as idle).
+
+        R-0070 (operator ruling, 30 Nov, telegram-auryn 11423): idle offline
+        compaction ALWAYS fires inside the prompt-cache window -- about 55
+        minutes (CACHE_WINDOW_COMPACT_SECONDS, env-overridable) after the
+        seat's last turn ended, capped in arm()/rearm()/_defer_for_activity()
+        -- and it NEVER defers for background agents or shells.  When shells
+        are running, round 11's handover note + the /exit dialog answered
+        with "Exit and stop tasks" (pinned by option TEXT, round 12 T3) is
+        the path that ends them.
         """
         if NATIVE_COMPACTION_FALLBACK:
             # Official per-seat fallback (Telegram 11326-11351): this seat is
@@ -4913,6 +5147,7 @@ class Supervisor:
         if settings_mod is None or not settings_mod.owner_input_quiet(self):
             return "refused", "pending-input-or-pty"
         workdir = self._compaction_workdir()
+        self._run_dir = workdir
         self._guard_offline(
             "start",
             session=short_id(self.session_id or ""),
@@ -4954,6 +5189,7 @@ class Supervisor:
                 group_min_saving_chars=OFFLINE_COMPACT_GROUP_MIN_SAVING_CHARS,
                 project=OFFLINE_COMPACT_PROJECT or (source.parent.name if source.parent else ""),
                 drop_ledger_attachments=True,
+                fixed_overhead_tokens=self.fixed_overhead_tokens(),
             )
         except Exception as error:  # a compactor bug must never take the seat down
             self._guard_offline("failed", reason=f"compactor-error:{type(error).__name__}")
@@ -4979,15 +5215,30 @@ class Supervisor:
             ceiling_tokens=report.get("ceiling_tokens"),
             ceiling_met=report.get("ceiling_met"),
             tokenizer=report.get("tokenizer"),
+            real_context_tokens=report.get("real_context_tokens"),
+            calibration_k=report.get("calibration_k"),
+            fixed_overhead_tokens=report.get("fixed_overhead_tokens"),
+            conversation_slope=report.get("conversation_slope"),
+            fit_points=report.get("fit_points"),
+            fit_residual_tokens=report.get("fit_residual_tokens"),
+            predicted_reload_tokens=report.get("predicted_reload_tokens"),
+            calibrated_total_reload_tokens=report.get("calibrated_total_reload_tokens"),
         )
         if not getattr(result, "ok", False):
             refusal = str(getattr(result, "reason", None) or "compactor-refused")
+            if refusal == "no-elision-needed":
+                # Round 13 (R-0070, Telegram 11456): the session is already
+                # under the ceiling -- a SUCCESS with nothing to do, never a
+                # failure, recheck or stall.  The run dir is deleted by
+                # _offline_compact_attempt, so no copy is left behind.
+                self._guard_offline(
+                    "not-needed",
+                    est_tokens_before=report.get("est_tokens_before"),
+                    total_reload_tokens=report.get("total_reload_tokens"),
+                    ceiling_tokens=self.offline_compact_ceiling,
+                )
+                return "not-needed", None
             self._guard_offline("failed", step="compactor", reason=refusal)
-            if refusal in OFFLINE_COMPACT_REFUSALS:
-                # Nothing needed eliding: this is not a failure and must not
-                # spend a paid /compact on a session that is already under the
-                # ceiling.
-                return "refused", refusal
             return "failed", refusal
         # Operator ruling (Telegram 10666): a moved human word is accepted only
         # as a byte-exact relocation, never an edit (gate in compaction_settings.py).
@@ -5002,23 +5253,40 @@ class Supervisor:
             return "failed", "identity-not-preserved"
         after = report.get("est_tokens_after")
         total = report.get("total_reload_tokens")
+        # R-0069 (round 15): the ceiling is judged on the CALIBRATED reload --
+        # est_after * k + the measured harness -- because chars/4 alone runs
+        # about 2.4x low and would ship a seat far above its ceiling.
+        judged = report.get("calibrated_total_reload_tokens")
+        if not isinstance(judged, int):
+            judged = total
         over_ceiling = (
             not report.get("ceiling_met")
             or not isinstance(after, int)
             or not isinstance(total, int)
+            or not isinstance(judged, int)
             or after > self.offline_compact_ceiling
             or total > self.offline_compact_ceiling
+            or judged > self.offline_compact_ceiling
         )
         if over_ceiling:
-            if report.get("ceiling_reason") == "tail-exceeds-ceiling":
+            if report.get("ceiling_reason") in {"tail-exceeds-ceiling", "overhead-exceeds-ceiling"}:
                 # Round 8: a large cut always installs.  The fold ran out of
                 # levers with the tail at its floor, so the smallest result
                 # ships and ONE operator alarm is raised (deduped per Stop).
+                # A fixed overhead over the ceiling uses its own explicit
+                # alarm and carries F so the operator can see why folding
+                # cannot meet the total.
+                alarm = (
+                    "offline-compact:overhead-exceeds-ceiling"
+                    if report.get("ceiling_reason") == "overhead-exceeds-ceiling"
+                    else "offline-compact:over-ceiling"
+                )
                 self._guard_log(
-                    "offline-compact:over-ceiling",
-                    reason="tail-exceeds-ceiling",
+                    alarm,
+                    reason=report.get("ceiling_reason"),
                     est_tokens_after=after,
                     harness_tokens=report.get("harness_tokens"),
+                    fixed_overhead_tokens=report.get("fixed_overhead_tokens"),
                     total_reload_tokens=total,
                     ceiling_tokens=self.offline_compact_ceiling,
                     range_folds=report.get("range_folds"),
@@ -5034,10 +5302,32 @@ class Supervisor:
                     ceiling_tokens=self.offline_compact_ceiling,
                 )
                 return "failed", "ceiling-not-met"
+        appended_uuids: list[str] = []
+
+        def adopt_tail(target, where, epoch_source):
+            """R-0070: a source that only gained APPENDED records still lands."""
+            nonlocal source_digest
+            settings_module = _compaction_settings_module()
+            ok, source_digest, detail = settings_module.adopt_appended_tail(
+                self, module, source, copy_path, target, source_digest, epoch_source
+            )
+            if ok:
+                appended_uuids.extend(detail.get("appended_uuids") or [])
+                self._guard_offline(
+                    "appended-tail",
+                    at=where,
+                    appended=detail.get("appended"),
+                    appended_total=len(appended_uuids),
+                )
+            else:
+                self._debug(f"appended-tail-refused stage={where} reason={detail.get('reason')}")
+            return ok
+
         if not _compaction_settings_module().source_still_current(
                 self, source, source_digest, source_epoch):
-            self._guard_offline("failed", reason="source-or-input-changed")
-            return "failed", "source-or-input-changed"
+            if not adopt_tail(out_path, "pre-install", source_epoch):
+                self._guard_offline("failed", reason="source-or-input-changed")
+                return "failed", "source-or-input-changed"
         project_dir = self.transcript_project_dir or source.parent
         new_session = str(uuid.uuid4())
         try:
@@ -5055,7 +5345,8 @@ class Supervisor:
         # truncate the history the agent resumes into.
         try:
             chain_source = module.parent_chain(module.load_records(copy_path))
-            chain_installed = module.parent_chain(module.load_records(installed))
+            installed_records = module.load_records(installed)
+            chain_installed = module.parent_chain(installed_records)
         except Exception as error:
             try:
                 installed.unlink()
@@ -5064,8 +5355,35 @@ class Supervisor:
             self._guard_offline("failed", reason="chain-check-error", detail=type(error).__name__)
             return "failed", "chain-check-error"
         dropped = set(report.get("dropped_ledger_uuids") or [])
-        expected_chain = [item for item in chain_source if item not in dropped]
-        if chain_installed != expected_chain:
+        expected_source_chain = [
+            item for item in chain_source if item not in dropped
+        ]
+        installed_uuids = {
+            record.get("uuid") for record in installed_records
+            if isinstance(record.get("uuid"), str) and record.get("uuid")
+        }
+        parents_resolve = all(
+            record.get("parentUuid") in (None, "")
+            or record.get("parentUuid") in installed_uuids
+            for record in installed_records
+        )
+        source_chain_kept = (
+            not expected_source_chain
+            or chain_installed[-len(expected_source_chain):] == expected_source_chain
+        )
+        # A parallel tail is a graph, not a linear list: every appended UUID
+        # must be present and resolve, while only the newest branch is expected
+        # on parent_chain's foreground walk.
+        appended_present = all(value in installed_uuids for value in appended_uuids)
+        newest_appended_on_chain = (
+            not appended_uuids or appended_uuids[-1] in chain_installed
+        )
+        if not (
+            source_chain_kept
+            and parents_resolve
+            and appended_present
+            and newest_appended_on_chain
+        ):
             try:
                 installed.unlink()
             except OSError:
@@ -5086,8 +5404,9 @@ class Supervisor:
         )
         if not _compaction_settings_module().source_still_current(
                 self, source, source_digest, source_epoch):
-            self._guard_offline("failed", reason="source-or-input-changed-before-stop")
-            return "failed", "source-or-input-changed-before-stop"
+            if not adopt_tail(installed, "post-install", source_epoch):
+                self._guard_offline("failed", reason="source-or-input-changed-before-stop")
+                return "failed", "source-or-input-changed-before-stop"
         # Round 7 + round 11: a live background Bash child / Monitor task /
         # background agent never blocks the run (compaction ALWAYS runs inside
         # the cache window -- there is no deferral for background shells or
@@ -5109,26 +5428,27 @@ class Supervisor:
             self._guard_offline("failed", reason="child-stop-failed")
             return "failed", "child-stop-failed"
         if not _compaction_settings_module().source_digest_matches(source, source_digest):
-            # Round 5 (item 3 defect): the restore path must unlink the
-            # installed new-session JSONL before relaunching the old session,
-            # like every other post-install failure path -- a stray JSONL would
-            # be pickable by --continue or the resume picker.
-            try:
-                installed.unlink()
-            except OSError:
-                pass
-            self.session_id = previous_session
-            self.session_override = previous_session
-            self.transcript_path = source
-            self.transcript_project_dir = source.parent
-            try:
-                self.launch()
-            except Exception as restore_error:
-                self._guard_offline("failed", reason="restore-failed",
-                                    detail=type(restore_error).__name__)
-                return "failed", "restore-failed"
-            self._guard_offline("failed", reason="source-changed-at-stop")
-            return "failed", "source-changed-at-stop"
+            if not adopt_tail(installed, "post-stop", None):
+                # Round 5 (item 3 defect): the restore path must unlink the
+                # installed new-session JSONL before relaunching the old session,
+                # like every other post-install failure path -- a stray JSONL would
+                # be pickable by --continue or the resume picker.
+                try:
+                    installed.unlink()
+                except OSError:
+                    pass
+                self.session_id = previous_session
+                self.session_override = previous_session
+                self.transcript_path = source
+                self.transcript_project_dir = source.parent
+                try:
+                    self.launch()
+                except Exception as restore_error:
+                    self._guard_offline("failed", reason="restore-failed",
+                                        detail=type(restore_error).__name__)
+                    return "failed", "restore-failed"
+                self._guard_offline("failed", reason="source-changed-at-stop")
+                return "failed", "source-changed-at-stop"
         self.session_id = new_session
         self.session_override = new_session
         self.transcript_path = installed
@@ -5139,9 +5459,10 @@ class Supervisor:
         self.compaction_requested_at = None
         self.compaction_ignore_next_stop = False
         # The CLI will re-read the harness AND the conversation, so the size it
-        # reports after the relaunch is the total reload, not the conversation.
-        self.current_tokens = total
-        self.post_compact_baseline_tokens = total
+        # reports after the relaunch is the total reload, not the conversation --
+        # and the CALIBRATED total is the one that matches what it will bill.
+        self.current_tokens = judged
+        self.post_compact_baseline_tokens = judged
         self.post_compact_baseline_at = now()
         self.last_cancellation_reason = "offline-compaction-landed"
         self.last_injection_result = "requested"
@@ -5192,18 +5513,18 @@ class Supervisor:
         except OSError:
             pass
 
-    def _pty_drain(self, seconds: float) -> bytes:
+    def _pty_drain(self, seconds: float, stop_at: bytes | None = None) -> bytes:
         """Bounded drain of the PTY master; returns what arrived (round 11).
 
-        Stops early once the /exit dialog marker shows up, so the dialog is
-        answered as soon as it is painted.  A dead or bogus fd just ends the
-        drain."""
+        Stops early once the /exit dialog marker shows up (or ``stop_at``,
+        round 12), so the dialog is answered as soon as it is painted.  A dead
+        or bogus fd just ends the drain."""
         fd = self.master_fd
         if fd is None:
             return b""
         collected = b""
         deadline = monotonic() + seconds
-        marker = EXIT_DIALOG_MARKER.encode()
+        marker = stop_at if stop_at is not None else EXIT_DIALOG_MARKER.encode()
         while monotonic() < deadline:
             try:
                 ready, _writable, _errored = select.select([fd], [], [], 0.05)
@@ -5233,9 +5554,14 @@ class Supervisor:
         live copy that collides on resume, FORBIDDEN for seats -- so the
         dialog is detected deterministically (case-insensitive marker) and
         answered ONLY with option 1 ("Exit and stop tasks"); choice "2" is
-        never written to the PTY.  Returns a small report dict.
+        never written to the PTY.  Round 12 (Bunta T3): the dialog is answered
+        by OPTION NUMBER, so the expected option TEXT
+        (EXIT_DIALOG_STOP_TASKS_TEXT) is pinned next to the marker -- the menu
+        is drained until the pinned text paints, and only then is option 1
+        written.  If the text never matches, NOTHING is sent.  Returns a small
+        report dict (``text_matched`` says whether the pinned text was seen).
         """
-        report = {"sent": False, "dialog": False, "choice": None}
+        report = {"sent": False, "dialog": False, "choice": None, "text_matched": False}
         fd = self.master_fd
         if fd is None or not child_alive(pid):
             return report
@@ -5246,18 +5572,33 @@ class Supervisor:
             return report
         deadline = monotonic() + OFFLINE_COMPACT_STOP_GRACE_SECONDS
         seen = b""
+        handled = False
         while child_alive(pid) and monotonic() < deadline:
-            seen += self._pty_drain(0.1)
-            if EXIT_DIALOG_MARKER.encode() in seen.lower():
-                report["dialog"] = True
+            seen += self._pty_drain(0.1, stop_at=EXIT_DIALOG_MARKER.encode())
+            if handled or EXIT_DIALOG_MARKER.encode() not in seen.lower():
+                continue
+            handled = True
+            report["dialog"] = True
+            # keep draining while the menu paints, until the pinned option
+            # text is visible (or the grace ends); compared case-insensitively
+            text = EXIT_DIALOG_STOP_TASKS_TEXT.encode().lower()
+            while child_alive(pid) and monotonic() < deadline:
+                seen += self._pty_drain(0.1, stop_at=text)
+                if text in seen.lower():
+                    report["text_matched"] = True
+                    break
+            if report["text_matched"]:
                 # option 1, "Exit and stop tasks" -- never option 2
                 report["choice"] = "exit-and-stop-tasks"
                 try:
                     write_all(fd, EXIT_DIALOG_STOP_TASKS_CHOICE.encode() + b"\r")
                 except OSError:
                     pass
-                seen = b""
-                deadline = min(deadline, monotonic() + OFFLINE_COMPACT_STOP_GRACE_SECONDS)
+            # else (T3): the menu text did not match -- nothing is sent;
+            # _stop_child_for_relaunch raises one alarm and leaves the seat
+            # running.
+            seen = b""
+            deadline = min(deadline, monotonic() + OFFLINE_COMPACT_STOP_GRACE_SECONDS)
         return report
 
     def _stop_child_for_relaunch(self) -> bool:
@@ -5284,7 +5625,19 @@ class Supervisor:
                 sent=True,
                 dialog=exit_report["dialog"],
                 choice=exit_report["choice"],
+                text_matched=exit_report.get("text_matched", False),
             )
+        if exit_report["dialog"] and not exit_report.get("text_matched", False):
+            # Round 12 (Bunta T3): the menu showed the marker but NOT the
+            # pinned "Exit and stop tasks" text, so the option number cannot
+            # be trusted and nothing was sent.  Raise ONE alarm and leave the
+            # seat running -- no signals, no kill.  The flag is never reset:
+            # this alarms ONCE per supervisor process (Bunta, round-12
+            # review); a later mismatch in the same process stays silent.
+            if not getattr(self, "_exit_dialog_text_mismatch_alarmed", False):
+                self._exit_dialog_text_mismatch_alarmed = True
+                self._guard_log("exit-dialog:text-mismatch", marker=EXIT_DIALOG_MARKER)
+            return False
         for signum, wait_for in (
             (signal.SIGHUP, OFFLINE_COMPACT_STOP_GRACE_SECONDS),
             (signal.SIGTERM, OFFLINE_COMPACT_STOP_GRACE_SECONDS),
@@ -5388,6 +5741,18 @@ class Supervisor:
                 self.last_state_transition = f"offline-compact:not-due:{offline_reason}"
                 self._guard_log("offline-compact:not-due", reason=offline_reason)
                 self.offline_stall_due_at = None  # nothing was due: no stall alarm
+                self._write_state()
+                return False
+            if outcome == "not-needed":
+                # Round 13 (R-0070, Telegram 11456): under the ceiling is a
+                # SUCCESS, not a failure -- no failed event (none was logged),
+                # no 60 s refusal recheck, no stall alarm, no operator alert.
+                # The next Stop re-arms the normal R-0070 cache timer, so the
+                # next check is about 55 min after that turn ends.
+                self.offline_compact_stage = None
+                self.last_gate_rejection_reason = None
+                self.last_state_transition = "offline-compact:not-needed"
+                self.offline_stall_due_at = None
                 self._write_state()
                 return False
             if outcome == "refused":
@@ -5758,6 +6123,9 @@ class Supervisor:
             if self.dialog_timer is not None:
                 self.dialog_timer.clear()
             self.status = "active"
+            # Round 12 (R-0070): a prompt-submit is a turn running NOW, so the
+            # busy backstop counts from this moment too.
+            self.last_transcript_turn_at = current
             # Round 7: a prompt-submit is a genuinely new turn -- it opens the
             # turn (so it blocks compaction) and it cancels any pending
             # refusal re-check of the previous fired timer.
@@ -5847,11 +6215,16 @@ class Supervisor:
                 self.activity_only_active = False
                 self.rearm("stop-failure-retry")
         else:
-            self.status = "active"
-            # Round 7: activity with no prompt behind it (a background task's
-            # Notification hook) must not keep the seat active FOR
-            # COMPACTION -- it does not open a turn.
-            if not getattr(self, "turn_open", False):
+            # Round 12 (R-0070): active means a turn is genuinely running
+            # now.  Activity with no open turn behind it (a background
+            # task's Notification, a stale herdr/telegram signal) is NOT
+            # busy and must not report the seat active -- Fable reported
+            # active for 13 h on 30 Nov from exactly this.  The activity is
+            # still recorded (last_lifecycle_activity slides the idle
+            # window) and still marked activity-only for compaction.
+            if getattr(self, "turn_open", False):
+                self.status = "active"
+            else:
                 self.activity_only_active = True
             self.last_lifecycle_activity = current
             if self.recovery_pending and not self.recovery_expected_stop:
@@ -6365,6 +6738,16 @@ class Supervisor:
                     and now() >= self.transcript_quiescence_deadline
                 ):
                     self._complete_transcript_quiescence()
+                # Round 12 (R-0070): busy readings must be true -- a seat whose
+                # transcript has had no new turn record for
+                # TRANSCRIPT_TURN_QUIET_MINUTES cannot report active.
+                if self.status == "active" and monotonic() >= getattr(
+                    self, "next_busy_backstop_check", 0.0
+                ):
+                    self.next_busy_backstop_check = (
+                        monotonic() + BUSY_BACKSTOP_CHECK_SECONDS
+                    )
+                    self._busy_backstop()
                 # Universal PTY hold-with-timeout: fire the guarded deny when
                 # the recorded permission prompt outlives the deadline. The
                 # deny itself re-validates everything under the owner lock.
@@ -6645,14 +7028,14 @@ def main(argv: list[str]) -> int:
         print("--settings carrying the three compaction keys false (inline JSON is merged,")
         print("a FILE is only read and verified, never copied); an unreadable or")
         print("non-compliant --settings refuses the launch, a native-knob env block logs a conflict)")
+        print("CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK=1 or a name in ~/.config/dotcortex/native-compaction-fallback")
+        print("  = the official per-seat native-compaction fallback (nurse-joy/Caddy one-click toggles")
+        print("  the name there); it logs native-fallback:on at launch and refuses offline passes quietly)")
         print("  due at the COLD CACHE BOUNDARY or when usage-limited -- never merely because")
         print("  the transcript is large; MIN_TOKENS is only a floor; compaction always runs inside")
         print("  the cache window -- no deferral for background shells or agents.  Long-running work")
         print("  goes detached (setsid nohup ... > out.log 2>&1 & disown) so it survives the relaunch;")
         print("  the relaunch's /exit dialog is always answered 'Exit and stop tasks', never background")
-        print("CLAUDE_WARM_NATIVE_COMPACTION_FALLBACK=1 or a name in ~/.config/dotcortex/native-compaction-fallback")
-        print("  = the official per-seat native-compaction fallback (nurse-joy/Caddy one-click toggles")
-        print("  the name there); it logs native-fallback:on at launch and refuses offline passes quietly)")
         print("CLAUDE_IDLE_COMPACT_CEILING_TOKENS (total cold reload), CLAUDE_IDLE_COMPACT_CHARS_PER_TOKEN,")
         print("CLAUDE_IDLE_COMPACT_KEEP_RECENT_RECORDS, CLAUDE_IDLE_COMPACT_STUB_OVER_CHARS,")
         print("CLAUDE_IDLE_COMPACT_GROUP_POINTERS=1|0 (group elisions by task into one")

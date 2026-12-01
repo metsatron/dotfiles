@@ -43,6 +43,13 @@ to enforce:
 
 Token accounting is explicit: ``chars / chars_per_token`` over message text,
 with the assumption printed in the report.  No provider tokenizer is invoked.
+That estimate is NOT the truth, though (round 16, R-0069): measured against
+real turns it carries a fixed seat overhead for the system prompt, tool schemas,
+MCP and harness, plus a conversation-dependent slope.  Each assistant usage
+record supplies one point; a least-squares fit predicts ``F + a * est`` after
+the fold.  With too few points the safe fallback is ``F = max(harness, 45k)``
+and ``a = 1.3``.  An output ships only when that predicted cold reload is under
+the total ceiling; chars/4 remains the conversation estimate used by the fit.
 
   4. **The ceiling is a COLD-RELOAD total, not a transcript budget.**  A resume
      re-reads the harness -- one global instruction file, exactly ONE scope file
@@ -276,6 +283,33 @@ LEDGER_ATTACHMENT_TYPES = frozenset(
     }
 )
 
+# Round 19: attachments that can carry a human word or a file body are never
+# DROPPED (above), but outside the recent tail their long strings may be
+# FOLDED: the whole payload goes byte-exact into the index under r<pos>-att,
+# and each string longer than ATTACHMENT_FOLD_MIN_CHARS becomes one pointer.
+# The payload keeps its keys, nesting and value types, so Claude Code renders
+# it exactly as before, only shorter.  Measured on a real seat: old voice
+# transcripts in hook_additional_context and file bodies were about 45k chars
+# of an under-ceiling floor.
+FOLDABLE_ATTACHMENT_TYPES = frozenset({"hook_additional_context", "file"})
+ATTACHMENT_FOLD_MIN_CHARS = 200
+ATTACHMENT_FOLD_STUB = (
+    "[folded attachment, {chars:,} chars at line {line:,} of {name}; "
+    "byte-exact in the index as {key}]"
+)
+
+
+def fold_attachment_payload(payload, stub: str, min_chars: int = ATTACHMENT_FOLD_MIN_CHARS):
+    """A copy of ``payload`` with every string longer than ``min_chars`` replaced
+    by ``stub``; keys, nesting and value types are kept."""
+    if isinstance(payload, dict):
+        return {key: fold_attachment_payload(value, stub, min_chars) for key, value in payload.items()}
+    if isinstance(payload, list):
+        return [fold_attachment_payload(value, stub, min_chars) for value in payload]
+    if isinstance(payload, str) and len(payload) > min_chars:
+        return stub
+    return payload
+
 
 def attachment_payload(record: dict) -> dict | None:
     """The attachment body of an attachment record, else None."""
@@ -357,6 +391,168 @@ def estimate_tokens(chars: int, chars_per_token: float = DEFAULT_CHARS_PER_TOKEN
 
 def tokenizer_label(chars_per_token: float) -> str:
     return "chars/{:g}".format(chars_per_token)
+
+
+USAGE_TOKEN_KEYS = (
+    "input_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+)
+
+
+def newest_usage_tokens(
+    records: list[dict], visible=None,
+) -> tuple[int | None, str]:
+    """The REAL context the seat was billed for on its newest assistant turn.
+
+    R-0069 (round 15, Bunta's audit): ``chars / 4`` over message text omits the
+    fixed system/tool/harness overhead.  The newest assistant record remains a
+    useful real-context receipt, but fitting uses every usable assistant usage
+    point below.
+
+    Only loader-visible positions are searched (the caller passes the resume
+    view), so a usage record from before the last ``compact_boundary`` is not
+    used as the newest real-context receipt.  Returns (tokens, basis).
+    """
+    positions = sorted(visible) if visible is not None else list(range(len(records)))
+    for position in reversed(positions):
+        if position < 0 or position >= len(records):
+            continue
+        message = records[position].get("message")
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        usage = message.get("usage")
+        if not isinstance(usage, dict):
+            continue
+        total = 0
+        seen = False
+        for key in USAGE_TOKEN_KEYS:
+            value = usage.get(key)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                continue
+            total += value
+            seen = True
+        if seen:
+            return total, "usage:newest-assistant"
+    return None, "fallback:chars-per-token"
+
+
+def usage_fit_points(
+    records: list[dict], chain: list[str], chars_per_token: float,
+) -> tuple[list[tuple[float, float]], str]:
+    """Return (estimated conversation, real usage) points for the reload fit.
+
+    Claude's usage counters include a fixed seat overhead as well as the
+    transcript.  Fit that relationship from the assistant records in this
+    transcript instead of multiplying the whole estimate by the newest ratio.
+    Points after the newest foreground compact boundary are preferred because
+    those are the records a fresh resume loads.  If there are fewer than five
+    such points, all available assistant usage points are used, preserving the
+    evidence rather than pretending a sparse fit is precise.
+    """
+    by_uuid = {
+        record.get("uuid"): position
+        for position, record in enumerate(records)
+        if isinstance(record.get("uuid"), str) and record.get("uuid")
+    }
+    ordered = [by_uuid[uuid] for uuid in reversed(chain) if uuid in by_uuid]
+    boundary_index = None
+    for index, position in enumerate(ordered):
+        record = records[position]
+        if record.get("type") == "system" and record.get("subtype") == "compact_boundary":
+            boundary_index = index
+    cumulative_all = 0
+    cumulative_after_boundary = 0
+    all_points: list[tuple[float, float]] = []
+    post_points: list[tuple[float, float]] = []
+    for index, position in enumerate(ordered):
+        record = records[position]
+        chars = all_text(record) + attachment_chars(record)
+        cumulative_all += chars
+        if boundary_index is None or index >= boundary_index:
+            cumulative_after_boundary += chars
+        message = record.get("message")
+        usage = message.get("usage") if isinstance(message, dict) else None
+        if not isinstance(message, dict) or message.get("role") != "assistant" or not isinstance(usage, dict):
+            continue
+        real = 0
+        seen = False
+        for key in USAGE_TOKEN_KEYS:
+            value = usage.get(key)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                continue
+            real += value
+            seen = True
+        if not seen:
+            continue
+        estimate_all = float(estimate_tokens(cumulative_all, chars_per_token))
+        all_points.append((estimate_all, float(real)))
+        if boundary_index is None or index >= boundary_index:
+            estimate_after = float(estimate_tokens(cumulative_after_boundary, chars_per_token))
+            post_points.append((estimate_after, float(real)))
+    if len(post_points) >= 5:
+        return post_points, "post-boundary"
+    if all_points:
+        return all_points, "all-points-sparse-post-boundary"
+    return [], "fallback:no-usage-points"
+
+
+FALLBACK_FIXED_OVERHEAD_TOKENS = 45_000
+FALLBACK_CONVERSATION_SLOPE = 1.3
+MIN_CONVERSATION_SLOPE = 1.0
+
+
+def fit_reload_model(
+    points: list[tuple[float, float]],
+    harness_tokens: int,
+    fixed_overhead_tokens: int | None = None,
+) -> dict[str, object]:
+    """Predict ``real = F + a * estimated`` with F MEASURED, fitting only ``a``.
+
+    Round 19 (R-0069 live acceptance, 2026-12-01): F is never a regression
+    intercept.  On a real 28 MB seat the least-squares intercept came out at
+    -43,364 because every usage point lies far above the size a fold produces
+    (69k-301k est), and the line extrapolated down to the folded 56k
+    predicted 68,925 where the resume billed 131,448.  A fresh one-turn session
+    in the same configuration measured F = 33,147, and F + 1.74 * est predicted
+    that resume within 2%.  So F comes from a measurement of the seat
+    (``fixed_overhead_tokens``), never below the measured harness, and without
+    one the mandated fallback max(harness, 45k) stands.  The slope is then the
+    least-squares fit through ``(est, real - F)``, floored at 1.0, because
+    chars/4 has never over-counted a measured seat.
+    """
+    measured = fixed_overhead_tokens is not None and int(fixed_overhead_tokens) > 0
+    if measured:
+        fixed = float(max(int(fixed_overhead_tokens), int(harness_tokens)))
+        basis = "measured-F"
+    else:
+        fixed = float(max(int(harness_tokens), FALLBACK_FIXED_OVERHEAD_TOKENS))
+        basis = "fallback-F"
+    usable = [(x, y) for x, y in points if x > 0 and y > 0]
+    if len(usable) < 2:
+        # One point is not a slope: the mandated sparse fallback stands.
+        return {
+            "fixed_overhead_tokens": fixed,
+            "conversation_slope": FALLBACK_CONVERSATION_SLOPE,
+            "fit_points": len(points),
+            "fit_residual_tokens": None,
+            "fit_basis": "fallback:too-few-points",
+            "fixed_overhead_measured": measured,
+        }
+    slope = sum(x * (y - fixed) for x, y in usable) / sum(x * x for x, _ in usable)
+    floored = slope < MIN_CONVERSATION_SLOPE
+    slope = max(slope, MIN_CONVERSATION_SLOPE)
+    residual = math.sqrt(
+        sum((y - (fixed + slope * x)) ** 2 for x, y in usable) / len(usable)
+    )
+    return {
+        "fixed_overhead_tokens": fixed,
+        "conversation_slope": slope,
+        "fit_points": len(usable),
+        "fit_residual_tokens": residual,
+        "fit_basis": basis + (":slope-floored" if floored else ":slope-fit"),
+        "fixed_overhead_measured": measured,
+    }
 
 
 # --------------------------------------------------------------------------
@@ -2078,7 +2274,10 @@ def runs_keep_tool_pairs_whole(
     never moves across it, the pair drops instead.  Protected records stay
     out of the ranges: a merge never adds a non-foldable position to a run,
     so an intervening protected record keeps its content verbatim inside the
-    span but is never archived or placeholdered."""
+    span but is never archived or placeholdered.  Round 12 (Bunta T2): the
+    drop CASCADES -- a record dropped because of one pair that also holds the
+    other half of a second pair drops that pair too, so no pair is ever split
+    (one half placeholdered against a verbatim other half)."""
     run_of: dict[int, int] = {}
     for index, run in enumerate(runs):
         for position in run:
@@ -2132,6 +2331,20 @@ def runs_keep_tool_pairs_whole(
                 low_root, high_root = min(root, other), max(root, other)
                 parent[high_root] = low_root
                 root = low_root
+    # Round 12 (Bunta T2): the drop cascades to a fixpoint -- if exactly one
+    # half of any pair is dropped, the other half drops too (a dropped record
+    # may hold the other half of a second pair), so no pair is ever split.
+    cascaded = True
+    while cascaded:
+        cascaded = False
+        for tool_id, use_position in uses.items():
+            result_position = results.get(tool_id)
+            if result_position is None:
+                continue
+            if (use_position in drop) != (result_position in drop):
+                drop.add(use_position)
+                drop.add(result_position)
+                cascaded = True
     if not drop and not merged_any:
         return runs
     groups: dict[int, list[int]] = {}
@@ -2417,8 +2630,16 @@ def compact(
     group_min_saving_chars: int = POINTER_GROUP_MIN_SAVING_CHARS,
     project: str = "",
     drop_ledger_attachments: bool = True,
+    fixed_overhead_tokens: int | None = None,
+    fold_attachment_content: bool | None = None,
 ) -> CompactResult:
     """Compact a transcript COPY into ``out``; never mutates ``source``.
+
+    Round 19: ``fixed_overhead_tokens`` is the seat's MEASURED fixed reload
+    (a fresh one-turn session's billed input); see ``fit_reload_model``.
+    ``fold_attachment_content`` folds the content of old
+    FOLDABLE_ATTACHMENT_TYPES records outside the recent tail into pointers,
+    archived byte-exact in the index; the record and its uuid stay.
 
     ``ceiling_tokens`` is the COLD-RELOAD ceiling (70_000 by default) and
     ``harness`` is the measured baseline a resume pays before the conversation
@@ -2517,6 +2738,26 @@ def compact(
 
     visible = view.positions - excluded_positions - ledger_positions
 
+    # Bunta's round-19 land-safety condition (Telegram 10666, the human-word
+    # rule): hook_additional_context carries his voice transcripts, which are
+    # human words, so attachment folding follows fold_prose unless a caller
+    # sets it explicitly.
+    if fold_attachment_content is None:
+        fold_attachment_content = bool(fold_prose)
+
+    # Round 19: old FOLDABLE_ATTACHMENT_TYPES records outside the recent tail
+    # have their long strings folded in the write loop below (record and uuid
+    # kept, payload archived byte-exact first).
+    attachment_fold_positions: set[int] = set()
+    if fold_attachment_content:
+        attachment_tail_floor = len(records) - int(keep_recent_records)
+        for position in visible:
+            if position >= attachment_tail_floor or position >= len(records):
+                continue
+            payload = attachment_payload(records[position])
+            if payload is not None and payload.get("type") in FOLDABLE_ATTACHMENT_TYPES:
+                attachment_fold_positions.add(position)
+
     def resolve_parent(parent):
         seen = set()
         while isinstance(parent, str) and parent in dropped_parent and parent not in seen:
@@ -2576,6 +2817,24 @@ def compact(
         if position in visible
     )
     tokens_before = estimate_tokens(chars_before, chars_per_token)
+    # R-0069: fit the measured seat overhead separately from conversation size.
+    # Multiplying the entire transcript by the newest ratio incorrectly scales
+    # the fixed system/tool/harness prompt as if it were conversation text.
+    real_tokens, _newest_usage_basis = newest_usage_tokens(records, visible)
+    fit_points, points_basis = usage_fit_points(records, chain_before, chars_per_token)
+    fit = fit_reload_model(fit_points, harness_tokens, fixed_overhead_tokens)
+    fixed_overhead = float(fit["fixed_overhead_tokens"])
+    conversation_slope = float(fit["conversation_slope"])
+    predicted_before = fixed_overhead + conversation_slope * tokens_before
+    if conversation_slope > 0:
+        calibrated_budget_tokens = max(
+            0, int((float(ceiling_tokens) - fixed_overhead) / conversation_slope)
+        )
+    else:
+        calibrated_budget_tokens = 0
+    calibrated_tokens_before = int(math.ceil(predicted_before))
+    calibration_basis = str(fit["fit_basis"])
+    calibration_k = conversation_slope  # compatibility alias; no longer a ratio
     report.update(
         {
             "records": len(records),
@@ -2585,18 +2844,40 @@ def compact(
             "text_chars_whole_file_before": chars_whole_file_before,
             "loader_visible_records": len(visible),
             "est_tokens_before": tokens_before,
+            "real_context_tokens": real_tokens,
+            "calibration_basis": calibration_basis,
+            "calibration_k": round(calibration_k, 4),
+            "fit_points": int(fit["fit_points"]),
+            "fit_points_basis": points_basis,
+            "fixed_overhead_tokens": fixed_overhead,
+            "conversation_slope": conversation_slope,
+            "fit_residual_tokens": fit["fit_residual_tokens"],
+            "fit_F": fixed_overhead,
+            "fit_a": conversation_slope,
+            "fit_point_count": int(fit["fit_points"]),
+            "fit_residual": fit["fit_residual_tokens"],
+            "predicted_reload_tokens_before": int(math.ceil(predicted_before)),
+            "calibrated_tokens_before": calibrated_tokens_before,
+            "conversation_budget_tokens_calibrated": calibrated_budget_tokens,
         }
     )
 
     candidates = elidable_candidates(
         records, keep_recent_records, stub_over_chars, include_prose=fold_prose
     )
-    # Elision candidates are the VISIBLE records minus every PROTECTED one:
-    # a preserved record, the anchor or a dependency may never be stubbed (D1a).
+    # Elision candidates are the VISIBLE records.  Round 19: a PROTECTED record
+    # (preserved, anchor, dependency) may have its CONTENT stubbed: D1a's rule
+    # is that a preserved UUID must never go missing, and a per-block stub keeps
+    # the record, its uuid, parentUuid, type and tool ids byte-exact.  Measured
+    # on a real seat: the native boundary's 354 preserved records were 120k
+    # chars that no ceiling could reach, and stubbing their content resumed
+    # cleanly (RESUME-OK) and took the billed reload from 132,222 to 90,888.
+    # Range folds still split around protected records, because a range empties
+    # its members and folds their records together.
     candidates = [
         candidate
         for candidate in candidates
-        if candidate.position in visible and candidate.position not in view.protected
+        if candidate.position in visible
     ]
     # The newest carried summary ("This session is being continued...") is the
     # one block that says what the work is. It stays verbatim: a pointer to it
@@ -2634,7 +2915,7 @@ def compact(
     chosen, _projected = choose_elisions(
         candidates,
         chars_before,
-        conversation_budget_tokens,
+        calibrated_budget_tokens,
         float(chars_per_token),
         scores,
         pointer_name=pointer_name,
@@ -2691,6 +2972,8 @@ def compact(
     attachment_keys: list[str] = []
     attachment_originals: dict[str, str] = {}
     attachment_dropped_chars = 0
+    attachments_folded = 0
+    attachment_folded_chars = 0
     pointers: list[dict] = []
     relocated_human: list[dict] = []
     folded_prose = 0
@@ -2718,6 +3001,24 @@ def compact(
                     attachment_originals[attachment_key] = json.dumps(record["attachment"])
                     attachment_dropped_chars += attachment_chars(record)
                     continue
+                if position in attachment_fold_positions:
+                    payload = record["attachment"]
+                    original = json.dumps(payload)
+                    attachment_key = "r{}-att".format(position)
+                    stub = ATTACHMENT_FOLD_STUB.format(
+                        chars=len(original), line=line_number,
+                        name=Path(pointer_name).name, key=attachment_key,
+                    )
+                    folded_payload = fold_attachment_payload(payload, stub)
+                    folded_json = json.dumps(folded_payload)
+                    if len(folded_json) < len(original):
+                        # Archived and committed BEFORE the payload shrinks.
+                        index.add(attachment_key, original, line_number)
+                        attachment_keys.append(attachment_key)
+                        attachment_originals[attachment_key] = original
+                        record["attachment"] = folded_payload
+                        attachments_folded += 1
+                        attachment_folded_chars += len(original) - len(folded_json)
                 if dropped_parent:
                     record["parentUuid"] = resolve_parent(record.get("parentUuid"))
                 message = record.get("message")
@@ -2834,7 +3135,7 @@ def compact(
         # loader-visible records become ONE range pointer each, oldest first,
         # until the reload is under the ceiling.  Protected records split a
         # range; the recent tail shrinks only step by step, down to the floor.
-        budget_chars = conversation_budget_tokens * float(chars_per_token)
+        budget_chars = calibrated_budget_tokens * float(chars_per_token)
         chars_now = visible_text_chars(records, visible)
         # The range stub names the source file by its BASENAME: with hundreds of
         # small stretches (protected records split the chain) the full path in
@@ -2983,7 +3284,11 @@ def compact(
         before_map = dict(before)
         after_map = dict(operator_blocks_indexed(record))
         uuid = record.get("uuid") if isinstance(record, dict) else None
-        for block_index in set(before_map) | set(after_map):
+        # Only a text block that existed in the source can represent a human
+        # word that moved.  A folded image/attachment may be represented by a
+        # text placeholder at the same content-list index; that synthetic text
+        # must not become a spurious changed-human key.
+        for block_index in before_map:
             if before_map.get(block_index) != after_map.get(block_index):
                 human_changed_keys.append("{}:{}".format(uuid, block_index))
     # Every elision stub and group description must sit in a record the model
@@ -3041,11 +3346,15 @@ def compact(
     mismatched_keys = {item.get("key") for item in pointer_mismatches}
     pointers_verified = sum(1 for pointer in pointers if pointer.get("key") not in mismatched_keys)
 
-    total_reload_tokens = harness_tokens + tokens_after
+    predicted_after = fixed_overhead + conversation_slope * tokens_after
+    total_reload_tokens = int(math.ceil(predicted_after))
+    # R-0069: the fitted fixed overhead plus fitted conversation component is
+    # the cold-reload total the seat will really pay.
+    calibrated_tokens_after = total_reload_tokens
     ceiling_met = (
-        total_reload_tokens <= int(ceiling_tokens)
-        and tokens_after <= conversation_budget_tokens
-        and chars_after <= conversation_budget_tokens * float(chars_per_token)
+        predicted_after <= int(ceiling_tokens)
+        and tokens_after <= calibrated_budget_tokens
+        and chars_after <= calibrated_budget_tokens * float(chars_per_token)
     )
     # Round 8 + round 10 (F2): a large cut always installs.  When the result IS
     # smaller than the source but the ceiling is still not met -- every older
@@ -3053,7 +3362,9 @@ def compact(
     # range fold at all (fold_prose off) -- the smallest result ships anyway
     # and claude-warm raises one OPERATOR_ALERT.
     report["ceiling_reason"] = None
-    if not ceiling_met and chars_after < chars_before:
+    if fixed_overhead >= int(ceiling_tokens):
+        report["ceiling_reason"] = "overhead-exceeds-ceiling"
+    elif not ceiling_met and chars_after < chars_before:
         report["ceiling_reason"] = "tail-exceeds-ceiling"
     report.update(
         {
@@ -3063,13 +3374,19 @@ def compact(
             "text_chars_whole_file_after": chars_whole_file_after,
             "est_tokens_after": tokens_after,
             "total_reload_tokens": total_reload_tokens,
+            "predicted_reload_tokens": total_reload_tokens,
+            "predicted_reload": total_reload_tokens,
+            "calibrated_tokens_after": total_reload_tokens,
+            "calibrated_total_reload_tokens": calibrated_tokens_after,
             "size_after_bytes": out.stat().st_size,
             "ceiling_met": ceiling_met,
-            "ceiling_headroom_tokens": int(ceiling_tokens) - total_reload_tokens,
+            "ceiling_headroom_tokens": int(ceiling_tokens) - calibrated_tokens_after,
             "chain_length_after": len(chain_after),
             "attachment_records_dropped": len(ledger_positions),
             "dropped_ledger_uuids": sorted(dropped_parent),
             "attachment_chars_dropped": attachment_dropped_chars,
+            "attachments_folded": attachments_folded,
+            "attachment_chars_folded": attachment_folded_chars,
             "attachment_index_missing": attachment_index_missing[:10],
             "human_words_changed": human_changed,
             "human_words_changed_keys": sorted(set(human_changed_keys)),
@@ -3174,9 +3491,11 @@ def compact(
         except OSError:
             pass
     elif not ceiling_met:
-        if report.get("ceiling_reason") == "tail-exceeds-ceiling":
+        if report.get("ceiling_reason") in {"tail-exceeds-ceiling", "overhead-exceeds-ceiling"}:
             # Round 8: the fold cut, but the tail alone still exceeds the
-            # ceiling -- install anyway (the caller alarms over-ceiling).
+            # ceiling -- install anyway (the caller alarms over-ceiling).  A
+            # fixed overhead over the ceiling likewise installs the maximal
+            # fold and raises one explicit overhead alarm.
             reason = None
         else:
             # the folded result is not smaller than the source: refuse
@@ -3240,3 +3559,267 @@ def install_as_session(compacted: Path, project_dir: Path, session_id: str) -> P
             pass
         raise
     return target
+
+
+# --------------------------------------------------------------------------
+# a busy seat's pass completes (R-0070, round 15)
+# --------------------------------------------------------------------------
+
+
+def appended_tail_records(copy_path: Path, source: Path) -> tuple[list[dict] | None, str | None]:
+    """The complete records a source gained by APPEND since the copy was taken.
+
+    R-0070 (round 15, Bunta's seats): a mail-woken seat writes new records
+    while the local pass runs, so the source's sha256 changes mid-pass and every
+    pass was thrown away.  The change is benign exactly when the copy is still a
+    byte-exact PREFIX of the source: then the pass can be re-applied by carrying
+    the new tail unchanged.
+
+    Returns (records, reason).  ``records`` is None when the change is NOT
+    append-only (the prefix bytes differ) -- the caller must abandon.  A
+    trailing incomplete line is not a record yet and is ignored; the source
+    still holds it.
+    """
+    copy_bytes = Path(copy_path).read_bytes()
+    source_bytes = Path(source).read_bytes()
+    if len(source_bytes) < len(copy_bytes) or not source_bytes.startswith(copy_bytes):
+        return None, "source-prefix-differs"
+    suffix = source_bytes[len(copy_bytes):]
+    if not suffix:
+        return [], "source-unchanged"
+    if not suffix.endswith(b"\n"):
+        cut = suffix.rfind(b"\n")
+        if cut < 0:
+            return [], "incomplete-tail-record"
+        suffix = suffix[: cut + 1]
+    records: list[dict] = []
+    for line in suffix.decode("utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            value = json.loads(line)
+        except ValueError:
+            return None, "tail-not-jsonl"
+        if not isinstance(value, dict):
+            return None, "tail-not-jsonl"
+        records.append(value)
+    return records, None
+
+
+def extend_compacted_with_appended_tail(
+    compacted: Path, copy_path: Path, source: Path,
+) -> dict:
+    """Re-apply a finished cut to records APPENDED after the copy (R-0070).
+
+    The compacted file keeps every record it had: the new tail is appended
+    verbatim, oldest first.  Every tail record attached to the copy's last
+    uuid is rewired to the compacted chain's tail; links between tail records
+    are left alone, so parallel tool records remain parallel.  UUID-less
+    non-message records are carried too.  The result is re-read and the chain,
+    parent resolution, identity of the compacted prefix and uuid uniqueness
+    are verified before this returns ok; a broken result is reported, never
+    shipped.
+
+    Returns {"ok", "reason", "appended", "appended_uuids", "chain_length"}.
+    A record already carried by the compacted file (a second call for the same
+    pass) is skipped, not duplicated.
+    """
+    compacted = Path(compacted)
+    report: dict = {
+        "ok": False,
+        "reason": None,
+        "appended": 0,
+        "appended_uuids": [],
+        "chain_length": 0,
+    }
+    tail, reason = appended_tail_records(copy_path, source)
+    if tail is None:
+        report["reason"] = reason
+        return report
+    try:
+        existing = load_records(compacted)
+        copied = load_records(copy_path)
+    except (OSError, ValueError) as error:
+        report["reason"] = "compacted-unreadable:{}".format(type(error).__name__)
+        return report
+    existing_uuids = [
+        record.get("uuid") for record in existing
+        if isinstance(record.get("uuid"), str) and record.get("uuid")
+    ]
+    existing_set = set(existing_uuids)
+    if len(existing_uuids) != len(existing_set):
+        report["reason"] = "compacted-duplicate-uuid"
+        return report
+    attachment_uuid = next(
+        (
+            record.get("uuid")
+            for record in reversed(copied)
+            if isinstance(record.get("uuid"), str) and record.get("uuid")
+        ),
+        None,
+    )
+    if attachment_uuid is None:
+        report["reason"] = "copy-no-uuid"
+        return report
+    if attachment_uuid not in existing_set:
+        report["reason"] = "attachment-not-in-compacted"
+        return report
+    try:
+        existing_chain = parent_chain(existing)
+    except ChainError as error:
+        report["reason"] = "compacted-chain-unverifiable:{}".format(error)
+        return report
+    if not existing_chain:
+        report["reason"] = "compacted-chain-empty"
+        return report
+    compacted_tail = existing_chain[0]
+
+    tail_uuids = [
+        record.get("uuid")
+        for record in tail
+        if isinstance(record.get("uuid"), str) and record.get("uuid")
+    ]
+    tail_uuid_set = set(tail_uuids)
+    if len(tail_uuids) != len(tail_uuid_set):
+        report["reason"] = "duplicate-tail-uuid"
+        return report
+    # On a second invocation, the current chain tail is already in the
+    # appended records.  Recover the original compacted-prefix tail from the
+    # first adopted attachment record so the suffix comparison is idempotent.
+    for record in tail:
+        value = record.get("uuid")
+        if (
+            record.get("parentUuid") == attachment_uuid
+            and isinstance(value, str)
+            and value in existing_set
+        ):
+            adopted = next(item for item in existing if item.get("uuid") == value)
+            parent = adopted.get("parentUuid")
+            if isinstance(parent, str) and parent in existing_set:
+                compacted_tail = parent
+                break
+    for record in tail:
+        if "parentUuid" not in record:
+            continue
+        parent = record.get("parentUuid")
+        if parent in (None, ""):
+            continue
+        if not isinstance(parent, str) or (
+            parent != attachment_uuid and parent not in tail_uuid_set
+        ):
+            report["reason"] = "tail-parent-unresolved"
+            return report
+
+    # Build the exact form that will be written.  The only permitted mutation
+    # is the attachment-point rewire; session ids and uuid-less records remain
+    # as the source wrote them.
+    tail_output = [dict(record) for record in tail]
+    for record in tail_output:
+        if record.get("parentUuid") == attachment_uuid:
+            record["parentUuid"] = compacted_tail
+
+    # A second call must not duplicate a uuid-less progress/system record.  An
+    # exact suffix comparison handles those records as well as UUID-bearing
+    # siblings, while also proving the carried prefix stayed in source order.
+    already = 0
+    for count in range(min(len(tail_output), len(existing)), 0, -1):
+        if existing[-count:] == tail_output[:count]:
+            already = count
+            break
+    pending = tail_output[already:]
+    if not pending:
+        report.update(
+            {
+                "ok": True,
+                "reason": reason or "no-new-complete-records",
+                "chain_length": len(existing_chain),
+            }
+        )
+        return report
+    pending_uuids = [record.get("uuid") for record in pending]
+    pending_uuid_set = {
+        value for value in pending_uuids if isinstance(value, str) and value
+    }
+    if existing_set & pending_uuid_set:
+        report["reason"] = "duplicate-uuid"
+        return report
+    # Bunta's round-18 land-safety review: the installed file is a NEW
+    # session uuid, so the adopted tail must carry it too (metadata only;
+    # the chain is untouched).  Round 15 had this; round 17 dropped it.
+    session_id = None
+    for record in reversed(existing):
+        value = record.get("sessionId")
+        if isinstance(value, str) and value:
+            session_id = value
+            break
+    if session_id:
+        rewrite_session_id(pending, session_id)
+    identities_before = identity_snapshot(existing)
+    temporary = compacted.with_name("." + compacted.name + ".tail.tmp")
+    try:
+        fd = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            for record in existing + pending:
+                handle.write(json.dumps(record) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, compacted)
+        os.chmod(compacted, 0o600)
+    except OSError as error:
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+        report["reason"] = "tail-write-failed:{}".format(type(error).__name__)
+        return report
+    # The identity checks are RE-RUN on what now sits on disk: the compacted
+    # prefix must be byte-for-byte what it was, every uuid must appear once and
+    # the chain must run from the new tail through the whole compacted file.
+    try:
+        written = load_records(compacted)
+        written_chain = parent_chain(written)
+    except (OSError, ValueError, ChainError) as error:
+        report["reason"] = "tail-chain-unverifiable:{}".format(type(error).__name__)
+        return report
+    if identity_snapshot(written[: len(existing)]) != identities_before:
+        report["reason"] = "compacted-prefix-changed"
+        return report
+    written_uuids = [
+        record.get("uuid")
+        for record in written
+        if isinstance(record.get("uuid"), str) and record.get("uuid")
+    ]
+    if len(written_uuids) != len(set(written_uuids)):
+        report["reason"] = "duplicate-uuid-after-write"
+        return report
+    if not written_chain or written_chain[-len(existing_chain):] != existing_chain:
+        report["reason"] = "tail-chain-not-linked"
+        return report
+    if not tail_output or written[-len(tail_output):] != tail_output:
+        report["reason"] = "tail-not-verbatim"
+        return report
+    written_uuid_set = set(written_uuids)
+    for record in written[-len(tail_output):]:
+        if "parentUuid" not in record:
+            continue
+        parent = record.get("parentUuid")
+        if parent not in (None, "") and parent not in written_uuid_set:
+            report["reason"] = "tail-parent-unresolved-after-write"
+            return report
+    if compacted_tail not in written_chain:
+        report["reason"] = "tail-chain-mismatch"
+        return report
+    report.update(
+        {
+            "ok": True,
+            "reason": None,
+            "appended": len(pending),
+            "appended_uuids": [
+                value for value in pending_uuids
+                if isinstance(value, str) and value
+            ],
+            "chain_length": len(written_chain),
+        }
+    )
+    return report
