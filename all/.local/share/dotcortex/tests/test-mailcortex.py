@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from email import policy
@@ -432,6 +433,97 @@ class MailCortexTests(unittest.TestCase):
         self.assertEqual(alert["level"], "adrenaline")
         self.assertEqual(alert["expires_at"], reset.isoformat().replace("+00:00", "Z"))
         self.assertIn("65% remains", alert["body"])
+
+
+class ClosureTests(unittest.TestCase):
+    """The path a seat is told to use to close mail must exist and must close it.
+
+    Documented from rev 3 and never implemented: receipt last fell through to the
+    Message-ID matcher, so a seat following its own wake prompt could not close
+    anything, its mail stayed in new/, and every scan re-offered it. These tests hold
+    the short form, the terminal state policy uses for mail nobody handled, and the
+    wake line that names the command.
+    """
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        base = Path(self.temporary.name)
+        self.root = base / "Mail"
+        self.maildir = self.root / "consorts/reader"
+        for leaf in ("tmp", "new", "cur"):
+            (self.maildir / leaf).mkdir(parents=True, exist_ok=True)
+        # Receipts live in the host runtime root, not under the Mail root, so a fixture
+        # that forgets this shares its ledger with the live host -- the first run closes
+        # the mail, and every later run correctly refuses because it *is* closed.
+        self.state = base / "state"
+        self.env = os.environ | {"MAILCORTEX_ROOT": str(self.root),
+                                 "MAILCORTEX_RUNTIME": str(self.state)}
+
+    def tearDown(self) -> None:
+        self.temporary.cleanup()
+
+    def command(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([str(COMMAND), *args], env=self.env, text=True,
+                              capture_output=True, timeout=60)
+
+    def deliver(self, identifier: str, when: str, *, age: float = 0.0) -> Path:
+        path = self.maildir / "new" / f"1700000000.{abs(hash(identifier)) % 100000}.fixture"
+        path.write_text(
+            f"From: writer@node.helm\nTo: reader@node.helm\n"
+            f"Message-ID: <{identifier}>\nDate: {when}\nSubject: fixture\n\nbody\n",
+            encoding="utf-8")
+        if age:
+            stamp = time.time() - age
+            os.utime(path, (stamp, stamp))
+        return path
+
+    def test_receipt_last_closes_the_newest_unhandled_and_moves_it_out_of_new(self) -> None:
+        old = self.deliver("old@node.helm", "Mon, 30 Nov 2026 10:00:00 +1100", age=500)
+        new = self.deliver("new@node.helm", "Tue, 01 Dec 2026 10:00:00 +1100", age=10)
+        result = self.command("receipt", "reader", "last", "handling_completed")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads(next((self.state / "receipts/reader").glob("*.json")).read_text())
+        self.assertEqual(receipt["handling_state"], "handling_completed")
+        self.assertTrue(any(p.name.startswith(new.name) for p in (self.maildir / "cur").iterdir()))
+        self.assertTrue(old.exists(), "only the newest unhandled mail may be closed")
+        second = self.command("receipt", "reader", "last", "handling_completed")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertFalse(old.exists())
+
+    def test_receipt_last_refuses_when_everything_is_already_settled(self) -> None:
+        self.deliver("only@node.helm", "Tue, 01 Dec 2026 10:00:00 +1100")
+        first = self.command("receipt", "reader", "last", "handling_completed")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        second = self.command("receipt", "reader", "last", "handling_completed")
+        self.assertNotEqual(second.returncode, 0)
+        self.assertIn("no unhandled mail", second.stderr + second.stdout)
+
+    def test_expire_is_a_dry_run_until_applied_and_records_the_truth(self) -> None:
+        old = self.deliver("aged@node.helm", "Mon, 10 Nov 2026 09:00:00 +1100")
+        live = self.deliver("live@node.helm", "Tue, 01 Dec 2026 09:00:00 +1100")
+        dry = self.command("expire", "reader", "--before", "2026-12-01")
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("would be settled", dry.stdout)
+        self.assertTrue(old.exists(), "a dry run must not move mail")
+        applied = self.command("expire", "reader", "--before", "2026-12-01", "--apply")
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        self.assertFalse(old.exists())
+        self.assertTrue(live.exists(), "mail inside the cutoff must be left alone")
+        states = [json.loads(p.read_text())["handling_state"]
+                  for p in (self.state / "receipts/reader").glob("*.json")]
+        self.assertEqual(states, ["handling_expired"])
+
+    def test_the_wake_names_the_command_that_closes_the_mail(self) -> None:
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader(
+            "seat_watcher", str(ROOT / "all/.local/bin/mailcortex-seat-watcher"))
+        spec = importlib.util.spec_from_loader("seat_watcher", loader)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        path = self.deliver("wake@node.helm", "Tue, 01 Dec 2026 10:00:00 +1100")
+        prompt = module.wake_prompt({"transport": "opencode", "mailbox": "consorts/reader"}, path)
+        self.assertIn("mailcortex receipt reader last handling_completed", prompt)
 
 
 if __name__ == "__main__":
