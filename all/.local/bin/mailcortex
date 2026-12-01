@@ -18,6 +18,9 @@ from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
 from email.utils import format_datetime, make_msgid
+import datetime
+import email
+import email.utils
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -64,6 +67,10 @@ WAKE_STATES = {
 }
 HANDLING_STATES = {
     "handling_completed", "handling_deferred", "handling_rejected", "handling_failed",
+    # Settled by policy rather than by a seat: the mail aged out unhandled and is
+    # recorded as such. Terminal, because a mail nobody will ever handle must stop
+    # waking somebody -- and honest, because it does not claim a seat handled it.
+    "handling_expired",
 }
 
 
@@ -689,7 +696,40 @@ def receipt(args: argparse.Namespace) -> int:
             value = ""
         return str(value).strip().strip("<>").lower()
 
-    if wanted:
+    if wanted == "last":
+        # The short form every seat is told to use was documented from rev 3 and never
+        # implemented: it fell through to the id matcher and failed with "no mail with
+        # Message-ID 'last'", so a seat that followed its own wake prompt could close
+        # nothing and its mail was re-offered until the budget ran out. Maildir order is
+        # not a reading order, so "last" means the newest unhandled message by mtime.
+        chosen = None
+        candidates = []
+        for candidate in (mailbox / "new").glob("*"):
+            if candidate.name.startswith("."):
+                continue
+            try:
+                candidates.append((candidate.stat().st_mtime, candidate))
+            except OSError:
+                continue
+        for _, candidate in sorted(candidates, key=lambda pair: pair[0], reverse=True):
+            identifier = carried_header_id(candidate)
+            if not identifier:
+                continue
+            existing = load_receipt(args.seat, f"<{identifier}>") or {}
+            if existing.get("handling_state") in HANDLING_STATES:
+                continue
+            chosen = (candidate, identifier)
+            break
+        if chosen is None:
+            raise MailCortexError(
+                f"no unhandled mail in {args.seat}'s new/ to receipt; "
+                "read the mailbox first, or pass the Message-ID"
+            )
+        match, wanted = chosen
+        filed_as = f"<{wanted}>"
+    else:
+        filed_as = args.message_id
+    if wanted and match is None:
         for sub in ("new", "cur"):
             for candidate in (mailbox / sub).glob("*"):
                 if carried_header_id(candidate) == wanted:
@@ -706,7 +746,71 @@ def receipt(args: argparse.Namespace) -> int:
             f"no mail in {args.seat} with Message-ID {args.message_id!r}; "
             "copy the id from the message header or file name, never rebuild it"
         )
-    write_handling_receipt(args.seat, args.message_id, args.state)
+    write_handling_receipt(args.seat, filed_as, args.state)
+    if match.parent.name == "new":
+        # A receipt is evidence that the seat is done, so the mail leaves new/ at the
+        # same moment: otherwise the mailbox keeps advertising work that is finished and
+        # every human reading the inbox sees a backlog the ledger says is closed.
+        try:
+            seen = match.parent.parent / "cur" / (match.name + ":2,S")
+            os.replace(match, seen)
+        except OSError:
+            pass
+    return 0
+
+
+def expire(args: argparse.Namespace) -> int:
+    """Settle mail nobody will handle, and say so in the ledger.
+
+    A seat that never consumes its mail leaves new/ full, and every scan re-offers the
+    newest of it: the queue never drains, and the operator watching a seat sees the same
+    envelope arrive over and over. The alternative to deleting such mail is to record the
+    truth -- it aged out unhandled -- move it out of new/, and stop waking anyone for it.
+    Dry run unless --apply, because this changes another seat's mailbox.
+    """
+    try:
+        # `datetime` is the class in this module's namespace, not the module.
+        cutoff = datetime.strptime(args.before, "%Y-%m-%d").date()
+    except ValueError as error:
+        raise MailCortexError(f"--before must be YYYY-MM-DD, not {args.before!r}") from error
+    mailbox = mail_root() / "consorts" / args.seat
+    if not (mailbox / "new").is_dir():
+        raise MailCortexError(f"maildir is not provisioned for {args.seat}: {mailbox}")
+    rows = []
+    for path in sorted((mailbox / "new").glob("*")):
+        if path.name.startswith("."):
+            continue
+        try:
+            message = email.message_from_bytes(path.read_bytes(), policy=email.policy.compat32)
+        except OSError:
+            continue
+        stamp = message.get("Date")
+        try:
+            when = email.utils.parsedate_to_datetime(str(stamp)).date()
+        except (TypeError, ValueError):
+            when = None
+        if when is None or when >= cutoff:
+            continue
+        rows.append((path, str(message.get("Message-ID", "")).strip().strip("<>"), when))
+    if not rows:
+        print(f"{args.seat}: nothing older than {cutoff.isoformat()} in new/")
+        return 0
+    for path, _mid, when in rows:
+        print(f"{when.isoformat()}  {path.name[:60]}")
+    print(f"{args.seat}: {len(rows)} message(s) older than {cutoff.isoformat()} would be settled")
+    if not args.apply:
+        print("dry run; pass --apply to record handling_expired and move them to cur/")
+        return 0
+    settled = 0
+    for path, mid, _when in rows:
+        if mid:
+            write_handling_receipt(args.seat, f"<{mid}>", "handling_expired")
+        try:
+            os.replace(path, mailbox / "cur" / (path.name + ":2,S"))
+        except OSError:
+            continue
+        settled += 1
+    print(f"{args.seat}: {settled} settled as handling_expired")
     return 0
 
 
@@ -1137,9 +1241,16 @@ def build_parser() -> argparse.ArgumentParser:
     read.set_defaults(function=read_message)
     acknowledge = subparsers.add_parser("receipt", help="record a durable handling receipt")
     acknowledge.add_argument("seat", type=validate_component)
-    acknowledge.add_argument("message_id")
+    acknowledge.add_argument("message_id", type=validate_receipt_target)
     acknowledge.add_argument("state", choices=sorted(HANDLING_STATES))
     acknowledge.set_defaults(function=receipt)
+
+    expire_parser = subparsers.add_parser(
+        "expire", help="settle unhandled mail older than a date (dry run unless --apply)")
+    expire_parser.add_argument("seat", type=validate_component)
+    expire_parser.add_argument("--before", required=True, help="YYYY-MM-DD; mail dated before it")
+    expire_parser.add_argument("--apply", action="store_true")
+    expire_parser.set_defaults(function=expire)
 
     bbs = subparsers.add_parser("bbs", help="read or post BBS records")
     bbs_commands = bbs.add_subparsers(dest="bbs_command", required=True)
@@ -1200,6 +1311,18 @@ def validate_message_id(value: str) -> str:
     if not MESSAGE_ID_RE.fullmatch(value):
         raise argparse.ArgumentTypeError("invalid Message-ID")
     return value
+
+
+def validate_receipt_target(value: str) -> str:
+    """A receipt names a Message-ID, a Message-ID's file name, or the short form `last`.
+
+    `last` was documented from rev 3 and rejected here as an invalid Message-ID, so the
+    short form every seat is told to use could never be typed at all. It resolves to the
+    newest unhandled message at receipt time, never at parse time.
+    """
+    if value.strip().lower() == "last":
+        return "last"
+    return validate_message_id(value)
 
 
 def validate_permission_auth(value: str) -> str:

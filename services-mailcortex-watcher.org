@@ -748,6 +748,7 @@ import os
 import re
 import socket
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
@@ -1208,6 +1209,22 @@ def bounded_subject(message) -> str:
     return subject or "(no subject)"
 
 
+def close_hint(record: dict) -> str:
+    """The exact command that closes the mail, in the wake itself.
+
+    Closure used to be assumed: a seat was told to read and act, and only the Aura-lane
+    prompt named the receipt. Every other seat had to infer that a receipt exists, so
+    mail stayed unhandled, was re-offered twice, and a seat that answered "duplicate"
+    in chat left the ledger saying nothing had happened. One line, no retyping, for
+    every transport that can run a shell.
+    """
+    seat = str(record.get("mailbox", "")).rsplit("/", 1)[-1]
+    if not seat:
+        return ""
+    return (f"\nWhen you have finished with it, close it: mailcortex receipt {seat} last handling_completed\n"
+            "(the short form is exact; never retype a Message-ID or a filename)")
+
+
 def wake_prompt(record: dict, path: Path, mailback_error: str | None = None) -> str:
     """Build a provenance-bearing MailCortex wake for every transport."""
     try:
@@ -1241,7 +1258,7 @@ def wake_prompt(record: dict, path: Path, mailback_error: str | None = None) -> 
             raise WatcherError("Claude wake exceeds its one-line bound")
         return line
     if record["transport"] == "herdr":
-        return preamble + "\nOpen the mailbox now with: /inbox"
+        return preamble + "\nOpen the mailbox now with: /inbox" + close_hint(record)
     if record["transport"] in {"hermes", "nanobot"}:
         if record.get("wake_read_selector") == "aura-lane-row":
             row = inbox_row(path)
@@ -1261,11 +1278,13 @@ def wake_prompt(record: dict, path: Path, mailback_error: str | None = None) -> 
                     + "This turn was started by mail, not by the operator. Unless it produces "
                     + "a deliverable he asked for, a decision that is his, or a fault he must "
                     + "know about now, make your final reply exactly: NO_REPLY")
-        return preamble + "\nOpen the mailbox now and follow the mail's instructions."
+        return (preamble + "\nOpen the mailbox now and follow the mail's instructions."
+                + close_hint(record))
     if record["transport"] in {"ductor", "opencode"}:
         return (preamble + f"Subject: {message.get('Subject', '')}\n\n{body.strip()}\n\n"
                 "MailCortex has delivered the message content here. Use your harness tools "
-                "to handle it and reply. This wake lane does not publish an automatic mail reply.")
+                "to handle it and reply. This wake lane does not publish an automatic mail reply."
+                + close_hint(record))
     footer = (
         "No mail-back is possible for this message. The return path failed "
         f"validation: {mailback_error}\n"
@@ -2380,7 +2399,10 @@ DEFER_EXHAUSTED_REASON = "defer_exhausted"
 # get to overrule it. This one rule is what removes 27 of the 29 previously "recoverable"
 # rows: re-opening an answered mail wakes a seat to answer a question it has answered.
 TERMINAL_HANDLING_STATES = frozenset({
-    "handling_completed", "handling_rejected", "handling_failed"})
+    "handling_completed", "handling_rejected", "handling_failed",
+    # Settled by policy, not by a seat: mail that aged out unhandled. Terminal, or the
+    # queue never drains; named expired, so the ledger never claims a seat handled it.
+    "handling_expired"})
 
 # The lost-wake bound. SPEC rev 4 requires the number to be STATED rather than buried in
 # code: a wake recorded as delivered is presumed lost only after this long with no
@@ -3016,15 +3038,48 @@ def scan_seats(registry: dict, adapter: object, now: float | None = None) -> int
     return count
 
 
+# A single seat's transport can block for minutes (a slow SSH poll, a pane that stopped
+# answering). Bound it, so one seat cannot consume the whole pass: on 2026-12-01 the last
+# seat in a 16-seat registry was starved on every cycle for exactly this reason.
+SEAT_TIMEOUT_SECONDS = 120
+
+
+@contextlib.contextmanager
+def seat_deadline(seconds: float):
+    """Bound one seat's work with SIGALRM (main thread only; the watcher has one thread)."""
+    if seconds <= 0 or not hasattr(signal, "SIGALRM"):
+        yield
+        return
+
+    def _expired(signum, frame):
+        raise TimeoutError(f"seat scan exceeded {seconds:.0f}s")
+
+    previous = signal.signal(signal.SIGALRM, _expired)
+    signal.alarm(max(int(seconds), 1))
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 def scan_once(registry: dict, adapter: object, now: float | None = None) -> int:
     count = 0
+    # Liveness is per seat, not per pass. The boot owner treats a heartbeat older than 300s
+    # as a wedged holder, so a pass longer than that used to get a working watcher killed
+    # mid-cycle and the seats at the end of the registry were never reached
+    # (2026-12-01: helmastra, 16th of 16).
+    touch_heartbeat()
     for seat, record in registry["seats"].items():
         try:
-            count += scan_seats({"seats": {seat: record}}, adapter, now=now)
+            with seat_deadline(SEAT_TIMEOUT_SECONDS):
+                count += scan_seats({"seats": {seat: record}}, adapter, now=now)
         except Exception as error:
             if record.get("transport") not in {"deepseek", "ductor", "hermes", "nanobot", "opencode", "claude-ssh", "claude-local", "gemma-pi", "codex-telegram"}:
                 raise
             report_error(seat, "scan", error, now=now)
+        finally:
+            touch_heartbeat()
     return count
 
 
