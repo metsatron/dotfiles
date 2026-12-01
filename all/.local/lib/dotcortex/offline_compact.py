@@ -2743,7 +2743,11 @@ def compact(
     # human words, so attachment folding follows fold_prose unless a caller
     # sets it explicitly.
     if fold_attachment_content is None:
-        fold_attachment_content = bool(fold_prose)
+        # HelmAstra's round-19 land-safety FAIL (2026-12-02): the attachment
+        # fold replaces EVERY long string, including encoded image/PDF data
+        # and structural fields, which can break a resume.  Off by default
+        # until it folds only documented plain-text payload fields.
+        fold_attachment_content = False
 
     # Round 19: old FOLDABLE_ATTACHMENT_TYPES records outside the recent tail
     # have their long strings folded in the write loop below (record and uuid
