@@ -445,6 +445,82 @@ class MailCortexTests(unittest.TestCase):
         self.assertIn("65% remains", alert["body"])
 
 
+class TangleVerifyTests(unittest.TestCase):
+    """The drift check must fail loudly on every way a product can stop matching.
+
+    Two real incidents motivated it: a regression test edited only in the emitted file and
+    silently dropped by the next tangle, and a per-seat deadline that lived in the binary
+    but never in the source. A verifier that passes when it cannot read a file, or that
+    cannot notice a product the source no longer emits, would have missed both.
+    """
+
+    # Written by concatenation: a literal block marker inside this org would close the
+    # enclosing source block and truncate the fixture that holds this very test.
+    MARK = "#+"
+    ORG = (MARK + "TITLE: fixture\n\n"
+           + MARK + "BEGIN_SRC sh :tangle out/module.sh\n"
+           "printf one\n"
+           + MARK + "END_SRC\n")
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.repo = Path(self.temporary.name)
+        (self.repo / "fixture.org").write_text(self.ORG)
+        (self.repo / "out").mkdir()
+        (self.repo / "out/module.sh").write_text("printf one\n")
+
+    def tearDown(self) -> None:
+        self.temporary.cleanup()
+
+    def verify(self) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(ROOT / "all/.local/bin/tangle-verify"), "--repo", str(self.repo), "--quiet"],
+            text=True, capture_output=True, timeout=300)
+
+    def test_clean_tree_passes(self) -> None:
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("DRIFT", result.stdout)
+
+    def test_a_hand_edited_product_is_drift(self) -> None:
+        (self.repo / "out/module.sh").write_text("printf two\n")
+        result = self.verify()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("DRIFT", result.stdout)
+
+    def test_a_missing_product_is_drift(self) -> None:
+        (self.repo / "out/module.sh").unlink()
+        result = self.verify()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("absent from the tree", result.stdout)
+
+    def test_a_product_the_source_no_longer_emits_is_an_orphan(self) -> None:
+        self.assertEqual(self.verify().returncode, 0)
+        (self.repo / "fixture.org").write_text("no blocks here\n")
+        result = self.verify()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("ORPHAN", result.stdout)
+
+    def test_an_unreadable_product_is_drift_not_a_pass(self) -> None:
+        (self.repo / "out/module.sh").chmod(0o000)
+        try:
+            result = self.verify()
+        finally:
+            (self.repo / "out/module.sh").chmod(0o600)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("UNREADABLE", result.stdout)
+
+    def test_a_tangling_failure_is_its_own_exit_code(self) -> None:
+        # An org the verifier cannot read must be a tangling failure (exit 2), not a
+        # length-zero "clean" run, and not a traceback.
+        (self.repo / "fixture.org").chmod(0o000)
+        try:
+            result = self.verify()
+        finally:
+            (self.repo / "fixture.org").chmod(0o600)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+
+
 class ClosureTests(unittest.TestCase):
     """The path a seat is told to use to close mail must exist and must close it.
 
@@ -500,13 +576,75 @@ class ClosureTests(unittest.TestCase):
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertFalse(old.exists())
 
-    def test_receipt_last_refuses_when_everything_is_already_settled(self) -> None:
+    def test_receipt_last_is_idempotent_once_the_mail_is_closed(self) -> None:
+        # Closing a closed mail is not a fault: the wake tells every seat to close the
+        # mail it just handled, and a seat that already did so must not be told it erred.
         self.deliver("only@node.helm", "Tue, 01 Dec 2026 10:00:00 +1100")
         first = self.command("receipt", "reader", "last", "handling_completed")
         self.assertEqual(first.returncode, 0, first.stderr)
         second = self.command("receipt", "reader", "last", "handling_completed")
-        self.assertNotEqual(second.returncode, 0)
-        self.assertIn("no unhandled mail", second.stderr + second.stdout)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertIn("already closed", second.stdout)
+        receipts = [json.loads(p.read_text()) for p in (self.state / "receipts/reader").glob("*.json")]
+        self.assertEqual(len(receipts), 1)
+
+    def test_receipt_last_closes_a_mail_that_read_already_opened(self) -> None:
+        # The advertised path is read-then-close. `read` writes handling_completed and
+        # moves the mail to cur/, so a matcher that only looked in new/ answered "nothing
+        # to close" to the exact sequence the wake prescribes.
+        self.deliver("opened@node.helm", "Tue, 01 Dec 2026 10:00:00 +1100")
+        opened = self.command("read", "reader@node.helm", "opened@node.helm")
+        self.assertEqual(opened.returncode, 0, opened.stderr)
+        closed = self.command("receipt", "reader", "last", "handling_completed")
+        self.assertEqual(closed.returncode, 0, closed.stderr)
+        self.assertIn("already closed", closed.stdout)
+
+    def test_receipt_reports_a_failed_move_and_writes_no_receipt(self) -> None:
+        self.deliver("stuck@node.helm", "Tue, 01 Dec 2026 10:00:00 +1100")
+        (self.maildir / "cur").chmod(0o500)
+        try:
+            failed = self.command("receipt", "reader", "last", "handling_completed")
+        finally:
+            (self.maildir / "cur").chmod(0o700)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("cannot move", failed.stderr + failed.stdout)
+        self.assertEqual(list((self.state / "receipts/reader").glob("*.json")), [],
+                         "a receipt must not be written when the mail did not move")
+        self.assertEqual(len(list((self.maildir / "new").iterdir())), 1)
+
+    def test_expire_leaves_an_active_wake_alone_and_counts_it(self) -> None:
+        path = self.deliver("inflight@node.helm", "Mon, 10 Nov 2026 09:00:00 +1100")
+        receipt = self.state / "receipts/reader"
+        receipt.mkdir(parents=True, exist_ok=True)
+        # The receipt file is named by the hash of the canonical id; a fixture that
+        # guesses the name tests nothing.
+        key = hashlib.sha256("inflight@node.helm".encode("utf-8")).hexdigest()
+        (receipt / f"{key}.json").write_text(json.dumps({
+            "schema": "mailcortex.receipt.v2", "seat": "reader",
+            "message_id": "<inflight@node.helm>", "wake_state": "injected"}))
+        applied = self.command("expire", "reader", "--before", "2026-12-01", "--apply")
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        self.assertIn("active wake", applied.stdout)
+        self.assertTrue(path.exists(), "a delivery in flight is not abandoned mail")
+        forced = self.command("expire", "reader", "--before", "2026-12-01", "--apply",
+                              "--include-active")
+        self.assertEqual(forced.returncode, 0, forced.stderr)
+        self.assertFalse(path.exists())
+
+    def test_expire_counts_undated_mail_and_settles_only_with_the_flag(self) -> None:
+        undated = self.maildir / "new" / "1700000000.42.fixture"
+        undated.write_text("From: writer@node.helm\nTo: reader@node.helm\n"
+                           "Message-ID: <undated@node.helm>\nSubject: no date\n\nbody\n")
+        dry = self.command("expire", "reader", "--before", "2026-12-01")
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("undated", dry.stdout)
+        self.assertIn("0 message(s) older than", dry.stdout)
+        self.assertTrue(undated.exists())
+        applied = self.command("expire", "reader", "--before", "2026-12-01", "--apply")
+        self.assertTrue(undated.exists(), "undated mail needs an explicit flag")
+        settled = self.command("expire", "reader", "--before", "2026-12-01", "--apply", "--undated")
+        self.assertEqual(settled.returncode, 0, settled.stderr)
+        self.assertFalse(undated.exists())
 
     def test_expire_is_a_dry_run_until_applied_and_records_the_truth(self) -> None:
         old = self.deliver("aged@node.helm", "Mon, 10 Nov 2026 09:00:00 +1100")

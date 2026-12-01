@@ -13,7 +13,10 @@ hand-edited into it.
 
 Usage:
     tangle-verify [org ...]        # default: every *.org at the repository root
-Exit status 0 when everything matches, 1 when any file drifted, 2 on a failure.
+Exit status: 0 clean, 1 drift (including unreadable outputs), 2 when an org fails to
+tangle. A product the source no longer emits is reported as an orphan: the manifest of
+emitted paths is kept at .tangle-emitted.json so a deleted block cannot leave a stale
+product behind unnoticed.
 """
 from __future__ import annotations
 
@@ -21,17 +24,35 @@ import argparse
 import filecmp
 import shutil
 import subprocess
+import json
 import sys
 import tempfile
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[3]
+DEFAULT_REPO = Path(__file__).resolve().parents[3]
 TANGLE = "tangle-one"
 
 
 def tangle_into(org: Path, scratch: Path):
     copy = scratch / org.name
-    shutil.copy2(org, copy)
+    try:
+        shutil.copy2(org, copy)
+    except OSError as error:
+        return subprocess.CompletedProcess([TANGLE], 2, "", f"cannot read {org.name}: {error}"), copy
+    # Several orgs declare :tangle targets whose parent directory does not exist yet and
+    # rely on the repository already having it. The scratch copy does not, so the parents
+    # are created from the header arguments before tangling.
+    for line in copy.read_text(errors="replace").splitlines():
+        marker = line.find(":tangle ")
+        if marker < 0:
+            continue
+        target = line[marker + len(":tangle "):].split()[0] if line[marker + len(":tangle "):].split() else ""
+        if not target or target in {"no", "yes"} or target.startswith(":"):
+            continue
+        try:
+            (scratch / target).parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
     try:
         result = subprocess.run([TANGLE, org.name], cwd=scratch, capture_output=True,
                                 text=True, timeout=600)
@@ -58,9 +79,16 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("org", nargs="*", help="org files to verify (default: all at the root)")
     parser.add_argument("--quiet", action="store_true", help="print drift only")
+    parser.add_argument("--repo", type=Path, default=DEFAULT_REPO,
+                        help="repository root to verify (default: this script's tree)")
     args = parser.parse_args()
+    global REPO, MANIFEST
+    REPO = args.repo.resolve()
+    MANIFEST = REPO / ".tangle-emitted.json"
 
-    orgs = [Path(name) for name in args.org] if args.org else sorted(REPO.glob("*.org"))
+    explicit = [Path(name) for name in args.org]
+    orgs = explicit if explicit else sorted(REPO.glob("*.org"))
+    full_run = not explicit
     if not orgs:
         print("tangle-verify: no org files found", file=sys.stderr)
         return 2
@@ -68,6 +96,11 @@ def main() -> int:
     drift = 0
     checked = 0
     failures = 0
+    produced_all = set()
+    try:
+        manifest = set(json.loads(MANIFEST.read_text())) if MANIFEST.exists() else set()
+    except (OSError, ValueError):
+        manifest = set()
     for org in orgs:
         if not org.is_absolute():
             org = REPO / org
@@ -89,18 +122,41 @@ def main() -> int:
             for relative in produced_files(scratch, org.name):
                 emitted = REPO / relative
                 checked += 1
+                produced_all.add(str(relative))
                 if not emitted.exists():
                     drift += 1
                     print(f"DRIFT {relative}: produced by {org.name} but absent from the tree")
-                elif not filecmp.cmp(scratch / relative, emitted, shallow=False):
+                    continue
+                try:
+                    same = filecmp.cmp(scratch / relative, emitted, shallow=False)
+                except OSError as error:
+                    # A product the verifier cannot read is not a pass: an unreadable file
+                    # is exactly where a silent change hides.
+                    drift += 1
+                    print(f"UNREADABLE {relative}: {error}")
+                    continue
+                if not same:
                     drift += 1
                     print(f"DRIFT {relative}: differs from a fresh tangle of {org.name}")
         if not args.quiet:
             print(f"verified {org.name}")
+    # Only a full run may judge orphans or rewrite the manifest: a single-org check would
+    # report every other org's products as orphans and then delete them from the record.
+    orphans = sorted(manifest - produced_all) if full_run else []
+    for orphan in orphans:
+        drift += 1
+        print(f"ORPHAN {orphan}: recorded as emitted, produced by no org any more")
+    try:
+        if full_run:
+            MANIFEST.write_text(json.dumps(sorted(produced_all | set(orphans)), indent=0) + "\n")
+    except OSError as error:
+        print(f"tangle-verify: cannot update {MANIFEST.name}: {error}", file=sys.stderr)
     if not args.quiet or drift or failures:
         print(f"tangle-verify: {checked} emitted file(s) checked, {drift} drifted, "
-              f"{failures} org(s) failed to tangle")
-    return 0 if drift == 0 and failures == 0 else 1
+              f"{len(orphans)} orphaned, {failures} org(s) failed to tangle")
+    if failures:
+        return 2
+    return 1 if drift else 0
 
 
 if __name__ == "__main__":
