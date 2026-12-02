@@ -69,7 +69,7 @@ class ApplyTest(unittest.TestCase):
         python.write_text('#!'+PYTHON+'\nimport os,sys,json\nfrom pathlib import Path\n'
             'if len(sys.argv)>2 and sys.argv[1]=="-c" and "site.getsitepackages" in sys.argv[2]:\n'
             ' if os.environ.get("FIXTURE_DRIFT_INPUT"): Path(os.environ["FIXTURE_DRIFT_INPUT"]).write_text("drift")\n'
-            ' print(json.dumps([os.environ["FIXTURE_SITE"],"0.3.5"]))\n'
+            ' print(json.dumps([os.environ["FIXTURE_SITE"],os.environ.get("FIXTURE_VERSION","0.3.5")]))\n'
             'else: raise SystemExit("unexpected fixture python call")\n')
         python.chmod(0o755)
         cli=bindir / "nanobot";cli.write_text('#!/bin/sh\necho "forbidden native initialization" >&2\nexit 99\n');cli.chmod(0o755)
@@ -95,6 +95,7 @@ class ApplyTest(unittest.TestCase):
         self.env.pop("FIXTURE_DRIFT_INPUT",None)
         self.env.pop("FIXTURE_INSTALLER_FAIL",None)
         self.env.pop("FIXTURE_BAD_INSTALL",None)
+        self.env.pop("FIXTURE_VERSION",None)
 
     def snapshot(self):
         return {str(p.relative_to(self.live)):(p.stat().st_mode,p.read_bytes() if p.is_file() else None)
@@ -108,6 +109,18 @@ class ApplyTest(unittest.TestCase):
         self.assertNotEqual(result.returncode,0,result.stdout+result.stderr)
         self.assertEqual(self.snapshot(),before)
         self.assertFalse(self.log.exists(),"installer was invoked before preflight passed")
+
+    def install_once(self):
+        result=self.run_apply()
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        self.assertEqual(len(self.log.read_text().splitlines()),1)
+        return {rel:(self.site/"nanobot"/rel).read_bytes() for rel in MANAGED}
+
+    def patch_only_unchanged_failure(self):
+        before=self.snapshot();result=self.run_apply("--patch-only")
+        self.assertNotEqual(result.returncode,0,result.stdout+result.stderr)
+        self.assertEqual(self.snapshot(),before)
+        self.assertEqual(len(self.log.read_text().splitlines()),1)
 
     def expected(self):
         target=self.root / "expected";shutil.copytree(self.package,target / "nanobot")
@@ -224,5 +237,76 @@ class ApplyTest(unittest.TestCase):
             before=self.snapshot();self.assertNotEqual(self.run_apply(program=HEALTH).returncode,0)
             self.assertEqual(self.snapshot(),before);self.assertEqual(self.log.read_bytes(),calls)
             p.write_bytes(original)
+
+    def test_patch_only_adopts_new_series_without_installer(self):
+        self.install_once()
+        self.seam.write_text(self.seam.read_text()+"\n# patch-only fixture\n")
+        expected=self.expected();result=self.run_apply("--patch-only")
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        for rel,data in expected.items():self.assertEqual((self.site/"nanobot"/rel).read_bytes(),data)
+        self.assertEqual(len(self.log.read_text().splitlines()),1)
+        self.assertEqual(json.loads(self.stamp.read_text())["files"],
+                         {rel:hashlib.sha256(data).hexdigest() for rel,data in expected.items()})
+        for name,data in self.native.items():self.assertEqual((self.workspace/name).read_bytes(),data)
+        config=json.loads(self.config.read_text())
+        self.assertEqual(config["providers"]["selected"],dict(apiKey="private-fixture",apiBase="${PRIVATE_ENDPOINT}"))
+        self.assertEqual(self.config.stat().st_mode&0o777,0o600)
+
+    def test_patch_only_requires_existing_manifest(self):
+        self.install_once();self.stamp.unlink();self.patch_only_unchanged_failure()
+
+    def test_patch_only_rejects_invalid_manifest(self):
+        self.install_once()
+        for bad in ("not json","[]",'{"format":"nanobot-seams.v1","version":"0.3.5","files":{}}'):
+            self.stamp.write_text(bad);self.patch_only_unchanged_failure()
+
+    def test_patch_only_refuses_unknown_nonmanaged_drift(self):
+        self.install_once()
+        p=self.site/"nanobot/__init__.py";p.write_bytes(p.read_bytes()+b"\n# unknown drift\n")
+        self.patch_only_unchanged_failure()
+
+    def test_patch_only_refuses_unknown_extra_file(self):
+        self.install_once()
+        (self.site/"nanobot/agent/unknown_module.py").write_text("payload\n")
+        self.patch_only_unchanged_failure()
+
+    def test_patch_only_refuses_managed_drift_vs_previous_manifest(self):
+        self.install_once()
+        p=self.site/"nanobot/agent/autocompact.py";p.write_bytes(p.read_bytes()+b"\n# managed drift\n")
+        self.seam.write_text(self.seam.read_text()+"\n# patch-only fixture\n")
+        self.patch_only_unchanged_failure()
+
+    def test_patch_only_refuses_version_mismatch(self):
+        self.install_once();self.env["FIXTURE_VERSION"]="0.3.6";self.patch_only_unchanged_failure()
+
+    def test_patch_only_input_drift_at_gate_is_before_mutation(self):
+        self.install_once();self.env["FIXTURE_DRIFT_INPUT"]=str(self.seam);self.patch_only_unchanged_failure()
+
+    def test_patch_only_allows_bounded_bytecode(self):
+        self.install_once()
+        cache=self.site/"nanobot/agent/__pycache__";cache.mkdir()
+        (cache/"loop.cpython-313.pyc").write_bytes(b"bytecode")
+        self.seam.write_text(self.seam.read_text()+"\n# patch-only fixture\n")
+        expected=self.expected();result=self.run_apply("--patch-only")
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        for rel,data in expected.items():self.assertEqual((self.site/"nanobot"/rel).read_bytes(),data)
+        self.assertEqual(len(self.log.read_text().splitlines()),1)
+
+    def test_patch_only_partial_write_rolls_back(self):
+        before=self.install_once()
+        self.seam.write_text(self.seam.read_text()+"\n# patch-only fixture\n")
+        providers=self.site/"nanobot/providers";mode=providers.stat().st_mode&0o777
+        providers.chmod(0o555)
+        try:result=self.run_apply("--patch-only")
+        finally:providers.chmod(mode)
+        self.assertNotEqual(result.returncode,0,result.stdout+result.stderr)
+        self.assertEqual({rel:(self.site/"nanobot"/rel).read_bytes() for rel in MANAGED},before)
+        self.assertEqual(len(self.log.read_text().splitlines()),1)
+
+    def test_patch_only_idempotent_repeat(self):
+        self.install_once();result=self.run_apply("--patch-only")
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        self.assertEqual(len(self.log.read_text().splitlines()),1)
+        for name,data in self.native.items():self.assertEqual((self.workspace/name).read_bytes(),data)
 
 if __name__ == "__main__":unittest.main()
