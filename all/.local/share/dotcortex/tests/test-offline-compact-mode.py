@@ -4032,6 +4032,36 @@ class AppendedTailDuringPassTests(AlarmLeakGuard):
         self.assertEqual(self.harness.stops, 1)
         self.assertEqual(read_written(self.harness.read_fd), b"")
 
+    def _assert_adoption_refusal_recorded(self, reason):
+        """Round 21: a refusal names itself in the guard log, at its stage."""
+        self.mutate_during_pass(self.append_parallel_mail)
+        settings = self.warm._compaction_settings_module()
+        with mock.patch.object(
+            settings,
+            "adopt_appended_tail",
+            return_value=(False, b"0" * 32, {"reason": reason, "appended": 0}),
+        ):
+            self.assertFalse(self.harness.obj.attempt(command="/compact", purpose="compact"))
+        events = self.harness.obj.guard.find("offline-compact:appended-tail-refused")
+        self.assertTrue(events, self.harness.obj.guard.events)
+        self.assertEqual(events[-1]["reason"], reason)
+        self.assertIn(events[-1]["at"], {"pre-install", "post-install", "post-stop"})
+
+    def test_refusal_gate_veto_is_recorded_at_its_stage(self):
+        self._assert_adoption_refusal_recorded("gate-veto")
+
+    def test_refusal_source_prefix_differs_is_recorded_at_its_stage(self):
+        self._assert_adoption_refusal_recorded("source-prefix-differs")
+
+    def test_refusal_tail_parent_unresolved_is_recorded_at_its_stage(self):
+        self._assert_adoption_refusal_recorded("tail-parent-unresolved")
+
+    def test_refusal_ambiguous_uuidless_tail_overlap_is_recorded_at_its_stage(self):
+        self._assert_adoption_refusal_recorded("ambiguous-uuidless-tail-overlap")
+
+    def test_refusal_digest_unchanged_is_recorded_at_its_stage(self):
+        self._assert_adoption_refusal_recorded("digest-unchanged")
+
     def test_a_modified_prefix_abandons_as_before(self):
         def tamper(transcript):
             text = transcript.read_text(encoding="utf-8")
