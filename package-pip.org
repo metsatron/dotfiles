@@ -2733,11 +2733,12 @@ if __name__ == "__main__":
 set -euo pipefail
 case "${1:-}" in
     -h|--help)
-        echo 'Usage: nanobot-apply [--check]'
+        echo 'Usage: nanobot-apply [--check|--patch-only]'
         echo 'Preflight pinned source and all seams before repair; --check reads local drift only.'
+        echo '--patch-only adopts a new staged series over a verified pinned base without uv reinstall.'
         echo 'NANOBOT_SOURCE_ARCHIVE supplies the pinned source archive for offline apply.'
         exit 0 ;;
-    ''|--check) [ "$#" -le 1 ] || exit 2 ;;
+    ''|--check|--patch-only) [ "$#" -le 1 ] || exit 2 ;;
     *) echo 'nanobot-apply: unknown argument' >&2; exit 2 ;;
 esac
 export PYTHONDONTWRITEBYTECODE=1
@@ -2838,19 +2839,76 @@ def checked_files(site, expected):
             return False
     return True
 
+def is_bytecode(rel):
+    # The only tolerated extra installed file is interpreter bytecode under a
+    # __pycache__ directory; anything else is unknown source and fails closed.
+    parts = PurePosixPath(rel).parts
+    return len(parts) >= 2 and parts[-2] == "__pycache__" and parts[-1].endswith(".pyc")
+
+def stage_write(path, data, mode):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".nano-")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, mode)
+        return temporary
+    except Exception:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+        raise
+
+def atomic_write(path, data, mode):
+    temporary = stage_write(path, data, mode)
+    try:
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+def valid_manifest(data):
+    files = data.get("files")
+    if (data.get("format") != "nanobot-seams.v1" or data.get("version") != VERSION
+            or not isinstance(files, dict) or set(files) != set(managed)
+            or any(not isinstance(h, str) or len(h) != 64
+                   or any(c not in "0123456789abcdef" for c in h) for h in files.values())):
+        fail("stale or invalid managed manifest")
+    return files
+
+def base_pristine(site, manifest):
+    # Patch-only provenance: every nonmanaged installed file must still match
+    # the pinned release, and no unknown source file may have appeared.
+    root = site / "nanobot"
+    if root.is_symlink() or not root.resolve().is_relative_to(site.resolve()):
+        return False
+    installed = {}
+    for path in root.rglob("*"):
+        rel = str(path.relative_to(root))
+        if path.is_symlink() or not (path.is_dir() or path.is_file()):
+            return False
+        if path.is_file():
+            installed[rel] = digest(path.read_bytes())
+    for rel, value in manifest.items():
+        if rel in managed:
+            continue
+        if installed.get(rel) != value:
+            return False
+    extra = set(installed) - set(manifest) - set(managed)
+    return not any(not is_bytecode(rel) for rel in extra)
+
+MODE = sys.argv[1]
+
 try:
     source_hashes = inputs()
     if stamp.is_symlink():
         fail("managed manifest must not be a symlink")
-    if sys.argv[1] == "--check":
+    if MODE == "--check":
         data = read_object(regular(stamp))
         expected_inputs = {str(i): value for i, value in enumerate(source_hashes.values())}
-        expected_files = data.get("files")
-        if (data.get("format") != "nanobot-seams.v1" or data.get("version") != VERSION
-                or data.get("inputs") != expected_inputs or not isinstance(expected_files, dict)
-                or set(expected_files) != set(managed)
-                or any(not isinstance(h, str) or len(h) != 64
-                       or any(c not in "0123456789abcdef" for c in h) for h in expected_files.values())):
+        expected_files = valid_manifest(data)
+        if data.get("inputs") != expected_inputs:
             fail("stale or invalid managed manifest")
         site, version = runtime()
         if version != VERSION or not checked_files(site, expected_files):
@@ -2933,6 +2991,8 @@ try:
         if project.get("name") != "nanobot-ai" or project.get("version") != VERSION or not (package / "__init__.py").is_file():
             fail("wrong pristine package identity")
         pristine = {rel: digest((package / rel).read_bytes()) for rel in managed[:-1]}
+        pristine_all = {str(p.relative_to(package)): digest(p.read_bytes())
+                        for p in package.rglob("*") if p.is_file()}
         for index, patch in enumerate(patches):
             payload = regular(patch)
             for line in payload.decode().splitlines():
@@ -2949,6 +3009,15 @@ try:
         expected = {rel: digest((package / rel).read_bytes()) for rel in managed}
         site, version = runtime()
         matching = version == VERSION and checked_files(site, expected)
+        patch_only = MODE == "--patch-only"
+        if patch_only:
+            if version != VERSION:
+                fail("patch-only requires the pinned installed version")
+            previous = valid_manifest(read_object(regular(stamp)))
+            if not base_pristine(site, pristine_all):
+                fail("installed base is not the pinned pristine release")
+            if not checked_files(site, previous):
+                fail("installed managed bytes do not match the previous manifest")
         # Last read-only gate: originals must still match the validated staged inputs.
         if (inputs() != source_hashes or regular(template) != template_bytes
                 or (config.read_bytes() if config.exists() else None) != current_bytes
@@ -2956,40 +3025,55 @@ try:
             fail("inputs changed after preflight")
         print("nanobot-apply: complete pristine series and config preflight passed")
         # LIVE MUTATION GATE. No workspace/config/venv/mode/stamp changes above.
-        if not matching:
-            workspace.mkdir(parents=True, exist_ok=True)
-            if not (venv / "bin/python").is_file():
-                subprocess.run(["uv", "venv", "--python", "3.13", str(venv)], check=True)
-            subprocess.run(["uv", "pip", "install", "--upgrade", "--reinstall-package", "nanobot-ai",
-                            "--python", str(venv / "bin/python"), "nanobot-ai==" + VERSION,
-                            "python-telegram-bot[socks,webhooks]>=22.6,<23.0",
-                            "python-socks[asyncio]>=2.8,<3.0"], check=True)
-            site, version = runtime()
-            if version != VERSION or not checked_files(site, pristine):
-                fail("installer did not produce pinned pristine managed bytes")
-            for rel in managed:
-                target = site / "nanobot" / rel
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes((package / rel).read_bytes())
-                target.chmod(0o644)
-        if not checked_files(site, expected):
-            fail("installed managed bytes differ from staged series")
-        config.parent.mkdir(parents=True, exist_ok=True)
-        config.parent.chmod(0o700)
-        if prepared != current_bytes:
-            with tempfile.NamedTemporaryFile(dir=config.parent, prefix=".config-", delete=False) as fh:
-                fh.write(prepared)
-                fh.flush()
-                os.fsync(fh.fileno())
-                temporary_config = Path(fh.name)
-            temporary_config.chmod(0o600)
-            os.replace(temporary_config, config)
-        else:
-            config.chmod(0o600)
-        manifest = dict(format="nanobot-seams.v1", version=VERSION, files=expected,
-                        inputs={str(i): value for i, value in enumerate(source_hashes.values())})
-        stamp.write_text(json.dumps(manifest, sort_keys=True) + "\n")
-        stamp.chmod(0o600)
+        journal = []
+        def save(path):
+            if path.is_file() and not path.is_symlink():
+                return (path.read_bytes(), path.stat().st_mode & 0o777)
+            return None
+        def restore():
+            for path, saved in reversed(journal):
+                if saved is None:
+                    try:
+                        path.unlink()
+                    except FileNotFoundError:
+                        pass
+                else:
+                    atomic_write(path, saved[0], saved[1])
+        def install_atomic(path, data, mode):
+            saved = save(path)
+            temporary = stage_write(path, data, mode)
+            journal.append((path, saved))
+            os.replace(temporary, path)
+        try:
+            if not matching:
+                if not patch_only:
+                    workspace.mkdir(parents=True, exist_ok=True)
+                    if not (venv / "bin/python").is_file():
+                        subprocess.run(["uv", "venv", "--python", "3.13", str(venv)], check=True)
+                    subprocess.run(["uv", "pip", "install", "--upgrade", "--reinstall-package", "nanobot-ai",
+                                    "--python", str(venv / "bin/python"), "nanobot-ai==" + VERSION,
+                                    "python-telegram-bot[socks,webhooks]>=22.6,<23.0",
+                                    "python-socks[asyncio]>=2.8,<3.0"], check=True)
+                    site, version = runtime()
+                    if version != VERSION or not checked_files(site, pristine):
+                        fail("installer did not produce pinned pristine managed bytes")
+                for rel in managed:
+                    target = site / "nanobot" / rel
+                    install_atomic(target, (package / rel).read_bytes(), 0o644)
+            if not checked_files(site, expected):
+                fail("installed managed bytes differ from staged series")
+            config.parent.mkdir(parents=True, exist_ok=True)
+            config.parent.chmod(0o700)
+            if prepared != current_bytes:
+                install_atomic(config, prepared, 0o600)
+            else:
+                config.chmod(0o600)
+            manifest = dict(format="nanobot-seams.v1", version=VERSION, files=expected,
+                            inputs={str(i): value for i, value in enumerate(source_hashes.values())})
+            install_atomic(stamp, (json.dumps(manifest, sort_keys=True) + "\n").encode(), 0o600)
+        except Exception:
+            restore()
+            raise
         # Native profiles, memories, sessions and cron are Dream/operator-owned.
         # Do not onboard/refresh or initialize a workspace git store here.
         print("nanobot-apply: pinned runtime and managed seams ready; native state preserved")
