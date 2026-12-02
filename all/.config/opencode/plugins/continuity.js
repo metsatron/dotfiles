@@ -3,6 +3,8 @@ import { execFile } from "node:child_process";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
+import { Plugin } from "@opencode/plugin/effect";
+import { Effect, Stream } from "effect";
 
 const SESSION = /^[A-Za-z0-9._:-]{1,240}$/;
 const REFERENCE = /^continuity:\/\/[A-Za-z0-9._:/-]{1,150}$/;
@@ -42,8 +44,8 @@ const writeEvent = async (sessionID) => {
 
 const handoffFor = async (sessionID) => {
   try {
-    const raw = await readFile(join(stateRoot(), "handoff.json"), "utf8");
-    const value = JSON.parse(raw);
+    const raw = readFile(join(stateRoot(), "handoff.json"), "utf8");
+    const value = JSON.parse(await raw);
     if (value?.schema !== "dotcortex.opencode-continuity-receipt.v1") return null;
     if (value?.kind !== "handoff" || value?.session_id !== sessionID) return null;
     if (typeof value?.reference !== "string" || !REFERENCE.test(value.reference)) return null;
@@ -99,26 +101,52 @@ const dispatchAfterQuietPeriod = async (sessionID) => {
   idleTimers.set(sessionID, timer);
 };
 
-export const OpenCodeContinuityPlugin = async () => ({
-  event: async ({ event }) => {
-    const sessionID = event?.properties?.sessionID;
-    if (typeof sessionID !== "string") return;
-    if (event?.type === "session.compacted") {
-      const pending = idleTimers.get(sessionID);
-      if (pending) clearTimeout(pending);
-      idleTimers.delete(sessionID);
-      await writeEvent(sessionID);
-      await dispatchController(sessionID, "session.compacted");
-    } else if (event?.type === "session.idle") {
-      await dispatchAfterQuietPeriod(sessionID);
-    }
-  },
-  "experimental.session.compacting": async ({ sessionID }, output) => {
-    const handoff = await handoffFor(sessionID);
-    if (!handoff) return;
-    output.context.push(`HelmCortex continuity handoff: ${JSON.stringify(handoff)}`);
-  },
-  "experimental.compaction.autocontinue": async ({ sessionID }, output) => {
-    if (await handoffFor(sessionID)) output.enabled = false;
-  },
+const sessionIDOf = (event) => {
+  const id = event?.properties?.sessionID ?? event?.data?.sessionID;
+  return typeof id === "string" ? id : undefined;
+};
+
+export default Plugin.define({
+  id: "dotcortex-opencode-continuity",
+  effect: (ctx) =>
+    Effect.gen(function* () {
+      // v1 event names mapped to the v2 manifest: "session.compacted" is now
+      // "session.compaction.ended"; "session.idle" is unchanged.
+      yield* Effect.forkScoped(
+        ctx.event
+          .subscribe({ types: ["session.compaction.ended", "session.idle"] })
+          .pipe(
+            Stream.runForEach((event) =>
+              Effect.promise(async () => {
+                const sessionID = sessionIDOf(event);
+                if (!sessionID) return;
+                if (event?.type === "session.compaction.ended") {
+                  const pending = idleTimers.get(sessionID);
+                  if (pending) clearTimeout(pending);
+                  idleTimers.delete(sessionID);
+                  await writeEvent(sessionID);
+                  await dispatchController(sessionID, "session.compacted");
+                } else if (event?.type === "session.idle") {
+                  await dispatchAfterQuietPeriod(sessionID);
+                }
+              }),
+            ),
+            Effect.catchCause(() => Effect.void),
+          ),
+      );
+      // v1 "experimental.session.compacting": the handoff receipt rides into the
+      // compaction request as a system part. The v1 autocontinue veto has no v2
+      // hook (no "autocontinue" in the 2.4.3 SessionHooks surface) — reported as a
+      // finding in the delivery note rather than faked.
+      yield* ctx.session.hook("compaction", (input) =>
+        Effect.promise(async () => {
+          const handoff = await handoffFor(input.sessionID);
+          if (!handoff) return;
+          input.system.push({
+            type: "text",
+            text: `HelmCortex continuity handoff: ${JSON.stringify(handoff)}`,
+          });
+        }),
+      );
+    }),
 });
