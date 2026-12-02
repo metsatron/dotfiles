@@ -2839,11 +2839,13 @@ def checked_files(site, expected):
             return False
     return True
 
-def is_bytecode(rel):
-    # The only tolerated extra installed file is interpreter bytecode under a
-    # __pycache__ directory; anything else is unknown source and fails closed.
+def is_bytecode(rel, installed):
+    # Bytecode is tolerated only when its matching source file is present.
     parts = PurePosixPath(rel).parts
-    return len(parts) >= 2 and parts[-2] == "__pycache__" and parts[-1].endswith(".pyc")
+    if len(parts) < 2 or parts[-2] != "__pycache__" or not parts[-1].endswith(".pyc"):
+        return False
+    source = str(PurePosixPath(*parts[:-2], parts[-1].split(".", 1)[0] + ".py"))
+    return source in installed
 
 def stage_write(path, data, mode):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -2877,31 +2879,49 @@ def valid_manifest(data):
         fail("stale or invalid managed manifest")
     return files
 
-def base_pristine(site, manifest):
-    # Patch-only provenance: every nonmanaged installed file must still match
-    # the pinned release, and no unknown source file may have appeared.
+def base_pristine(site, manifest, provenance):
+    # Returns the sorted list of unqualified installed paths (empty = clean).
+    # Nonmanaged bytes must match the pinned release; extras are accepted only
+    # as source-backed bytecode or as entries in a pinned provenance manifest.
     root = site / "nanobot"
     if root.is_symlink() or not root.resolve().is_relative_to(site.resolve()):
-        return False
+        return ["<package root escapes site-packages>"]
     installed = {}
     for path in root.rglob("*"):
         rel = str(path.relative_to(root))
         if path.is_symlink() or not (path.is_dir() or path.is_file()):
-            return False
+            return [rel]
         if path.is_file():
             installed[rel] = digest(path.read_bytes())
+    failures = []
     for rel, value in manifest.items():
         if rel in managed:
             continue
         if installed.get(rel) != value:
-            return False
-    extra = set(installed) - set(manifest) - set(managed)
-    return not any(not is_bytecode(rel) for rel in extra)
+            failures.append(rel)
+    for rel in sorted(set(installed) - set(manifest) - set(managed)):
+        if is_bytecode(rel, installed):
+            continue
+        if provenance.get(rel) == installed[rel]:
+            continue
+        failures.append(rel)
+    return failures
 
 MODE = sys.argv[1]
 
 try:
     source_hashes = inputs()
+    provenance_path = None
+    provenance_bytes = None
+    provenance = {}
+    if os.environ.get("NANOBOT_PROVENANCE_MANIFEST"):
+        provenance_path = Path(os.environ["NANOBOT_PROVENANCE_MANIFEST"]).expanduser()
+        provenance_bytes = regular(provenance_path)
+        provenance = read_object(provenance_bytes)
+        for rel, value in provenance.items():
+            if (not isinstance(rel, str) or not isinstance(value, str) or len(value) != 64
+                    or any(c not in "0123456789abcdef" for c in value)):
+                fail("invalid provenance manifest")
     if stamp.is_symlink():
         fail("managed manifest must not be a symlink")
     if MODE == "--check":
@@ -3014,14 +3034,16 @@ try:
             if version != VERSION:
                 fail("patch-only requires the pinned installed version")
             previous = valid_manifest(read_object(regular(stamp)))
-            if not base_pristine(site, pristine_all):
-                fail("installed base is not the pinned pristine release")
+            failures = base_pristine(site, pristine_all, provenance)
+            if failures:
+                fail("installed base drift: " + ", ".join(failures[:5]))
             if not checked_files(site, previous):
                 fail("installed managed bytes do not match the previous manifest")
         # Last read-only gate: originals must still match the validated staged inputs.
         if (inputs() != source_hashes or regular(template) != template_bytes
                 or (config.read_bytes() if config.exists() else None) != current_bytes
-                or (source is not None and digest(regular(source)) != DIGEST)):
+                or (source is not None and digest(regular(source)) != DIGEST)
+                or (provenance_bytes is not None and regular(provenance_path) != provenance_bytes)):
             fail("inputs changed after preflight")
         print("nanobot-apply: complete pristine series and config preflight passed")
         # LIVE MUTATION GATE. No workspace/config/venv/mode/stamp changes above.
@@ -3030,22 +3052,57 @@ try:
             if path.is_file() and not path.is_symlink():
                 return (path.read_bytes(), path.stat().st_mode & 0o777)
             return None
+        def journal_mode(path):
+            if path.exists():
+                journal.append(("mode", path, path.stat().st_mode & 0o777))
+        def ensure_dir(path):
+            missing = []
+            probe = path
+            while not probe.exists() and probe != probe.parent:
+                missing.append(probe)
+                probe = probe.parent
+            for directory in reversed(missing):
+                directory.mkdir()
+                journal.append(("dir", directory))
         def restore():
-            for path, saved in reversed(journal):
-                if saved is None:
-                    try:
-                        path.unlink()
-                    except FileNotFoundError:
-                        pass
+            for entry in reversed(journal):
+                kind = entry[0]
+                if kind == "file":
+                    _, path, saved = entry
+                    if saved is None:
+                        try:
+                            path.unlink()
+                        except FileNotFoundError:
+                            pass
+                    else:
+                        atomic_write(path, saved[0], saved[1])
+                elif kind == "mode":
+                    _, path, mode = entry
+                    if path.exists():
+                        os.chmod(path, mode)
                 else:
-                    atomic_write(path, saved[0], saved[1])
+                    _, directory = entry
+                    try:
+                        directory.rmdir()
+                    except OSError:
+                        pass
         def install_atomic(path, data, mode):
             saved = save(path)
+            ensure_dir(path.parent)
             temporary = stage_write(path, data, mode)
-            journal.append((path, saved))
+            journal.append(("file", path, saved))
             os.replace(temporary, path)
         try:
             if not matching:
+                if patch_only:
+                    # Provenance is revalidated at the mutation boundary, not just preflight.
+                    if valid_manifest(read_object(regular(stamp))) != previous:
+                        fail("managed manifest changed after preflight")
+                    late = base_pristine(site, pristine_all, provenance)
+                    if late:
+                        fail("installed base drift: " + ", ".join(late[:5]))
+                    if not checked_files(site, previous):
+                        fail("installed managed bytes changed after preflight")
                 if not patch_only:
                     workspace.mkdir(parents=True, exist_ok=True)
                     if not (venv / "bin/python").is_file():
@@ -3062,11 +3119,13 @@ try:
                     install_atomic(target, (package / rel).read_bytes(), 0o644)
             if not checked_files(site, expected):
                 fail("installed managed bytes differ from staged series")
-            config.parent.mkdir(parents=True, exist_ok=True)
+            ensure_dir(config.parent)
+            journal_mode(config.parent)
             config.parent.chmod(0o700)
             if prepared != current_bytes:
                 install_atomic(config, prepared, 0o600)
             else:
+                journal_mode(config)
                 config.chmod(0o600)
             manifest = dict(format="nanobot-seams.v1", version=VERSION, files=expected,
                             inputs={str(i): value for i, value in enumerate(source_hashes.values())})

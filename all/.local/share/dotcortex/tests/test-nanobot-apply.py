@@ -96,6 +96,7 @@ class ApplyTest(unittest.TestCase):
         self.env.pop("FIXTURE_INSTALLER_FAIL",None)
         self.env.pop("FIXTURE_BAD_INSTALL",None)
         self.env.pop("FIXTURE_VERSION",None)
+        self.env.pop("NANOBOT_PROVENANCE_MANIFEST",None)
 
     def snapshot(self):
         return {str(p.relative_to(self.live)):(p.stat().st_mode,p.read_bytes() if p.is_file() else None)
@@ -308,5 +309,61 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         self.assertEqual(len(self.log.read_text().splitlines()),1)
         for name,data in self.native.items():self.assertEqual((self.workspace/name).read_bytes(),data)
+
+    def test_patch_only_failure_restores_config_and_parent_modes(self):
+        self.install_once()
+        self.config.chmod(0o640);self.config.parent.chmod(0o751)
+        before=self.snapshot();mode=self.venv.stat().st_mode&0o777
+        self.venv.chmod(0o555)
+        try:result=self.run_apply("--patch-only")
+        finally:self.venv.chmod(mode)
+        self.assertNotEqual(result.returncode,0,result.stdout+result.stderr)
+        self.assertEqual(self.config.stat().st_mode&0o777,0o640)
+        self.assertEqual(self.config.parent.stat().st_mode&0o777,0o751)
+        self.assertEqual(self.snapshot(),before)
+
+    def test_patch_only_bytecode_requires_matching_source(self):
+        self.install_once()
+        cache=self.site/"nanobot/agent/__pycache__";cache.mkdir()
+        (cache/"orphan.cpython-313.pyc").write_bytes(b"orphan")
+        self.patch_only_unchanged_failure()
+        (cache/"orphan.cpython-313.pyc").unlink()
+        (cache/"loop.cpython-313.pyc").write_bytes(b"source backed")
+        self.assertEqual(self.run_apply("--patch-only").returncode,0)
+
+    def test_patch_only_accepts_pinned_wheel_assets(self):
+        self.install_once()
+        asset=self.site/"nanobot/tui/bin/asset.bin";asset.parent.mkdir(parents=True,exist_ok=True)
+        asset.write_bytes(b"wheel asset")
+        prov=self.root/"provenance.json"
+        prov.write_text(json.dumps({"tui/bin/asset.bin":hashlib.sha256(b"wheel asset").hexdigest()}))
+        self.env["NANOBOT_PROVENANCE_MANIFEST"]=str(prov)
+        result=self.run_apply("--patch-only")
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        self.assertEqual(asset.read_bytes(),b"wheel asset")
+
+    def test_patch_only_rejects_unmatched_provenance_digest(self):
+        self.install_once()
+        asset=self.site/"nanobot/tui/bin/asset.bin";asset.parent.mkdir(parents=True,exist_ok=True)
+        asset.write_bytes(b"wheel asset")
+        prov=self.root/"provenance.json";prov.write_text(json.dumps({"tui/bin/asset.bin":"0"*64}))
+        self.env["NANOBOT_PROVENANCE_MANIFEST"]=str(prov)
+        before=self.snapshot();result=self.run_apply("--patch-only")
+        self.assertNotEqual(result.returncode,0)
+        self.assertEqual(self.snapshot(),before)
+
+    def test_patch_only_rejects_invalid_provenance_manifest(self):
+        self.install_once()
+        prov=self.root/"provenance.json";prov.write_text('{"x":"nothex"}')
+        self.env["NANOBOT_PROVENANCE_MANIFEST"]=str(prov)
+        self.patch_only_unchanged_failure()
+
+    def test_patch_only_refuses_unpinned_backup_files(self):
+        self.install_once()
+        backup=self.site/"nanobot/agent/autocompact.py.orig";backup.write_bytes(b"backup")
+        before=self.snapshot();result=self.run_apply("--patch-only")
+        self.assertNotEqual(result.returncode,0)
+        self.assertIn("agent/autocompact.py.orig",result.stderr)
+        self.assertEqual(self.snapshot(),before)
 
 if __name__ == "__main__":unittest.main()
