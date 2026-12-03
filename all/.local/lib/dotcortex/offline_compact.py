@@ -4387,9 +4387,35 @@ def index_fold(
         or any(records[q].get("type") == "assistant" and is_conversation_record(records[q])
                for q in turns[last]["members"][-3:]))
     report["newest_turn_in_flight"] = last_in_flight
+    # An in-flight newest turn keeps its conversation plus only its unanswered
+    # TAIL: from the first record of the assistant message that holds an
+    # unanswered tool call onward.  Its completed tool pairs fold like any
+    # other turn's (Haiku, 4 Dec: an interrupted turn kept whole was 93.7k).
+    in_flight_tail = []
+    if last_in_flight:
+        members = turns[last]["members"]
+        unanswered = last_uses - last_results
+        first_open = None
+        for k, q in enumerate(members):
+            if any(isinstance(part, dict) and part.get("type") == "tool_use" and part.get("id") in unanswered
+                   for part in _content_parts(records[q])):
+                first_open = k
+                break
+        if first_open is None:
+            in_flight_tail = list(members)
+        else:
+            open_id = (records[members[first_open]].get("message") or {}).get("id")
+            start = first_open
+            while start > 0 and open_id and (records[members[start - 1]].get("message") or {}).get("id") == open_id:
+                start -= 1
+            in_flight_tail = members[start:]
+    report["in_flight_tail_records"] = len(in_flight_tail)
 
     def turn_records(i):
-        return turns[i]["members"] if (i == last and last_in_flight) else turns[i]["conv"]
+        if i == last and last_in_flight:
+            tail = set(in_flight_tail)
+            return [q for q in turns[i]["members"] if q in tail or q in set(turns[i]["conv"])]
+        return turns[i]["conv"]
 
     def cost(turn_indexes) -> float:
         chars = sum(all_text(records[p]) + attachment_chars(records[p])
@@ -4505,14 +4531,17 @@ def index_fold(
 
     # Re-chain the kept records; one message.id per turn for the agent's text.
     turn_of = {p: i for i in kept_turn_indexes for p in turns[i]["conv"]}
-    whole_last = set(turns[last]["members"]) if last_in_flight else set()
+    whole_last = set(in_flight_tail) if last_in_flight else set()
     new_parent, new_message_id = {}, {}
     previous = note_id
     for p in kept:
         if records[p].get("parentUuid") != previous:
             new_parent[p] = previous
-        if records[p].get("type") == "assistant" and p not in whole_last:
-            new_message_id[p] = "conv_{}".format(str(records[turns[turn_of[p]]["start"]].get("uuid"))[:36])
+        # message.id is NEVER rewritten: Claude Code sends the last assistant
+        # id back as diagnostics.previous_message_id and the API rejects any
+        # id it did not issue (Auryn, 4 Dec 09:2x).  A real resume proved the
+        # loader does not pull tool_use siblings in by message.id from off
+        # the chain, so the original ids are kept.
         previous = records[p].get("uuid")
     identities_before = identity_snapshot(records)
     written = []
@@ -4541,8 +4570,25 @@ def index_fold(
     except ChainError as error:
         report["loader_view_error_after"] = str(error)
         return CompactResult(False, "page-chain-broken-after", report)
-    out_positions = {r["uuid"]: i for i, r in enumerate(check) if isinstance(r.get("uuid"), str) and r["uuid"]}
-    out_loaded = set(out_view.chain) | set(_context_dependencies(check, out_positions, tuple(out_view.chain)))
+    # What the loader really reads (proved by a captured resume request, 4 Dec):
+    # the chain, the attachment/system records hanging off it, and the results
+    # of tool calls on it.  Message-id siblings off the chain are NOT loaded.
+    on_chain = set(out_view.chain)
+    chain_uuids = {check[p].get("uuid") for p in on_chain}
+    chain_tool_ids = set()
+    for p in on_chain:
+        for part in _content_parts(check[p]):
+            if isinstance(part, dict) and part.get("type") == "tool_use":
+                chain_tool_ids.add(part.get("id"))
+    out_loaded = set(on_chain)
+    for p, r in enumerate(check):
+        if p in on_chain:
+            continue
+        if r.get("type") in ("attachment", "system") and r.get("parentUuid") in chain_uuids:
+            out_loaded.add(p)
+        elif any(isinstance(part, dict) and part.get("type") == "tool_result"
+                 and part.get("tool_use_id") in chain_tool_ids for part in _content_parts(r)):
+            out_loaded.add(p)
     loaded_uuids = {check[p].get("uuid") for p in out_loaded}
     expected = {records[p].get("uuid") for p in kept} | {note_id}
     # Small system/attachment records hanging off a kept record load with it
