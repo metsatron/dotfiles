@@ -21,6 +21,8 @@ printf '%s\\n' "$@" > "$FAKE_VIBE_ARGS"
 {
   printf 'VIBE_HOME=%s\\n' "$VIBE_HOME"
   printf 'MISTRAL_API_KEY=%s\\n' "${MISTRAL_API_KEY-}"
+  printf 'MISTRAL_VIBE_API_KEY=%s\n' "${MISTRAL_VIBE_API_KEY-}"
+  printf 'DBUS_SESSION_BUS_ADDRESS=%s\n' "${DBUS_SESSION_BUS_ADDRESS-<unset>}"
   printf 'VIBE_ACTIVE_MODEL=%s\\n' "${VIBE_ACTIVE_MODEL-<unset>}"
 } > "$FAKE_VIBE_ENV"
 if [ "${FAKE_VIBE_SLEEP:-0}" != "0" ]; then
@@ -142,6 +144,82 @@ class VibePeerTests(unittest.TestCase):
         self.assertIn('active_model = "mistral-medium-3.5"', text)
         self.assertIn('default_agent = "ask"', text)
         self.assertNotIn("do the scoped task", result.stdout)
+
+    def keyring_env(self, dbus="unix:path=/tmp/fake-session-bus"):
+        path = self.root / "keyring.env"
+        path.write_text(
+            f"DBUS_SESSION_BUS_ADDRESS={dbus}\n"
+            "MISTRAL_API_KEY=studio-fixture-must-not-import\n"
+            "RANDOM_SETTING=must-not-import\n"
+        )
+        return path
+
+    def test_keyring_selector_exports_no_api_key(self):
+        dry = self.base_start(
+            "--dry-run", "--subscription-source", "keyring",
+            extra_env={"MISTRAL_VIBE_API_KEY": None},
+        )
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertEqual(
+            json.loads(dry.stdout)["auth_source"], "subscription-keyring"
+        )
+        result = self.base_start(
+            "--capture", "--subscription-source", "keyring",
+            "--keyring-env-file", str(self.keyring_env()),
+            extra_env={"MISTRAL_VIBE_API_KEY": None},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        child = self.child_env()
+        self.assertEqual(child["MISTRAL_API_KEY"], "")
+        self.assertEqual(child["MISTRAL_VIBE_API_KEY"], "")
+        self.assertEqual(
+            child["DBUS_SESSION_BUS_ADDRESS"], "unix:path=/tmp/fake-session-bus"
+        )
+        receipt = json.loads(result.stdout)
+        self.assertEqual(receipt["auth_source"], "subscription-keyring")
+        self.assertNotIn("studio-fixture", result.stdout)
+
+    def test_keyring_native_failure_stays_honest(self):
+        result = self.base_start(
+            "--capture", "--subscription-source", "keyring",
+            extra_env={
+                "MISTRAL_VIBE_API_KEY": None,
+                "FAKE_VIBE_EXIT": "7",
+                "FAKE_VIBE_NO_SESSION": "1",
+            },
+        )
+        self.assertEqual(result.returncode, 7)
+        receipt = json.loads(result.stdout)
+        self.assertEqual(receipt["status"], "error")
+        self.assertFalse(receipt["model_verified"])
+        self.assertIsNone(receipt["session"])
+
+    def test_keyring_resume_uses_recorded_source(self):
+        first = self.base_start(
+            "--capture", "--subscription-source", "keyring",
+            extra_env={"MISTRAL_VIBE_API_KEY": None},
+        )
+        self.assertEqual(first.returncode, 0, first.stderr)
+        resumed = self.run_cli(
+            "resume", "--task", "caddy-wave", "--prompt", "continue",
+            "--vibe-binary", str(self.fake_vibe), "--capture",
+            extra_env={"MISTRAL_VIBE_API_KEY": None},
+        )
+        self.assertEqual(resumed.returncode, 0, resumed.stderr + resumed.stdout)
+        self.assertEqual(
+            json.loads(resumed.stdout)["auth_source"], "subscription-keyring"
+        )
+
+    def test_keyring_env_file_rejects_missing_bus_address(self):
+        path = self.root / "no-bus.env"
+        path.write_text("MISTRAL_API_KEY=studio-fixture\n")
+        result = self.base_start(
+            "--dry-run", "--subscription-source", "keyring",
+            "--keyring-env-file", str(path),
+            extra_env={"MISTRAL_VIBE_API_KEY": None},
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("DBUS_SESSION_BUS_ADDRESS", result.stderr)
 
     def test_missing_subscription_source_is_refused(self):
         result = self.base_start(
@@ -367,6 +445,8 @@ class VibePeerTests(unittest.TestCase):
             "--model", "mistral-medium-3.5",
             "--prompt", "do the scoped task",
             "--timeout", "42",
+            "--subscription-source", "keyring",
+            "--keyring-env-file", str(self.keyring_env()),
             "--agent-peer-binary", str(self.fake_agent_peer),
         )
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
@@ -382,6 +462,12 @@ class VibePeerTests(unittest.TestCase):
         self.assertEqual(inner[inner.index("--timeout") + 1], "42")
         self.assertEqual(
             inner[inner.index("--subscription-env") + 1], "MISTRAL_VIBE_API_KEY"
+        )
+        self.assertEqual(
+            inner[inner.index("--subscription-source") + 1], "keyring"
+        )
+        self.assertTrue(
+            inner[inner.index("--keyring-env-file") + 1].endswith("keyring.env")
         )
         self.assertNotIn("opencode", " ".join(inner).lower())
 

@@ -158,13 +158,41 @@ def dotenv_has_credential(path: pathlib.Path) -> bool:
     return False
 
 
+def read_dbus_address(path: pathlib.Path) -> str:
+    # Only the established session-bus address is imported: never arbitrary
+    # environment, never a credential value, and never shell evaluation.
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as error:
+        raise PeerError(f"keyring env file is unreadable: {path}") from error
+    for line in lines:
+        entry = line.strip()
+        if entry.startswith("export "):
+            entry = entry[7:].lstrip()
+        if entry.startswith("DBUS_SESSION_BUS_ADDRESS="):
+            value = entry.split("=", 1)[1].strip().strip('"').strip("'")
+            if value:
+                return value
+    raise PeerError("keyring env file does not define DBUS_SESSION_BUS_ADDRESS")
+
+
 def read_subscription_value(
-    source: str, env_name: str, env_file: str | None
-) -> tuple[str, str]:
+    source: str,
+    env_name: str,
+    env_file: str | None,
+    keyring_env_file: str | None,
+) -> tuple[str, str | None, dict[str, str]]:
     # The explicit selector IS the trust boundary.  Existing fleet semantics
     # import MISTRAL_VIBE_API_KEY (subscription) into the provider's
-    # MISTRAL_API_KEY name; a generic keyring entry or ~/.vibe/.env cannot prove
-    # subscription, so they are deliberately not accepted here.
+    # MISTRAL_API_KEY name; the keyring lane instead lets native Vibe resolve
+    # its own browser/keyring login and exports no key at all.
+    if source == "keyring":
+        extra: dict[str, str] = {}
+        if keyring_env_file:
+            extra["DBUS_SESSION_BUS_ADDRESS"] = read_dbus_address(
+                pathlib.Path(keyring_env_file).expanduser()
+            )
+        return "subscription-keyring", None, extra
     if source == "env":
         value = os.environ.get(env_name)
         if not value:
@@ -172,7 +200,7 @@ def read_subscription_value(
                 f"subscription source env {env_name} is not set; export the Vibe "
                 "subscription key there. vibe-peer never reads or prints its value."
             )
-        return f"subscription-env:{env_name}", value
+        return f"subscription-env:{env_name}", value, {}
     if not env_file:
         raise PeerError("--subscription-source file requires --subscription-env-file")
     path = pathlib.Path(env_file).expanduser()
@@ -187,7 +215,7 @@ def read_subscription_value(
         if entry.startswith(f"{env_name}="):
             value = entry.split("=", 1)[1].strip().strip('"').strip("'")
             if value:
-                return f"subscription-file:{path.name}", value
+                return f"subscription-file:{path.name}", value, {}
     raise PeerError(f"subscription env file does not define {env_name}")
 
 
@@ -196,7 +224,8 @@ def prepare_auth(
     source: str,
     env_name: str,
     env_file: str | None,
-) -> tuple[str, str]:
+    keyring_env_file: str | None,
+) -> tuple[str, str | None, dict[str, str]]:
     # Vibe loads VIBE_HOME/.env into the process and a dotenv entry outranks an
     # exported value, so a task-local dotenv must never carry MISTRAL_API_KEY.
     if (home / ".env").is_file():
@@ -204,7 +233,7 @@ def prepare_auth(
             "task VIBE_HOME/.env exists; refusing because a dotenv MISTRAL_API_KEY "
             "would outrank the selected subscription source"
         )
-    return read_subscription_value(source, env_name, env_file)
+    return read_subscription_value(source, env_name, env_file, keyring_env_file)
 
 
 MANAGED_CONFIG_MARKER = "# Managed by vibe-peer: explicit native model pin."
@@ -341,7 +370,8 @@ def child_environment(
     home: pathlib.Path,
     task: str,
     identity: str,
-    subscription_value: str,
+    subscription_value: str | None,
+    extra: dict[str, str],
 ) -> dict[str, str]:
     environment = dict(os.environ)
     # VIBE_* env vars outrank TOML, and Vibe reads them case-insensitively.
@@ -349,9 +379,15 @@ def child_environment(
     for key in list(environment):
         if key.upper() in {"VIBE_ACTIVE_MODEL", "VIBE_ALLOWED_MODELS"}:
             environment.pop(key, None)
-    # The selected subscription source always outranks any inherited Studio key.
-    environment.pop(AUTH_ENV_KEY, None)
-    environment[AUTH_ENV_KEY] = subscription_value
+    # No inherited API key may reach a native launch: on the keyring lane Vibe
+    # resolves its own login, and on env/file lanes the selected value is set
+    # explicitly below.
+    for key in list(environment):
+        if key.upper() in {AUTH_ENV_KEY, "MISTRAL_VIBE_API_KEY"}:
+            environment.pop(key, None)
+    if subscription_value is not None:
+        environment[AUTH_ENV_KEY] = subscription_value
+    environment.update(extra)
     environment["VIBE_HOME"] = str(home)
     environment["VIBE_PEER_TASK"] = task
     environment["VIBE_PEER_IDENTITY"] = identity
@@ -551,11 +587,12 @@ def command_start(args: argparse.Namespace) -> int:
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(home, 0o700)
     ensure_task_config(home, args.model)
-    auth_source, subscription_value = prepare_auth(
+    auth_source, subscription_value, auth_extra = prepare_auth(
         home,
         args.subscription_source,
         args.subscription_env,
         args.subscription_env_file,
+        args.keyring_env_file,
     )
     argv = build_vibe_argv(
         plan["binary"],
@@ -585,7 +622,7 @@ def command_start(args: argparse.Namespace) -> int:
     layout["receipts"].mkdir(parents=True, exist_ok=True, mode=0o700)
     before = session_inventory(home)
     environment = child_environment(
-        home, args.task, args.identity, subscription_value
+        home, args.task, args.identity, subscription_value, auth_extra
     )
     execution, started_epoch = execute_vibe(
         argv,
@@ -670,6 +707,12 @@ def command_resume(args: argparse.Namespace) -> int:
         recorded_home
     ):
         raise PeerError("resume VIBE_HOME must match the recorded task home")
+    if not args.subscription_source:
+        args.subscription_source = (
+            "keyring"
+            if receipt.get("auth_source") == "subscription-keyring"
+            else "env"
+        )
     args.task = str(receipt["task"])
     args.identity = str(receipt["identity"])
     args.peer_id = receipt.get("peer_id")
@@ -758,6 +801,8 @@ def command_peer_start(args: argparse.Namespace) -> int:
     inner.extend(["--subscription-env", args.subscription_env])
     if args.subscription_env_file:
         inner.extend(["--subscription-env-file", args.subscription_env_file])
+    if args.keyring_env_file:
+        inner.extend(["--keyring-env-file", args.keyring_env_file])
     if args.max_turns is not None:
         inner.extend(["--max-turns", str(args.max_turns)])
     if args.max_price is not None:
@@ -787,12 +832,17 @@ def command_peer_start(args: argparse.Namespace) -> int:
     return subprocess.run(argv, stdin=subprocess.DEVNULL, check=False).returncode
 
 
-def add_subscription_arguments(parser: argparse.ArgumentParser) -> None:
+def add_subscription_arguments(
+    parser: argparse.ArgumentParser, default_source: str | None = "env"
+) -> None:
     parser.add_argument(
-        "--subscription-source", choices=("env", "file"), default="env"
+        "--subscription-source",
+        choices=("env", "file", "keyring"),
+        default=default_source,
     )
     parser.add_argument("--subscription-env", default="MISTRAL_VIBE_API_KEY")
     parser.add_argument("--subscription-env-file")
+    parser.add_argument("--keyring-env-file")
 
 
 def add_start_arguments(parser: argparse.ArgumentParser) -> None:
@@ -850,7 +900,7 @@ def build_parser() -> argparse.ArgumentParser:
     resume.add_argument("--vibe-home")
     resume.add_argument("--vibe-binary")
     resume.add_argument("--trust-workspace", action="store_true")
-    add_subscription_arguments(resume)
+    add_subscription_arguments(resume, default_source=None)
     resume.add_argument("--capture", action="store_true")
     resume.add_argument("--capture-limit", type=int, default=4194304)
     resume.add_argument("--dry-run", action="store_true")
