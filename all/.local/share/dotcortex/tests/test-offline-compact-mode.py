@@ -3909,6 +3909,30 @@ class Round12BusyReadingsAndTimingTests(AlarmLeakGuard):
         self.assertIsNone(owner.last_exit_dialog["choice"])
 
 
+class TranscriptWatcherNeverVetoesAdoptionTests(AlarmLeakGuard):
+    """Bunta 2026-12-04: saving the compacted copy into the watched folder must
+    not veto the pass; every other pending selector event still does."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "claude_warm_watcher_veto")
+
+    def _selector(self, *kinds):
+        import types
+        events = [(types.SimpleNamespace(data=kind), 1) for kind in kinds]
+        return types.SimpleNamespace(select=lambda timeout=None: events)
+
+    def test_only_the_inotify_watcher_is_ignored(self):
+        settings = self.warm._compaction_settings_module()
+        quiet = settings.selector_quiet_for_adoption
+        self.assertTrue(quiet(None))
+        self.assertTrue(quiet(self._selector()))
+        self.assertTrue(quiet(self._selector("inotify")))
+        for kind in ("stdin", "master", "server"):
+            self.assertFalse(quiet(self._selector(kind)), kind)
+            self.assertFalse(quiet(self._selector("inotify", kind)), kind)
+
+
 class AppendedTailDuringPassTests(AlarmLeakGuard):
     """R-0070 (round 15): records that arrive mid-pass no longer void the pass.
 
