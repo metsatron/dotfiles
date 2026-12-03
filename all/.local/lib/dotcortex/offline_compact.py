@@ -3654,6 +3654,7 @@ def page_note_text(
     pointer_name: str,
     archive_dir: Path,
     pinned: list[dict] | None = None,
+    facts: list[str] | None = None,
 ) -> str:
     """The deterministic orientation note: counts, where, how, and labels."""
     first_ts = turns[0].get("timestamp") if turns else None
@@ -3676,6 +3677,21 @@ def page_note_text(
     if len(turns) > PAGE_NOTE_MAX_LABELS:
         lines.append("  ({} older paged turns are in the index too.)".format(
             len(turns) - PAGE_NOTE_MAX_LABELS))
+    if facts:
+        kept_facts: list[str] = []
+        budget = SCRATCH_PAD_MAX_CHARS
+        for fact in reversed(facts):
+            if len(fact) + 3 > budget:
+                break
+            kept_facts.append(fact)
+            budget -= len(fact) + 3
+        kept_facts.reverse()
+        lines.append("Your scratch pad (facts you saved; add with claude-compact-pin fact add):")
+        if len(kept_facts) < len(facts):
+            lines.append("  ({} older facts did not fit; claude-compact-pin fact list shows all.)".format(
+                len(facts) - len(kept_facts)))
+        for fact in kept_facts:
+            lines.append("  - " + fact)
     if pinned:
         lines.append("Pinned turns kept in full below this note (unpin with claude-compact-pin):")
         for pin in pinned:
@@ -3698,25 +3714,51 @@ def pin_store_path(session_id: str, root: Path | None = None) -> Path:
     return Path(root or pin_store_root()) / "{}.json".format(session_id)
 
 
-def load_pins(session_id: str, root: Path | None = None) -> list[str]:
-    """The turn-opening uuids the seat pinned; [] when none or unreadable."""
+# The scratch pad (Mètsàtron, 30 Nov, to Auryn): facts the seat noted from
+# its tool calls -- a file name, a client fact, the part of a listing that
+# mattered -- must outlive the fold, so the seat never has to guess them from
+# memory.  They live in the same per-session store as the pins and every page
+# cut writes them into the note word for word, so they stay in context.
+SCRATCH_PAD_MAX_CHARS = 6000
+
+
+def load_store(session_id: str, root: Path | None = None) -> dict:
     try:
         data = json.loads(pin_store_path(session_id, root).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return []
-    pins = data.get("pins") if isinstance(data, dict) else None
-    return [p["uuid"] for p in pins or [] if isinstance(p, dict) and isinstance(p.get("uuid"), str)]
+        return {"pins": [], "facts": []}
+    if not isinstance(data, dict):
+        return {"pins": [], "facts": []}
+    return {"pins": [p for p in data.get("pins") or [] if isinstance(p, dict) and isinstance(p.get("uuid"), str)],
+            "facts": [f for f in data.get("facts") or [] if isinstance(f, dict) and isinstance(f.get("text"), str)]}
 
 
-def save_pins(session_id: str, pins: list[dict], root: Path | None = None) -> Path:
+def save_store(session_id: str, store: dict, root: Path | None = None) -> Path:
     path = pin_store_path(session_id, root)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     temporary = path.with_suffix(".json.tmp")
     temporary.write_text(json.dumps({"schema": PIN_STORE_SCHEMA, "session_id": session_id,
-                                     "pins": pins}, indent=2) + "\n", encoding="utf-8")
+                                     "pins": store.get("pins") or [], "facts": store.get("facts") or []},
+                                    indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.chmod(temporary, 0o600)
     os.replace(temporary, path)
     return path
+
+
+def load_pins(session_id: str, root: Path | None = None) -> list[str]:
+    """The turn-opening uuids the seat pinned; [] when none or unreadable."""
+    return [p["uuid"] for p in load_store(session_id, root)["pins"]]
+
+
+def save_pins(session_id: str, pins: list[dict], root: Path | None = None) -> Path:
+    store = load_store(session_id, root)
+    store["pins"] = pins
+    return save_store(session_id, store, root)
+
+
+def load_facts(session_id: str, root: Path | None = None) -> list[str]:
+    """The seat's scratch-pad facts, oldest first; [] when none or unreadable."""
+    return [f["text"] for f in load_store(session_id, root)["facts"]]
 
 
 def page_cut(
@@ -3733,6 +3775,7 @@ def page_cut(
     min_keep_turns: int = DEFAULT_PAGE_MIN_KEEP_TURNS,
     note_uuid: str | None = None,
     pinned_uuids=None,
+    facts: list[str] | None = None,
 ) -> CompactResult:
     """Page whole old turns out of a transcript COPY into ``out``.
 
@@ -3859,7 +3902,8 @@ def page_cut(
         report["page_reason"] = "too-few-turns"
         return CompactResult(False, "page-no-turn-boundary", report)
     newest_allowed = starts[-keep_turns]
-    note_allowance = 600 * PAGE_NOTE_MAX_LABELS // 4 + 2000
+    note_allowance = 600 * PAGE_NOTE_MAX_LABELS // 4 + 2000 + min(
+        SCRATCH_PAD_MAX_CHARS, sum(len(f) + 3 for f in (facts or []) if isinstance(f, str)))
 
     def turn_range(start_index: int) -> list[int]:
         following = [i for i in starts if i > start_index]
@@ -4013,6 +4057,7 @@ def page_cut(
             "timestamp": records[chain[i]].get("timestamp"),
             "label": _turn_label(records[chain[i]]),
         } for i in kept_pins],
+        facts=[f for f in (facts or []) if isinstance(f, str) and f.strip()],
     )
     note = {
         "parentUuid": None,
@@ -4084,6 +4129,7 @@ def page_cut(
         "page_cut_old_parent": old_parent,
         "page_note_uuid": note_id,
         "page_note_chars": len(note_text),
+        "scratch_pad_facts": len([f for f in (facts or []) if isinstance(f, str) and f.strip()]),
         "paged_turns": len(turns),
         "paged_records": len(paged_loaded),
         "kept_records": len(kept_loaded),
