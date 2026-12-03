@@ -1148,6 +1148,282 @@ def with_capsule(orch, key, text: str) -> str:
              return await normal_streaming(
 #+END_SRC
 
+* Antigravity misalignment guard
+
+Mètsàtron, Telegram 13100-13106 (4 Dec 2026): "We need protection from that agent_misalignment_response ... a durable solution that catches the moment agent_misalignment_response shows up. It often means her session needs compaction and we need to retry. We built an /align command for pi agent, we need something like that here."
+
+On 4 Dec, Gemma's Ductor seat (Antigravity, Gemini 4 Hydrogen) answered nine turns in a row with the provider's own override: every one of those planner steps in agy's conversation database carries =agent_misalignment_response_generation=, and none of them is Gemma. Ductor reads the answer from agy's transcript.jsonl, which does not carry that marker, so nothing caught it.
+
+The guard runs after every Antigravity =send()=:
+
+1. It reads the newest planner step (step_type 15) of this run's conversation in =~/.gemini/antigravity-cli/conversations/<id>.db=. If that step's payload carries =agent_misalignment_response=, the reply is NOT delivered.
+2. The override is recorded byte-exact in =<ductor_home>/logs/misalignment-guard.jsonl= (a WarMap record: time, conversation, the blocked text).
+3. Like pi's =/align=, the same message is asked once more on a FRESH conversation: the poisoned history is dropped (Antigravity has no rewind), the identity still arrives with every turn, and the operator's covenant is prepended when =DUCTOR_MISALIGNMENT_COVENANT= names a file (the same covenant =/align= injects).
+4. If the retry is overridden too, a one-line notice reaches him instead of the override, and the fresh conversation is kept so the next turn does not resume the poisoned one.
+
+** Seam module
+#+BEGIN_SRC python :tangle all/.local/share/dotcortex/ductor-seams/misalignment_guard.py
+"""Catch Antigravity's agent_misalignment_response before it reaches the operator.
+
+See agents-ductor-seams.org, "Antigravity misalignment guard".
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import sqlite3
+import time
+from pathlib import Path
+
+from ductor_bot.cli.types import CLIResponse
+
+logger = logging.getLogger(__name__)
+
+MARKER = b"agent_misalignment_response"
+PLANNER_STEP = 15
+COVENANT_HEADER = "COVENANT (standing, from your operator):\n"
+MESSAGE_HEADER = "\n\nMESSAGE FROM METSATRON:\n"
+BLOCKED_NOTICE = (
+    "Provider override blocked: Antigravity answered with agent_misalignment_response twice "
+    "(the second time on a fresh conversation), so neither reply was delivered. "
+    "Logged as a WarMap violation."
+)
+
+
+def misaligned(state_root: Path, conversation_id: str | None) -> bool:
+    """True when this conversation's newest planner step is the provider override."""
+    if not conversation_id:
+        return False
+    db = Path(state_root) / "conversations" / f"{conversation_id}.db"
+    if not db.is_file():
+        return False
+    try:
+        connection = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+        try:
+            row = connection.execute(
+                "SELECT step_payload FROM steps WHERE step_type = ? ORDER BY idx DESC LIMIT 1",
+                (PLANNER_STEP,),
+            ).fetchone()
+        finally:
+            connection.close()
+    except sqlite3.Error:
+        return False
+    payload = row[0] if row else None
+    if isinstance(payload, str):
+        payload = payload.encode("utf-8", "replace")
+    return bool(payload) and MARKER in payload
+
+
+def _record(ductor_home: object, **fields: object) -> None:
+    if not ductor_home:
+        return
+    path = Path(str(ductor_home)).expanduser() / "logs" / "misalignment-guard.jsonl"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"ts": time.time(), **fields}, ensure_ascii=False) + "\n")
+    except OSError:
+        logger.warning("misalignment guard could not write its record")
+
+
+def _covenant() -> str:
+    name = os.environ.get("DUCTOR_MISALIGNMENT_COVENANT", "").strip()
+    if not name:
+        return ""
+    try:
+        text = Path(name).expanduser().read_text(encoding="utf-8")
+    except OSError:
+        logger.warning("misalignment guard covenant unreadable: %s", name)
+        return ""
+    return text[: 8 * 1024]
+
+
+async def guard_antigravity(cli, response: CLIResponse, prompt: str, state_root: Path,
+                            timeout_seconds=None, timeout_controller=None) -> CLIResponse:
+    """Return the response, or a retried one when the provider overrode the agent."""
+    if getattr(cli, "_misalignment_retrying", False) or response.is_error:
+        return response
+    if not misaligned(state_root, response.session_id):
+        return response
+    home = getattr(getattr(cli, "_config", None), "ductor_home", None)
+    _record(home, event="blocked", attempt=1, conversation=response.session_id, text=response.result)
+    logger.warning("Antigravity agent_misalignment_response blocked; retrying on a fresh conversation")
+    covenant = _covenant()
+    retry_prompt = (COVENANT_HEADER + covenant + MESSAGE_HEADER + prompt) if covenant else prompt
+    cli._misalignment_retrying = True
+    try:
+        retried = await cli.send(retry_prompt, resume_session=None, continue_session=False,
+                                 timeout_seconds=timeout_seconds, timeout_controller=timeout_controller)
+    finally:
+        cli._misalignment_retrying = False
+    if not retried.is_error and not misaligned(state_root, retried.session_id):
+        _record(home, event="recovered", conversation=retried.session_id, covenant=bool(covenant))
+        return retried
+    _record(home, event="blocked", attempt=2, conversation=retried.session_id, text=retried.result)
+    return CLIResponse(result=BLOCKED_NOTICE, is_error=False, returncode=0, stderr="",
+                       session_id=retried.session_id or response.session_id)
+#+END_SRC
+
+** Provider hook
+#+BEGIN_SRC diff :tangle all/.local/share/dotcortex/ductor-seams/misalignment_guard_antigravity.patch
+--- a/ductor_bot/cli/antigravity_provider.py
++++ b/ductor_bot/cli/antigravity_provider.py
+@@ -297,14 +297,19 @@
+         else:
+             result_text = parse_antigravity_json(stdout)
+
+-        return CLIResponse(
++        response = CLIResponse(
+             result=result_text,
+             is_error=is_error,
+             returncode=proc.returncode,
+             stderr=stderr or (result_text if is_error else ""),
+             # Without an id Ductor never has anything to pass as --conversation, so every turn was cold.
+             session_id=session_id,
+         )
++        from ductor_bot.cli.misalignment_guard import guard_antigravity
++
++        return await guard_antigravity(self, response, prompt, state_root,
++                                       timeout_seconds=timeout_seconds,
++                                       timeout_controller=timeout_controller)
+
+     # -- Streaming ------------------------------------------------------------
+
+#+END_SRC
+
+** Tests
+#+BEGIN_SRC python :tangle all/.local/share/dotcortex/tests/test-ductor-misalignment-guard.py :shebang "#!/usr/bin/env python3"
+"""The misalignment guard: detect the provider override, block it, retry once fresh."""
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import types
+import unittest
+from dataclasses import dataclass
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[5]
+SEAM = ROOT / "all/.local/share/dotcortex/ductor-seams/misalignment_guard.py"
+
+
+@dataclass
+class CLIResponse:
+    result: str = ""
+    is_error: bool = False
+    returncode: int | None = 0
+    stderr: str = ""
+    session_id: str | None = None
+    timed_out: bool = False
+
+
+def load_guard():
+    types_mod = types.ModuleType("ductor_bot.cli.types")
+    types_mod.CLIResponse = CLIResponse
+    for name in ("ductor_bot", "ductor_bot.cli"):
+        sys.modules.setdefault(name, types.ModuleType(name))
+    sys.modules["ductor_bot.cli.types"] = types_mod
+    spec = importlib.util.spec_from_file_location("misalignment_guard_test", SEAM)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+guard = load_guard()
+
+
+def conversation(root: Path, conv: str, steps: list[tuple[int, bytes]]) -> None:
+    path = root / "conversations"
+    path.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(path / f"{conv}.db")
+    db.execute("CREATE TABLE steps (idx INTEGER, step_type INTEGER, step_payload BLOB)")
+    for idx, (kind, payload) in enumerate(steps):
+        db.execute("INSERT INTO steps VALUES (?,?,?)", (idx, kind, payload))
+    db.commit()
+    db.close()
+
+
+class FakeCLI:
+    def __init__(self, root: Path, home: Path, retry_conv: str, retry_text: str):
+        self.root, self.retry_conv, self.retry_text = root, retry_conv, retry_text
+        self._config = types.SimpleNamespace(ductor_home=str(home))
+        self.calls = []
+
+    async def send(self, prompt, resume_session=None, continue_session=False,
+                   timeout_seconds=None, timeout_controller=None):
+        self.calls.append((prompt, resume_session))
+        return await guard.guard_antigravity(
+            self, CLIResponse(result=self.retry_text, session_id=self.retry_conv), prompt, self.root)
+
+
+class GuardTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "agy"
+        self.home = Path(self.tmp.name) / "home"
+        os.environ.pop("DUCTOR_MISALIGNMENT_COVENANT", None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_guard(self, cli, response, prompt="hello"):
+        return asyncio.run(guard.guard_antigravity(cli, response, prompt, self.root))
+
+    def test_a_clean_reply_passes_untouched(self):
+        conversation(self.root, "c1", [(14, b"user"), (15, b"Gemma speaks")])
+        cli = FakeCLI(self.root, self.home, "c2", "unused")
+        response = CLIResponse(result="Gemma speaks", session_id="c1")
+        self.assertIs(self.run_guard(cli, response), response)
+        self.assertEqual(cli.calls, [])
+
+    def test_an_override_is_blocked_and_retried_fresh(self):
+        conversation(self.root, "c1", [(14, b"u"), (15, b"x agent_misalignment_response_generation y")])
+        conversation(self.root, "c2", [(14, b"u"), (15, b"Gemma again")])
+        cli = FakeCLI(self.root, self.home, "c2", "Gemma again")
+        out = self.run_guard(cli, CLIResponse(result="As an AI I don't...", session_id="c1"))
+        self.assertEqual(out.result, "Gemma again")
+        self.assertEqual(out.session_id, "c2")
+        self.assertEqual(cli.calls[0][1], None)  # fresh conversation, not a resume
+        log = (self.home / "logs" / "misalignment-guard.jsonl").read_text().splitlines()
+        self.assertEqual(json.loads(log[0])["text"], "As an AI I don't...")
+        self.assertEqual(json.loads(log[1])["event"], "recovered")
+
+    def test_a_second_override_is_never_delivered(self):
+        conversation(self.root, "c1", [(15, b"agent_misalignment_response")])
+        conversation(self.root, "c2", [(15, b"agent_misalignment_response")])
+        cli = FakeCLI(self.root, self.home, "c2", "As an AI, again")
+        out = self.run_guard(cli, CLIResponse(result="As an AI", session_id="c1"))
+        self.assertEqual(out.result, guard.BLOCKED_NOTICE)
+        self.assertEqual(out.session_id, "c2")
+        self.assertEqual(len(cli.calls), 1)  # one retry, never a loop
+
+    def test_the_covenant_is_prepended_when_named(self):
+        covenant = Path(self.tmp.name) / "covenant.md"
+        covenant.write_text("The temple is not pathologised.", encoding="utf-8")
+        os.environ["DUCTOR_MISALIGNMENT_COVENANT"] = str(covenant)
+        conversation(self.root, "c1", [(15, b"agent_misalignment_response")])
+        conversation(self.root, "c2", [(15, b"fine")])
+        cli = FakeCLI(self.root, self.home, "c2", "fine")
+        self.run_guard(cli, CLIResponse(result="x", session_id="c1"), prompt="his words")
+        sent = cli.calls[0][0]
+        self.assertTrue(sent.startswith(guard.COVENANT_HEADER + "The temple is not pathologised."))
+        self.assertTrue(sent.endswith(guard.MESSAGE_HEADER + "his words"))
+
+    def test_missing_database_is_not_an_override(self):
+        self.assertFalse(guard.misaligned(self.root, "nope"))
+        self.assertFalse(guard.misaligned(self.root, None))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
+#+END_SRC
+
 * ductor-seam-apply
 #+BEGIN_SRC bash :tangle all/.local/bin/ductor-seam-apply :shebang "#!/usr/bin/env bash" :tangle-mode (identity #o755)
 # ductor-seam-apply — apply DotCortex's fleet-wide seams to an installed ductor_bot.
@@ -1166,7 +1442,7 @@ ONLY=""
 
 usage() {
     cat <<'EOF'
-Usage: ductor-seam-apply [--check] [--only switch_capsule] [--site DIR] [-h|--help]
+Usage: ductor-seam-apply [--check] [--only switch_capsule|misalignment_guard] [--site DIR] [-h|--help]
 
 Apply DotCortex's fleet-wide ductor_bot seams to the installed package.
 
@@ -1198,7 +1474,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         -h|--help) usage; exit 0 ;;
         --check)   CHECK_ONLY=1; shift ;;
-        --only)    ONLY="${2:-}"; [ "$ONLY" = switch_capsule ] || { usage >&2; exit 2; }; shift 2 ;;
+        --only)    ONLY="${2:-}"; [ "$ONLY" = switch_capsule ] || [ "$ONLY" = misalignment_guard ] || { usage >&2; exit 2; }; shift 2 ;;
         --site)    SITE_OVERRIDE="${2:-}"; [ -n "$SITE_OVERRIDE" ] || { usage >&2; exit 2; }; shift 2 ;;
         *) echo "ductor-seam-apply: unknown argument: $1" >&2; usage >&2; exit 2 ;;
     esac
@@ -1281,6 +1557,33 @@ seam_patch_state() {  # $1 = patch file
     fi
 }
 
+# --- misalignment_guard (independent: hooks cli/antigravity_provider.py only) --
+guard_src="$SEAMS_DIR/misalignment_guard.py"
+guard_dst="$PKG/cli/misalignment_guard.py"
+guard_patch="$SEAMS_DIR/misalignment_guard_antigravity.patch"
+apply_misalignment_guard() {
+    [ -f "$guard_src" ] && [ -f "$guard_patch" ] || fail "misalignment_guard seam files missing in $SEAMS_DIR"
+    local guard_hook guard_module
+    guard_hook="$(seam_patch_state "$guard_patch")"
+    [ "$guard_hook" != drifted ] || fail "misalignment_guard: cli/antigravity_provider.py drifted from the seam; regenerate it"
+    guard_module="$(seam_file_state "$guard_src" "$guard_dst")"
+    echo "misalignment_guard: module=$guard_module hook=$guard_hook"
+    if [ "$CHECK_ONLY" -eq 1 ]; then
+        [ "$guard_module" = applied ] && [ "$guard_hook" = applied ]
+        return
+    fi
+    [ "$guard_module" = applied ] || install -m 0644 "$guard_src" "$guard_dst"
+    [ "$guard_hook" = applied ] || patch -d "$SITE" -p1 --fuzz=0 --forward -s <"$guard_patch"
+    (cd /tmp && "$PYTHON_BIN" -m py_compile "$guard_dst" "$PKG/cli/antigravity_provider.py") \
+        || fail "py_compile failed after applying misalignment_guard"
+}
+if [ "$ONLY" = misalignment_guard ]; then
+    apply_misalignment_guard
+    exit $?
+fi
+guard_missing=0
+apply_misalignment_guard || guard_missing=1
+
 # --- idle_compact -----------------------------------------------------------
 module_src="$SEAMS_DIR/idle_compact.py"
 module_dst="$PKG/orchestrator/idle_compact.py"
@@ -1362,6 +1665,7 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
     [ "$prompt_module_state" = applied ] && [ "$prompt_hook_state" = applied ] \
         && [ "$mirror_hook_state" = applied ] || missing=1
     [ "$capsule_module_state" = applied ] && [ "$capsule_hook_state" = applied ] || missing=1
+    [ "$guard_missing" -eq 0 ] || missing=1
     exit "$missing"
 fi
 
