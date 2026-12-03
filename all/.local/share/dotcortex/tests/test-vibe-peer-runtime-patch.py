@@ -16,7 +16,7 @@ from unittest import mock
 HERE = pathlib.Path(__file__).resolve()
 HELPER = HERE.parents[3] / "bin" / "vibe-peer-patch-runtime"
 PATCH = HERE.parents[2] / "patches" / "vibe-project-discovery.patch"
-FIXTURE = pathlib.Path("/tmp/helmastra-ecco-vibe-discovery")
+FIXTURE = HERE.parent / "fixtures" / "vibe-project-discovery"
 
 
 def load_project_module(path):
@@ -54,8 +54,7 @@ def load_project_module(path):
 
 class RuntimePatchHelper(unittest.TestCase):
     def setUp(self):
-        if not FIXTURE.is_dir():
-            self.skipTest("verbatim installed-module fixture is absent")
+        self.assertTrue(FIXTURE.is_dir(), "bundled installed-module fixture is absent")
         self.temp = tempfile.TemporaryDirectory(prefix="vibe-patch-")
         self.addCleanup(self.temp.cleanup)
         self.root = pathlib.Path(self.temp.name) / "vibe"
@@ -114,8 +113,7 @@ class RuntimePatchHelper(unittest.TestCase):
 
 class DiscoverySemantics(unittest.TestCase):
     def setUp(self):
-        if not FIXTURE.is_dir():
-            self.skipTest("verbatim installed-module fixture is absent")
+        self.assertTrue(FIXTURE.is_dir(), "bundled installed-module fixture is absent")
         self.temp = tempfile.TemporaryDirectory(prefix="vibe-discovery-")
         self.addCleanup(self.temp.cleanup)
         self.root = pathlib.Path(self.temp.name)
