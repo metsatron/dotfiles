@@ -62,8 +62,15 @@ def _record(ductor_home: object, **fields: object) -> None:
         logger.warning("misalignment guard could not write its record")
 
 
-def _covenant() -> str:
+def _covenant(ductor_home: object = None) -> str:
+    """The covenant /align injects: DUCTOR_MISALIGNMENT_COVENANT, else
+    <ductor_home>/misalignment-covenant.md (a launcher that clears DUCTOR_* still
+    finds it), else none."""
     name = os.environ.get("DUCTOR_MISALIGNMENT_COVENANT", "").strip()
+    if not name and ductor_home:
+        candidate = Path(str(ductor_home)).expanduser() / "misalignment-covenant.md"
+        if candidate.exists():
+            name = str(candidate)
     if not name:
         return ""
     try:
@@ -84,7 +91,7 @@ async def guard_antigravity(cli, response: CLIResponse, prompt: str, state_root:
     home = getattr(getattr(cli, "_config", None), "ductor_home", None)
     _record(home, event="blocked", attempt=1, conversation=response.session_id, text=response.result)
     logger.warning("Antigravity agent_misalignment_response blocked; retrying on a fresh conversation")
-    covenant = _covenant()
+    covenant = _covenant(home)
     retry_prompt = (COVENANT_HEADER + covenant + MESSAGE_HEADER + prompt) if covenant else prompt
     cli._misalignment_retrying = True
     try:
