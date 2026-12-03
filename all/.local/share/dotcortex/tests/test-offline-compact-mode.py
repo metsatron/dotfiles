@@ -20,6 +20,11 @@ import sqlite3
 import stat
 import subprocess
 import sys
+
+# These tests specify the FOLD engine's install contract through claude-warm.
+# claude-warm's default strategy became "index" (Telegram 13057); pin "fold"
+# here before claude-warm is loaded so every fold assertion stays as written.
+os.environ.setdefault("CLAUDE_IDLE_COMPACT_STRATEGY", "fold")
 import tempfile
 import time
 import types
