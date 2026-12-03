@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""claude-compact-pin: pin turns so the next page cut keeps them.
+
+  claude-compact-pin --seat Fable list
+  claude-compact-pin --seat Fable pin --last            # the turn in progress
+  claude-compact-pin --seat Fable pin --find "words"    # newest turn whose opening words match
+  claude-compact-pin --seat Fable pin --turn 1a2b3c4d   # by turn uuid prefix
+  claude-compact-pin --seat Fable unpin --turn 1a2b3c4d | --all
+
+--seat resolves the live session from
+~/.local/state/claude-idle-compaction/last-session.<Seat>.json; --session names
+it directly.  A pinned turn is kept in full below the page note, ahead of newer
+unpinned turns; the oldest pins are paged first when they do not all fit.
+Exit codes: 0 done, 1 no matching turn, 2 usage or unreadable state.
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import sys
+import time
+from pathlib import Path
+
+LIB = Path.home() / ".local/lib/dotcortex/offline_compact.py"
+
+
+def engine():
+    spec = importlib.util.spec_from_file_location("offline_compact_pin_cli", LIB)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def fail(code: int, message: str):
+    print("claude-compact-pin: " + message, file=sys.stderr)
+    raise SystemExit(code)
+
+
+def session_for(args) -> str:
+    if args.session:
+        return args.session
+    record = Path.home() / ".local/state/claude-idle-compaction" / "last-session.{}.json".format(
+        args.seat.replace(" ", "-"))
+    try:
+        return json.loads(record.read_text(encoding="utf-8"))["session_id"]
+    except (OSError, ValueError, KeyError):
+        fail(2, "no live session recorded for seat {!r} ({})".format(args.seat, record))
+
+
+def transcript_for(session_id: str) -> Path:
+    hits = sorted((Path.home() / ".claude/projects").glob("*/{}.jsonl".format(session_id)),
+                  key=lambda path: path.stat().st_mtime, reverse=True)
+    if not hits:
+        fail(2, "no transcript for session {}".format(session_id))
+    return hits[0]
+
+
+def turn_starts(oc, path: Path) -> list[dict]:
+    records = oc.load_records(path)
+    chain, _orphans = oc.main_chain(records)
+    by_uuid = {r.get("uuid"): r for r in records if isinstance(r.get("uuid"), str)}
+    turns = []
+    for uuid in reversed(chain):
+        record = by_uuid[uuid]
+        if oc.is_page_turn_start(record):
+            turns.append({"uuid": uuid, "timestamp": record.get("timestamp"),
+                          "label": oc._turn_label(record)})
+    return turns
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog="claude-compact-pin", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    who = parser.add_mutually_exclusive_group(required=True)
+    who.add_argument("--seat")
+    who.add_argument("--session")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("list")
+    pin = sub.add_parser("pin")
+    which = pin.add_mutually_exclusive_group(required=True)
+    which.add_argument("--last", action="store_true")
+    which.add_argument("--find")
+    which.add_argument("--turn")
+    unpin = sub.add_parser("unpin")
+    gone = unpin.add_mutually_exclusive_group(required=True)
+    gone.add_argument("--turn")
+    gone.add_argument("--all", action="store_true")
+    args = parser.parse_args(argv)
+
+    oc = engine()
+    session_id = session_for(args)
+    try:
+        pins = json.loads(oc.pin_store_path(session_id).read_text(encoding="utf-8")).get("pins", [])
+    except FileNotFoundError:
+        pins = []
+    except (OSError, ValueError) as error:
+        fail(2, "pin store unreadable: {}".format(error))
+
+    if args.command == "list":
+        for item in pins:
+            print("{}\t{}\t{}".format(item["uuid"][:8], item.get("timestamp") or "?", item.get("label") or ""))
+        return 0
+
+    if args.command == "unpin":
+        kept = [] if args.all else [p for p in pins if not p["uuid"].startswith(args.turn)]
+        if len(kept) == len(pins):
+            fail(1, "no pinned turn matches")
+        oc.save_pins(session_id, kept)
+        print("unpinned {}".format(len(pins) - len(kept)))
+        return 0
+
+    turns = turn_starts(oc, transcript_for(session_id))
+    if args.last:
+        match = turns[-1:] if turns else []
+    elif args.find:
+        words = args.find.lower()
+        match = [t for t in turns if words in t["label"].lower()][-1:]
+    else:
+        match = [t for t in turns if t["uuid"].startswith(args.turn)][-1:]
+    if not match:
+        fail(1, "no turn matches")
+    turn = match[0]
+    if any(p["uuid"] == turn["uuid"] for p in pins):
+        print("already pinned {}\t{}".format(turn["uuid"][:8], turn["label"]))
+        return 0
+    turn["pinned_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    pins.append(turn)
+    oc.save_pins(session_id, pins)
+    print("pinned {}\t{}".format(turn["uuid"][:8], turn["label"]))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
