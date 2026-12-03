@@ -7,7 +7,6 @@ import runpy
 import subprocess
 import sys
 import tempfile
-import textwrap
 import unittest
 
 
@@ -19,10 +18,16 @@ SESSION_ID = "11111111-2222-3333-4444-555555555555"
 FAKE_VIBE = """#!/bin/sh
 set -eu
 printf '%s\\n' "$@" > "$FAKE_VIBE_ARGS"
-printf '%s\\n' "${VIBE_HOME:-}" > "$FAKE_VIBE_HOME_PATH"
-root="${VIBE_HOME}/logs/session/unified/11111111-2222-3333-4444-555555555555"
-mkdir -p "$root"
-printf '{"session_id":"11111111-2222-3333-4444-555555555555","active_model":"mistral-medium-3.5","cwd":"%s"}\\n' "$PWD" > "$root/meta.json"
+{
+  printf 'VIBE_HOME=%s\\n' "$VIBE_HOME"
+  printf 'MISTRAL_API_KEY=%s\\n' "${MISTRAL_API_KEY-}"
+  printf 'VIBE_ACTIVE_MODEL=%s\\n' "${VIBE_ACTIVE_MODEL-<unset>}"
+} > "$FAKE_VIBE_ENV"
+if [ "${FAKE_VIBE_NO_SESSION:-0}" != "1" ]; then
+  root="${VIBE_HOME}/logs/session/unified/11111111-2222-3333-4444-555555555555"
+  mkdir -p "$root"
+  printf '{"session_id":"11111111-2222-3333-4444-555555555555","active_model":"mistral-medium-3.5","cwd":"%s"}\\n' "$PWD" > "$root/meta.json"
+fi
 echo '{"role":"assistant","content":"fake"}'
 exit "${FAKE_VIBE_EXIT:-0}"
 """
@@ -52,22 +57,29 @@ class VibePeerTests(unittest.TestCase):
         self.fake_agent_peer.write_text(FAKE_AGENT_PEER, encoding="utf-8")
         self.fake_agent_peer.chmod(0o755)
         self.args_file = self.root / "vibe-args"
-        self.home_file = self.root / "vibe-home"
+        self.env_file = self.root / "vibe-env"
         self.peer_args_file = self.root / "peer-args"
         self.env = {
             "HOME": str(self.home),
             "PATH": "/usr/bin:/bin",
             "VIBE_PEER_STATE_DIR": str(self.state),
-            "VIBE_PEER_SKIP_KEYRING": "1",
+            "MISTRAL_VIBE_API_KEY": "subscription-fixture",
+            "MISTRAL_API_KEY": "studio-fixture-must-not-win",
+            "VIBE_ACTIVE_MODEL": "inherited-wrong-model",
             "FAKE_VIBE_ARGS": str(self.args_file),
-            "FAKE_VIBE_HOME_PATH": str(self.home_file),
+            "FAKE_VIBE_ENV": str(self.env_file),
             "FAKE_AGENT_PEER_ARGS": str(self.peer_args_file),
             "FAKE_VIBE_EXIT": "0",
+            "FAKE_VIBE_NO_SESSION": "0",
         }
 
     def run_cli(self, *argv, extra_env=None):
         environment = dict(self.env)
-        environment.update(extra_env or {})
+        for key, value in (extra_env or {}).items():
+            if value is None:
+                environment.pop(key, None)
+            else:
+                environment[key] = value
         return subprocess.run(
             [sys.executable, str(CLI), *argv],
             text=True,
@@ -95,49 +107,84 @@ class VibePeerTests(unittest.TestCase):
             extra_env=extra_env,
         )
 
-    def write_task_env(self, home=None):
-        home = home or (self.state / "caddy-wave" / "vibe-home")
-        home.mkdir(parents=True, exist_ok=True)
-        (home / ".env").write_text("MISTRAL_API_KEY=fixture-not-a-key\n", encoding="utf-8")
+    def child_env(self):
+        values = {}
+        for line in self.env_file.read_text(encoding="utf-8").splitlines():
+            key, _, value = line.partition("=")
+            values[key] = value
+        return values
 
     def read_args(self):
         return self.args_file.read_text(encoding="utf-8").splitlines()
 
     def test_dry_run_pins_model_and_bounded_approval(self):
-        self.write_task_env()
         result = self.base_start("--dry-run")
         self.assertEqual(result.returncode, 0, result.stderr)
         payload = json.loads(result.stdout)
         argv = payload["argv"]
-        self.assertIn("--workdir", argv)
-        self.assertIn("--agent", argv)
         self.assertEqual(argv[argv.index("--agent") + 1], "ask")
         self.assertNotIn("--auto-approve", argv)
         self.assertNotIn("--yolo", argv)
-        self.assertNotIn("--trust", argv)
         self.assertTrue(payload["vibe_home"].startswith(str(self.state)))
+        self.assertEqual(
+            payload["auth_source"], "subscription-env:MISTRAL_VIBE_API_KEY"
+        )
         config = pathlib.Path(payload["vibe_home"]) / "config.toml"
-        self.assertIn('active_model = "mistral-medium-3.5"', config.read_text())
+        text = config.read_text()
+        self.assertIn('active_model = "mistral-medium-3.5"', text)
+        self.assertIn('allowed_models = ["mistral-medium-3.5"]', text)
         self.assertNotIn("do the scoped task", result.stdout)
 
-    def test_missing_credential_is_refused_before_work(self):
-        result = self.base_start()
+    def test_missing_subscription_source_is_refused(self):
+        result = self.base_start(
+            "--dry-run", extra_env={"MISTRAL_VIBE_API_KEY": None}
+        )
         self.assertEqual(result.returncode, 2)
-        self.assertIn("no Vibe credential", result.stderr)
+        self.assertIn("subscription source env", result.stderr)
         self.assertFalse((self.state / "caddy-wave" / "receipts").exists())
 
-    def test_process_env_key_requires_explicit_opt_in(self):
-        result = self.base_start("--dry-run", extra_env={"MISTRAL_API_KEY": "fixture"})
+    def test_task_dotenv_cannot_outrank_subscription_source(self):
+        home = self.state / "caddy-wave" / "vibe-home"
+        home.mkdir(parents=True)
+        (home / ".env").write_text("MISTRAL_API_KEY=studio-fixture\n")
+        result = self.base_start("--dry-run")
         self.assertEqual(result.returncode, 2)
-        self.assertIn("paid Studio key", result.stderr)
-        accepted = self.base_start(
-            "--dry-run", "--allow-process-env-auth", extra_env={"MISTRAL_API_KEY": "fixture"}
+        self.assertIn("outrank the selected subscription source", result.stderr)
+
+    def test_subscription_env_mapping_beats_inherited_studio_key(self):
+        result = self.base_start("--capture")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        child = self.child_env()
+        self.assertEqual(child["MISTRAL_API_KEY"], "subscription-fixture")
+        self.assertEqual(child["VIBE_ACTIVE_MODEL"], "<unset>")
+        receipt = json.loads(result.stdout)
+        self.assertNotIn("subscription-fixture", result.stdout)
+        self.assertNotIn("studio-fixture", result.stdout)
+        self.assertEqual(
+            receipt["auth_source"], "subscription-env:MISTRAL_VIBE_API_KEY"
         )
-        self.assertEqual(accepted.returncode, 0, accepted.stderr)
-        self.assertEqual(json.loads(accepted.stdout)["auth_source"], "process-env")
+
+    def test_managed_config_repins_requested_model(self):
+        home = self.state / "caddy-wave" / "vibe-home"
+        home.mkdir(parents=True)
+        (home / "config.toml").write_text(
+            '# Managed by vibe-peer: explicit native model pin.\nactive_model = "old-model"\n'
+        )
+        result = self.base_start("--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = (home / "config.toml").read_text()
+        self.assertIn('active_model = "mistral-medium-3.5"', text)
+        self.assertNotIn("old-model", text)
+
+    def test_unmanaged_config_is_refused(self):
+        home = self.state / "caddy-wave" / "vibe-home"
+        home.mkdir(parents=True)
+        (home / "config.toml").write_text('active_model = "other"\n')
+        result = self.base_start("--dry-run")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("not managed by vibe-peer", result.stderr)
 
     def test_task_identity_and_paths_are_validated(self):
-        self.write_task_env()
         traversal = self.run_cli(
             "start", "--task", "../escape", "--identity", "vibe-builder",
             "--cwd", str(self.checkout), "--model", "mistral-medium-3.5",
@@ -159,21 +206,28 @@ class VibePeerTests(unittest.TestCase):
         self.assertEqual(missing_cwd.returncode, 2)
         self.assertIn("does not exist", missing_cwd.stderr)
 
-    def test_peer_id_must_match_native_identity(self):
-        self.write_task_env()
+    def test_peer_id_uses_generic_slash_contract(self):
+        accepted = self.base_start(
+            "--dry-run", "--peer-id", "kikin/vibe/vibe-builder"
+        )
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        dotted = self.base_start(
+            "--dry-run", "--peer-id", "kikin.vibe.vibe-builder"
+        )
+        self.assertEqual(dotted.returncode, 2)
+        self.assertIn("<host>/<provider>/<identity>", dotted.stderr)
         wrong_provider = self.base_start(
-            "--dry-run", "--peer-id", "host.opencode.vibe-builder"
+            "--dry-run", "--peer-id", "kikin/opencode/vibe-builder"
         )
         self.assertEqual(wrong_provider.returncode, 2)
         self.assertIn("provider must be 'vibe'", wrong_provider.stderr)
         wrong_identity = self.base_start(
-            "--dry-run", "--peer-id", "host.vibe.someone-else"
+            "--dry-run", "--peer-id", "kikin/vibe/someone-else"
         )
         self.assertEqual(wrong_identity.returncode, 2)
         self.assertIn("identity must match", wrong_identity.stderr)
 
     def test_global_vibe_home_is_refused(self):
-        self.write_task_env()
         global_home = self.home / ".vibe"
         global_home.mkdir()
         result = self.base_start("--dry-run", "--vibe-home", str(global_home))
@@ -187,35 +241,53 @@ class VibePeerTests(unittest.TestCase):
             self.assertIn("invalid choice", result.stderr)
 
     def test_successful_run_records_resumable_receipt(self):
-        self.write_task_env()
         result = self.base_start("--capture")
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         receipt = json.loads(result.stdout)
         self.assertEqual(receipt["status"], "ok")
         self.assertEqual(receipt["exit_code"], 0)
         self.assertEqual(receipt["session"]["session_id"], SESSION_ID)
-        self.assertEqual(receipt["auth_source"], "task-env-file")
         self.assertTrue(pathlib.Path(receipt["stdout_path"]).is_file())
-        self.assertEqual(pathlib.Path(receipt["vibe_home"]).stat().st_mode & 0o077, 0)
+        self.assertEqual(receipt["capture_limit_bytes"], 4194304)
+        self.assertEqual(receipt["stdout_truncated"], False)
+        self.assertEqual(
+            pathlib.Path(receipt["vibe_home"]).stat().st_mode & 0o077, 0
+        )
         latest = json.loads(
             (self.state / "caddy-wave" / "receipts" / "latest.json").read_text()
         )
-        self.assertEqual(latest["session"]["session_id"], SESSION_ID)
         self.assertEqual(latest["argv"][1], "--prompt=<redacted:18 bytes>")
         argv = self.read_args()
         self.assertNotIn("--auto-approve", argv)
         self.assertIn("--prompt=do the scoped task", argv)
 
-    def test_failure_exit_is_reported_honestly(self):
-        self.write_task_env()
-        result = self.base_start("--capture", extra_env={"FAKE_VIBE_EXIT": "7"})
+    def test_each_run_gets_fresh_bounded_capture_files(self):
+        first = json.loads(self.base_start("--capture").stdout)
+        second = json.loads(self.base_start("--capture").stdout)
+        self.assertNotEqual(first["stdout_path"], second["stdout_path"])
+        self.assertNotEqual(
+            pathlib.Path(first["stdout_path"]).parent,
+            pathlib.Path(second["stdout_path"]).parent,
+        )
+        self.assertEqual(first["capture_limit_bytes"], 4194304)
+
+    def test_failed_launch_does_not_claim_an_old_session(self):
+        home = self.state / "caddy-wave" / "vibe-home"
+        stale = home / "logs" / "session" / "unified" / "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        stale.mkdir(parents=True)
+        meta = stale / "meta.json"
+        meta.write_text('{"session_id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}\n')
+        os.utime(meta, (1, 1))
+        result = self.base_start(
+            "--capture",
+            extra_env={"FAKE_VIBE_EXIT": "7", "FAKE_VIBE_NO_SESSION": "1"},
+        )
         self.assertEqual(result.returncode, 7)
         receipt = json.loads(result.stdout)
         self.assertEqual(receipt["status"], "error")
-        self.assertEqual(receipt["exit_code"], 7)
+        self.assertIsNone(receipt["session"])
 
-    def test_resume_reuses_latest_native_session(self):
-        self.write_task_env()
+    def test_resume_reuses_session_and_rejects_incompatible_identity(self):
         first = self.base_start("--capture")
         self.assertEqual(first.returncode, 0, first.stderr)
         resumed = self.run_cli(
@@ -225,34 +297,50 @@ class VibePeerTests(unittest.TestCase):
         self.assertEqual(resumed.returncode, 0, resumed.stderr + resumed.stdout)
         receipt = json.loads(resumed.stdout)
         self.assertEqual(receipt["resume_from"], SESSION_ID)
-        argv = self.read_args()
-        self.assertIn("--resume", argv)
-        self.assertEqual(argv[argv.index("--resume") + 1], SESSION_ID)
         self.assertEqual(receipt["session"]["session_id"], SESSION_ID)
+        argv = self.read_args()
+        self.assertEqual(argv[argv.index("--resume") + 1], SESSION_ID)
+        wrong_model = self.run_cli(
+            "resume", "--task", "caddy-wave", "--prompt", "continue",
+            "--model", "another-model", "--vibe-binary", str(self.fake_vibe),
+        )
+        self.assertEqual(wrong_model.returncode, 2)
+        self.assertIn("model must match", wrong_model.stderr)
+        wrong_cwd = self.run_cli(
+            "resume", "--task", "caddy-wave", "--prompt", "continue",
+            "--cwd", str(self.root), "--vibe-binary", str(self.fake_vibe),
+        )
+        self.assertEqual(wrong_cwd.returncode, 2)
+        self.assertIn("cwd must match", wrong_cwd.stderr)
 
-    def test_peer_start_delegates_to_generic_agent_peer(self):
-        self.write_task_env()
+    def test_peer_start_delegates_and_propagates_envelope(self):
         result = self.run_cli(
             "peer-start",
             "--herdr-session", "peer-lab",
             "--agent-name", "vibe-builder",
-            "--peer-id", "host.vibe.vibe-builder",
-            "--accept-from", "host.claude.coordinator",
+            "--peer-id", "kikin/vibe/vibe-builder",
+            "--accept-from", "kikin/claude/coordinator",
             "--task", "caddy-wave",
             "--cwd", str(self.checkout),
             "--model", "mistral-medium-3.5",
             "--prompt", "do the scoped task",
+            "--timeout", "42",
             "--agent-peer-binary", str(self.fake_agent_peer),
         )
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         argv = self.peer_args_file.read_text(encoding="utf-8").splitlines()
         self.assertEqual(argv[0], "peer-start")
-        self.assertIn("--peer-id", argv)
-        self.assertIn("host.vibe.vibe-builder", argv)
-        self.assertIn("--", argv)
+        self.assertIn("kikin/vibe/vibe-builder", argv)
         inner = argv[argv.index("--") + 1:]
         self.assertTrue(inner[0].endswith("vibe-peer"))
         self.assertEqual(inner[1], "start")
+        self.assertEqual(
+            inner[inner.index("--peer-id") + 1], "kikin/vibe/vibe-builder"
+        )
+        self.assertEqual(inner[inner.index("--timeout") + 1], "42")
+        self.assertEqual(
+            inner[inner.index("--subscription-env") + 1], "MISTRAL_VIBE_API_KEY"
+        )
         self.assertNotIn("opencode", " ".join(inner).lower())
 
     def test_agent_peer_recognises_the_vibe_herdr_kind(self):
