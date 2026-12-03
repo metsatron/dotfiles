@@ -29,7 +29,12 @@ fi
 if [ "${FAKE_VIBE_NO_SESSION:-0}" != "1" ]; then
   root="${VIBE_HOME}/logs/session/unified/11111111-2222-3333-4444-555555555555"
   mkdir -p "$root"
-  printf '{"session_id":"11111111-2222-3333-4444-555555555555","active_model":"%s","cwd":"%s"}\n' "${FAKE_VIBE_MODEL:-mistral-medium-3.5}" "$PWD" > "$root/meta.json"
+  if [ "${FAKE_VIBE_CONFIG_NULL:-0}" = "1" ]; then
+    cfg="null"
+  else
+    cfg='{"active_model":"'"${FAKE_VIBE_MODEL:-mistral-medium-3.5}"'"}' 
+  fi
+  printf '{"session_id":"11111111-2222-3333-4444-555555555555","config":%s,"environment":{"working_directory":"%s"},"origin_directory":"%s"}\n' "$cfg" "$PWD" "$PWD" > "$root/meta.json"
 fi
 echo '{"role":"assistant","content":"fake"}'
 exit "${FAKE_VIBE_EXIT:-0}"
@@ -283,6 +288,17 @@ class VibePeerTests(unittest.TestCase):
         self.assertEqual(receipt["status"], "model-mismatch")
         self.assertFalse(receipt["model_verified"])
         self.assertEqual(receipt["observed_model"], "mistral-medium-3.5-other")
+
+    def test_missing_config_witness_is_not_verified_success(self):
+        result = self.base_start(
+            "--capture", extra_env={"FAKE_VIBE_CONFIG_NULL": "1"}
+        )
+        self.assertEqual(result.returncode, 3)
+        receipt = json.loads(result.stdout)
+        self.assertEqual(receipt["status"], "model-unverified")
+        self.assertFalse(receipt["model_verified"])
+        self.assertIsNone(receipt["session"]["active_model"])
+        self.assertEqual(receipt["session"]["cwd"], str(self.root))
 
     def test_timeout_records_receipt_in_both_launch_modes(self):
         for extra in ((), ("--capture",)):
