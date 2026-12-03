@@ -222,6 +222,36 @@ class PageCutTests(unittest.TestCase):
         self.assertEqual(oc.load_pins(str(uuid.uuid4()), root), [])
         self.assertEqual(oc.load_pins("not-a-uuid", root), [])
 
+
+    def test_scratch_pad_facts_ride_the_note_word_for_word(self):
+        facts = ["Steve's site lives in /opt/docker/site-lightwizard", "the invoice draft is Invoices.md line 40"]
+        result = self.cut(facts=facts)
+        self.assertTrue(result.ok, result.reason)
+        self.assertEqual(result.report["scratch_pad_facts"], 2)
+        note = self.resume_order(self.dir / "out.jsonl")[0]["message"]["content"]
+        for fact in facts:
+            self.assertIn("  - " + fact, note)
+
+    def test_scratch_pad_keeps_the_newest_facts_when_over_the_cap(self):
+        facts = ["old fact %d %s" % (n, "x" * 900) for n in range(10)]
+        result = self.cut(facts=facts, ceiling_tokens=12000)
+        self.assertTrue(result.ok, result.reason)
+        note = self.resume_order(self.dir / "out.jsonl")[0]["message"]["content"]
+        self.assertIn("old fact 9 ", note)
+        self.assertNotIn("old fact 0 ", note)
+        self.assertIn("older facts did not fit", note)
+
+    def test_fact_store_keeps_pins_and_facts_apart(self):
+        sid = str(uuid.uuid4())
+        root = self.dir / "store"
+        oc.save_pins(sid, [{"uuid": "abc"}], root)
+        store = oc.load_store(sid, root)
+        store["facts"].append({"text": "a fact"})
+        oc.save_store(sid, store, root)
+        oc.save_pins(sid, [{"uuid": "def"}], root)
+        self.assertEqual(oc.load_pins(sid, root), ["def"])
+        self.assertEqual(oc.load_facts(sid, root), ["a fact"])
+
     def test_refuses_existing_output_and_symlinked_source(self):
         (self.dir / "out.jsonl").write_text("")
         self.assertEqual(self.cut().reason, "out-exists")
