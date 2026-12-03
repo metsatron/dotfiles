@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Tests for the whole-turn page cut (Mètsàtron's pi-context-paging design).
+
+The cut drops whole old turns from the loaded chain in one move, leaves one
+orientation note as the new chain root, keeps every source record on disk and
+archives every paged turn and paged human block byte-exact first.  These tests
+pin the properties claude-warm gates on: the loader starts at the note, the
+loaded set is exactly note + kept turns, no tool call is split from its result,
+every paged human word is in the index unchanged, and only the declared record
+changes identity.
+
+Run: python3 test-offline-compact-page.py
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+import tempfile
+import unittest
+import uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[5]
+MODULE_PATH = ROOT / "all/.local/lib/dotcortex/offline_compact.py"
+
+
+def load_module():
+    spec = importlib.util.spec_from_file_location("offline_compact_page", MODULE_PATH)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+oc = load_module()
+SESSION = str(uuid.uuid4())
+
+
+def build(path: Path, turns: int = 12, chars: int = 4000) -> list[dict]:
+    """Each turn: human text, assistant tool_use, user tool_result, assistant text."""
+    rows: list[dict] = []
+    previous = None
+
+    def add(kind, content, **extra):
+        nonlocal previous
+        uid = str(uuid.uuid4())
+        row = {"type": kind, "uuid": uid, "parentUuid": previous, "sessionId": SESSION,
+               "timestamp": "2026-12-04T00:%02d:00Z" % (len(rows) % 60),
+               "message": {"role": kind, "content": content}}
+        row.update(extra)
+        rows.append(row)
+        previous = uid
+        return uid
+
+    for n in range(turns):
+        add("user", [{"type": "text", "text": "human turn %d: please do task %d %s" % (n, n, "w " * 40)}])
+        tool_id = "toolu_%04d" % n
+        add("assistant", [{"type": "tool_use", "id": tool_id, "name": "Bash", "input": {"command": "echo %d" % n}}])
+        add("user", [{"type": "tool_result", "tool_use_id": tool_id, "content": "out " * (chars // 4)}])
+        add("assistant", [{"type": "text", "text": "assistant turn %d done %s" % (n, "z " * 200)}])
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    return rows
+
+
+class PageCutTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.source = self.dir / "source.jsonl"
+        self.rows = build(self.source)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def cut(self, **kwargs):
+        options = dict(ceiling_tokens=9000, harness={"harness_tokens": 1000},
+                       fixed_overhead_tokens=2000, fill=0.5)
+        options.update(kwargs)
+        return oc.page_cut(self.source, self.dir / "out.jsonl", self.dir / "archive", **options)
+
+    def test_cut_installs_note_as_root_and_keeps_every_record(self):
+        result = self.cut()
+        self.assertTrue(result.ok, result.reason)
+        report = result.report
+        self.assertTrue(report["loader_root_is_note"])
+        self.assertTrue(report["loaded_set_matches"])
+        self.assertTrue(report["ceiling_met"])
+        out = oc.load_records(self.dir / "out.jsonl")
+        self.assertEqual(len(out), len(self.rows) + 1)
+        source_uuids = {r["uuid"] for r in self.rows}
+        self.assertTrue(source_uuids <= {r["uuid"] for r in out})
+        chain, _orphans = oc.main_chain(out)
+        root = next(r for r in out if r["uuid"] == chain[-1])
+        self.assertEqual(root.get(oc.PAGE_NOTE_MARK), 1)
+        self.assertTrue(root["message"]["content"].startswith(oc.PAGE_NOTE_PREFIX))
+        self.assertIsNone(root["parentUuid"])
+
+    def test_kept_suffix_starts_at_a_human_turn_and_pairs_hold(self):
+        result = self.cut()
+        out = oc.load_records(self.dir / "out.jsonl")
+        chain, _orphans = oc.main_chain(out)
+        by_uuid = {r["uuid"]: r for r in out}
+        resume = [by_uuid[u] for u in reversed(chain)]
+        self.assertTrue(oc.is_page_turn_start(resume[1]))
+        uses, results = set(), set()
+        for record in resume:
+            for part in record["message"]["content"] if isinstance(record["message"]["content"], list) else []:
+                if part.get("type") == "tool_use":
+                    uses.add(part["id"])
+                if part.get("type") == "tool_result":
+                    results.add(part["tool_use_id"])
+        self.assertEqual(uses, results)
+        self.assertGreater(result.report["paged_turns"], 0)
+
+    def test_every_paged_human_block_is_archived_byte_exact(self):
+        result = self.cut()
+        report = result.report
+        self.assertEqual(report["human_relocation_missing"], [])
+        self.assertEqual(report["human_relocation_mismatch"], [])
+        self.assertEqual(set(report["human_words_changed_keys"]), set(report["human_blocks_relocated_keys"]))
+        index = oc.ElisionIndex(self.dir / "archive")
+        try:
+            first_human = self.rows[0]
+            key = "{}:0".format(first_human["uuid"])
+            self.assertEqual(index.body(key), first_human["message"]["content"][0]["text"])
+        finally:
+            index.close()
+
+    def test_only_the_declared_record_changes_identity(self):
+        result = self.cut()
+        report = result.report
+        self.assertTrue(report["identity_preserved"])
+        changes = report["identity_declared_changes"]
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(changes[0][0], report["page_cut_turn_uuid"])
+        self.assertEqual(changes[0][-1], report["page_note_uuid"])
+
+    def test_under_the_ceiling_is_not_needed(self):
+        result = self.cut(ceiling_tokens=10_000_000)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "no-elision-needed")
+        self.assertFalse((self.dir / "out.jsonl").exists())
+
+    def test_a_second_cut_pages_the_first_note(self):
+        first = self.cut()
+        self.assertTrue(first.ok, first.reason)
+        again = self.dir / "again"
+        again.mkdir()
+        result = oc.page_cut(self.dir / "out.jsonl", again / "out.jsonl", again / "archive",
+                             ceiling_tokens=3500, harness={"harness_tokens": 1000},
+                             fixed_overhead_tokens=2000, fill=0.3)
+        self.assertTrue(result.ok, result.reason)
+        out = oc.load_records(again / "out.jsonl")
+        chain, _orphans = oc.main_chain(out)
+        notes = [u for u in chain if next(r for r in out if r["uuid"] == u).get(oc.PAGE_NOTE_MARK)]
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(notes[0], result.report["page_note_uuid"])
+
+    def test_refuses_existing_output_and_symlinked_source(self):
+        (self.dir / "out.jsonl").write_text("")
+        self.assertEqual(self.cut().reason, "out-exists")
+        link = self.dir / "link.jsonl"
+        link.symlink_to(self.source)
+        result = oc.page_cut(link, self.dir / "o2.jsonl", self.dir / "a2", ceiling_tokens=9000)
+        self.assertEqual(result.reason, "source-not-regular-file")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
