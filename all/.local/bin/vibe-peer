@@ -26,8 +26,8 @@ SAFE_COMPONENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,63}$")
 PEER_ID = re.compile(
-    r"^([A-Za-z0-9][A-Za-z0-9._-]{0,127})\."
-    r"([A-Za-z0-9][A-Za-z0-9._-]{0,127})\."
+    r"^([A-Za-z0-9][A-Za-z0-9._-]{0,127})/"
+    r"([A-Za-z0-9][A-Za-z0-9._-]{0,127})/"
     r"([A-Za-z0-9][A-Za-z0-9._-]{0,127})$"
 )
 APPROVALS = ("ask", "plan", "accept-edits", "smart-approve")
@@ -80,7 +80,7 @@ def validate_component(value: str, label: str) -> str:
 def validate_peer_id(value: str, identity: str, provider: str = "vibe") -> str:
     match = PEER_ID.fullmatch(value or "")
     if not match:
-        raise PeerError("peer id must be <host>.<provider>.<identity>")
+        raise PeerError("peer id must be <host>/<provider>/<identity>")
     _, found_provider, found_identity = match.groups()
     if found_provider != provider:
         raise PeerError(f"peer id provider must be {provider!r}")
@@ -141,19 +141,6 @@ def resolve_home(requested: str | None, layout: dict[str, pathlib.Path]) -> path
     return home
 
 
-def keyring_has_credential() -> bool:
-    if os.environ.get("VIBE_PEER_SKIP_KEYRING") == "1":
-        return False
-    try:
-        from vibe.utils.keyring import get_api_key_from_keyring
-    except Exception:
-        return False
-    try:
-        return bool(get_api_key_from_keyring(AUTH_ENV_KEY))
-    except Exception:
-        return False
-
-
 def dotenv_has_credential(path: pathlib.Path) -> bool:
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -169,46 +156,78 @@ def dotenv_has_credential(path: pathlib.Path) -> bool:
     return False
 
 
+def read_subscription_value(
+    source: str, env_name: str, env_file: str | None
+) -> tuple[str, str]:
+    # The explicit selector IS the trust boundary.  Existing fleet semantics
+    # import MISTRAL_VIBE_API_KEY (subscription) into the provider's
+    # MISTRAL_API_KEY name; a generic keyring entry or ~/.vibe/.env cannot prove
+    # subscription, so they are deliberately not accepted here.
+    if source == "env":
+        value = os.environ.get(env_name)
+        if not value:
+            raise PeerError(
+                f"subscription source env {env_name} is not set; export the Vibe "
+                "subscription key there. vibe-peer never reads or prints its value."
+            )
+        return f"subscription-env:{env_name}", value
+    if not env_file:
+        raise PeerError("--subscription-source file requires --subscription-env-file")
+    path = pathlib.Path(env_file).expanduser()
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as error:
+        raise PeerError(f"subscription env file is unreadable: {path}") from error
+    for line in lines:
+        entry = line.strip()
+        if entry.startswith("export "):
+            entry = entry[7:].lstrip()
+        if entry.startswith(f"{env_name}="):
+            value = entry.split("=", 1)[1].strip().strip('"').strip("'")
+            if value:
+                return f"subscription-file:{path.name}", value
+    raise PeerError(f"subscription env file does not define {env_name}")
+
+
 def prepare_auth(
     home: pathlib.Path,
-    allow_process_env: bool,
-    link_global_env: bool,
-) -> tuple[str, dict[str, bool]]:
-    global_env = pathlib.Path.home() / ".vibe" / ".env"
-    linked = False
-    if link_global_env and global_env.is_file() and not (home / ".env").exists():
-        (home / ".env").symlink_to(global_env)
-        linked = True
-    sources = {
-        "keyring": keyring_has_credential(),
-        "task-env-file": dotenv_has_credential(home / ".env"),
-        "process-env": bool(os.environ.get(AUTH_ENV_KEY)),
-    }
-    if sources["keyring"]:
-        return "keyring", sources
-    if sources["task-env-file"]:
-        return "linked-global-env-file" if linked else "task-env-file", sources
-    if sources["process-env"]:
-        if not allow_process_env:
-            raise PeerError(
-                "only a process-environment API key was found; that can be a paid "
-                "Studio key. Use the Vibe subscription keyring/credential store, or "
-                "pass --allow-process-env-auth explicitly."
-            )
-        return "process-env", sources
-    raise PeerError(
-        "no Vibe credential found (keyring, task VIBE_HOME/.env, or process env). "
-        "Run `vibe --setup` yourself; vibe-peer never handles credential values."
-    )
+    source: str,
+    env_name: str,
+    env_file: str | None,
+) -> tuple[str, str]:
+    # Vibe loads VIBE_HOME/.env into the process and a dotenv entry outranks an
+    # exported value, so a task-local dotenv must never carry MISTRAL_API_KEY.
+    if (home / ".env").is_file():
+        raise PeerError(
+            "task VIBE_HOME/.env exists; refusing because a dotenv MISTRAL_API_KEY "
+            "would outrank the selected subscription source"
+        )
+    return read_subscription_value(source, env_name, env_file)
+
+
+MANAGED_CONFIG_MARKER = "# Managed by vibe-peer: explicit native model pin."
 
 
 def ensure_task_config(home: pathlib.Path, model: str) -> pathlib.Path:
     path = home / "config.toml"
-    if not path.exists():
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            handle.write("# Managed by vibe-peer: explicit native model pin.\n")
-            handle.write(f'active_model = "{model}"\n')
+    if path.exists():
+        try:
+            existing = path.read_text(encoding="utf-8")
+        except OSError as error:
+            raise PeerError(f"cannot read task Vibe config: {error}") from error
+        if MANAGED_CONFIG_MARKER not in existing:
+            raise PeerError(
+                "task VIBE_HOME/config.toml is not managed by vibe-peer; refusing "
+                "to let an unknown active_model defeat the requested --model"
+            )
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write(MANAGED_CONFIG_MARKER + "\n")
+        handle.write(f'active_model = "{model}"\n')
+        handle.write(f'allowed_models = ["{model}"]\n')
+        handle.write('default_agent = "ask"\n')
+    os.replace(temporary, path)
     return path
 
 
@@ -234,13 +253,21 @@ def session_inventory(home: pathlib.Path) -> dict[str, dict[str, object]]:
 def newest_session(
     before: dict[str, dict[str, object]],
     after: dict[str, dict[str, object]],
+    started_epoch: float,
 ) -> dict[str, object] | None:
-    fresh = [session for session in after if session not in before]
-    pool = fresh or list(after)
-    if not pool:
+    # A failed launch that writes no session must never inherit an unrelated
+    # older session from the same task home.  Accept only a brand-new session
+    # or one whose metadata was touched during this launch window.
+    fresh = [
+        session
+        for session in after
+        if session not in before
+        or float(after[session].get("_meta_mtime") or 0.0) >= started_epoch - 5.0
+    ]
+    if not fresh:
         return None
     chosen = max(
-        pool,
+        fresh,
         key=lambda session: float(after[session].get("_meta_mtime") or 0.0),
     )
     payload = after[chosen]
@@ -297,18 +324,45 @@ def child_environment(
     home: pathlib.Path,
     task: str,
     identity: str,
-    auth_source: str,
+    subscription_value: str,
 ) -> dict[str, str]:
     environment = dict(os.environ)
+    # VIBE_* env vars outrank TOML, and Vibe reads them case-insensitively.
+    # Drop inherited overrides so the task config is the effective model pin.
+    for key in list(environment):
+        if key.upper() in {"VIBE_ACTIVE_MODEL", "VIBE_ALLOWED_MODELS"}:
+            environment.pop(key, None)
+    # The selected subscription source always outranks any inherited Studio key.
+    environment.pop(AUTH_ENV_KEY, None)
+    environment[AUTH_ENV_KEY] = subscription_value
     environment["VIBE_HOME"] = str(home)
     environment["VIBE_PEER_TASK"] = task
     environment["VIBE_PEER_IDENTITY"] = identity
-    # A process-environment key outranks the keyring inside Vibe.  When the
-    # credential came from the subscription keyring, strip the environment key
-    # so a paid Studio key cannot silently take over.
-    if auth_source == "keyring":
-        environment.pop(AUTH_ENV_KEY, None)
     return environment
+
+
+def _drain_bounded(
+    pipe: object,
+    path: pathlib.Path,
+    limit: int,
+    state: dict[str, object],
+) -> None:
+    written = 0
+    truncated = False
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "wb") as handle:
+        while True:
+            chunk = pipe.read(65536)  # type: ignore[attr-defined]
+            if not chunk:
+                break
+            room = limit - written
+            if room > 0:
+                handle.write(chunk[:room])
+                written += len(chunk[:room])
+            if len(chunk) > max(room, 0):
+                truncated = True
+    state["bytes"] = written
+    state["truncated"] = truncated
 
 
 def execute_vibe(
@@ -317,54 +371,79 @@ def execute_vibe(
     receipts: pathlib.Path,
     capture: bool,
     timeout: float | None,
-) -> dict[str, object]:
+    capture_limit: int,
+) -> tuple[dict[str, object], float]:
     started_at = utc_now()
     started = time.monotonic()
+    started_epoch = time.time()
     stdout_path: pathlib.Path | None = None
     stderr_path: pathlib.Path | None = None
+    stdout_state: dict[str, object] = {"bytes": None, "truncated": None}
+    stderr_state: dict[str, object] = {"bytes": None, "truncated": None}
     code: int | None = None
     status = "error"
+    run_dir = receipts / f"run-{uuid.uuid4().hex}"
     if capture:
-        stdout_path = receipts / "stdout.log"
-        stderr_path = receipts / "stderr.log"
-        out = os.open(stdout_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        err = os.open(stderr_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        stdout_target = os.fdopen(out, "wb")
-        stderr_target = os.fdopen(err, "wb")
-    else:
-        stdout_target = None
-        stderr_target = None
-    try:
+        run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        stdout_path = run_dir / "stdout.log"
+        stderr_path = run_dir / "stderr.log"
+    if not capture:
         completed = subprocess.run(
             argv,
             env=environment,
             stdin=subprocess.DEVNULL,
-            stdout=stdout_target,
-            stderr=stderr_target,
             timeout=timeout,
             check=False,
         )
         code = completed.returncode
         status = "ok" if code == 0 else "error"
-    except subprocess.TimeoutExpired:
-        code = EXIT_TIMEOUT
-        status = "timeout"
-    finally:
-        for handle in (stdout_target, stderr_target):
-            if handle is not None:
-                handle.close()
+    else:
+        import threading
+
+        process = subprocess.Popen(
+            argv,
+            env=environment,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert process.stdout is not None and process.stderr is not None
+        out_thread = threading.Thread(
+            target=_drain_bounded,
+            args=(process.stdout, stdout_path, capture_limit, stdout_state),
+        )
+        err_thread = threading.Thread(
+            target=_drain_bounded,
+            args=(process.stderr, stderr_path, capture_limit, stderr_state),
+        )
+        out_thread.start()
+        err_thread.start()
+        try:
+            code = process.wait(timeout=timeout)
+            status = "ok" if code == 0 else "error"
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            code = EXIT_TIMEOUT
+            status = "timeout"
+        finally:
+            out_thread.join()
+            err_thread.join()
     result: dict[str, object] = {
         "status": status,
         "exit_code": code,
         "started_at": started_at,
         "finished_at": utc_now(),
         "duration_seconds": round(time.monotonic() - started, 3),
+        "capture_limit_bytes": capture_limit if capture else None,
         "stdout_path": str(stdout_path) if stdout_path else None,
         "stderr_path": str(stderr_path) if stderr_path else None,
-        "stdout_bytes": stdout_path.stat().st_size if stdout_path else None,
-        "stderr_bytes": stderr_path.stat().st_size if stderr_path else None,
+        "stdout_bytes": stdout_state["bytes"],
+        "stderr_bytes": stderr_state["bytes"],
+        "stdout_truncated": stdout_state["truncated"],
+        "stderr_truncated": stderr_state["truncated"],
     }
-    return result
+    return result, started_epoch
 
 
 def construct_receipt(
@@ -456,8 +535,11 @@ def command_start(args: argparse.Namespace) -> int:
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(home, 0o700)
     ensure_task_config(home, args.model)
-    auth_source, auth_sources = prepare_auth(
-        home, args.allow_process_env_auth, args.link_auth_env
+    auth_source, subscription_value = prepare_auth(
+        home,
+        args.subscription_source,
+        args.subscription_env,
+        args.subscription_env_file,
     )
     argv = build_vibe_argv(
         plan["binary"],
@@ -480,16 +562,22 @@ def command_start(args: argparse.Namespace) -> int:
                 "cwd": str(plan["cwd"]),
                 "vibe_home": str(home),
                 "auth_source": auth_source,
-                "auth_sources": auth_sources,
                 "receipt_dir": str(layout["receipts"]),
             }
         )
         return 0
     layout["receipts"].mkdir(parents=True, exist_ok=True, mode=0o700)
     before = session_inventory(home)
-    environment = child_environment(home, args.task, args.identity, auth_source)
-    execution = execute_vibe(
-        argv, environment, layout["receipts"], args.capture, args.timeout
+    environment = child_environment(
+        home, args.task, args.identity, subscription_value
+    )
+    execution, started_epoch = execute_vibe(
+        argv,
+        environment,
+        layout["receipts"],
+        args.capture,
+        args.timeout,
+        args.capture_limit,
     )
     after = session_inventory(home)
     receipt = construct_receipt(
@@ -506,7 +594,7 @@ def command_start(args: argparse.Namespace) -> int:
         argv=argv,
         prompt=plan["prompt"],
         execution=execution,
-        session=newest_session(before, after),
+        session=newest_session(before, after, started_epoch),
     )
     path = record_receipt(layout, receipt)
     emit({**receipt, "receipt_path": str(path)})
@@ -539,12 +627,25 @@ def command_resume(args: argparse.Namespace) -> int:
     session_id = session.get("session_id") if isinstance(session, dict) else None
     if not isinstance(session_id, str) or not session_id:
         raise PeerError("latest receipt carries no native session id to resume")
+    recorded_model = str(receipt["model"])
+    recorded_cwd = str(receipt["cwd"])
+    recorded_home = str(receipt["vibe_home"])
+    if args.model and args.model != recorded_model:
+        raise PeerError("resume model must match the recorded native model")
+    if args.cwd and pathlib.Path(args.cwd).expanduser().resolve() != pathlib.Path(
+        recorded_cwd
+    ):
+        raise PeerError("resume cwd must match the recorded checkout")
+    if args.vibe_home and pathlib.Path(args.vibe_home).expanduser().resolve() != pathlib.Path(
+        recorded_home
+    ):
+        raise PeerError("resume VIBE_HOME must match the recorded task home")
     args.task = str(receipt["task"])
     args.identity = str(receipt["identity"])
     args.peer_id = receipt.get("peer_id")
-    args.model = args.model or str(receipt["model"])
+    args.model = recorded_model
     args.approval = args.approval or str(receipt["approval"])
-    args.cwd = args.cwd or str(receipt["cwd"])
+    args.cwd = recorded_cwd
     args.output = args.output or str(receipt.get("output") or "json")
     args.resume = session_id
     return command_start(args)
@@ -620,6 +721,13 @@ def command_peer_start(args: argparse.Namespace) -> int:
         inner.extend(["--vibe-binary", args.vibe_binary])
     if args.resume:
         inner.extend(["--resume", args.resume])
+    inner.extend(["--peer-id", args.peer_id])
+    if args.timeout is not None:
+        inner.extend(["--timeout", f"{args.timeout:g}"])
+    inner.extend(["--subscription-source", args.subscription_source])
+    inner.extend(["--subscription-env", args.subscription_env])
+    if args.subscription_env_file:
+        inner.extend(["--subscription-env-file", args.subscription_env_file])
     if args.max_turns is not None:
         inner.extend(["--max-turns", str(args.max_turns)])
     if args.max_price is not None:
@@ -628,10 +736,6 @@ def command_peer_start(args: argparse.Namespace) -> int:
         inner.extend(["--enabled-tool", tool])
     if args.trust_workspace:
         inner.append("--trust-workspace")
-    if args.allow_process_env_auth:
-        inner.append("--allow-process-env-auth")
-    if args.link_auth_env:
-        inner.append("--link-auth-env")
     argv = [
         agent_peer_binary(args.agent_peer_binary),
         "peer-start",
@@ -653,6 +757,14 @@ def command_peer_start(args: argparse.Namespace) -> int:
     return subprocess.run(argv, stdin=subprocess.DEVNULL, check=False).returncode
 
 
+def add_subscription_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--subscription-source", choices=("env", "file"), default="env"
+    )
+    parser.add_argument("--subscription-env", default="MISTRAL_VIBE_API_KEY")
+    parser.add_argument("--subscription-env-file")
+
+
 def add_start_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--task", required=True)
     parser.add_argument("--identity", required=True)
@@ -672,9 +784,9 @@ def add_start_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--vibe-home")
     parser.add_argument("--vibe-binary")
     parser.add_argument("--trust-workspace", action="store_true")
-    parser.add_argument("--allow-process-env-auth", action="store_true")
-    parser.add_argument("--link-auth-env", action="store_true")
+    add_subscription_arguments(parser)
     parser.add_argument("--capture", action="store_true")
+    parser.add_argument("--capture-limit", type=int, default=4194304)
     parser.add_argument("--dry-run", action="store_true")
 
 
@@ -708,9 +820,9 @@ def build_parser() -> argparse.ArgumentParser:
     resume.add_argument("--vibe-home")
     resume.add_argument("--vibe-binary")
     resume.add_argument("--trust-workspace", action="store_true")
-    resume.add_argument("--allow-process-env-auth", action="store_true")
-    resume.add_argument("--link-auth-env", action="store_true")
+    add_subscription_arguments(resume)
     resume.add_argument("--capture", action="store_true")
+    resume.add_argument("--capture-limit", type=int, default=4194304)
     resume.add_argument("--dry-run", action="store_true")
     resume.set_defaults(handler=command_resume)
 
@@ -742,8 +854,7 @@ def build_parser() -> argparse.ArgumentParser:
     peer.add_argument("--vibe-home")
     peer.add_argument("--vibe-binary")
     peer.add_argument("--trust-workspace", action="store_true")
-    peer.add_argument("--allow-process-env-auth", action="store_true")
-    peer.add_argument("--link-auth-env", action="store_true")
+    add_subscription_arguments(peer)
     peer.add_argument("--agent-peer-binary")
     peer.add_argument("--dry-run", action="store_true")
     peer.set_defaults(handler=command_peer_start)
