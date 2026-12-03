@@ -5677,10 +5677,23 @@ class Supervisor:
             from_session=short_id(previous_session or ""),
             to_session=new_session,
         )
-        if not _compaction_settings_module().source_still_current(
-                self, source, source_digest, source_epoch):
+        veto = _compaction_settings_module().source_still_current_reason(
+            self, source, source_digest, source_epoch)
+        if veto != "current":
             if not adopt_tail(installed, "post-install", source_epoch):
-                self._guard_offline("failed", reason="source-or-input-changed-before-stop")
+                # Bunta's three passes refused with digest-unchanged, which means
+                # the bytes had NOT moved and some other condition vetoed.  Name
+                # it, and do not leave the installed copy behind on this path --
+                # the leftovers in the Honey project folders came from here.
+                try:
+                    installed.unlink()
+                except OSError:
+                    pass
+                self._guard_offline(
+                    "failed",
+                    reason="source-or-input-changed-before-stop",
+                    veto=veto,
+                )
                 return "failed", "source-or-input-changed-before-stop"
         # Round 7 + round 11: a live background Bash child / Monitor task /
         # background agent never blocks the run (compaction ALWAYS runs inside
@@ -14445,6 +14458,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 import urllib.request
 import uuid
@@ -18559,6 +18573,259 @@ class AppendedTailDuringPassTests(AlarmLeakGuard):
         self.assertIn("offline-compact:appended-tail", self.harness.obj.guard.names())
 
 
+class _ReasonOwner:
+    """The smallest owner that satisfies every source_still_current condition."""
+
+    def __init__(self, mod, source, **overrides):
+        self.session_id = "session-a"
+        self.pid = 4242
+        self.timer_generation = 7
+        self.status = "idle"
+        self.mailcortex_input_dirty = False
+        self.screen_classifier = self._Classifier()
+        self._pty_owned = True
+        self.selector = self._Selector()
+        self._mod = mod
+        self._source = source
+        for key, value in overrides.items():
+            setattr(self, key, value)
+
+    def _idle_anchor(self):
+        return 1000.0
+
+    def _pty_still_owned(self):
+        return self._pty_owned
+
+    class _Classifier:
+        def __init__(self, state="empty"):
+            self.state = state
+
+        def prompt_input_state(self):
+            return self.state
+
+    class _Selector:
+        """Pending selector events carry .data, exactly like selectors key objects."""
+
+        def __init__(self, *kinds):
+            self.events = [(types.SimpleNamespace(data=kind), 1) for kind in kinds]
+
+        def select(self, _timeout=None):
+            return self.events
+
+        def close(self):
+            pass
+
+
+_UNSET = object()
+
+
+class SourceStillCurrentNamesTheCondition(unittest.TestCase):
+    """Bunta's seats refused with one opaque string for nine different facts.
+    Every condition must name itself, every real pending event must still veto,
+    and the boolean gate must keep its old answer."""
+
+    def setUp(self):
+        self.mod = load_module(
+            ROOT / "all/.local/lib/dotcortex/compaction_settings.py",
+            "compaction_settings_reason_probe",
+        )
+        self.source = Path(tempfile.mkdtemp()) / "source.jsonl"
+        self.source.write_bytes(b'{"uuid": "a"}\n')
+        self.digest = hashlib.sha256(self.source.read_bytes()).digest()
+        self.epoch = ("session-a", 4242, 7, 1000.0)
+
+    def reason(self, owner, *, digest=_UNSET, epoch=_UNSET):
+        return self.mod.source_still_current_reason(
+            owner, self.source, self.digest if digest is _UNSET else digest,
+            self.epoch if epoch is _UNSET else epoch,
+        )
+
+    def test_current(self):
+        self.assertEqual(self.reason(_ReasonOwner(self.mod, self.source)), "current")
+
+    def test_session(self):
+        owner = _ReasonOwner(self.mod, self.source, session_id="session-b")
+        self.assertEqual(self.reason(owner), "session-changed")
+
+    def test_pid(self):
+        owner = _ReasonOwner(self.mod, self.source, pid=4343)
+        self.assertEqual(self.reason(owner), "pid-changed")
+
+    def test_timer_generation(self):
+        owner = _ReasonOwner(self.mod, self.source, timer_generation=8)
+        self.assertEqual(self.reason(owner), "timer-generation-changed")
+
+    def test_idle_anchor(self):
+        owner = _ReasonOwner(self.mod, self.source)
+        owner._idle_anchor = lambda: 2000.0
+        self.assertEqual(self.reason(owner), "idle-anchor-changed")
+
+    def test_status_not_idle(self):
+        owner = _ReasonOwner(self.mod, self.source, status="active", turn_open=True)
+        self.assertEqual(self.reason(owner), "status-not-idle")
+
+    def test_queued_input(self):
+        owner = _ReasonOwner(self.mod, self.source, mailcortex_input_dirty=True)
+        self.assertEqual(self.reason(owner), "queued-input")
+
+    def test_source_changed(self):
+        owner = _ReasonOwner(self.mod, self.source)
+        self.assertEqual(self.reason(owner, digest=b"0" * 32), "source-changed")
+
+    def test_no_classifier(self):
+        owner = _ReasonOwner(self.mod, self.source, screen_classifier=None)
+        self.assertEqual(self.reason(owner), "no-classifier")
+
+    def test_draft(self):
+        owner = _ReasonOwner(self.mod, self.source)
+        owner.screen_classifier = owner._Classifier("draft text")
+        self.assertEqual(self.reason(owner), "draft")
+
+    def test_pty_not_owned(self):
+        owner = _ReasonOwner(self.mod, self.source, _pty_owned=False)
+        self.assertEqual(self.reason(owner), "pty-not-owned")
+
+    def test_inotify_watcher_is_not_a_pending_input(self):
+        owner = _ReasonOwner(self.mod, self.source)
+        owner.selector = owner._Selector("inotify")
+        self.assertEqual(self.reason(owner), "current")
+
+    def test_stdin_master_and_server_still_veto(self):
+        for kind in ("stdin", "master", "server"):
+            owner = _ReasonOwner(self.mod, self.source)
+            owner.selector = owner._Selector(kind)
+            self.assertEqual(self.reason(owner), "pty-readable", kind)
+            mixed = _ReasonOwner(self.mod, self.source)
+            mixed.selector = mixed._Selector("inotify", kind)
+            self.assertEqual(self.reason(mixed), "pty-readable", kind)
+
+    def test_epoch_unavailable(self):
+        owner = _ReasonOwner(self.mod, self.source)
+        self.assertEqual(self.reason(owner, epoch=None), "epoch-unavailable")
+        self.assertEqual(self.reason(owner, epoch=("session-a", 4242)), "epoch-unavailable")
+
+    def test_boolean_gate_unchanged(self):
+        self.assertTrue(self.mod.source_still_current(
+            _ReasonOwner(self.mod, self.source), self.source, self.digest, self.epoch))
+        owner = _ReasonOwner(self.mod, self.source, mailcortex_input_dirty=True)
+        self.assertFalse(self.mod.source_still_current(
+            owner, self.source, self.digest, self.epoch))
+
+
+class RealInotifyWatcherDoesNotVetoAdoption(AlarmLeakGuard):
+    """Bunta 2026-12-04, item 2: with the REAL Inotify class, saving the copy
+    into the watched folder must leave the gate answering "current"."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "claude_warm_real_inotify")
+
+    def test_installing_the_copy_into_the_watched_folder_keeps_the_gate_current(self):
+        import selectors
+        settings = self.warm._compaction_settings_module()
+        directory = Path(tempfile.mkdtemp())
+        transcript = directory / "session.jsonl"
+        transcript.write_text('{"uuid": "a"}\n', encoding="utf-8")
+        watcher = self.warm.Inotify(directory)
+        self.addCleanup(watcher.close)
+        selector = selectors.DefaultSelector()
+        selector.register(watcher.fd, selectors.EVENT_READ, "inotify")
+        self.addCleanup(selector.close)
+        owner = _ReasonOwner(settings, transcript)
+        owner.selector = selector
+        epoch = ("session-a", 4242, 7, 1000.0)
+        digest = hashlib.sha256(transcript.read_bytes()).digest()
+        # The compactor's own copy lands inside the watched folder.
+        installed = directory / "compacted.jsonl"
+        installed.write_text('{"uuid": "b"}\n', encoding="utf-8")
+        deadline = time.time() + 5
+        while time.time() < deadline and not selector.select(0):
+            time.sleep(0.02)
+        self.assertTrue(selector.select(0), "the inotify event never arrived")
+        self.assertEqual(
+            settings.source_still_current_reason(owner, transcript, digest, epoch),
+            "current",
+        )
+        self.assertTrue(settings.source_still_current(owner, transcript, digest, epoch))
+
+
+class BeforeStopFailureRemovesInstalledCopy(AlarmLeakGuard):
+    """Bunta 2026-12-04, item 5: behaviour, not source text -- after a
+    before-stop failure the installed copy is gone and the transcript is intact."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "claude_warm_before_stop_cleanup")
+        cls.module = cls.warm._offline_compact_module()
+        assert cls.module is not None and cls.module.__file__ == str(MODULE)
+
+    def setUp(self):
+        super().setUp()
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.tmp = Path(self.directory.name)
+        self.before = self.harness_transcript = None
+        self.harness = Harness(
+            self.warm, self.tmp, mode="deterministic", usage_limit_until=time.time() + 600
+        )
+        self.addCleanup(self.harness.close)
+
+    def mutate_during_pass(self, mutate):
+        real_compact = self.module.compact
+
+        def compact_with_new_mail(source, out, archive, **kwargs):
+            result = real_compact(source, out, archive, **kwargs)
+            mutate(self.harness.transcript)
+            return result
+
+        self.module.compact = compact_with_new_mail
+        self.addCleanup(lambda: setattr(self.module, "compact", real_compact))
+
+    def append_parallel_mail(self, transcript):
+        parent = self.harness.rows[-1]["uuid"]
+        assistant = {
+            "type": "assistant",
+            "uuid": str(uuid.uuid4()),
+            "parentUuid": parent,
+            "sessionId": SESSION,
+            "message": {
+                "role": "assistant",
+                "id": "msg-before-stop",
+                "content": [{"type": "tool_use", "id": "toolu_bs_%d" % index,
+                             "name": "Bash", "input": {"command": "bs-%d" % index}}
+                            for index in range(3)],
+            },
+        }
+        with transcript.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(assistant) + "\n")
+        self.after_mutation = transcript.read_bytes()
+
+    def test_installed_copy_is_gone_and_transcript_untouched(self):
+        settings = self.warm._compaction_settings_module()
+        calls = {"count": 0}
+
+        def veto_after_install(owner, source, digest, epoch):
+            calls["count"] += 1
+            # Every pre-install gate passes; the post-install before-stop check
+            # is the one that refuses, exactly as mail arriving mid-pass does.
+            return "current" if calls["count"] < 2 else "queued-input"
+
+        with mock.patch.object(settings, "source_still_current_reason", veto_after_install), \
+                mock.patch.object(
+                    settings,
+                    "adopt_appended_tail",
+                    return_value=(False, b"0" * 32, {"reason": "gate-veto", "appended": 0}),
+                ):
+            self.assertFalse(self.harness.obj.attempt(command="/compact", purpose="compact"))
+        self.assertGreaterEqual(calls["count"], 2)
+        self.assertEqual(self.harness.installed_sessions(), [],
+                         "a refused pass must not leave its installed copy behind")
+        events = self.harness.obj.guard.find("offline-compact:failed")
+        self.assertTrue(events)
+        self.assertIn("veto", events[-1])
+        self.assertEqual(events[-1]["veto"], "queued-input")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 #+END_SRC
@@ -19914,26 +20181,61 @@ def selector_quiet_for_adoption(selector) -> bool:
     return not any(key.data != "inotify" for key, _ in selector.select(0))
 
 
-def source_still_current(owner, source, digest, epoch):
-    """Compare-and-swap gate after a local pass; pending inputs veto adoption."""
+def source_still_current_reason(owner, source, digest, epoch):
+    """Which condition of the compare-and-swap gate failed, by name.
+
+    The boolean gate answered one word -- False -- for nine different facts, and
+    Bunta's Honey seats then logged ``source-or-input-changed-before-stop`` for
+    every one of them.  The conditions themselves are unchanged: naming a
+    failure must never loosen a veto.
+
+    Returns "current" when every condition still holds, else one of:
+    ``session-changed``, ``pid-changed``, ``timer-generation-changed``,
+    ``idle-anchor-changed``, ``status-not-idle``, ``queued-input``,
+    ``source-changed``, ``no-classifier``, ``draft``, ``pty-not-owned``,
+    ``pty-readable``, ``epoch-unavailable`` or ``error:<TypeName>``.
+    """
     import hashlib
     try:
-        if epoch != (owner.session_id, owner.pid, owner.timer_generation, owner._idle_anchor()):
-            return False
+        if not isinstance(epoch, tuple) or len(epoch) != 4:
+            return "epoch-unavailable"
+        try:
+            current_epoch = (owner.session_id, owner.pid, owner.timer_generation,
+                             owner._idle_anchor())
+        except (AttributeError, TypeError):
+            return "epoch-unavailable"
+        if epoch != current_epoch:
+            for index, name in enumerate(("session-changed", "pid-changed",
+                                          "timer-generation-changed",
+                                          "idle-anchor-changed")):
+                if epoch[index] != current_epoch[index]:
+                    return name
+            return "epoch-changed"
         # Round 7: only a genuinely open turn (not background activity) vetoes
         # adoption here.
-        if (not seat_idle_for_compaction(owner)
-                or getattr(owner, "mailcortex_input_dirty", False)
-                or hashlib.sha256(source.read_bytes()).digest() != digest):
-            return False
+        if not seat_idle_for_compaction(owner):
+            return "status-not-idle"
+        if getattr(owner, "mailcortex_input_dirty", False):
+            return "queued-input"
+        if hashlib.sha256(source.read_bytes()).digest() != digest:
+            return "source-changed"
         classifier = getattr(owner, "screen_classifier", None)
-        if classifier is None or classifier.prompt_input_state() != "empty":
-            return False
+        if classifier is None:
+            return "no-classifier"
+        if classifier.prompt_input_state() != "empty":
+            return "draft"
         if not owner._pty_still_owned():
-            return False
-        return selector_quiet_for_adoption(getattr(owner, "selector", None))
-    except (OSError, ValueError):
-        return False
+            return "pty-not-owned"
+        if not selector_quiet_for_adoption(getattr(owner, "selector", None)):
+            return "pty-readable"
+        return "current"
+    except (OSError, ValueError) as error:
+        return f"error:{type(error).__name__}"
+
+
+def source_still_current(owner, source, digest, epoch):
+    """Compare-and-swap gate after a local pass; pending inputs veto adoption."""
+    return source_still_current_reason(owner, source, digest, epoch) == "current"
 
 
 def source_adoption_permitted(owner, epoch):
