@@ -612,6 +612,7 @@ def offline_compact_due(
     usage_limited: bool,
     current_tokens: int | None = None,
     context_window_tokens: int | None = None,
+    latch_due: bool = False,
 ) -> tuple[bool, str]:
     """Is the deterministic pass due?  Delegated to compaction_settings.py (D4b
     size trigger included); without the lib the cold-boundary rule alone runs."""
@@ -624,9 +625,12 @@ def offline_compact_due(
             usage_limited=usage_limited,
             current_tokens=current_tokens,
             context_window_tokens=context_window_tokens,
+            latch_due=latch_due,
         )
     if status == "active":
         return False, "seat-active"
+    if latch_due:
+        return True, "latch-due"
     if usage_limited:
         return True, "usage-limited"
     if idle_age is None or cache_idle_seconds is None:
@@ -659,6 +663,7 @@ def compact_latch_arm(owner: object, at: float) -> tuple[float | None, float | N
         reason = "already-due"
     elif first is None:
         first = at
+        owner.compact_latch_next_attempt_at = None
         reason = "armed"
     elif at >= first + CACHE_WINDOW_COMPACT_SECONDS:
         due = at
@@ -692,6 +697,26 @@ def compact_latch_busy(owner: object, at: float | None = None) -> str | None:
         if sidechain is not None and moment - sidechain < TRANSCRIPT_TURN_QUIET_MINUTES * 60:
             return "subagent-writing"
     return None
+
+
+def compact_latch_note_failure(
+    owner: object, at: float, delays: tuple[float, ...] | None = None
+) -> float | None:
+    """R-0077/D4: a failed due pass waits out the existing retry delays.
+
+    due stays set across a failure, so without a floor the next Stop would arm
+    a full pass at once and a busy seat could start one after every turn.  The
+    floor follows the bounded retry cadence already armed by
+    schedule_offline_retry(); _clear_compact_latch drops it on success."""
+    if delays is None:
+        delays = OFFLINE_COMPACT_RETRY_DELAYS
+    if getattr(owner, "compact_latch_due_since", None) is None:
+        return None
+    count = int(getattr(owner, "offline_compact_retry_count", 0))
+    index = min(max(count - 1, 0), len(delays) - 1)
+    next_at = at + float(delays[index])
+    owner.compact_latch_next_attempt_at = next_at
+    return next_at
 
 
 def compaction_mode() -> str:
@@ -2980,6 +3005,7 @@ class Supervisor:
         self.timer_generation = 0
         self.compact_latch_first_armed_at: float | None = None
         self.compact_latch_due_since: float | None = None
+        self.compact_latch_next_attempt_at: float | None = None
         self.last_cancellation_reason: str | None = None
         self.last_gate_rejection_reason: str | None = None
         self.last_injection_result: str | None = None
@@ -3219,6 +3245,7 @@ class Supervisor:
             "timer_kind": self.timer_kind,
             "compact_latch_first_armed_at": getattr(self, "compact_latch_first_armed_at", None),
             "compact_latch_due_since": getattr(self, "compact_latch_due_since", None),
+            "compact_latch_next_attempt_at": getattr(self, "compact_latch_next_attempt_at", None),
             "timer_generation": self.timer_generation,
             "offline_retry_timer": getattr(self, "offline_retry_timer", False),
             "offline_compact_retry_count": getattr(self, "offline_compact_retry_count", 0),
@@ -3432,7 +3459,9 @@ class Supervisor:
         if getattr(self, "compact_latch_due_since", None) is not None:
             # R-0077: due stays due -- fire at the first not-busy moment
             # instead of arming a window that activity would push again.
-            self.timer_deadline = now()
+            # D4: a failed pass still waits out its retry delay.
+            floor = getattr(self, "compact_latch_next_attempt_at", None) or 0.0
+            self.timer_deadline = max(now(), float(floor))
         else:
             self.timer_deadline = compact_deadline(self.last_normal_stop, self.cache_idle_seconds)
         self.timer_kind = "compact"
@@ -3500,6 +3529,13 @@ class Supervisor:
         size_settings = _compaction_settings_module()
         if snapshot_error is None and size_settings is not None and size_settings.size_due(self):
             return True
+        if getattr(self, "compact_latch_due_since", None) is not None:
+            # R-0077/D1: a due pass must not be pushed back by a freshly
+            # computed window.  The policy is refreshed above; only the re-arm
+            # is skipped, so the pass fires at this attempt.
+            self._guard_log("policy-refreshed-latch-due", **fields)
+            self._write_state()
+            return True
         if refreshed_deadline is not None and refreshed_deadline > now():
             self.timer_generation += 1
             self.timer_deadline = refreshed_deadline
@@ -3564,6 +3600,10 @@ class Supervisor:
             delay = max(delay, compact_deadline(anchor, self.cache_idle_seconds) - now())
         if self.decider_compact_hold_until and self._decider_summary_ready():
             delay = max(delay, self.decider_compact_hold_until - now())
+        if getattr(self, "compact_latch_due_since", None) is not None:
+            floor = getattr(self, "compact_latch_next_attempt_at", None)
+            if floor:
+                delay = max(delay, float(floor) - now())
         self.offline_retry_timer = False  # round 9: a rearm is not a retry
         self.timer_generation += 1
         self.timer_deadline = now() + delay
@@ -3598,6 +3638,10 @@ class Supervisor:
             and self.timer_kind == "compact"
             and self.last_rearm_reason == reason
         ):
+            if getattr(self, "compact_latch_due_since", None) is not None:
+                # R-0077/D3: typing must not push a due pass back; the pass's
+                # own busy check holds it while a turn is genuinely open.
+                return
             anchor = self._idle_anchor()
             if anchor is not None:
                 # R-0070: same cache-window cap as arm()
@@ -5081,6 +5125,7 @@ class Supervisor:
             usage_limited=usage_limited,
             current_tokens=self.current_tokens,
             context_window_tokens=getattr(self, "current_context_window_tokens", None),
+            latch_due=getattr(self, "compact_latch_due_since", None) is not None,
         )
 
     def _infer_scope(self) -> str:
@@ -5223,6 +5268,13 @@ class Supervisor:
             return "refused", "session-not-running"
         if self.compacting:
             return "refused", "already-compacting"
+        if getattr(self, "compact_latch_due_since", None) is not None:
+            # R-0077/D2: a due pass waits only for genuine busy -- an open
+            # turn, an unanswered tool_use or a writing subagent -- never for
+            # mere activity between turns.
+            busy = compact_latch_busy(self)
+            if busy is not None:
+                return "refused", busy
         if not self.dirty:
             return "refused", "clean"
         if not self.pid or not child_alive(self.pid):
@@ -5884,6 +5936,26 @@ class Supervisor:
         if (purpose == "compact" and expected_generation is not None
                 and not self._refresh_cache_policy_for_action()):
             return False
+        if (purpose == "compact"
+                and getattr(self, "compact_latch_due_since", None) is not None):
+            # R-0077/D2: a due pass waits only for genuine busy -- an open
+            # turn, an unanswered tool_use or a writing subagent -- never for
+            # mere activity between turns.  The deterministic branch below
+            # returns before _gate_reason(), so the latch's busy check belongs
+            # on this funnel.
+            busy = compact_latch_busy(self)
+            if busy is not None:
+                self.last_gate_rejection_reason = busy
+                self.last_state_transition = f"offline-compact:refused:{busy}"
+                self._guard_log("offline-compact:refused", reason=busy)
+                if expected_generation is not None and busy != "already-compacting":
+                    # a held pass is never terminal: re-check like any refusal
+                    self.offline_stall_due_at = getattr(self, "offline_stall_due_at", None) or now()
+                    _s = _compaction_settings_module()
+                    if _s is not None:
+                        _s.schedule_offline_refusal_recheck(self)
+                self._write_state()
+                return False
         # Deterministic mode replaces THIS injection, not the trigger: the same
         # Stop-driven funnel calls in, and no /compact ever reaches the PTY.
         # compaction_mode() only ever returns "deterministic" (a configured
@@ -5976,6 +6048,7 @@ class Supervisor:
             _s = _compaction_settings_module()
             if _s is not None:
                 _s.schedule_offline_retry(self, OFFLINE_COMPACT_RETRY_DELAYS)
+            compact_latch_note_failure(self, now())
             self._write_state()
             return False
         # Every governor caller, including the idle timer and preservation,
@@ -6425,6 +6498,7 @@ class Supervisor:
             atomic_json(path, {
                 "first_armed_at": getattr(self, "compact_latch_first_armed_at", None),
                 "due_since": getattr(self, "compact_latch_due_since", None),
+                "next_attempt_at": getattr(self, "compact_latch_next_attempt_at", None),
             })
             os.chmod(path, 0o600)
         except OSError as error:
@@ -6433,6 +6507,7 @@ class Supervisor:
     def _load_compact_latch(self) -> None:
         self.compact_latch_first_armed_at = None
         self.compact_latch_due_since = None
+        self.compact_latch_next_attempt_at = None
         path = self._compact_latch_path()
         if path is None:
             return
@@ -6442,17 +6517,19 @@ class Supervisor:
             return
         if not isinstance(value, dict):
             return
-        for field in ("first_armed_at", "due_since"):
+        for field in ("first_armed_at", "due_since", "next_attempt_at"):
             raw = value.get(field)
             if isinstance(raw, (int, float)) and not isinstance(raw, bool):
                 setattr(self, "compact_latch_" + field, float(raw))
 
     def _clear_compact_latch(self, reason: str) -> None:
         if (getattr(self, "compact_latch_first_armed_at", None) is None
-                and getattr(self, "compact_latch_due_since", None) is None):
+                and getattr(self, "compact_latch_due_since", None) is None
+                and getattr(self, "compact_latch_next_attempt_at", None) is None):
             return
         self.compact_latch_first_armed_at = None
         self.compact_latch_due_since = None
+        self.compact_latch_next_attempt_at = None
         self._guard_log("compact-latch:cleared", reason=reason)
         self._save_compact_latch()
 

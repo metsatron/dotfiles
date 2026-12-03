@@ -4509,5 +4509,163 @@ class R0077CompactLatchTests(unittest.TestCase):
         self.assertIsNone(fake.compact_latch_due_since)
         self.assertAlmostEqual(fake.timer_deadline, fake.last_normal_stop + warm.CACHE_WINDOW_COMPACT_SECONDS, delta=0.5)
 
+class R0077AttemptPathTests(AlarmLeakGuard):
+    """Bunta's four must-pass cases, run through the real attempt() path.
+
+    The mechanics fixture stubs the gate and the policy refresh out; these
+    tests bind the real methods back so D1 (policy re-arm), D2 (latch-due in
+    the pass trigger), D3 (deferral) and D4 (retry floor) are exercised where
+    the supervisor actually calls them.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "claude_warm_latch_attempt")
+
+    def setUp(self):
+        super().setUp()
+        self.directory = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.directory.name)
+        self.harnesses = []
+
+    def tearDown(self):
+        for harness in self.harnesses:
+            harness.close()
+        self.directory.cleanup()
+
+    def seat(self, *, outcome="landed"):
+        warm = self.warm
+        harness = Harness(
+            warm, self.tmp / ("h%d" % len(self.harnesses)), mode="deterministic"
+        )
+        self.harnesses.append(harness)
+        obj = harness.obj
+        # real implementations the fixture fakes; only the run dir and state
+        # writes stay local to the test
+        obj._refresh_cache_policy_for_action = (
+            lambda: warm.Supervisor._refresh_cache_policy_for_action(obj)
+        )
+        obj._idle_window_open = lambda: warm.Supervisor._idle_window_open(obj)
+        obj._injection_idle_boundary = lambda purpose: obj.last_normal_stop or 1.0
+        obj.compact_latch_first_armed_at = None
+        obj.compact_latch_due_since = None
+        obj.compact_latch_next_attempt_at = None
+        obj.cache_policy = {"mode": "fallback"}
+        obj._save_compact_latch = lambda: None
+        obj.calls = []
+
+        def attempt_pass():
+            # the trigger is real; the pass itself is replaced by its verdict
+            due, reason = obj._offline_compact_trigger()
+            obj.calls.append((due, reason))
+            return (outcome, "test") if due else ("not-due", reason)
+
+        obj._offline_compact_attempt = attempt_pass
+        return harness
+
+    def make_due(self, obj, *, idle_age=5.0):
+        """Due, with the last Stop only seconds ago and a warm cache."""
+        warm = self.warm
+        current = time.time()
+        obj.last_normal_stop = current - idle_age
+        obj.compact_latch_first_armed_at = current - warm.CACHE_WINDOW_COMPACT_SECONDS - 60
+        obj.compact_latch_due_since = current - 60
+        obj.timer_deadline = None  # the armed timer has fired
+        obj.timer_kind = "compact"
+
+    def test_1_a_due_pass_starts_seconds_after_a_stop_through_attempt(self):
+        harness = self.seat()
+        obj = harness.obj
+        self.make_due(obj, idle_age=5.0)
+        self.assertEqual(obj.cache_idle_seconds, 60)  # the cache is warm
+        self.assertTrue(
+            obj.attempt(expected_generation=obj.timer_generation,
+                        command="/compact", purpose="compact")
+        )
+        self.assertEqual(obj.calls, [(True, "latch-due")])
+        self.assertIn("policy-refreshed-latch-due", obj.guard.names())
+        self.assertNotIn("policy-refreshed-rearmed", obj.guard.names())
+        self.assertIsNone(obj.compact_latch_due_since)  # landed: latch cleared
+
+    def test_2_repeated_activity_does_not_move_a_due_deadline(self):
+        harness = self.seat()
+        obj = harness.obj
+        self.make_due(obj)
+        obj.timer_deadline = time.time()  # the due timer is armed to fire now
+        deadline = obj.timer_deadline
+        obj.last_rearm_reason = "user-input"
+        obj._defer_for_activity("user-input")
+        self.assertEqual(obj.timer_deadline, deadline)
+
+    def test_3_a_failed_pass_waits_out_its_retry_delay_across_a_stop(self):
+        harness = self.seat(outcome="failed")
+        obj = harness.obj
+        self.make_due(obj)
+        self.assertFalse(
+            obj.attempt(expected_generation=obj.timer_generation,
+                        command="/compact", purpose="compact")
+        )
+        self.assertEqual(obj.offline_compact_retry_count, 1)
+        floor = obj.compact_latch_next_attempt_at
+        self.assertIsNotNone(floor)
+        self.assertGreaterEqual(floor - time.time(), 50.0)
+        # the Stop five seconds later must not arm the pass immediately
+        obj.timer_deadline = None
+        obj.timer_kind = None
+        obj.last_normal_stop = time.time()
+        obj.offline_compact_retry_count = 0  # D4a: a new Stop resets the budget
+        self.warm.Supervisor.arm(obj)
+        self.assertGreaterEqual(obj.timer_deadline, floor - 1.0)
+        self.assertGreater(obj.timer_deadline - time.time(), 30.0)
+
+    def test_4_genuine_busy_holds_a_due_pass_through_attempt(self):
+        with self.subTest(busy="open turn"):
+            harness = self.seat()
+            obj = harness.obj
+            self.make_due(obj)
+            obj.turn_open = True
+            self.assertFalse(
+                obj.attempt(expected_generation=obj.timer_generation,
+                            command="/compact", purpose="compact")
+            )
+            self.assertEqual(obj.calls, [])
+            self.assertEqual(obj.last_gate_rejection_reason, "turn-open")
+        with self.subTest(busy="unanswered tool"):
+            harness = self.seat()
+            obj = harness.obj
+            self.make_due(obj)
+            transcript = self.tmp / "tool" / (SESSION + ".jsonl")
+            transcript.parent.mkdir(parents=True, exist_ok=True)
+            record = {"type": "assistant", "sessionId": SESSION,
+                      "message": {"content": [
+                          {"type": "tool_use", "id": "toolu_open",
+                           "name": "Bash", "input": {}}]}}
+            transcript.write_text(json.dumps(record) + "\n", encoding="utf-8")
+            obj.transcript_path = transcript
+            self.assertFalse(
+                obj.attempt(expected_generation=obj.timer_generation,
+                            command="/compact", purpose="compact")
+            )
+            self.assertEqual(obj.calls, [])
+            self.assertEqual(obj.last_gate_rejection_reason, "tool-use-open")
+        with self.subTest(busy="subagent writing"):
+            harness = self.seat()
+            obj = harness.obj
+            self.make_due(obj)
+            transcript = self.tmp / "side" / (SESSION + ".jsonl")
+            sidechain = transcript.with_suffix("") / "subagents" / "agent-1.jsonl"
+            sidechain.parent.mkdir(parents=True, exist_ok=True)
+            transcript.write_text("", encoding="utf-8")
+            sidechain.write_text("{}\n", encoding="utf-8")
+            os.utime(sidechain, None)
+            obj.transcript_path = transcript
+            self.assertFalse(
+                obj.attempt(expected_generation=obj.timer_generation,
+                            command="/compact", purpose="compact")
+            )
+            self.assertEqual(obj.calls, [])
+            self.assertEqual(obj.last_gate_rejection_reason, "subagent-writing")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
