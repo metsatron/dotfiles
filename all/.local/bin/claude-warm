@@ -644,6 +644,56 @@ def compact_deadline(anchor: float, cache_idle_seconds: float) -> float:
     return anchor + min(cache_idle_seconds, CACHE_WINDOW_COMPACT_SECONDS)
 
 
+def compact_latch_arm(owner: object, at: float) -> tuple[float | None, float | None, str]:
+    """R-0077: decide the due latch when a compaction timer is about to arm.
+
+    The deadline alone never helps a seat that receives work more often than
+    every cache window: each Stop re-arms a fresh window and the pass never
+    starts.  first_armed_at is set once per completed pass or launch and
+    activity never moves it; when a full window has elapsed since it, the
+    pass is due and stays due until it runs or is cleared.
+    """
+    first = getattr(owner, "compact_latch_first_armed_at", None)
+    due = getattr(owner, "compact_latch_due_since", None)
+    if due is not None:
+        reason = "already-due"
+    elif first is None:
+        first = at
+        reason = "armed"
+    elif at >= first + CACHE_WINDOW_COMPACT_SECONDS:
+        due = at
+        reason = "became-due"
+    else:
+        reason = "armed"
+    owner.compact_latch_first_armed_at = first
+    owner.compact_latch_due_since = due
+    return first, due, reason
+
+
+def compact_latch_busy(owner: object, at: float | None = None) -> str | None:
+    """R-0077: the reason a due pass must still wait, or None to run now.
+
+    Busy means an open turn, a tool_use with no result, or a recent subagent
+    write.  Background shells and notifications are not busy.
+    """
+    if getattr(owner, "compacting", False):
+        return "already-compacting"
+    if getattr(owner, "turn_open", False):
+        return "turn-open"
+    if getattr(owner, "status", None) == "active" and not getattr(owner, "activity_only_active", False):
+        return "session-active"
+    transcript = getattr(owner, "transcript_path", None)
+    if transcript:
+        path = pathlib.Path(transcript)
+        if transcript_has_open_tool_use(path):
+            return "tool-use-open"
+        sidechain = newest_sidechain_write(path)
+        moment = now() if at is None else at
+        if sidechain is not None and moment - sidechain < TRANSCRIPT_TURN_QUIET_MINUTES * 60:
+            return "subagent-writing"
+    return None
+
+
 def compaction_mode() -> str:
     """Return the compaction mode; only the deterministic offline engine is allowed.
 
@@ -2928,6 +2978,8 @@ class Supervisor:
         self.timer_deadline: float | None = None
         self.timer_kind: str | None = None
         self.timer_generation = 0
+        self.compact_latch_first_armed_at: float | None = None
+        self.compact_latch_due_since: float | None = None
         self.last_cancellation_reason: str | None = None
         self.last_gate_rejection_reason: str | None = None
         self.last_injection_result: str | None = None
@@ -3165,6 +3217,8 @@ class Supervisor:
             "cache_policy": self.cache_policy,
             "timer_deadline": self.timer_deadline,
             "timer_kind": self.timer_kind,
+            "compact_latch_first_armed_at": getattr(self, "compact_latch_first_armed_at", None),
+            "compact_latch_due_since": getattr(self, "compact_latch_due_since", None),
             "timer_generation": self.timer_generation,
             "offline_retry_timer": getattr(self, "offline_retry_timer", False),
             "offline_compact_retry_count": getattr(self, "offline_compact_retry_count", 0),
@@ -3368,7 +3422,19 @@ class Supervisor:
         # R-0070: the deadline is capped at CACHE_WINDOW_COMPACT_SECONDS (about
         # 55 min) after the last turn ended, so the pass always fires inside
         # the prompt-cache window, never later than the measured boundary.
-        self.timer_deadline = compact_deadline(self.last_normal_stop, self.cache_idle_seconds)
+        latch_before = (getattr(self, "compact_latch_first_armed_at", None),
+                        getattr(self, "compact_latch_due_since", None))
+        first, due, latch_reason = compact_latch_arm(self, now())
+        if (first, due) != latch_before:
+            if due is not None:
+                self._guard_log("compact-latch:due", reason=latch_reason, first_armed_at=first)
+            self._save_compact_latch()
+        if getattr(self, "compact_latch_due_since", None) is not None:
+            # R-0077: due stays due -- fire at the first not-busy moment
+            # instead of arming a window that activity would push again.
+            self.timer_deadline = now()
+        else:
+            self.timer_deadline = compact_deadline(self.last_normal_stop, self.cache_idle_seconds)
         self.timer_kind = "compact"
         self.last_state_transition = "armed"
         self._debug(
@@ -3489,6 +3555,10 @@ class Supervisor:
             return
         anchor = self._idle_anchor()
         delay = float(COMPACT_RETRY_SECONDS)
+        if getattr(self, "compact_latch_due_since", None) is not None:
+            # R-0077: a due seat no longer waits for a cache window; the retry
+            # cadence is the whole delay, so the next not-busy moment runs.
+            anchor = None
         if anchor is not None:
             # R-0070: same cache-window cap as arm()
             delay = max(delay, compact_deadline(anchor, self.cache_idle_seconds) - now())
@@ -4784,16 +4854,25 @@ class Supervisor:
         # Activity after the last Stop only blocks while it is younger than
         # the idle threshold; old activity has had its full idle window.
         window_open = self._idle_window_open()
-        if self.status == "active" and window_open:
+        # R-0077: a due latch is never pushed back by activity -- only genuine
+        # busy (an open turn, an unanswered tool, a writing subagent) waits.
+        latch_due = getattr(self, "compact_latch_due_since", None) is not None
+        if latch_due:
+            busy = compact_latch_busy(self)
+            if busy:
+                return busy
+        elif self.status == "active" and window_open:
             return "session-active"
         if (
-            window_open
+            not latch_due
+            and window_open
             and self.last_lifecycle_activity
             and self.last_lifecycle_activity > idle_boundary
         ):
             return "lifecycle-activity"
         if (
-            window_open
+            not latch_due
+            and window_open
             and self.last_local_input
             and self.last_local_input > idle_boundary
         ):
@@ -4814,7 +4893,8 @@ class Supervisor:
             if self.recovery_pending:
                 return "channel-recovery-pending"
             if (
-                window_open
+                not latch_due
+                and window_open
                 and self.transcript_activity_at
                 and self.transcript_activity_at > self.last_normal_stop
             ):
@@ -5818,6 +5898,7 @@ class Supervisor:
                 self.offline_size_attempt_epoch = (self.session_id, getattr(self, "completed_turn_epoch", None))
             outcome, offline_reason = self._offline_compact_attempt()
             if outcome == "landed":
+                self._clear_compact_latch("completed")
                 return True
             if outcome == "not-due":
                 self.offline_compact_stage = None
@@ -5838,6 +5919,7 @@ class Supervisor:
                 # next check is about 55 min after that turn ends.
                 self.offline_compact_stage = None
                 self.last_gate_rejection_reason = None
+                self._clear_compact_latch("not-needed")
                 self.last_state_transition = "offline-compact:not-needed"
                 self.offline_stall_due_at = None
                 self._write_state()
@@ -6089,6 +6171,7 @@ class Supervisor:
             self.session_id = session_id
             if new_session:
                 self._load_preservation()
+                self._load_compact_latch()
                 self._record_last_session("session-bound")
                 self.completed_turn_epoch = 0
                 self.status_snapshot_epoch = None
@@ -6324,6 +6407,55 @@ class Supervisor:
         return {"ok": True}
 
 # Source continuation; this column-zero comment preserves Python indentation.
+    def _compact_latch_path(self) -> pathlib.Path | None:
+        """Per-session latch record so a supervisor restart keeps the due state."""
+        session_id = getattr(self, "session_id", None)
+        state_root = getattr(self, "state_root", None)
+        if not session_id or state_root is None:
+            return None
+        digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:32]
+        return state_root / "latch" / (digest + ".json")
+
+    def _save_compact_latch(self) -> None:
+        path = self._compact_latch_path()
+        if path is None:
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_json(path, {
+                "first_armed_at": getattr(self, "compact_latch_first_armed_at", None),
+                "due_since": getattr(self, "compact_latch_due_since", None),
+            })
+            os.chmod(path, 0o600)
+        except OSError as error:
+            self._debug(f"latch-write-failed error={error}")
+
+    def _load_compact_latch(self) -> None:
+        self.compact_latch_first_armed_at = None
+        self.compact_latch_due_since = None
+        path = self._compact_latch_path()
+        if path is None:
+            return
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(value, dict):
+            return
+        for field in ("first_armed_at", "due_since"):
+            raw = value.get(field)
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                setattr(self, "compact_latch_" + field, float(raw))
+
+    def _clear_compact_latch(self, reason: str) -> None:
+        if (getattr(self, "compact_latch_first_armed_at", None) is None
+                and getattr(self, "compact_latch_due_since", None) is None):
+            return
+        self.compact_latch_first_armed_at = None
+        self.compact_latch_due_since = None
+        self._guard_log("compact-latch:cleared", reason=reason)
+        self._save_compact_latch()
+
     def _preservation_path(self) -> pathlib.Path | None:
         """Return a private, session-stable ledger path without exposing the ID."""
         if not self.session_id:
@@ -6447,6 +6579,7 @@ class Supervisor:
             self.arm()
         elif command == "disable":
             self.enabled = False
+            self._clear_compact_latch("disabled")
             self.cancel("session-disabled")
         elif command == "profile":
             profile = message.get("profile")
@@ -6463,6 +6596,8 @@ class Supervisor:
             self._abort_recovery("manual-cancel")
         elif command == "trigger":
             success = self.attempt()
+            if success:
+                self._clear_compact_latch("manual")
             self._write_state()
             return {"ok": success, "state": self.state()}
         elif command == "inject":

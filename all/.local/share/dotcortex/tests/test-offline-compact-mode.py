@@ -4390,5 +4390,124 @@ class BeforeStopFailureRemovesInstalledCopy(AlarmLeakGuard):
         self.assertEqual(events[-1]["veto"], "queued-input")
 
 
+class R0077CompactLatchTests(unittest.TestCase):
+    """R-0077: a due pass waits only while the seat is genuinely busy."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "claude_warm_latch_tests")
+
+    def owner(self, **overrides):
+        base = dict(
+            compact_latch_first_armed_at=None,
+            compact_latch_due_since=None,
+            compacting=False,
+            turn_open=False,
+            status="idle",
+            activity_only_active=False,
+            transcript_path=None,
+        )
+        base.update(overrides)
+        return types.SimpleNamespace(**base)
+
+    def test_steady_work_never_moves_first_armed_at_and_still_becomes_due(self):
+        """Thirteen re-arms 600 s apart: due arrives anyway, first stays put."""
+        warm = self.warm
+        owner = self.owner()
+        window = warm.CACHE_WINDOW_COMPACT_SECONDS
+        first, due, reason = warm.compact_latch_arm(owner, 1000.0)
+        self.assertEqual((first, due, reason), (1000.0, None, "armed"))
+        for step in range(1, 14):
+            at = 1000.0 + step * 600.0
+            got_first, got_due, _ = warm.compact_latch_arm(owner, at)
+            self.assertEqual(got_first, 1000.0, step)
+            if at < 1000.0 + window:
+                self.assertIsNone(got_due, step)
+        # the sixth 600 s re-arm crosses the window: 4600 is where due starts
+        self.assertEqual(owner.compact_latch_due_since, 4600.0)
+        got_first, got_due, reason = warm.compact_latch_arm(owner, 1000.0 + window)
+        self.assertEqual((got_first, got_due, reason), (1000.0, 4600.0, "already-due"))
+
+    def test_due_is_kept_and_never_re_armed_by_later_activity(self):
+        warm = self.warm
+        owner = self.owner(compact_latch_first_armed_at=0.0, compact_latch_due_since=500.0)
+        for at in (600.0, 5000.0, 50000.0):
+            self.assertEqual(warm.compact_latch_arm(owner, at), (0.0, 500.0, "already-due"))
+
+    def test_a_quiet_seat_fires_at_one_window_and_not_before(self):
+        warm = self.warm
+        window = warm.CACHE_WINDOW_COMPACT_SECONDS
+        owner = self.owner()
+        self.assertIsNone(warm.compact_latch_arm(owner, 0.0)[1])
+        self.assertIsNone(warm.compact_latch_arm(owner, window - 1)[1])
+        self.assertEqual(warm.compact_latch_arm(owner, window)[1], window)
+
+    def test_busy_waits_background_does_not(self):
+        warm = self.warm
+        self.assertEqual(warm.compact_latch_busy(self.owner(turn_open=True)), "turn-open")
+        self.assertEqual(warm.compact_latch_busy(self.owner(status="active")), "session-active")
+        self.assertIsNone(warm.compact_latch_busy(self.owner(status="active", activity_only_active=True)))
+        self.assertEqual(warm.compact_latch_busy(self.owner(compacting=True)), "already-compacting")
+
+    def test_an_open_tool_use_holds_a_due_pass(self):
+        warm = self.warm
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name) / "session.jsonl"
+            record = {"type": "assistant", "sessionId": SESSION, "message": {"content": [
+                {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}]}}
+            path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+            owner = self.owner(transcript_path=str(path))
+            self.assertEqual(warm.compact_latch_busy(owner, time.time()), "tool-use-open")
+
+    def test_a_restart_keeps_due_and_a_new_session_starts_clean(self):
+        warm = self.warm
+        owner = self.owner(compact_latch_first_armed_at=10.0, compact_latch_due_since=20.0)
+        self.assertEqual(warm.compact_latch_arm(owner, 30.0), (10.0, 20.0, "already-due"))
+        self.assertEqual(warm.compact_latch_arm(self.owner(), 30.0)[:2], (30.0, None))
+
+    def test_arm_fires_at_once_when_due_and_logs_it(self):
+        warm = self.warm
+        events = []
+        fake = types.SimpleNamespace(
+            enabled=True, dirty=True, status="idle", compacting=False,
+            last_normal_stop=100.0, pid=os.getpid(), timer_deadline=None,
+            transcript_quiescence_deadline=None, recovery_pending=False,
+            cache_profile="long", cache_idle_seconds=warm.IDLE_SECONDS["long"],
+            cache_ttl_seconds=warm.TTL_SECONDS["long"],
+            cache_policy={"mode": "fallback"}, current_model=None,
+            channel="claude-fake", timer_generation=0,
+            compact_latch_first_armed_at=time.time() - warm.CACHE_WINDOW_COMPACT_SECONDS - 1,
+            compact_latch_due_since=None,
+            _read_snapshot=lambda: ({}, None),
+            _guard_log=lambda event, **fields: events.append((event, fields)),
+            _debug=lambda message: None,
+            _write_state=lambda: None,
+            _save_compact_latch=lambda: None,
+        )
+        warm.Supervisor.arm(fake)
+        self.assertIsNotNone(fake.compact_latch_due_since)
+        self.assertAlmostEqual(fake.timer_deadline, time.time(), delta=2.0)
+        self.assertIn("compact-latch:due", [name for name, _ in events])
+
+    def test_a_quiet_arm_is_untouched_by_the_latch(self):
+        warm = self.warm
+        fake = types.SimpleNamespace(
+            enabled=True, dirty=True, status="idle", compacting=False,
+            last_normal_stop=time.time() - 60.0, pid=os.getpid(), timer_deadline=None,
+            transcript_quiescence_deadline=None, recovery_pending=False,
+            cache_profile="long", cache_idle_seconds=1200.0,
+            cache_ttl_seconds=3600.0, cache_policy={"mode": "fallback"},
+            current_model=None, channel="claude-fake", timer_generation=0,
+            compact_latch_first_armed_at=None, compact_latch_due_since=None,
+            _read_snapshot=lambda: ({}, None),
+            _guard_log=lambda event, **fields: None,
+            _debug=lambda message: None,
+            _write_state=lambda: None,
+            _save_compact_latch=lambda: None,
+        )
+        warm.Supervisor.arm(fake)
+        self.assertIsNone(fake.compact_latch_due_since)
+        self.assertAlmostEqual(fake.timer_deadline, fake.last_normal_stop + warm.CACHE_WINDOW_COMPACT_SECONDS, delta=0.5)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
