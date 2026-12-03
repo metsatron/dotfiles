@@ -469,6 +469,21 @@ def source_digest_matches(source, digest):
         return False
 
 
+def selector_quiet_for_adoption(selector) -> bool:
+    """True when nothing but the transcript-folder watcher is pending.
+
+    Bunta, 2026-12-04: the compactor saves its compacted copy INTO the watched
+    transcript folder, so the seat's own inotify watcher became readable and
+    every pass vetoed itself ("source-or-input-changed-before-stop") with the
+    live transcript unchanged.  Inotify is not evidence of change here: the
+    sha256 digest check and appended-tail adoption cover real writes.  Server,
+    stdin and PTY master events still veto.
+    """
+    if selector is None:
+        return True
+    return not any(key.data != "inotify" for key, _ in selector.select(0))
+
+
 def source_still_current(owner, source, digest, epoch):
     """Compare-and-swap gate after a local pass; pending inputs veto adoption."""
     import hashlib
@@ -486,8 +501,7 @@ def source_still_current(owner, source, digest, epoch):
             return False
         if not owner._pty_still_owned():
             return False
-        selector = getattr(owner, "selector", None)
-        return selector is None or not selector.select(0)
+        return selector_quiet_for_adoption(getattr(owner, "selector", None))
     except (OSError, ValueError):
         return False
 
@@ -510,8 +524,7 @@ def source_adoption_permitted(owner, epoch):
             return False
         if not owner._pty_still_owned():
             return False
-        selector = getattr(owner, "selector", None)
-        return selector is None or not selector.select(0)
+        return selector_quiet_for_adoption(getattr(owner, "selector", None))
     except (OSError, ValueError):
         return False
 
