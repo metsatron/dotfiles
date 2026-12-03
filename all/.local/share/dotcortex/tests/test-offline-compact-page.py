@@ -252,6 +252,65 @@ class PageCutTests(unittest.TestCase):
         self.assertEqual(oc.load_pins(sid, root), ["def"])
         self.assertEqual(oc.load_facts(sid, root), ["a fact"])
 
+
+    # ---- index fold (strategy "index", Telegram 13057) ----
+    def fold(self, **kwargs):
+        options = dict(ceiling_tokens=9000, harness={"harness_tokens": 1000}, fixed_overhead_tokens=2000, fill=0.5)
+        options.update(kwargs)
+        return oc.index_fold(self.source, self.dir / "fold.jsonl", self.dir / "fold-archive", **options)
+
+    def test_index_fold_keeps_conversation_and_drops_tool_calls(self):
+        result = self.fold(ceiling_tokens=15000, fill=0.9)
+        self.assertTrue(result.ok, result.reason)
+        resume = self.resume_order(self.dir / "fold.jsonl")
+        self.assertTrue(resume[0]["message"]["content"].startswith(oc.INDEX_NOTE_PREFIX))
+        body = resume[1:]
+        last_turn = {r["uuid"] for r in self.rows[-4:]}
+        for record in body:
+            if record["uuid"] in last_turn:
+                continue  # the newest turn stays whole
+            kinds = {p.get("type") for p in record["message"]["content"]} if isinstance(record["message"]["content"], list) else {"text"}
+            self.assertNotIn("tool_use", kinds)
+            self.assertNotIn("tool_result", kinds)
+        humans = [r for r in body if r["type"] == "user" and r["uuid"] not in last_turn]
+        self.assertGreater(len(humans), 8)  # conversation reaches past the eight recent turns
+        self.assertTrue(result.report["tool_pairs_intact"])
+        self.assertTrue(result.report["loaded_set_matches"])
+
+    def test_index_fold_indexes_the_whole_session(self):
+        result = self.fold()
+        self.assertTrue(result.ok, result.reason)
+        self.assertEqual(result.report["turns_in_session_indexed"], 12)
+        index = oc.ElisionIndex(self.dir / "fold-archive")
+        try:
+            newest = self.rows[-4]
+            self.assertIsNotNone(index.body("turn-" + newest["uuid"][:8]))  # even turns still in context
+        finally:
+            index.close()
+
+    def test_index_fold_keeps_up_to_eight_recent_turns_and_fewer_under_pressure(self):
+        roomy = self.fold(ceiling_tokens=15000, fill=0.9)
+        self.assertEqual(roomy.report["recent_turns_kept"], 8)
+        tight = oc.index_fold(self.source, self.dir / "t.jsonl", self.dir / "t-arch", ceiling_tokens=5200,
+                              harness={"harness_tokens": 1000}, fixed_overhead_tokens=2000, fill=0.5)
+        self.assertLess(tight.report["recent_turns_kept"], 8)
+
+    def test_index_fold_prefers_pins_and_folds_the_oldest_pin_first(self):
+        starts = self.turn_start_uuids()
+        result = self.fold(pinned_uuids=[starts[0], starts[1]], ceiling_tokens=8400, fill=0.6)
+        self.assertTrue(result.ok, result.reason)
+        uuids = {r["uuid"] for r in self.resume_order(self.dir / "fold.jsonl")}
+        self.assertEqual(result.report["pins_kept"], 1)
+        self.assertIn(starts[1], uuids)      # the newer pin stays
+        self.assertNotIn(starts[0], uuids)   # the oldest pin folds first
+        self.assertNotIn(starts[9], uuids)   # and a pin beats newer unpinned turns
+
+    def test_index_fold_archives_every_dropped_human_block(self):
+        result = self.fold()
+        self.assertEqual(result.report["human_relocation_missing"], [])
+        self.assertEqual(result.report["human_relocation_mismatch"], [])
+        self.assertTrue(result.report["identity_preserved"])
+
     def test_refuses_existing_output_and_symlinked_source(self):
         (self.dir / "out.jsonl").write_text("")
         self.assertEqual(self.cut().reason, "out-exists")
