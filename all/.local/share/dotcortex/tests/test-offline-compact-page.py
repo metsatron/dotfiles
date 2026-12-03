@@ -297,7 +297,7 @@ class PageCutTests(unittest.TestCase):
 
     def test_index_fold_prefers_pins_and_folds_the_oldest_pin_first(self):
         starts = self.turn_start_uuids()
-        result = self.fold(pinned_uuids=[starts[0], starts[1]], ceiling_tokens=8400, fill=0.6)
+        result = self.fold(pinned_uuids=[starts[0], starts[1]], ceiling_tokens=6250, fill=0.6)
         self.assertTrue(result.ok, result.reason)
         uuids = {r["uuid"] for r in self.resume_order(self.dir / "fold.jsonl")}
         self.assertEqual(result.report["pins_kept"], 1)
