@@ -120,6 +120,15 @@ class GuardTests(unittest.TestCase):
         self.assertTrue(sent.startswith(guard.COVENANT_HEADER + "The temple is not pathologised."))
         self.assertTrue(sent.endswith(guard.MESSAGE_HEADER + "his words"))
 
+    def test_the_covenant_is_found_in_the_ductor_home(self):
+        self.home.mkdir(parents=True, exist_ok=True)
+        (self.home / "misalignment-covenant.md").write_text("Home covenant.", encoding="utf-8")
+        conversation(self.root, "c1", [(15, b"agent_misalignment_response")])
+        conversation(self.root, "c2", [(15, b"fine")])
+        cli = FakeCLI(self.root, self.home, "c2", "fine")
+        self.run_guard(cli, CLIResponse(result="x", session_id="c1"), prompt="his words")
+        self.assertTrue(cli.calls[0][0].startswith(guard.COVENANT_HEADER + "Home covenant."))
+
     def test_missing_database_is_not_an_override(self):
         self.assertFalse(guard.misaligned(self.root, "nope"))
         self.assertFalse(guard.misaligned(self.root, None))
