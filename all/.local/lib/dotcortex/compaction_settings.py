@@ -469,27 +469,76 @@ def source_digest_matches(source, digest):
         return False
 
 
-def source_still_current(owner, source, digest, epoch):
-    """Compare-and-swap gate after a local pass; pending inputs veto adoption."""
+def selector_quiet_for_adoption(selector) -> bool:
+    """True when nothing but the transcript-folder watcher is pending.
+
+    Bunta, 2026-12-04: the compactor saves its compacted copy INTO the watched
+    transcript folder, so the seat's own inotify watcher became readable and
+    every pass vetoed itself ("source-or-input-changed-before-stop") with the
+    live transcript unchanged.  Inotify is not evidence of change here: the
+    sha256 digest check and appended-tail adoption cover real writes.  Server,
+    stdin and PTY master events still veto.
+    """
+    if selector is None:
+        return True
+    return not any(key.data != "inotify" for key, _ in selector.select(0))
+
+
+def source_still_current_reason(owner, source, digest, epoch):
+    """Which condition of the compare-and-swap gate failed, by name.
+
+    The boolean gate answered one word -- False -- for nine different facts, and
+    Bunta's Honey seats then logged ``source-or-input-changed-before-stop`` for
+    every one of them.  The conditions themselves are unchanged: naming a
+    failure must never loosen a veto.
+
+    Returns "current" when every condition still holds, else one of:
+    ``session-changed``, ``pid-changed``, ``timer-generation-changed``,
+    ``idle-anchor-changed``, ``status-not-idle``, ``queued-input``,
+    ``source-changed``, ``no-classifier``, ``draft``, ``pty-not-owned``,
+    ``pty-readable``, ``epoch-unavailable`` or ``error:<TypeName>``.
+    """
     import hashlib
     try:
-        if epoch != (owner.session_id, owner.pid, owner.timer_generation, owner._idle_anchor()):
-            return False
+        if not isinstance(epoch, tuple) or len(epoch) != 4:
+            return "epoch-unavailable"
+        try:
+            current_epoch = (owner.session_id, owner.pid, owner.timer_generation,
+                             owner._idle_anchor())
+        except (AttributeError, TypeError):
+            return "epoch-unavailable"
+        if epoch != current_epoch:
+            for index, name in enumerate(("session-changed", "pid-changed",
+                                          "timer-generation-changed",
+                                          "idle-anchor-changed")):
+                if epoch[index] != current_epoch[index]:
+                    return name
+            return "epoch-changed"
         # Round 7: only a genuinely open turn (not background activity) vetoes
         # adoption here.
-        if (not seat_idle_for_compaction(owner)
-                or getattr(owner, "mailcortex_input_dirty", False)
-                or hashlib.sha256(source.read_bytes()).digest() != digest):
-            return False
+        if not seat_idle_for_compaction(owner):
+            return "status-not-idle"
+        if getattr(owner, "mailcortex_input_dirty", False):
+            return "queued-input"
+        if hashlib.sha256(source.read_bytes()).digest() != digest:
+            return "source-changed"
         classifier = getattr(owner, "screen_classifier", None)
-        if classifier is None or classifier.prompt_input_state() != "empty":
-            return False
+        if classifier is None:
+            return "no-classifier"
+        if classifier.prompt_input_state() != "empty":
+            return "draft"
         if not owner._pty_still_owned():
-            return False
-        selector = getattr(owner, "selector", None)
-        return selector is None or not selector.select(0)
-    except (OSError, ValueError):
-        return False
+            return "pty-not-owned"
+        if not selector_quiet_for_adoption(getattr(owner, "selector", None)):
+            return "pty-readable"
+        return "current"
+    except (OSError, ValueError) as error:
+        return f"error:{type(error).__name__}"
+
+
+def source_still_current(owner, source, digest, epoch):
+    """Compare-and-swap gate after a local pass; pending inputs veto adoption."""
+    return source_still_current_reason(owner, source, digest, epoch) == "current"
 
 
 def source_adoption_permitted(owner, epoch):
@@ -510,8 +559,7 @@ def source_adoption_permitted(owner, epoch):
             return False
         if not owner._pty_still_owned():
             return False
-        selector = getattr(owner, "selector", None)
-        return selector is None or not selector.select(0)
+        return selector_quiet_for_adoption(getattr(owner, "selector", None))
     except (OSError, ValueError):
         return False
 
