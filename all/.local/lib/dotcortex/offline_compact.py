@@ -3653,6 +3653,7 @@ def page_note_text(
     last_line: int | None,
     pointer_name: str,
     archive_dir: Path,
+    pinned: list[dict] | None = None,
 ) -> str:
     """The deterministic orientation note: counts, where, how, and labels."""
     first_ts = turns[0].get("timestamp") if turns else None
@@ -3675,7 +3676,47 @@ def page_note_text(
     if len(turns) > PAGE_NOTE_MAX_LABELS:
         lines.append("  ({} older paged turns are in the index too.)".format(
             len(turns) - PAGE_NOTE_MAX_LABELS))
+    if pinned:
+        lines.append("Pinned turns kept in full below this note (unpin with claude-compact-pin):")
+        for pin in pinned:
+            lines.append("  {} {}: {}".format(
+                str(pin.get("uuid"))[:8], pin.get("timestamp") or "?", pin.get("label") or "(no words)"))
     return "\n".join(lines)
+
+
+PIN_STORE_SCHEMA = "dotcortex.compaction-pins.v1"
+
+
+def pin_store_root() -> Path:
+    override = os.environ.get("DOTCORTEX_COMPACTION_PINS")
+    return Path(override) if override else Path.home() / ".local/state/dotcortex/compaction-pins"
+
+
+def pin_store_path(session_id: str, root: Path | None = None) -> Path:
+    if not isinstance(session_id, str) or not UUID4_RE.fullmatch(session_id):
+        raise ValueError("session id must be a canonical uuid4: {!r}".format(session_id))
+    return Path(root or pin_store_root()) / "{}.json".format(session_id)
+
+
+def load_pins(session_id: str, root: Path | None = None) -> list[str]:
+    """The turn-opening uuids the seat pinned; [] when none or unreadable."""
+    try:
+        data = json.loads(pin_store_path(session_id, root).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    pins = data.get("pins") if isinstance(data, dict) else None
+    return [p["uuid"] for p in pins or [] if isinstance(p, dict) and isinstance(p.get("uuid"), str)]
+
+
+def save_pins(session_id: str, pins: list[dict], root: Path | None = None) -> Path:
+    path = pin_store_path(session_id, root)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    temporary = path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps({"schema": PIN_STORE_SCHEMA, "session_id": session_id,
+                                     "pins": pins}, indent=2) + "\n", encoding="utf-8")
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, path)
+    return path
 
 
 def page_cut(
@@ -3691,6 +3732,7 @@ def page_cut(
     fill: float = DEFAULT_PAGE_FILL,
     min_keep_turns: int = DEFAULT_PAGE_MIN_KEEP_TURNS,
     note_uuid: str | None = None,
+    pinned_uuids=None,
 ) -> CompactResult:
     """Page whole old turns out of a transcript COPY into ``out``.
 
@@ -3817,38 +3859,66 @@ def page_cut(
         report["page_reason"] = "too-few-turns"
         return CompactResult(False, "page-no-turn-boundary", report)
     newest_allowed = starts[-keep_turns]
-    keepable = [i for i in starts if i <= newest_allowed]
-    # Choose the OLDEST turn start whose kept suffix (plus a note allowance)
-    # fits the target; with none, the newest allowed start (largest cut).
     note_allowance = 600 * PAGE_NOTE_MAX_LABELS // 4 + 2000
+
+    def turn_range(start_index: int) -> list[int]:
+        following = [i for i in starts if i > start_index]
+        return chain[start_index:(following[0] if following else len(chain))]
+
+    def cost_fits(positions: list[int]) -> bool:
+        chars, _loaded = loaded_chars(positions)
+        return fixed + slope * estimate_tokens(chars + note_allowance, chars_per_token) <= target_tokens
+
+    # R-0075 pins: the seat names turns (by the uuid of the record that opens
+    # them) that should survive the cut.  A pinned turn is kept ahead of any
+    # newer unpinned turn; when they do not all fit, the OLDEST pins go first.
+    wanted = {str(u) for u in (pinned_uuids or ()) if isinstance(u, str) and u}
+    pinned_starts = [i for i in starts if i < newest_allowed and records[chain[i]].get("uuid") in wanted]
+    known = {records[chain[i]].get("uuid") for i in starts}
+    report["pins_requested"] = len(wanted)
+    report["pins_unknown"] = sorted(wanted - known)[:10]
+    chain_order = {position: i for i, position in enumerate(chain)}
+    base = chain[newest_allowed:]
+    selected_pins: list[int] = []
+    for start_index in sorted(pinned_starts, reverse=True):
+        trial = sorted(set(base).union(*[turn_range(i) for i in selected_pins + [start_index]]),
+                       key=chain_order.__getitem__)
+        if cost_fits(trial):
+            selected_pins.append(start_index)
+    report["pins_dropped_no_room"] = len(pinned_starts) - len(selected_pins)
+
+    def kept_for(suffix_start: int) -> list[int]:
+        pins = [i for i in sorted(selected_pins) if i < suffix_start]
+        positions: list[int] = []
+        for i in pins:
+            positions.extend(turn_range(i))
+        return positions + chain[suffix_start:]
+
     # The kept suffix only shrinks as the cut moves newer, so the OLDEST start
     # that fits is found by binary search (each probe resolves dependencies
     # once; a linear scan was 214 s on a 34 MB seat).
-    candidates = [index for index in keepable if index > 0]
+    candidates = [i for i in starts if 0 < i <= newest_allowed]
     if not candidates:
         report["page_reason"] = "no-turn-boundary"
         return CompactResult(False, "page-no-turn-boundary", report)
-
-    def fits(index: int) -> bool:
-        chars, _loaded = loaded_chars(chain[index:])
-        return fixed + slope * estimate_tokens(chars + note_allowance, chars_per_token) <= target_tokens
-
     low, high = 0, len(candidates) - 1
     chosen = None
     while low <= high:
         middle = (low + high) // 2
-        if fits(candidates[middle]):
+        if cost_fits(kept_for(candidates[middle])):
             chosen = candidates[middle]
             high = middle - 1
         else:
             low = middle + 1
     if chosen is None:
         chosen = candidates[-1]
-    kept_chain = chain[chosen:]
-    paged_chain = chain[:chosen]
+    kept_pins = [i for i in sorted(selected_pins) if i < chosen]
+    segments = [turn_range(i) for i in kept_pins] + [chain[chosen:]]
+    kept_chain = [p for segment in segments for p in segment]
     first_kept = kept_chain[0]
     _kept_chars, kept_loaded = loaded_chars(kept_chain)
     paged_loaded = sorted(set(loaded_before) - set(kept_loaded))
+    report["pins_kept"] = len(kept_pins)
 
     # Pairing proof: no kept tool_result may lose its tool_use, and no kept
     # tool_use may lose its result.  A cut at a turn start satisfies this by
@@ -3873,7 +3943,6 @@ def page_cut(
     turn_bounds = [i for i in starts if i < chosen]
     if not turn_bounds or turn_bounds[0] != 0:
         turn_bounds = [0] + turn_bounds
-    paged_set = set(paged_chain)
     by_turn: list[list[int]] = []
     for n, begin in enumerate(turn_bounds):
         end = turn_bounds[n + 1] if n + 1 < len(turn_bounds) else chosen
@@ -3939,6 +4008,11 @@ def page_cut(
         last_line=line_of[paged_loaded[-1]] if paged_loaded else None,
         pointer_name=pointer_name,
         archive_dir=archive_dir,
+        pinned=[{
+            "uuid": records[chain[i]].get("uuid"),
+            "timestamp": records[chain[i]].get("timestamp"),
+            "label": _turn_label(records[chain[i]]),
+        } for i in kept_pins],
     )
     note = {
         "parentUuid": None,
@@ -3955,12 +4029,19 @@ def page_cut(
 
     identities_before = identity_snapshot(records)
     old_parent = kept_head.get("parentUuid")
+    new_parent: dict[int, str] = {}
+    previous_uuid = note_id
+    for segment in segments:
+        new_parent[segment[0]] = previous_uuid
+        previous_uuid = records[segment[-1]].get("uuid")
+    declared_heads = {records[p].get("uuid") for p in new_parent}
     written = []
     for position, record in enumerate(records):
         if position == first_kept:
             written.append(note)
+        if position in new_parent:
             record = dict(record)
-            record["parentUuid"] = note_id
+            record["parentUuid"] = new_parent[position]
         written.append(record)
     out.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(out), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -3993,8 +4074,7 @@ def page_cut(
     ]
     identity_ok = (
         len(identities_before) == len(identities_after)
-        and len(declared) <= 1
-        and all(a[0] == kept_head.get("uuid") for a, _b in declared)
+        and all(a[0] in declared_heads and a[0] == b[0] and a[2:] == b[2:] for a, b in declared)
     )
     predicted_after = fixed + slope * tokens_after
     total = int(math.ceil(predicted_after))
@@ -4032,7 +4112,7 @@ def page_cut(
         "human_relocation_missing": missing[:10],
         "human_relocation_mismatch": mismatch[:10],
         "identity_preserved": identity_ok,
-        "identity_declared_changes": [list(a) + [b[1]] for a, b in declared][:2],
+        "identity_declared_changes": [list(a) + [b[1]] for a, b in declared][:20],
         "loader_view_recheck": "page-cut",
     })
     if not report["loader_root_is_note"] or not report["loaded_set_matches"]:

@@ -157,6 +157,71 @@ class PageCutTests(unittest.TestCase):
         self.assertEqual(len(notes), 1)
         self.assertEqual(notes[0], result.report["page_note_uuid"])
 
+
+    def turn_start_uuids(self):
+        return [r["uuid"] for r in self.rows if oc.is_page_turn_start(r)]
+
+    def resume_order(self, path):
+        out = oc.load_records(path)
+        chain, _orphans = oc.main_chain(out)
+        by_uuid = {r["uuid"]: r for r in out}
+        return [by_uuid[u] for u in reversed(chain)]
+
+    def test_a_pinned_old_turn_survives_the_cut_whole(self):
+        starts = self.turn_start_uuids()
+        pinned = starts[1]
+        result = self.cut(pinned_uuids=[pinned], ceiling_tokens=14000)
+        self.assertTrue(result.ok, result.reason)
+        self.assertEqual(result.report["pins_kept"], 1)
+        resume = self.resume_order(self.dir / "out.jsonl")
+        uuids = [r["uuid"] for r in resume]
+        self.assertEqual(resume[0].get(oc.PAGE_NOTE_MARK), 1)
+        self.assertEqual(uuids[1], pinned)  # the pin sits right under the note
+        turn = [r["uuid"] for r in self.rows[4:8]]
+        self.assertEqual(uuids[1:5], turn)  # the whole turn, in order
+        self.assertNotIn(starts[2], uuids)  # the turn after the pin was paged
+        self.assertIn("Pinned turns kept", resume[0]["message"]["content"])
+        uses, results = set(), set()
+        for record in resume:
+            for part in record["message"]["content"] if isinstance(record["message"]["content"], list) else []:
+                if part.get("type") == "tool_use":
+                    uses.add(part["id"])
+                if part.get("type") == "tool_result":
+                    results.add(part["tool_use_id"])
+        self.assertEqual(uses, results)
+        self.assertTrue(result.report["identity_preserved"])
+        self.assertEqual(len(result.report["identity_declared_changes"]), 2)
+
+    def test_the_oldest_pin_goes_first_when_pins_do_not_all_fit(self):
+        starts = self.turn_start_uuids()
+        result = self.cut(pinned_uuids=[starts[0], starts[2]], ceiling_tokens=11500, fill=0.6)
+        self.assertTrue(result.ok, result.reason)
+        uuids = [r["uuid"] for r in self.resume_order(self.dir / "out.jsonl")]
+        self.assertIn(starts[2], uuids)
+        self.assertNotIn(starts[0], uuids)
+        self.assertGreaterEqual(result.report["pins_dropped_no_room"], 1)
+
+    def test_a_pinned_turn_beats_a_newer_unpinned_turn(self):
+        starts = self.turn_start_uuids()
+        result = self.cut(pinned_uuids=[starts[3]], ceiling_tokens=11500, fill=0.6)
+        self.assertTrue(result.ok, result.reason)
+        uuids = [r["uuid"] for r in self.resume_order(self.dir / "out.jsonl")]
+        self.assertIn(starts[3], uuids)
+        self.assertNotIn(starts[4], uuids)
+
+    def test_unknown_pins_are_reported_not_fatal(self):
+        result = self.cut(pinned_uuids=["not-a-turn"])
+        self.assertTrue(result.ok, result.reason)
+        self.assertEqual(result.report["pins_unknown"], ["not-a-turn"])
+
+    def test_pin_store_round_trip(self):
+        sid = str(uuid.uuid4())
+        root = self.dir / "pins"
+        oc.save_pins(sid, [{"uuid": "abc", "label": "x"}], root)
+        self.assertEqual(oc.load_pins(sid, root), ["abc"])
+        self.assertEqual(oc.load_pins(str(uuid.uuid4()), root), [])
+        self.assertEqual(oc.load_pins("not-a-uuid", root), [])
+
     def test_refuses_existing_output_and_symlinked_source(self):
         (self.dir / "out.jsonl").write_text("")
         self.assertEqual(self.cut().reason, "out-exists")
