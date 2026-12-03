@@ -15,6 +15,7 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -35,6 +36,7 @@ OUTPUT_FORMATS = ("text", "json", "streaming")
 AUTH_ENV_KEY = "MISTRAL_API_KEY"
 EXIT_REFUSED = 2
 EXIT_TIMEOUT = 124
+EXIT_MODEL_MISMATCH = 3
 
 
 class PeerError(RuntimeError):
@@ -225,7 +227,6 @@ def ensure_task_config(home: pathlib.Path, model: str) -> pathlib.Path:
     with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
         handle.write(MANAGED_CONFIG_MARKER + "\n")
         handle.write(f'active_model = "{model}"\n')
-        handle.write(f'allowed_models = ["{model}"]\n')
         handle.write('default_agent = "ask"\n')
     os.replace(temporary, path)
     return path
@@ -387,26 +388,21 @@ def execute_vibe(
         run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         stdout_path = run_dir / "stdout.log"
         stderr_path = run_dir / "stderr.log"
-    if not capture:
-        completed = subprocess.run(
-            argv,
-            env=environment,
-            stdin=subprocess.DEVNULL,
-            timeout=timeout,
-            check=False,
-        )
-        code = completed.returncode
-        status = "ok" if code == 0 else "error"
-    else:
-        import threading
+    import threading
 
-        process = subprocess.Popen(
-            argv,
-            env=environment,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
+    process = subprocess.Popen(
+        argv,
+        env=environment,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.PIPE if capture else None,
+        # Own process group so a timeout also stops shell grandchildren that
+        # would otherwise hold capture pipes open.
+        start_new_session=True,
+    )
+    out_thread = None
+    err_thread = None
+    if capture:
         assert process.stdout is not None and process.stderr is not None
         out_thread = threading.Thread(
             target=_drain_bounded,
@@ -418,17 +414,21 @@ def execute_vibe(
         )
         out_thread.start()
         err_thread.start()
+    try:
+        code = process.wait(timeout=timeout)
+        status = "ok" if code == 0 else "error"
+    except subprocess.TimeoutExpired:
         try:
-            code = process.wait(timeout=timeout)
-            status = "ok" if code == 0 else "error"
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
-            code = EXIT_TIMEOUT
-            status = "timeout"
-        finally:
-            out_thread.join()
-            err_thread.join()
+            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+        code = EXIT_TIMEOUT
+        status = "timeout"
+    finally:
+        for thread in (out_thread, err_thread):
+            if thread is not None:
+                thread.join()
     result: dict[str, object] = {
         "status": status,
         "exit_code": code,
@@ -596,8 +596,19 @@ def command_start(args: argparse.Namespace) -> int:
         execution=execution,
         session=newest_session(before, after, started_epoch),
     )
+    # Native session metadata is the effective-settings witness: Vibe falls back
+    # silently when an explicit active_model is unknown (see the offline probe),
+    # so a mismatch must fail the receipt instead of masquerading as success.
+    session = receipt.get("session")
+    observed = session.get("active_model") if isinstance(session, dict) else None
+    receipt["model_verified"] = observed is None or observed == args.model
+    if observed is not None and observed != args.model:
+        receipt["status"] = "model-mismatch"
+        receipt["observed_model"] = observed
     path = record_receipt(layout, receipt)
     emit({**receipt, "receipt_path": str(path)})
+    if receipt["status"] == "model-mismatch":
+        return EXIT_MODEL_MISMATCH
     return int(receipt["exit_code"] or 0)
 
 

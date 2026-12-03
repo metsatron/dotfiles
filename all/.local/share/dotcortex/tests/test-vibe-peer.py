@@ -23,10 +23,13 @@ printf '%s\\n' "$@" > "$FAKE_VIBE_ARGS"
   printf 'MISTRAL_API_KEY=%s\\n' "${MISTRAL_API_KEY-}"
   printf 'VIBE_ACTIVE_MODEL=%s\\n' "${VIBE_ACTIVE_MODEL-<unset>}"
 } > "$FAKE_VIBE_ENV"
+if [ "${FAKE_VIBE_SLEEP:-0}" != "0" ]; then
+  sleep "$FAKE_VIBE_SLEEP"
+fi
 if [ "${FAKE_VIBE_NO_SESSION:-0}" != "1" ]; then
   root="${VIBE_HOME}/logs/session/unified/11111111-2222-3333-4444-555555555555"
   mkdir -p "$root"
-  printf '{"session_id":"11111111-2222-3333-4444-555555555555","active_model":"mistral-medium-3.5","cwd":"%s"}\\n' "$PWD" > "$root/meta.json"
+  printf '{"session_id":"11111111-2222-3333-4444-555555555555","active_model":"%s","cwd":"%s"}\n' "${FAKE_VIBE_MODEL:-mistral-medium-3.5}" "$PWD" > "$root/meta.json"
 fi
 echo '{"role":"assistant","content":"fake"}'
 exit "${FAKE_VIBE_EXIT:-0}"
@@ -132,7 +135,7 @@ class VibePeerTests(unittest.TestCase):
         config = pathlib.Path(payload["vibe_home"]) / "config.toml"
         text = config.read_text()
         self.assertIn('active_model = "mistral-medium-3.5"', text)
-        self.assertIn('allowed_models = ["mistral-medium-3.5"]', text)
+        self.assertIn('default_agent = "ask"', text)
         self.assertNotIn("do the scoped task", result.stdout)
 
     def test_missing_subscription_source_is_refused(self):
@@ -270,6 +273,29 @@ class VibePeerTests(unittest.TestCase):
             pathlib.Path(second["stdout_path"]).parent,
         )
         self.assertEqual(first["capture_limit_bytes"], 4194304)
+
+    def test_silent_native_model_fallback_fails_the_receipt(self):
+        result = self.base_start(
+            "--capture", extra_env={"FAKE_VIBE_MODEL": "mistral-medium-3.5-other"}
+        )
+        self.assertEqual(result.returncode, 3)
+        receipt = json.loads(result.stdout)
+        self.assertEqual(receipt["status"], "model-mismatch")
+        self.assertFalse(receipt["model_verified"])
+        self.assertEqual(receipt["observed_model"], "mistral-medium-3.5-other")
+
+    def test_timeout_records_receipt_in_both_launch_modes(self):
+        for extra in ((), ("--capture",)):
+            result = self.base_start(
+                "--timeout", "0.2", *extra,
+                extra_env={"FAKE_VIBE_SLEEP": "5"},
+            )
+            self.assertEqual(result.returncode, 124, result.stderr)
+            receipt = json.loads(result.stdout)
+            self.assertEqual(receipt["status"], "timeout")
+            self.assertEqual(receipt["exit_code"], 124)
+            self.assertTrue(receipt["finished_at"])
+            self.assertTrue(receipt["started_at"])
 
     def test_failed_launch_does_not_claim_an_old_session(self):
         home = self.state / "caddy-wave" / "vibe-home"
