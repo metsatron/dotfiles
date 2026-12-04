@@ -104,5 +104,30 @@ class OfflinePassHold(unittest.TestCase):
         self.assertNotEqual(seat.trigger()[1], "usage-limit-turn-wait")
 
 
+class TerminalReinstall(unittest.TestCase):
+    """A relaunch installs the terminal a second time; it must not raise."""
+
+    def test_installing_the_terminal_twice_keeps_one_stdin_registration(self):
+        import os
+        import selectors
+        read_fd, write_fd = os.pipe()
+        stdin = os.fdopen(read_fd)
+        seat = types.SimpleNamespace(
+            selector=selectors.DefaultSelector(), stdin_flags=None,
+            terminal_attributes=None, _debug=lambda message: None, _resize=lambda: None)
+        saved = sys.stdin
+        sys.stdin = stdin
+        try:
+            warm.Supervisor._install_terminal(seat)
+            warm.Supervisor._install_terminal(seat)  # raised KeyError before the fix
+            registered = [key for key in seat.selector.get_map().values() if key.data == "stdin"]
+            self.assertEqual(len(registered), 1)
+        finally:
+            sys.stdin = saved
+            seat.selector.close()
+            stdin.close()
+            os.close(write_fd)
+
+
 if __name__ == "__main__":
     unittest.main()
