@@ -88,7 +88,8 @@ async def guard_antigravity(cli, response: CLIResponse, prompt: str, state_root:
         return response
     if not misaligned(state_root, response.session_id):
         return response
-    home = getattr(getattr(cli, "_config", None), "ductor_home", None)
+    # CLIConfig carries no ductor_home; the instance launcher exports DUCTOR_HOME.
+    home = getattr(getattr(cli, "_config", None), "ductor_home", None) or os.environ.get("DUCTOR_HOME")
     _record(home, event="blocked", attempt=1, conversation=response.session_id, text=response.result)
     logger.warning("Antigravity agent_misalignment_response blocked; retrying on a fresh conversation")
     covenant = _covenant(home)

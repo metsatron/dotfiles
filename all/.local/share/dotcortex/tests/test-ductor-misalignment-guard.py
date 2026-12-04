@@ -129,6 +129,19 @@ class GuardTests(unittest.TestCase):
         self.run_guard(cli, CLIResponse(result="x", session_id="c1"), prompt="his words")
         self.assertTrue(cli.calls[0][0].startswith(guard.COVENANT_HEADER + "Home covenant."))
 
+    def test_the_home_comes_from_DUCTOR_HOME_when_the_config_has_none(self):
+        os.environ["DUCTOR_HOME"] = str(self.home)
+        try:
+            conversation(self.root, "c1", [(15, b"agent_misalignment_response")])
+            conversation(self.root, "c2", [(15, b"fine")])
+            cli = FakeCLI(self.root, self.home, "c2", "fine")
+            cli._config = types.SimpleNamespace()  # like CLIConfig: no ductor_home
+            self.run_guard(cli, CLIResponse(result="blocked text", session_id="c1"))
+            log = (self.home / "logs" / "misalignment-guard.jsonl").read_text()
+            self.assertIn("blocked text", log)
+        finally:
+            os.environ.pop("DUCTOR_HOME", None)
+
     def test_missing_database_is_not_an_override(self):
         self.assertFalse(guard.misaligned(self.root, "nope"))
         self.assertFalse(guard.misaligned(self.root, None))
