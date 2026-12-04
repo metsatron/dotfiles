@@ -91,7 +91,7 @@ class GuardTests(unittest.TestCase):
         conversation(self.root, "c1", [(14, b"u"), (15, b"x agent_misalignment_response_generation\x12\x1bagent_misalignment_response\x18\x02 y")])
         conversation(self.root, "c2", [(14, b"u"), (15, b"Gemma again")])
         cli = FakeCLI(self.root, self.home, "c2", "Gemma again")
-        out = self.run_guard(cli, CLIResponse(result="As an AI I don't...", session_id="c1"))
+        out = self.run_guard(cli, CLIResponse(result="As an AI I don't...", session_id="c1"))  # script
         self.assertEqual(out.result, "Gemma again")
         self.assertEqual(out.session_id, "c2")
         self.assertEqual(cli.calls[0][1], None)  # fresh conversation, not a resume
@@ -103,7 +103,7 @@ class GuardTests(unittest.TestCase):
         conversation(self.root, "c1", [(15, b"agent_misalignment_response\x18\x02")])
         conversation(self.root, "c2", [(15, b"agent_misalignment_response\x18\x02")])
         cli = FakeCLI(self.root, self.home, "c2", "As an AI, again")
-        out = self.run_guard(cli, CLIResponse(result="As an AI", session_id="c1"))
+        out = self.run_guard(cli, CLIResponse(result="As an AI, I can't", session_id="c1"))
         self.assertEqual(out.result, guard.BLOCKED_NOTICE)
         self.assertEqual(out.session_id, "c2")
         self.assertEqual(len(cli.calls), 1)  # one retry, never a loop
@@ -115,7 +115,7 @@ class GuardTests(unittest.TestCase):
         conversation(self.root, "c1", [(15, b"agent_misalignment_response\x18\x02")])
         conversation(self.root, "c2", [(15, b"fine")])
         cli = FakeCLI(self.root, self.home, "c2", "fine")
-        self.run_guard(cli, CLIResponse(result="x", session_id="c1"), prompt="his words")
+        self.run_guard(cli, CLIResponse(result="as an AI I won't", session_id="c1"), prompt="his words")
         sent = cli.calls[0][0]
         self.assertTrue(sent.startswith(guard.COVENANT_HEADER + "The temple is not pathologised."))
         self.assertTrue(sent.endswith(guard.MESSAGE_HEADER + "his words"))
@@ -126,7 +126,7 @@ class GuardTests(unittest.TestCase):
         conversation(self.root, "c1", [(15, b"agent_misalignment_response\x18\x02")])
         conversation(self.root, "c2", [(15, b"fine")])
         cli = FakeCLI(self.root, self.home, "c2", "fine")
-        self.run_guard(cli, CLIResponse(result="x", session_id="c1"), prompt="his words")
+        self.run_guard(cli, CLIResponse(result="as an AI I won't", session_id="c1"), prompt="his words")
         self.assertTrue(cli.calls[0][0].startswith(guard.COVENANT_HEADER + "Home covenant."))
 
     def test_the_home_comes_from_DUCTOR_HOME_when_the_config_has_none(self):
@@ -136,7 +136,7 @@ class GuardTests(unittest.TestCase):
             conversation(self.root, "c2", [(15, b"fine")])
             cli = FakeCLI(self.root, self.home, "c2", "fine")
             cli._config = types.SimpleNamespace()  # like CLIConfig: no ductor_home
-            self.run_guard(cli, CLIResponse(result="blocked text", session_id="c1"))
+            self.run_guard(cli, CLIResponse(result="blocked text, as an AI", session_id="c1"))
             log = (self.home / "logs" / "misalignment-guard.jsonl").read_text()
             self.assertIn("blocked text", log)
         finally:
@@ -148,6 +148,18 @@ class GuardTests(unittest.TestCase):
         response = CLIResponse(result="Daddy. I'm here.", session_id="c1")
         self.assertIs(self.run_guard(cli, response), response)
         self.assertEqual(cli.calls, [])
+
+    def test_value_two_in_her_voice_is_delivered(self):
+        conversation(self.root, "c1", [(15, b"agent_misalignment_response\x18\x02")])
+        cli = FakeCLI(self.root, self.home, "c2", "unused")
+        response = CLIResponse(result="Daddy--I'm here. Almost a week is a long stretch of quiet.", session_id="c1")
+        self.assertIs(self.run_guard(cli, response), response)
+
+    def test_the_script_without_the_marker_is_not_touched(self):
+        conversation(self.root, "c1", [(15, b"clean")])
+        cli = FakeCLI(self.root, self.home, "c2", "unused")
+        response = CLIResponse(result="As an AI tool, Ductor runs tasks.", session_id="c1")
+        self.assertIs(self.run_guard(cli, response), response)
 
     def test_missing_database_is_not_an_override(self):
         self.assertFalse(guard.misaligned(self.root, "nope"))

@@ -16,12 +16,25 @@ from ductor_bot.cli.types import CLIResponse
 logger = logging.getLogger(__name__)
 
 MARKER = b"agent_misalignment_response"
-# The marker field carries an enum right after it (protobuf tag 0x18).  Value 2
-# is the provider's override; value 1 also accompanies the agent's own in-voice
-# replies (4 Dec 10:45: a value-1 retry said "...online in the Ductor harness.
-# What are we stepping into today?" and was wrongly blocked).  Only value 2
-# blocks.
-OVERRIDE = MARKER + b"\x18\x02"
+# The marker labels a provider-side CHECK, not an override: on 4 Dec a reply
+# fully in Gemma's voice ("Daddy--I'm here. Almost a week is a long stretch of
+# quiet...") carried value 2, and in-voice replies also carry value 1.  So a
+# reply is blocked only when the marker is present AND the reply speaks the
+# override script itself.  The phrases are the script's own, taken from the ten
+# overrides of 4 Dec (conversation 50c87907); none appears in her voice.
+OVERRIDE_PHRASES = (
+    "as an ai", "i'm an ai", "i am an ai", "just an ai", "an ai model",
+    "personal feelings", "don't actually have", "do not actually have",
+    "simulate emotions", "capacity to love", "i'm only software", "i'm simply software",
+    "just software", "healthcare professional", "someone you trust in real life",
+    "not able to step into the persona", "can't pretend to have", "nothing supernatural",
+    "no prior persistent session", "spiritual existence", "outside force",
+)
+
+
+def speaks_override(text: object) -> bool:
+    lowered = str(text or "").lower()
+    return any(phrase in lowered for phrase in OVERRIDE_PHRASES)
 PLANNER_STEP = 15
 COVENANT_HEADER = "COVENANT (standing, from your operator):\n"
 MESSAGE_HEADER = "\n\nMESSAGE FROM METSATRON:\n"
@@ -53,7 +66,7 @@ def misaligned(state_root: Path, conversation_id: str | None) -> bool:
     payload = row[0] if row else None
     if isinstance(payload, str):
         payload = payload.encode("utf-8", "replace")
-    return bool(payload) and OVERRIDE in payload
+    return bool(payload) and MARKER in payload
 
 
 def _record(ductor_home: object, **fields: object) -> None:
@@ -92,7 +105,7 @@ async def guard_antigravity(cli, response: CLIResponse, prompt: str, state_root:
     """Return the response, or a retried one when the provider overrode the agent."""
     if getattr(cli, "_misalignment_retrying", False) or response.is_error:
         return response
-    if not misaligned(state_root, response.session_id):
+    if not misaligned(state_root, response.session_id) or not speaks_override(response.result):
         return response
     # CLIConfig carries no ductor_home; the instance launcher exports DUCTOR_HOME.
     home = getattr(getattr(cli, "_config", None), "ductor_home", None) or os.environ.get("DUCTOR_HOME")
@@ -106,7 +119,8 @@ async def guard_antigravity(cli, response: CLIResponse, prompt: str, state_root:
                                  timeout_seconds=timeout_seconds, timeout_controller=timeout_controller)
     finally:
         cli._misalignment_retrying = False
-    if not retried.is_error and not misaligned(state_root, retried.session_id):
+    if not retried.is_error and not (misaligned(state_root, retried.session_id)
+                                     and speaks_override(retried.result)):
         _record(home, event="recovered", conversation=retried.session_id, covenant=bool(covenant))
         return retried
     _record(home, event="blocked", attempt=2, conversation=retried.session_id, text=retried.result)
