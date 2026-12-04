@@ -319,7 +319,10 @@ The installed tree is read again immediately before the installer runs, so a fil
 that appears in the window between preflight and uv is refused rather than
 overwritten. =SIGTERM= is turned into an exception for the duration of the live
 changes, because it otherwise ends the interpreter without unwinding the journal,
-and a terminated apply would leave a half-written tree behind.
+and a terminated apply would leave a half-written tree behind. The first signal
+starts the rollback and every later one is ignored while it runs, so a second
+signal cannot interrupt the restore; the run says it is rolling back before it
+starts and claims success only afterwards, and only for what the journal covers.
 
 The existing idle-prompt patch also bounds provider retry waits to 30 seconds
 including the upstream buffer. A longer or non-finite wait returns the original
@@ -3068,10 +3071,16 @@ def unowned_drift(drift):
 def term_guard():
     # SIGTERM ends CPython without raising, so the journal would never unwind and a
     # killed apply would leave a half-written tree. Turn it into an exception for the
-    # duration of the live changes; None means the platform or thread cannot.
+    # duration of the live changes; None means the platform or thread cannot. The first
+    # signal starts the rollback and every later one is ignored, because a second
+    # SIGTERM arriving during the restore must not interrupt it.
     if not hasattr(signal, "SIGTERM"):
         return None
+    state = {"terminating": False}
     def handler(signum, frame):
+        if state["terminating"]:
+            return
+        state["terminating"] = True
         raise SystemExit(128 + signum)
     try:
         previous = signal.getsignal(signal.SIGTERM)
@@ -3443,9 +3452,18 @@ try:
             install_atomic(stamp, (json.dumps(manifest, sort_keys=True) + "\n").encode(), 0o600)
             release_packages()
         except BaseException as exc:
-            if isinstance(exc, SystemExit) and isinstance(exc.code, int) and exc.code > 128:
+            terminated = (isinstance(exc, SystemExit) and isinstance(exc.code, int)
+                          and exc.code > 128)
+            if terminated:
                 print("nanobot-apply: terminated by signal " + str(exc.code - 128)
-                      + "; every live change was rolled back", file=sys.stderr)
+                      + "; rolling back package files", file=sys.stderr)
+            if guard is not None:
+                # Belt and braces with the handler's own one-shot flag: nothing new
+                # may interrupt the restore once it has begun.
+                try:
+                    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                except (ValueError, OSError):
+                    pass
             # KeyboardInterrupt, SIGTERM-as-exception and SystemExit must roll back too.
             try:
                 restore()
@@ -3453,6 +3471,12 @@ try:
                 # Never mask the original failure: report both, then raise the first.
                 print("nanobot-apply: rollback failed: " + type(rollback).__name__
                       + ": " + str(rollback), file=sys.stderr)
+            else:
+                if terminated:
+                    # Success is claimed only after the journal has actually unwound,
+                    # and only for what the journal covers.
+                    print("nanobot-apply: package files and config rolled back;"
+                          " dependencies are not rolled back", file=sys.stderr)
             raise
         finally:
             if guard is not None:
