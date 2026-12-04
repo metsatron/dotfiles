@@ -5,11 +5,18 @@ Same call shape as the canonical FORGE/bin/whisper-transcribe that
 claude-hook-voice-transcribe runs (--model TIER --out PATH AUDIO), so the hook
 reaches it through $WHISPER_TRANSCRIBE. It keeps the canonical model source,
 cache path and pinned SHA-256, the ffmpeg 16 kHz decode and the whisper-cli
-call with its CPU retry; it leaves out the resident daemon, loop detection and
-tier escalation. Output: a transcript file with the same YAML front matter.
+call with its CPU retry and 30-second repetition recovery; it leaves out the
+resident daemon and tier escalation. Output: a transcript file with the same YAML front matter.
 """
 import argparse
 import hashlib
+import io
+import wave
+import re
+import math
+import time
+import signal
+from collections import Counter
 import os
 import shutil
 import subprocess
@@ -26,47 +33,262 @@ MODEL_SHA256 = {"small": "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c
 MODEL_FILENAMES = {"small": "ggml-small.bin"}
 
 
-def model_path(tier):
+MAX_BYTES = 50 * 1024 * 1024
+
+
+class DeadlineExpired(TimeoutError):
+    """The helper's one total budget has expired."""
+
+
+class Deadline:
+    def __init__(self, seconds, started):
+        if not math.isfinite(seconds) or seconds <= 0:
+            raise ValueError("timeout must be finite and positive")
+        self.end = started + seconds
+        self.original = None
+        self.previous_handler = None
+        self.closing = False
+
+    def remaining(self, cap=None):
+        left = self.end - time.monotonic()
+        if not math.isfinite(left) or left <= 0:
+            raise DeadlineExpired("total transcription deadline exceeded")
+        return min(left, cap) if cap is not None else left
+
+    def arm(self):
+        # Also bounds cumulative urllib/DNS/header/read loops and local setup.
+        # Every subprocess additionally gets only the remaining monotonic budget.
+        self.previous_handler = signal.signal(signal.SIGALRM, self.expired)
+        signal.setitimer(signal.ITIMER_REAL, self.remaining())
+
+    def expired(self, signum, frame):
+        if self.closing:
+            return
+        raise DeadlineExpired("total transcription deadline exceeded")
+
+    def stop(self):
+        self.closing = True
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        if self.previous_handler is not None:
+            signal.signal(signal.SIGALRM, self.previous_handler)
+            self.previous_handler = None
+
+
+def read_budgeted(path, budget):
+    parts = []
+    with path.open("rb") as stream:
+        while True:
+            budget.remaining()
+            block = stream.read(64 * 1024)
+            budget.remaining()
+            if not block:
+                return b"".join(parts)
+            parts.append(block)
+
+
+def _is_exact_pcm16_silence(data: bytes) -> bool:
+    """Recognize complete, nonempty PCM16 WAV zero samples without conversion.
+
+    Unsupported/malformed input and every nonzero sample use the existing path.
+    Check native channels/rate: downmixing or quantization could erase quiet audio.
+    """
+    if len(data) < 12 or data[:4] != b"RIFF" or int.from_bytes(data[4:8], "little") + 8 != len(data):
+        return False
+    stream = io.BytesIO(data)
+    try:
+        with wave.open(stream, "rb") as audio:
+            if audio.getcomptype() != "NONE" or audio.getsampwidth() != 2 or audio.getframerate() <= 0:
+                return False
+            frames = audio.getnframes()
+            expected = frames * audio.getnchannels() * 2
+            if frames <= 0 or expected > MAX_BYTES:
+                return False
+            samples = audio.readframes(frames + 1)
+            return len(samples) == expected and stream.tell() == len(data) and not any(samples)
+    except DeadlineExpired:
+        raise
+    except (EOFError, OSError, RuntimeError, ValueError, wave.Error):
+        return False
+
+
+def model_path(tier, budget):
+    budget.remaining()
     name = MODEL_FILENAMES[tier]
     path = MODEL_CACHE_DIR / name
     if path.exists():
+        budget.remaining()
         return path
     MODEL_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".part")
-    urllib.request.urlretrieve("%s/%s" % (MODEL_BASE_URL, name), tmp)
-    digest = hashlib.sha256(tmp.read_bytes()).hexdigest()
-    if digest != MODEL_SHA256[tier]:
-        tmp.unlink()
-        sys.exit("model %s failed its SHA-256 pin (got %s)" % (name, digest))
-    tmp.rename(path)
-    return path
+    digest = hashlib.sha256()
+    try:
+        with urllib.request.urlopen("%s/%s" % (MODEL_BASE_URL, name), timeout=budget.remaining()) as response, tmp.open("wb") as output:
+            while True:
+                budget.remaining()
+                block = response.read1(64 * 1024)
+                budget.remaining()
+                if not block:
+                    break
+                output.write(block)
+                digest.update(block)
+                budget.remaining()
+        if digest.hexdigest() != MODEL_SHA256[tier]:
+            raise ValueError("model %s failed its SHA-256 pin (got %s)" % (name, digest.hexdigest()))
+        budget.remaining()
+        tmp.rename(path)
+        return path
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+CHUNK_SECONDS = 30.0
+CHUNK_OVERLAP_SECONDS = 4.0
+CHUNK_SEAM_WORDS = 20
+
+
+def speech_segments(text: str) -> list[str]:
+    """Normalized speech lines, excluding non-speech markers ([MUSIC], ♪ ...) that legitimately repeat."""
+    lines = text.splitlines()
+    if len(lines) < 3:   # one long line: judge it by sentences instead
+        lines = re.split(r"(?<=[.!?])\s+", text)
+    segments = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or re.fullmatch(r"[\[\(♪♫].*|[♪♫\s]+", stripped):
+            continue
+        normalized = re.sub(r"[^\w\s]", "", stripped.lower()).strip()
+        if normalized:
+            segments.append(normalized)
+    return segments
+
+
+def looks_repetitive(text: str) -> bool:
+    """A whisper repetition loop: one phrase stuttered 4+ times in a row, or dominating the transcript."""
+    segments = speech_segments(text)
+    if len(segments) < 6:
+        return False
+    max_run = run = 1
+    for prev, cur in zip(segments, segments[1:]):
+        run = run + 1 if cur == prev else 1
+        max_run = max(max_run, run)
+    if max_run >= 4:
+        return True
+    _, top_count = Counter(segments).most_common(1)[0]
+    if len(segments) >= 10 and top_count / len(segments) >= 0.5:
+        return True
+    # Honey addition: a loop whose repeats wrap across lines (seen 2026-12-01: one 13-word
+    # sentence split over two lines, five times) defeats the line checks. Real speech almost
+    # never says the same 8 words in a row 4 times.
+    words = " ".join(segments).split()
+    grams = Counter(tuple(words[i:i + 8]) for i in range(len(words) - 7))
+    return bool(grams) and grams.most_common(1)[0][1] >= 4
+
+
+def _seam_norm(word: str) -> str:
+    return re.sub(r"[^\w]", "", word.lower())
+
+
+def stitch_segments(segments: list[str]) -> str:
+    """Join chunk transcripts, dropping the overlap seam (longest word-suffix of A that prefixes B)."""
+    stitched: list[str] = []
+    for segment in segments:
+        words = segment.split()
+        if stitched and words:
+            tail = [_seam_norm(w) for w in stitched[-CHUNK_SEAM_WORDS:]]
+            head = [_seam_norm(w) for w in words[:CHUNK_SEAM_WORDS]]
+            for k in range(min(len(tail), len(head)), 0, -1):
+                if tail[-k:] == head[:k]:
+                    words = words[k:]
+                    break
+        stitched.extend(words)
+    return " ".join(stitched)
+
+
+def run_clip(cli, model, wav, stem, budget, capture=False):
+    cmd = [cli, "-m", str(model), "-f", str(wav), "-otxt", "-of", str(stem), "-nt", "--max-context", "0"]
+    try:
+        subprocess.run(cmd, check=True, timeout=budget.remaining(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except subprocess.CalledProcessError as err:
+        if err.returncode >= 0:
+            raise
+        subprocess.run(cmd + ["-ng"], check=True, timeout=budget.remaining(),
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    text = read_budgeted(stem.with_suffix(".txt"), budget).decode().strip()
+    if capture and text:
+        budget.original = text
+    return text
+
+
+def transcribe_guarded(cli, model, wav, tmp, budget):
+    text = run_clip(cli, model, wav, tmp / "out", budget, capture=True)
+    try:
+        budget.remaining()
+        if not looks_repetitive(text):
+            return text
+        duration = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                   "-of", "csv=p=0", str(wav)], check=True, capture_output=True,
+                                  text=True, timeout=budget.remaining(30)).stdout.strip()
+        duration = float(duration)
+        if not math.isfinite(duration) or duration <= 0:
+            raise ValueError("invalid audio duration")
+        parts, start = [], 0.0
+        while True:
+            chunk = tmp / ("chunk-%02d.wav" % len(parts))
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", str(start), "-t", str(CHUNK_SECONDS),
+                            "-i", str(wav), "-c:a", "pcm_s16le", str(chunk)], check=True, timeout=budget.remaining(60))
+            parts.append(run_clip(cli, model, chunk, tmp / ("part-%02d" % len(parts)), budget))
+            start += CHUNK_SECONDS - CHUNK_OVERLAP_SECONDS
+            if start + CHUNK_OVERLAP_SECONDS >= duration:
+                break
+        redo = stitch_segments(parts)
+        budget.remaining()
+        return redo if redo.strip() else text
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return text
 
 
 def main():
+    started = time.monotonic()
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("audio")
     ap.add_argument("--model", default="small", choices=sorted(MODEL_FILENAMES))
     ap.add_argument("--out", required=True)
-    ap.add_argument("--timeout", type=float, default=470)
+    ap.add_argument("--timeout", type=float, default=470, help="total helper budget in seconds (default: 470)")
     args = ap.parse_args()
-    cli = shutil.which("whisper-cli")
-    if cli is None or shutil.which("ffmpeg") is None:
-        sys.exit("whisper-cli or ffmpeg missing (agent Guix profile / system ffmpeg)")
-    model = model_path(args.model)
-    with tempfile.TemporaryDirectory(prefix="honey-whisper-") as tmp:
-        wav = Path(tmp) / "in.wav"
-        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", args.audio, "-ar", "16000", "-ac", "1",
-                        "-c:a", "pcm_s16le", str(wav)], check=True, timeout=120)
-        stem = Path(tmp) / "out"
-        cmd = [cli, "-m", str(model), "-f", str(wav), "-otxt", "-of", str(stem), "-nt"]
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        ap.error("--timeout must be finite and positive")
+    budget = Deadline(args.timeout, started)
+    try:
+        budget.arm()
+        source = Path(args.audio)
+        if source.stat().st_size <= MAX_BYTES and _is_exact_pcm16_silence(read_budgeted(source, budget)):
+            budget.remaining()
+            front = "---\nwhisper_quality: non-speech\nwhisper_status: no_speech\nwhisper_reason: exact_zero_pcm16\n---\n"
+            Path(args.out).write_text(front + "[non-speech audio]\n")
+            return
+        budget.remaining()
+        cli = shutil.which("whisper-cli")
+        if cli is None or shutil.which("ffmpeg") is None:
+            sys.exit("whisper-cli or ffmpeg missing (agent Guix profile / system ffmpeg)")
+        model = model_path(args.model, budget)
+        with tempfile.TemporaryDirectory(prefix="honey-whisper-") as tmp:
+            wav = Path(tmp) / "in.wav"
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", args.audio, "-ar", "16000", "-ac", "1",
+                            "-c:a", "pcm_s16le", str(wav)], check=True, timeout=budget.remaining(120))
+            text = transcribe_guarded(cli, model, wav, Path(tmp), budget)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        if budget.original is None:
+            raise
+        text = budget.original
+    finally:
+        # Reserve the hook's existing 470->480 headroom for publishing a captured
+        # first result and normal process teardown, even when recovery used the budget.
         try:
-            subprocess.run(cmd, check=True, timeout=args.timeout, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except subprocess.CalledProcessError as err:
-            if err.returncode >= 0:
-                raise
-            subprocess.run(cmd + ["-ng"], check=True, timeout=args.timeout,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        text = (stem.with_suffix(".txt")).read_text().strip()
+            budget.stop()
+        except DeadlineExpired:
+            # A queued one-shot alarm may arrive as teardown begins.
+            budget.stop()
     front = "---\nsource: %s\nmodel: %s\ngenerated_at: %s\n---\n" % (
         os.path.basename(args.audio), args.model, datetime.now(timezone.utc).isoformat(timespec="seconds"))
     Path(args.out).write_text(front + text + "\n")
