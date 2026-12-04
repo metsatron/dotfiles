@@ -319,6 +319,7 @@ def offline_compact_due(
     current_tokens: int | None = None,
     context_window_tokens: int | None = None,
     latch_due: bool = False,
+    manual: bool = False,
 ) -> tuple[bool, str]:
     """Offline-only pressure at 80% reported capacity, plus cache/quota paths.
 
@@ -329,6 +330,12 @@ def offline_compact_due(
     waited a full window with work arriving between turns is due even while the
     cache is warm.  It is read AFTER the seat-active check, so a genuinely open
     turn still refuses.
+
+    ``manual`` (a person asked for the pass now) skips only the WAIT: the cache
+    window and the size trigger are waits, not safety checks, so a manual pass
+    runs on a warm cache.  The seat-active check above still refuses, and the
+    supervisor's busy read -- an open turn, an unanswered tool, a writing
+    subagent -- runs before this function is reached.
     """
     if status == "active":
         return False, "seat-active"
@@ -336,6 +343,8 @@ def offline_compact_due(
         return True, "latch-due"
     if usage_limited:
         return True, "usage-limited"
+    if manual:
+        return True, "manual"
     if idle_age is None or cache_idle_seconds is None:
         return True, "cache-unmeasured"
     if idle_age < cache_idle_seconds:
