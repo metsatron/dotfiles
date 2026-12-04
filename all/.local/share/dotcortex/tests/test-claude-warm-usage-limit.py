@@ -158,7 +158,8 @@ class ResumeDialog(unittest.TestCase):
 
 class StartingStall(unittest.TestCase):
     def seat(self):
-        seat = types.SimpleNamespace(status="starting", logged=[], notices=[])
+        seat = types.SimpleNamespace(status="starting", logged=[], notices=[],
+                                     mailcortex_admission_lock=object())
         seat._guard_log = lambda event, **fields: seat.logged.append(event)
         seat._notice = seat.notices.append
         return seat
@@ -178,6 +179,20 @@ class StartingStall(unittest.TestCase):
             warm.Supervisor._check_starting_stall(seat)
             self.assertEqual(seat.logged, ["seat-stuck-starting"])
             self.assertIn("seat-stuck-starting", warm.OPERATOR_ALERT_EVENTS)
+        finally:
+            warm.monotonic = saved
+
+    def test_a_plain_seat_waiting_for_its_first_turn_never_pages(self):
+        seat = self.seat()
+        del seat.mailcortex_admission_lock
+        saved = warm.monotonic
+        clock = [1000.0]
+        warm.monotonic = lambda: clock[0]
+        try:
+            warm.Supervisor._check_starting_stall(seat)
+            clock[0] += warm.STARTING_STALL_SECONDS * 3
+            warm.Supervisor._check_starting_stall(seat)
+            self.assertEqual(seat.logged, [])
         finally:
             warm.monotonic = saved
 
