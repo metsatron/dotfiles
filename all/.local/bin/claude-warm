@@ -809,6 +809,11 @@ CHANNEL_ATTACH_WAIT_SECONDS = env_int(
 LIFECYCLE_WAIT_SECONDS = env_int(
     "CLAUDE_IDLE_LIFECYCLE_WAIT_SECONDS", 180, 1
 )
+# A live seat that stays at status "starting" this long pages the operator
+# once (seat-stuck-starting): wakes are refused the whole time.
+STARTING_STALL_SECONDS = env_int(
+    "CLAUDE_IDLE_STARTING_STALL_SECONDS", 600, 60
+)
 CHANNEL_RECOVERY_COOLDOWN_SECONDS = env_int(
     "CLAUDE_IDLE_CHANNEL_RECOVERY_COOLDOWN_SECONDS", 3, 0
 )
@@ -864,7 +869,7 @@ def now() -> float:
 # operator.  The sender lives in lib/dotcortex/operator_alert.py, because this
 # source block sits at the size where org-babel's block regexp overflows.
 OPERATOR_ALERT_EVENTS = frozenset({
-    "offline-compact:failed", "compaction-failed",
+    "offline-compact:failed", "compaction-failed", "seat-stuck-starting",
     "decider-compact-backoff", "channel-attach-failed",
     "idle-compaction-settings-unreadable", "idle-compaction-settings-missing",
     "native-compaction-env-conflict",
@@ -2033,6 +2038,24 @@ KNOWN_BLOCKING_DIALOGS = (
             "add funds to continue with usage credits",
             "enter to confirm",
             "esc to cancel",
+        ),
+        b"\r",
+        allow_blocked=True,
+    ),
+    # "Resume this conversation?" (captured 2026-12-03 on Auryn after an
+    # offline relaunch): Claude asks before reloading a long idle session, and
+    # nothing answered it (Bunta, R-0077).  The supervisor only ever launches
+    # with --resume on purpose, so the highlighted "1. Resume" is its own
+    # choice; Esc resumes too.  "Start a new conversation" is never reachable.
+    BlockingDialog(
+        "resume-conversation",
+        (
+            "resume this conversation?",
+            "this conversation has been inactive for",
+            "❯ 1. resume",
+            "2. start a new conversation",
+            "enter to confirm",
+            "esc to resume",
         ),
         b"\r",
         allow_blocked=True,
@@ -4655,6 +4678,27 @@ class Supervisor:
             except OSError:
                 pass
 
+    def _check_starting_stall(self) -> None:
+        """Page the operator once when a live seat stays at status starting.
+
+        4 Dec 2026, Auryn: a failed offline relaunch left the supervisor at
+        "starting" from 11:46 to 13:14 with a live child; every wake was
+        refused as status-starting and nothing raised an alarm."""
+        if self.status != "starting":
+            self.starting_seen_at = None
+            self.starting_stall_alerted = False
+            return
+        current = monotonic()
+        seen = getattr(self, "starting_seen_at", None)
+        if seen is None:
+            self.starting_seen_at = current
+            return
+        if getattr(self, "starting_stall_alerted", False) or current - seen < STARTING_STALL_SECONDS:
+            return
+        self.starting_stall_alerted = True
+        self._guard_log("seat-stuck-starting", waited=int(current - seen))
+        self._notice("seat has stayed at status starting; wakes are refused until it settles")
+
     def _check_lifecycle_hooks(self) -> None:
         """Flag a session whose Claude never sends a lifecycle event after launch.
 
@@ -6889,6 +6933,7 @@ class Supervisor:
                 self._expire_development_channel_acceptance()
                 if not child_exited:
                     self._check_lifecycle_hooks()
+                    self._check_starting_stall()
                 self._flush_input_classifier()
                 if (
                     self.transcript_quiescence_deadline is not None

@@ -129,5 +129,66 @@ class TerminalReinstall(unittest.TestCase):
             os.close(write_fd)
 
 
+RESUME_SCREEN = """\u273b Cooked for 6s \u00b7 done 5:35 AM
+  Resume this conversation?
+  This conversation has been inactive for 1h 52m and is 903.8k tokens long. Resuming it
+  will use about 12% of your 5-hour usage limit.
+  \u276f 1. Resume
+    2. Start a new conversation  Claude can look this one up if you refer to it later
+  Enter to confirm \u00b7 Esc to resume
+"""
+
+
+class ResumeDialog(unittest.TestCase):
+    def test_the_captured_resume_dialog_is_answered_with_enter(self):
+        dialog = warm.match_known_dialog(RESUME_SCREEN)
+        self.assertIsNotNone(dialog)
+        self.assertEqual(dialog.dialog_id, "resume-conversation")
+        self.assertEqual(dialog.dismiss_key, b"\r")
+        self.assertEqual(warm.ClaudeScreenClassifier()._classify(RESUME_SCREEN), "blocked")
+        self.assertTrue(dialog.allow_blocked)
+
+    def test_a_new_conversation_highlight_or_a_rewording_is_never_keyed(self):
+        moved = RESUME_SCREEN.replace("\u276f 1. Resume", "  1. Resume").replace(
+            "    2. Start a new", "  \u276f 2. Start a new")
+        self.assertIsNone(warm.match_known_dialog(moved))
+        reworded = RESUME_SCREEN.replace("Resume this conversation?", "Continue this session?")
+        self.assertIsNone(warm.match_known_dialog(reworded))
+
+
+class StartingStall(unittest.TestCase):
+    def seat(self):
+        seat = types.SimpleNamespace(status="starting", logged=[], notices=[])
+        seat._guard_log = lambda event, **fields: seat.logged.append(event)
+        seat._notice = seat.notices.append
+        return seat
+
+    def test_a_seat_stuck_at_starting_pages_once(self):
+        seat = self.seat()
+        clock = [1000.0]
+        saved = warm.monotonic
+        warm.monotonic = lambda: clock[0]
+        try:
+            warm.Supervisor._check_starting_stall(seat)          # first sight
+            clock[0] += warm.STARTING_STALL_SECONDS - 1
+            warm.Supervisor._check_starting_stall(seat)
+            self.assertEqual(seat.logged, [])
+            clock[0] += 2
+            warm.Supervisor._check_starting_stall(seat)
+            warm.Supervisor._check_starting_stall(seat)
+            self.assertEqual(seat.logged, ["seat-stuck-starting"])
+            self.assertIn("seat-stuck-starting", warm.OPERATOR_ALERT_EVENTS)
+        finally:
+            warm.monotonic = saved
+
+    def test_leaving_starting_resets_the_watch(self):
+        seat = self.seat()
+        seat.starting_seen_at, seat.starting_stall_alerted = 1.0, True
+        seat.status = "idle"
+        warm.Supervisor._check_starting_stall(seat)
+        self.assertIsNone(seat.starting_seen_at)
+        self.assertFalse(seat.starting_stall_alerted)
+
+
 if __name__ == "__main__":
     unittest.main()
