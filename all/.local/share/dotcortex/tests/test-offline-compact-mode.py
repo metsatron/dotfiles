@@ -4666,6 +4666,103 @@ class R0077AttemptPathTests(AlarmLeakGuard):
             self.assertEqual(obj.calls, [])
             self.assertEqual(obj.last_gate_rejection_reason, "subagent-writing")
 
+    def test_5_a_latch_failure_count_survives_stops_and_backs_off_10_then_55(self):
+        """Bunta D4 round 3: three failures with a Stop between them wait 10,
+        55 and 55 minutes; the Stop resets the pass budget, never the latch."""
+        harness = self.seat(outcome="failed")
+        obj = harness.obj
+        self.make_due(obj)
+        waits = []
+        for index in range(3):
+            obj.timer_deadline = None  # the armed timer has fired
+            obj.timer_kind = "compact"
+            obj.offline_retry_timer = False  # a Stop-driven arm, not a retry
+            if index:
+                # the timer armed at the previous floor has now fired
+                obj.compact_latch_next_attempt_at = time.time() - 1.0
+            self.assertFalse(
+                obj.attempt(expected_generation=obj.timer_generation,
+                            command="/compact", purpose="compact")
+            )
+            waits.append(obj.compact_latch_next_attempt_at - time.time())
+            # a Stop between failures: the pass budget resets, the latch does not
+            obj.offline_compact_retry_count = 0
+            obj.offline_stall_due_at = None
+            obj.last_normal_stop = time.time()
+            obj.compact_latch_due_since = time.time() - 60
+        self.assertEqual(obj.compact_latch_failure_count, 3)
+        self.assertAlmostEqual(waits[0], 600.0, delta=5.0)
+        self.assertAlmostEqual(waits[1], 3300.0, delta=5.0)
+        self.assertAlmostEqual(waits[2], 3300.0, delta=5.0)
+
+    def test_6_a_restart_keeps_the_failure_count_and_the_wait(self):
+        """The count and next_attempt_at are persisted when the failure lands."""
+        harness = self.seat(outcome="failed")
+        obj = harness.obj
+        obj._save_compact_latch = lambda: self.warm.Supervisor._save_compact_latch(obj)
+        obj._load_compact_latch = lambda: self.warm.Supervisor._load_compact_latch(obj)
+        self.make_due(obj)
+        obj.offline_retry_timer = False
+        self.assertFalse(
+            obj.attempt(expected_generation=obj.timer_generation,
+                        command="/compact", purpose="compact")
+        )
+        floor = obj.compact_latch_next_attempt_at
+        self.assertEqual(obj.compact_latch_failure_count, 1)
+        # restart: a fresh object reads the per-session record
+        obj.compact_latch_failure_count = 0
+        obj.compact_latch_next_attempt_at = None
+        obj._load_compact_latch()
+        self.assertEqual(obj.compact_latch_failure_count, 1)
+        self.assertAlmostEqual(obj.compact_latch_next_attempt_at, floor, delta=1.0)
+
+    def test_7_a_completed_pass_resets_the_failure_count(self):
+        harness = self.seat()  # landed
+        obj = harness.obj
+        self.make_due(obj)
+        obj.compact_latch_failure_count = 2
+        obj.offline_retry_timer = False
+        self.assertTrue(
+            obj.attempt(expected_generation=obj.timer_generation,
+                        command="/compact", purpose="compact")
+        )
+        self.assertEqual(obj.compact_latch_failure_count, 0)
+        self.assertIsNone(obj.compact_latch_next_attempt_at)
+
+    def test_8_an_early_retry_is_held_until_the_floor(self):
+        """A 60 s retry timer inside the latch floor must not run the pass."""
+        harness = self.seat()
+        obj = harness.obj
+        self.make_due(obj)
+        obj.compact_latch_failure_count = 1
+        obj.compact_latch_next_attempt_at = time.time() + 240.0
+        obj.offline_retry_timer = False
+        self.assertFalse(
+            obj.attempt(expected_generation=obj.timer_generation,
+                        command="/compact", purpose="compact")
+        )
+        self.assertEqual(obj.calls, [])
+        self.assertEqual(obj.last_gate_rejection_reason, "retry-delay")
+        self.assertAlmostEqual(
+            obj.timer_deadline, obj.compact_latch_next_attempt_at, delta=1.0
+        )
+
+    def test_9_a_long_turn_never_raises_the_stalled_alarm(self):
+        """A due pass held by a normal long turn is working, not stalled."""
+        harness = self.seat()
+        obj = harness.obj
+        self.make_due(obj)
+        obj.turn_open = True
+        obj.offline_retry_timer = False
+        obj.offline_stall_due_at = time.time() - self.warm.OFFLINE_STALL_SECONDS - 30
+        self.assertFalse(
+            obj.attempt(expected_generation=obj.timer_generation,
+                        command="/compact", purpose="compact")
+        )
+        self.assertIsNone(obj.offline_stall_due_at)
+        self.warm.Supervisor._check_offline_stall(obj)
+        self.assertEqual(obj.guard.find("offline-compact:stalled"), [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
