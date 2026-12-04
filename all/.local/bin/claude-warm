@@ -183,6 +183,32 @@ def is_usage_limit_text(text: object) -> bool:
     return isinstance(text, str) and bool(re.search(r"hit your [\w -]*limit\b", text, re.IGNORECASE))
 
 
+def usage_limit_entry_text(entry: object) -> str | None:
+    """The refusal text of Claude's synthetic usage-limit record on a NORMAL
+    turn (isApiErrorMessage, error rate_limit), or None.
+
+    4 Dec 2026: Auryn's mail-wake turn hit the 5-hour limit at 10:50; only a
+    limit met by /compact set the hold, so at 11:45 the cold-cache pass ran
+    with usage_limited=False, stopped her, and cancelled Claude's own
+    "continue automatically at 12:20"."""
+    if not isinstance(entry, dict) or entry.get("type") != "assistant":
+        return None
+    if not entry.get("isApiErrorMessage"):
+        return None
+    message = entry.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    texts = []
+    if isinstance(content, str):
+        texts.append(content)
+    elif isinstance(content, list):
+        texts.extend(part.get("text") for part in content
+                     if isinstance(part, dict) and isinstance(part.get("text"), str))
+    for text in texts:
+        if is_usage_limit_text(text):
+            return text
+    return None
+
+
 def parse_usage_limit_reset(text: object, *, at: float | None = None) -> float | None:
     """The reset instant named by a usage-limit refusal, or None if unreadable.
 
@@ -2978,6 +3004,9 @@ class Supervisor:
         self.hold_timer = None  # created on first permission-prompt sighting
         self.dialog_timer = None  # settle timer for known non-permission dialogs
         self.usage_limit_until = None  # /compact is refused until this reset instant
+        # True while the hold came from a live turn: Claude's own "continue
+        # automatically" is pending, and stopping the child cancels it.
+        self.usage_limit_turn_pending = False
         # Deterministic offline compaction: what replaces the paid /compact
         # injection, and the paths the pass needs.  CLAUDE_PROJECTS_DIR and
         # CLAUDE_IDLE_COMPACT_STATE_DIR are overridable so a test never reads
@@ -3800,11 +3829,16 @@ class Supervisor:
             self.transcript_offset = 0
             self.transcript_partial = b""
 
-    def _hold_for_usage_limit(self, text: object) -> None:
-        """Stop injecting /compact until the limit Claude named has reset."""
+    def _hold_for_usage_limit(self, text: object, *, turn: bool = False) -> None:
+        """Stop injecting /compact until the limit Claude named has reset.
+
+        turn=True: a normal turn met the limit, so Claude's own automatic
+        continue is pending and no pass may stop the child before the reset."""
         reset = parse_usage_limit_reset(text, at=now())
         self.usage_limit_until = reset if reset is not None else now() + USAGE_LIMIT_UNPARSED_HOLD_SECONDS
-        self._guard_log("usage-limit-hold", until=int(self.usage_limit_until), parsed=reset is not None)
+        self.usage_limit_turn_pending = bool(turn)
+        self._guard_log("usage-limit-hold", until=int(self.usage_limit_until),
+                        parsed=reset is not None, source="turn" if turn else "compact")
 
     def _compaction_failed(self, reason: str) -> None:
         """Clear an asynchronous compaction failure without making it dirty twice."""
@@ -4271,6 +4305,9 @@ class Supervisor:
                     self._compaction_failed("usage-limited" if limited else "transcript-rejected")
                 self._record_transcript_observation("compaction-transcript")
                 continue
+            limit_text = usage_limit_entry_text(entry)
+            if limit_text is not None:
+                self._hold_for_usage_limit(limit_text, turn=True)
             classification = transcript_entry_classification(entry)
             if (
                 classification == "assistant-output"
@@ -4993,6 +5030,12 @@ class Supervisor:
             except Exception:
                 cache_idle = None
         usage_limited = bool(self.usage_limit_until and now() < self.usage_limit_until)
+        if usage_limited and getattr(self, "usage_limit_turn_pending", False):
+            # A live turn met the limit: the pass would stop the child and
+            # cancel Claude's own automatic continue.  Wait out the reset.
+            return False, "usage-limit-turn-wait"
+        if not usage_limited:
+            self.usage_limit_turn_pending = False
         # Round 7: background activity does not make the seat active for the
         # due decision either -- idle is the Stop boundary plus safety checks.
         status = "idle" if self._compaction_seat_idle() else self.status
