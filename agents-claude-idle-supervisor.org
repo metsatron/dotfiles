@@ -1057,6 +1057,11 @@ CHANNEL_ATTACH_WAIT_SECONDS = env_int(
 LIFECYCLE_WAIT_SECONDS = env_int(
     "CLAUDE_IDLE_LIFECYCLE_WAIT_SECONDS", 180, 1
 )
+# A live seat that stays at status "starting" this long pages the operator
+# once (seat-stuck-starting): wakes are refused the whole time.
+STARTING_STALL_SECONDS = env_int(
+    "CLAUDE_IDLE_STARTING_STALL_SECONDS", 600, 60
+)
 CHANNEL_RECOVERY_COOLDOWN_SECONDS = env_int(
     "CLAUDE_IDLE_CHANNEL_RECOVERY_COOLDOWN_SECONDS", 3, 0
 )
@@ -1112,7 +1117,7 @@ def now() -> float:
 # operator.  The sender lives in lib/dotcortex/operator_alert.py, because this
 # source block sits at the size where org-babel's block regexp overflows.
 OPERATOR_ALERT_EVENTS = frozenset({
-    "offline-compact:failed", "compaction-failed",
+    "offline-compact:failed", "compaction-failed", "seat-stuck-starting",
     "decider-compact-backoff", "channel-attach-failed",
     "idle-compaction-settings-unreadable", "idle-compaction-settings-missing",
     "native-compaction-env-conflict",
@@ -2288,6 +2293,24 @@ KNOWN_BLOCKING_DIALOGS = (
             "add funds to continue with usage credits",
             "enter to confirm",
             "esc to cancel",
+        ),
+        b"\r",
+        allow_blocked=True,
+    ),
+    # "Resume this conversation?" (captured 2026-12-03 on Auryn after an
+    # offline relaunch): Claude asks before reloading a long idle session, and
+    # nothing answered it (Bunta, R-0077).  The supervisor only ever launches
+    # with --resume on purpose, so the highlighted "1. Resume" is its own
+    # choice; Esc resumes too.  "Start a new conversation" is never reachable.
+    BlockingDialog(
+        "resume-conversation",
+        (
+            "resume this conversation?",
+            "this conversation has been inactive for",
+            "❯ 1. resume",
+            "2. start a new conversation",
+            "enter to confirm",
+            "esc to resume",
         ),
         b"\r",
         allow_blocked=True,
@@ -4917,6 +4940,27 @@ class Supervisor:
             except OSError:
                 pass
 
+    def _check_starting_stall(self) -> None:
+        """Page the operator once when a live seat stays at status starting.
+
+        4 Dec 2026, Auryn: a failed offline relaunch left the supervisor at
+        "starting" from 11:46 to 13:14 with a live child; every wake was
+        refused as status-starting and nothing raised an alarm."""
+        if self.status != "starting":
+            self.starting_seen_at = None
+            self.starting_stall_alerted = False
+            return
+        current = monotonic()
+        seen = getattr(self, "starting_seen_at", None)
+        if seen is None:
+            self.starting_seen_at = current
+            return
+        if getattr(self, "starting_stall_alerted", False) or current - seen < STARTING_STALL_SECONDS:
+            return
+        self.starting_stall_alerted = True
+        self._guard_log("seat-stuck-starting", waited=int(current - seen))
+        self._notice("seat has stayed at status starting; wakes are refused until it settles")
+
     def _check_lifecycle_hooks(self) -> None:
         """Flag a session whose Claude never sends a lifecycle event after launch.
 
@@ -7157,6 +7201,7 @@ class Supervisor:
                 self._expire_development_channel_acceptance()
                 if not child_exited:
                     self._check_lifecycle_hooks()
+                    self._check_starting_stall()
                 self._flush_input_classifier()
                 if (
                     self.transcript_quiescence_deadline is not None
@@ -22366,6 +22411,67 @@ class TerminalReinstall(unittest.TestCase):
             seat.selector.close()
             stdin.close()
             os.close(write_fd)
+
+
+RESUME_SCREEN = """\u273b Cooked for 6s \u00b7 done 5:35 AM
+  Resume this conversation?
+  This conversation has been inactive for 1h 52m and is 903.8k tokens long. Resuming it
+  will use about 12% of your 5-hour usage limit.
+  \u276f 1. Resume
+    2. Start a new conversation  Claude can look this one up if you refer to it later
+  Enter to confirm \u00b7 Esc to resume
+"""
+
+
+class ResumeDialog(unittest.TestCase):
+    def test_the_captured_resume_dialog_is_answered_with_enter(self):
+        dialog = warm.match_known_dialog(RESUME_SCREEN)
+        self.assertIsNotNone(dialog)
+        self.assertEqual(dialog.dialog_id, "resume-conversation")
+        self.assertEqual(dialog.dismiss_key, b"\r")
+        self.assertEqual(warm.ClaudeScreenClassifier()._classify(RESUME_SCREEN), "blocked")
+        self.assertTrue(dialog.allow_blocked)
+
+    def test_a_new_conversation_highlight_or_a_rewording_is_never_keyed(self):
+        moved = RESUME_SCREEN.replace("\u276f 1. Resume", "  1. Resume").replace(
+            "    2. Start a new", "  \u276f 2. Start a new")
+        self.assertIsNone(warm.match_known_dialog(moved))
+        reworded = RESUME_SCREEN.replace("Resume this conversation?", "Continue this session?")
+        self.assertIsNone(warm.match_known_dialog(reworded))
+
+
+class StartingStall(unittest.TestCase):
+    def seat(self):
+        seat = types.SimpleNamespace(status="starting", logged=[], notices=[])
+        seat._guard_log = lambda event, **fields: seat.logged.append(event)
+        seat._notice = seat.notices.append
+        return seat
+
+    def test_a_seat_stuck_at_starting_pages_once(self):
+        seat = self.seat()
+        clock = [1000.0]
+        saved = warm.monotonic
+        warm.monotonic = lambda: clock[0]
+        try:
+            warm.Supervisor._check_starting_stall(seat)          # first sight
+            clock[0] += warm.STARTING_STALL_SECONDS - 1
+            warm.Supervisor._check_starting_stall(seat)
+            self.assertEqual(seat.logged, [])
+            clock[0] += 2
+            warm.Supervisor._check_starting_stall(seat)
+            warm.Supervisor._check_starting_stall(seat)
+            self.assertEqual(seat.logged, ["seat-stuck-starting"])
+            self.assertIn("seat-stuck-starting", warm.OPERATOR_ALERT_EVENTS)
+        finally:
+            warm.monotonic = saved
+
+    def test_leaving_starting_resets_the_watch(self):
+        seat = self.seat()
+        seat.starting_seen_at, seat.starting_stall_alerted = 1.0, True
+        seat.status = "idle"
+        warm.Supervisor._check_starting_stall(seat)
+        self.assertIsNone(seat.starting_seen_at)
+        self.assertFalse(seat.starting_stall_alerted)
 
 
 if __name__ == "__main__":
