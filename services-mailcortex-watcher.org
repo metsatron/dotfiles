@@ -742,6 +742,7 @@ import base64
 import contextlib
 import fcntl
 import hashlib
+import io
 import ipaddress
 import json
 import os
@@ -2884,6 +2885,128 @@ def requeue_with_attempts(seat: str, mid: str, reason: str, old: dict | None, no
     return attempts
 
 
+# Backlog audit mode (Mètsàtron, Telegram 13837 and 13867, 5 Dec 2026).  A seat with a
+# large or old unread backlog is not woken once per mail (Ecco: about 640 mails, one turn
+# each).  The watcher delivers ONE audit-request mail and wakes only that one; every other
+# mail in the snapshot waits.  The seat sorts the backlog (stale, outstanding, needs a
+# decision), records stale mail as handling_expired, reports to its coordinator, and closes
+# the audit request with a terminal handling receipt.  That receipt lifts the pause by
+# itself: mail that arrived after the snapshot wakes normally, and the audited mail is not
+# re-offered one by one.  A stalled audit ends after BACKLOG_AUDIT_MAX_SECONDS and normal
+# wakes resume.  claude-ssh seats keep their own batch path and are not gated here.
+BACKLOG_AUDIT_COUNT = int(os.environ.get("MAILCORTEX_BACKLOG_AUDIT_COUNT", "20"))
+BACKLOG_AUDIT_AGE_SECONDS = float(os.environ.get("MAILCORTEX_BACKLOG_AUDIT_AGE_SECONDS", str(48 * 3600)))
+BACKLOG_AUDIT_MAX_SECONDS = float(os.environ.get("MAILCORTEX_BACKLOG_AUDIT_MAX_SECONDS", str(24 * 3600)))
+BACKLOG_AUDIT_SUBJECT = "[backlog-audit] Audit your whole mailbox in one pass"
+
+
+def backlog_audit_path(seat: str) -> Path:
+    return MAILCORTEX.runtime_root() / "backlog-audit" / f"{seat}.json"
+
+
+def backlog_audit_load(seat: str) -> dict | None:
+    try:
+        state = json.loads(backlog_audit_path(seat).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return state if isinstance(state, dict) and isinstance(state.get("snapshot"), list) else None
+
+
+def backlog_audit_save(seat: str, state: dict | None) -> None:
+    path = backlog_audit_path(seat)
+    if state is None:
+        with contextlib.suppress(FileNotFoundError):
+            path.unlink()
+        return
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def backlog_terminal(seat: str, mid: str) -> bool:
+    receipt = safe_receipt(seat, mid)
+    return bool(receipt and receipt.get("handling_state") in TERMINAL_HANDLING_STATES)
+
+
+def backlog_candidates(seat: str, mailbox: Path) -> list:
+    """(mid, mtime) for every new/ mail not yet terminally handled or settled lost."""
+    rows = []
+    for path in mailbox.joinpath("new").iterdir():
+        if not path.is_file() or path.is_symlink() or path.name.startswith("."):
+            continue
+        mid = message_id(path)
+        receipt = safe_receipt(seat, mid)
+        if receipt and (receipt.get("handling_state") in TERMINAL_HANDLING_STATES
+                        or receipt.get("wake_state") == WAKE_LOST_STATE):
+            continue
+        rows.append((mid, path.stat().st_mtime))
+    return rows
+
+
+def backlog_audit_request_body(seat: str, count: int, oldest_hours: float) -> str:
+    return (
+        f"MailCortex backlog audit for {seat}.\n\n"
+        f"Your mailbox holds {count} unhandled mails, the oldest about {oldest_hours:.0f} hours old. "
+        "Per-mail wakes are paused until this audit is closed.\n\n"
+        "Do ONE pass over the whole mailbox (mailcortex inbox, then read each mail):\n"
+        "1. Sort every mail into exactly one bucket: STALE (superseded, done elsewhere, withdrawn "
+        "or expired; one line why), OUTSTANDING (still wanted and yours; what, from whom, size), "
+        "or NEEDS A DECISION (you cannot tell; what you need to know).\n"
+        "2. Record STALE mail with: mailcortex receipt <seat> <Message-ID> handling_expired. "
+        "Leave the others unreceipted. Start no outstanding work and send no replies to senders yet.\n"
+        "3. Mail one report to your coordinator: counts per bucket, the OUTSTANDING list ranked, "
+        "and the NEEDS A DECISION list.\n"
+        "4. Close THIS mail with a terminal receipt (handling_completed). That lifts the pause; "
+        "mail newer than this audit then wakes you normally.\n")
+
+
+def backlog_audit_gate(seat: str, record: dict, mailbox: Path, now: float):
+    """(audit_mid, audited) for this scan.  audit_mid set: wake only that mail.
+    audited: mids the finished audit covered, never re-offered one by one."""
+    state = backlog_audit_load(seat)
+    if state and not state.get("done"):
+        mid = state.get("audit_mid")
+        if (mid and backlog_terminal(seat, mid)) or now - float(state.get("started_at", now)) > BACKLOG_AUDIT_MAX_SECONDS:
+            state["done"], state["done_at"] = True, now
+            state["outcome"] = "closed" if mid and backlog_terminal(seat, mid) else "timed_out"
+            backlog_audit_save(seat, state)
+            print(f"mailcortex-seat-watcher: backlog audit {state['outcome']} for {seat}", file=sys.stderr)
+        else:
+            return mid, set()
+    if state and state.get("done"):
+        live = {mid for mid, _ in backlog_candidates(seat, mailbox)}
+        remaining = [mid for mid in state["snapshot"] if mid in live]
+        if not remaining:
+            backlog_audit_save(seat, None)
+            return None, set()
+        return None, set(remaining)
+    candidates = backlog_candidates(seat, mailbox)
+    if not candidates:
+        return None, set()
+    oldest = min(mtime for _, mtime in candidates)
+    if len(candidates) < BACKLOG_AUDIT_COUNT and now - oldest < BACKLOG_AUDIT_AGE_SECONDS:
+        return None, set()
+    local = record["mailbox"].split("/", 1)
+    address = f"{local[1]}@kikin.helm" if local[0] == "consorts" else f"seat+{local[1]}@kikin.helm"
+    before = {p.name for p in mailbox.joinpath("new").iterdir()}
+    args = argparse.Namespace(
+        sender="mailcortex@kikin.helm", to=address, subject=BACKLOG_AUDIT_SUBJECT,
+        body=backlog_audit_request_body(seat, len(candidates), (now - oldest) / 3600),
+        body_file=None, in_reply_to=None, permission_auth=None, reply_expected=False,
+        attach=[], shared_delivery=False, recipient_local_only=True, print_id=False)
+    with contextlib.redirect_stdout(io.StringIO()):
+        MAILCORTEX.deliver(args)
+    created = [p for p in mailbox.joinpath("new").iterdir() if p.name not in before]
+    if len(created) != 1:
+        raise WatcherError("backlog audit request delivery is ambiguous")
+    audit_mid = message_id(created[0])
+    backlog_audit_save(seat, {"audit_mid": audit_mid, "started_at": now, "done": False,
+                              "snapshot": [mid for mid, _ in candidates]})
+    print(f"mailcortex-seat-watcher: backlog audit opened for {seat} over {len(candidates)} mails", file=sys.stderr)
+    return audit_mid, set()
+
+
 def scan_seats(registry: dict, adapter: object, now: float | None = None) -> int:
     now = time.time() if now is None else now
     count = 0
@@ -2926,10 +3049,14 @@ def scan_seats(registry: dict, adapter: object, now: float | None = None) -> int
         pending_reply = (reconcile_replies(seat, record, transport_adapter, now)
                          if record["transport"] == "deepseek" else False)
         last_injected = latest_injection(seat)
+        audit_mid, audited = backlog_audit_gate(seat, record, mailbox, now)
         for path in sorted(mailbox.joinpath("new").iterdir(), key=lambda p: p.name):
             if not path.is_file() or path.is_symlink() or path.name.startswith("."):
                 continue
             mid = message_id(path)
+            if (audit_mid is not None and mid != audit_mid) or mid in audited:
+                # Backlog audit: one wake for the whole backlog, never one per mail.
+                continue
             old = safe_receipt(seat, mid)
             # A handling disposition is independent of the last wake attempt.
             # Reconciled queued/manual mail must not reenter transport admission.
