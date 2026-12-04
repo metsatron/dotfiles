@@ -39,14 +39,51 @@ record_of() {
 }
 
 health() {
-  # 0 when the server answers /config with the agent's declared model.
-  local port="$1" want="$2"
-  python3 - "$port" "$want" <<'PY'
-import json, sys, urllib.request
-port, want = sys.argv[1], sys.argv[2]
+  # 0 when the server reports the agent's declared model (old /config, or
+  # OpenCode 2's authenticated /api/config using the registry's auth_file).
+  local port="$1" want="$2" name="${3:-}"
+  python3 - "$port" "$want" "$name" "$REGISTRY" <<'PY'
+import json, sys
+from pathlib import Path
+def observed_model(port, auth_file):
+    """The server's effective model.  Old servers answer GET /config with a
+    dict carrying "model".  OpenCode 2 serves its web app there; its config
+    is GET /api/config behind basic auth, a list of layers whose last
+    "model" wins (Ecco, 5 Dec 2026)."""
+    import base64, json, os, stat, urllib.request
+    base = f"http://127.0.0.1:{port}"
+    try:
+        with urllib.request.urlopen(base + "/config", timeout=4) as r:
+            cfg = json.loads(r.read().decode())
+        if isinstance(cfg, dict):
+            return cfg.get("model") or ""
+    except ValueError:
+        pass
+    headers = {}
+    if auth_file:
+        info = os.stat(auth_file)
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+            raise PermissionError("auth file must be private to this user")
+        raw = open(auth_file, encoding="utf-8").read().strip()
+        headers["Authorization"] = "Basic " + base64.b64encode(raw.encode()).decode()
+    request = urllib.request.Request(base + "/api/config", headers=headers)
+    with urllib.request.urlopen(request, timeout=4) as r:
+        layers = json.loads(r.read().decode())
+    model = ""
+    for layer in layers if isinstance(layers, list) else []:
+        value = (layer.get("info") or {}).get("model") if isinstance(layer, dict) else None
+        if isinstance(value, dict) and value.get("providerID") and value.get("model"):
+            model = f"{value['providerID']}/{value['model']}"
+        elif isinstance(value, str) and value:
+            model = value
+    return model
+
+port, want, name, registry = sys.argv[1:5]
+auth = None
+if name and Path(registry).exists():
+    auth = ((json.loads(Path(registry).read_text()).get("agents") or {}).get(name) or {}).get("auth_file")
 try:
-    with urllib.request.urlopen(f"http://127.0.0.1:{port}/config", timeout=4) as r:
-        model = json.loads(r.read().decode()).get("model") or ""
+    model = observed_model(port, auth)
 except Exception:
     sys.exit(1)
 sys.exit(0 if model == want else 1)
@@ -55,7 +92,7 @@ PY
 
 start_agent() {
   local name="$1" port="$2" dir="$3" cfg="$4" run_as="$5"
-  if health "$port" "$(declared_model "$name")"; then
+  if health "$port" "$(declared_model "$name")" "$name"; then
     echo "opencode-agent-service: $name already healthy on :$port"
     return 0
   fi
@@ -74,7 +111,7 @@ start_agent() {
   local pid=$!
   echo "$pid" >"$STATE/$name.pid"
   for _ in $(seq 1 40); do
-    if health "$port" "$(declared_model "$name")"; then
+    if health "$port" "$(declared_model "$name")" "$name"; then
       echo "opencode-agent-service: $name healthy on :$port (pid $pid)"
       return 0
     fi
@@ -141,16 +178,48 @@ case "${1:-}" in
       python3 - "$REGISTRY" "$STATE" <<'PY'
 import json, sys, urllib.request
 from pathlib import Path
+def observed_model(port, auth_file):
+    """The server's effective model.  Old servers answer GET /config with a
+    dict carrying "model".  OpenCode 2 serves its web app there; its config
+    is GET /api/config behind basic auth, a list of layers whose last
+    "model" wins (Ecco, 5 Dec 2026)."""
+    import base64, json, os, stat, urllib.request
+    base = f"http://127.0.0.1:{port}"
+    try:
+        with urllib.request.urlopen(base + "/config", timeout=4) as r:
+            cfg = json.loads(r.read().decode())
+        if isinstance(cfg, dict):
+            return cfg.get("model") or ""
+    except ValueError:
+        pass
+    headers = {}
+    if auth_file:
+        info = os.stat(auth_file)
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+            raise PermissionError("auth file must be private to this user")
+        raw = open(auth_file, encoding="utf-8").read().strip()
+        headers["Authorization"] = "Basic " + base64.b64encode(raw.encode()).decode()
+    request = urllib.request.Request(base + "/api/config", headers=headers)
+    with urllib.request.urlopen(request, timeout=4) as r:
+        layers = json.loads(r.read().decode())
+    model = ""
+    for layer in layers if isinstance(layers, list) else []:
+        value = (layer.get("info") or {}).get("model") if isinstance(layer, dict) else None
+        if isinstance(value, dict) and value.get("providerID") and value.get("model"):
+            model = f"{value['providerID']}/{value['model']}"
+        elif isinstance(value, str) and value:
+            model = value
+    return model
+
 reg = json.loads(Path(sys.argv[1]).read_text())
 out = []
 for name, rec in (reg.get("agents") or {}).items():
     port, want = rec["port"], rec.get("model", "")
     entry = {"name": name, "port": port, "directory": rec["directory"], "model": want}
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/config", timeout=4) as r:
-            cfg = json.loads(r.read().decode())
-        entry["observed_model"] = cfg.get("model")
-        entry["verdict"] = "healthy" if cfg.get("model") == want else "model-mismatch"
+        observed = observed_model(port, rec.get("auth_file"))
+        entry["observed_model"] = observed
+        entry["verdict"] = "healthy" if observed == want else "model-mismatch"
     except Exception as error:
         entry["verdict"] = "down"
         entry["error"] = type(error).__name__
@@ -160,7 +229,7 @@ PY
     else
       while IFS='|' read -r name port dir cfg run_as; do
         [ -n "${name:-}" ] || continue
-        if health "$port" "$(declared_model "$name")"; then
+        if health "$port" "$(declared_model "$name")" "$name"; then
           echo "$name :$port healthy ($dir)"
         else
           echo "$name :$port DOWN ($dir)"
