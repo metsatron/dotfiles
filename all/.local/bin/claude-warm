@@ -613,6 +613,7 @@ def offline_compact_due(
     current_tokens: int | None = None,
     context_window_tokens: int | None = None,
     latch_due: bool = False,
+    manual: bool = False,
 ) -> tuple[bool, str]:
     """Is the deterministic pass due?  Delegated to compaction_settings.py (D4b
     size trigger included); without the lib the cold-boundary rule alone runs."""
@@ -626,6 +627,7 @@ def offline_compact_due(
             current_tokens=current_tokens,
             context_window_tokens=context_window_tokens,
             latch_due=latch_due,
+            manual=manual,
         )
     if status == "active":
         return False, "seat-active"
@@ -633,6 +635,8 @@ def offline_compact_due(
         return True, "latch-due"
     if usage_limited:
         return True, "usage-limited"
+    if manual:
+        return True, "manual"
     if idle_age is None or cache_idle_seconds is None:
         return True, "cache-unmeasured"
     if idle_age < cache_idle_seconds:
@@ -5132,7 +5136,7 @@ class Supervisor:
         anchor = self._idle_anchor()
         return None if anchor is None else max(0.0, now() - anchor)
 
-    def _offline_compact_trigger(self) -> tuple[bool, str]:
+    def _offline_compact_trigger(self, manual: bool = False) -> tuple[bool, str]:
         """Ask the cold-boundary rule whether this pass is due, and say why."""
         cache_idle = getattr(self, "cache_idle_seconds", None)
         if cache_idle is None:
@@ -5156,6 +5160,7 @@ class Supervisor:
             current_tokens=self.current_tokens,
             context_window_tokens=getattr(self, "current_context_window_tokens", None),
             latch_due=getattr(self, "compact_latch_due_since", None) is not None,
+            manual=manual,
         )
 
     def _infer_scope(self) -> str:
@@ -5232,19 +5237,19 @@ class Supervisor:
         self.harness_baseline_cache = report
         return report
 
-    def _offline_compact_attempt(self) -> tuple[str, str | None]:
+    def _offline_compact_attempt(self, manual: bool = False) -> tuple[str, str | None]:
         """Round 13 (R-0070, Telegram 11456): an under-ceiling pass leaves no
         run dir behind -- its transcript copy is deleted, so a seat that is
         already small never accumulates copies.  A FAILED pass keeps its run
         dir: the report and archive are the evidence the alarm points at."""
-        outcome, reason = Supervisor._offline_compact_pass(self)
+        outcome, reason = Supervisor._offline_compact_pass(self, manual=manual)
         run_dir = getattr(self, "_run_dir", None)
         self._run_dir = None
         if outcome == "not-needed" and run_dir is not None:
             shutil.rmtree(run_dir, ignore_errors=True)
         return outcome, reason
 
-    def _offline_compact_pass(self) -> tuple[str, str | None]:
+    def _offline_compact_pass(self, manual: bool = False) -> tuple[str, str | None]:
         """Replace one /compact injection with a local pass over a transcript copy.
 
         Returns (outcome, reason) with outcome in {"landed", "refused", "not-due",
@@ -5288,6 +5293,14 @@ class Supervisor:
             return "refused", "already-running"
         if not self.enabled:
             return "refused", "session-disabled"
+        if manual:
+            # A person asked for the pass now: skip the WAIT, never the busy
+            # read.  The latch's busy check is the authoritative one (an open
+            # turn, an unanswered tool_use, a writing subagent), so it runs
+            # here even when no latch is due.
+            busy = compact_latch_busy(self)
+            if busy is not None:
+                return "refused", busy
         # Round 7: idle is the Stop boundary plus the safety checks, NOT
         # background work.  A seat marked active only by non-turn activity
         # (a background task's Notification) is still idle here; a genuinely
@@ -5317,7 +5330,7 @@ class Supervisor:
         # the trigger.  R-0032 makes the cold cache boundary the trigger, below.
         if self.current_tokens is not None and self.current_tokens < MIN_TOKENS:
             return "refused", "below-token-threshold"
-        due, trigger = self._offline_compact_trigger()
+        due, trigger = self._offline_compact_trigger(manual=manual)
         self._guard_offline(
             "trigger",
             due=due,
@@ -5933,6 +5946,7 @@ class Supervisor:
         expected_generation: int | None = None,
         command: str = "/compact",
         purpose: str = "compact",
+        manual: bool = False,
     ) -> bool:
         """Run the final gate and inject one validated command through the PTY."""
         if expected_generation is not None and expected_generation != self.timer_generation:
@@ -5963,8 +5977,13 @@ class Supervisor:
                 self._debug(f"retry-refused:{reason} channel={short_id(self.channel)}")
                 self._write_state()
                 return False
-        if (purpose == "compact" and expected_generation is not None
+        if (purpose == "compact" and not manual and expected_generation is not None
                 and not self._refresh_cache_policy_for_action()):
+            # A MANUAL pass does not pass through the policy refresh: the
+            # refresh exists to stop a STALE AUTOMATIC decision from firing
+            # early, and a person asking now has no automatic decision left to
+            # correct.  It would also re-arm the timer and return False, which
+            # is exactly the 10/55 wait a manual run is allowed to skip.
             return False
         if (purpose == "compact"
                 and getattr(self, "compact_latch_due_since", None) is not None):
@@ -6009,7 +6028,7 @@ class Supervisor:
             size_settings = _compaction_settings_module()
             if size_settings is not None and size_settings.size_due(self):
                 self.offline_size_attempt_epoch = (self.session_id, getattr(self, "completed_turn_epoch", None))
-            outcome, offline_reason = self._offline_compact_attempt()
+            outcome, offline_reason = self._offline_compact_attempt(manual=manual)
             if outcome == "landed":
                 self._clear_compact_latch("completed")
                 return True
@@ -6721,7 +6740,7 @@ class Supervisor:
         elif command == "cancel":
             self._abort_recovery("manual-cancel")
         elif command == "trigger":
-            success = self.attempt()
+            success = self.attempt(manual=True)
             if success:
                 self._clear_compact_latch("manual")
             self._write_state()
@@ -6731,7 +6750,9 @@ class Supervisor:
             if not validate_inject_command(text, self.watched_servers, self.recovery_command):
                 return {"ok": False, "error": "inject-command-refused", "state": self.state()}
             purpose = "compact" if text == "/compact" else "manual"
-            success = self.attempt(command=text, purpose=purpose)
+            success = self.attempt(
+                command=text, purpose=purpose, manual=(purpose == "compact")
+            )
             self._write_state()
             return {"ok": success, "state": self.state()}
         self._write_state()
