@@ -3621,6 +3621,300 @@ unchanged; filtering applies only to outgoing request copies.
          if spec and spec.is_local and ("502" in text or "connection" in text or "refused" in text):
 #+END_SRC
 
+#+BEGIN_SRC diff :tangle all/.bots/patches/nanobot-model-picker.patch :comments no
+--- a/nanobot/command/builtin.py
++++ b/nanobot/command/builtin.py
+@@ -4,6 +4,7 @@
+ 
+ import asyncio
+ import os
++import re as _re
+ import subprocess
+ import sys
+ import time
+@@ -402,49 +403,249 @@
+     ])
+ 
+ 
++class _ModelPickError(ValueError):
++    """Raised when a provider/model pick cannot be honoured."""
++
++
++_REFUSED_MODEL_IDS = frozenset(
++    {
++        "mistral-medium-3.5",
++        "mistral-medium-3-5",
++        "mistral-medium-latest",
++        "mistral-vibe-cli-latest",
++        "devstral-latest",
++        "devstral-medium-latest",
++    }
++)
++
++_PRESET_NAME_SAFE = _re.compile(r"[^A-Za-z0-9._:-]+")
++
++
++def _model_pick_refused(model: str) -> bool:
++    normalized = (model or "").strip().lower()
++    if not normalized:
++        return False
++    return normalized in _REFUSED_MODEL_IDS or normalized.startswith("devstral")
++
++
++def _model_preset_name(provider: str, model: str) -> str:
++    raw = f"{provider}:{model}".strip()
++    name = _PRESET_NAME_SAFE.sub("-", raw).strip("-")
++    return name or f"{provider}:model"
++
++
++def _model_configured_providers(config: object) -> list[str]:
++    from nanobot.providers.registry import PROVIDERS
++
++    names: list[str] = []
++    for spec in PROVIDERS:
++        provider_config = getattr(config.providers, spec.name, None)
++        if provider_config is None:
++            continue
++        if getattr(provider_config, "api_base", None) or getattr(provider_config, "api_key", None):
++            names.append(spec.name)
++    for extra_name, provider_config in (config.providers.model_extra or {}).items():
++        if provider_config is not None:
++            names.append(extra_name)
++    seen: set[str] = set()
++    return [n for n in names if not (n in seen or seen.add(n))]
++
++
++def _model_is_provider(config: object, name: str) -> bool:
++    from nanobot.webui.settings_models import resolve_settings_provider
++
++    return resolve_settings_provider(config, name) is not None
++
++
++def _model_list_models(config: object, provider: str, http_get) -> dict:
++    from nanobot.webui.settings_models import provider_models_payload
++
++    return provider_models_payload(config, {"provider": [provider]}, http_get=http_get)
++
++
++def _model_ensure_preset(
++    config: object,
++    provider: str,
++    model: str,
++    *,
++    context_window_tokens: int | None = None,
++) -> str:
++    from nanobot.config.schema import ModelPresetConfig
++
++    provider = (provider or "").strip()
++    model = (model or "").strip()
++    if not provider:
++        raise _ModelPickError("provider is required")
++    if not model:
++        raise _ModelPickError("model is required")
++    if _model_pick_refused(model):
++        raise _ModelPickError(
++            f"refusing a route to refused model '{model}' (R-0078: no route to Mistral Medium 3.5)"
++        )
++    name = _model_preset_name(provider, model)
++    existing = config.model_presets.get(name)
++    if existing is None:
++        config.model_presets[name] = ModelPresetConfig(
++            provider=provider,
++            model=model,
++            context_window_tokens=context_window_tokens or 200_000,
++        )
++    else:
++        existing.provider = provider
++        existing.model = model
++        if context_window_tokens:
++            existing.context_window_tokens = context_window_tokens
++    return name
++
++
++def _model_reply(ctx: CommandContext, metadata: dict, content: str) -> OutboundMessage:
++    return OutboundMessage(
++        channel=ctx.msg.channel,
++        chat_id=ctx.msg.chat_id,
++        content=content,
++        metadata=metadata,
++    )
++
++
++def _model_switched_message(runtime: object) -> str:
++    return "\n".join([
++        f"Switched model preset to `{runtime.model_preset}`.",
++        "- Scope: current session",
++        f"- Model: `{runtime.model}`",
++        f"- Context window: {runtime.context_window_tokens}",
++        f"- Max output tokens: {runtime.generation.max_tokens}",
++    ])
++
++
++def _lookup_context_window(config: object, provider: str, model: str) -> int | None:
++    try:
++        import httpx
++
++        payload = _model_list_models(config, provider, httpx.get)
++        for row in payload.get("models", []):
++            if row.get("id") == model and row.get("context_window"):
++                return int(row["context_window"])
++    except Exception:  # noqa: BLE001 - advisory only, never block a pick
++        return None
++    return None
++
++
+ async def cmd_model(ctx: CommandContext) -> OutboundMessage:
+-    """Show or switch model presets."""
++    """Show, browse, or switch model presets (with real provider/model browsing)."""
++    from nanobot.config.loader import get_config_path, load_config, save_config
++
+     loop = ctx.loop
+     args = ctx.args.strip()
+     metadata = {**dict(ctx.msg.metadata or {}), "render_as": "text"}
+ 
+     if not args:
+         session = ctx.session or loop.sessions.get_or_create(ctx.key)
+-        return OutboundMessage(
+-            channel=ctx.msg.channel,
+-            chat_id=ctx.msg.chat_id,
+-            content=_model_command_status(loop, session),
+-            metadata=metadata,
++        return _model_reply(
++            ctx,
++            metadata,
++            _model_command_status(loop, session)
++            + "\n\nBrowse providers with `/model providers`, or pick with `/model <provider>:<model>`.",
++        )
++
++    # Explicit provider list (names only: no network and no paid calls).
++    if args == "providers":
++        config = load_config(get_config_path())
++        providers = _model_configured_providers(config)
++        body = ", ".join(f"`{p}`" for p in providers) if providers else "(none configured)"
++        return _model_reply(
++            ctx,
++            metadata,
++            "## Providers\n"
++            f"- Configured: {body}\n"
++            "- Show a provider's models with `/model <provider>`.\n"
++            "- Pick with `/model <provider>:<model>`.",
+         )
+ 
++    # provider:model -> materialise a preset and select it for this session.
++    if ":" in args:
++        provider, _, model = args.partition(":")
++        provider = provider.strip()
++        model = model.strip()
++        config = load_config(get_config_path())
++        if not _model_is_provider(config, provider):
++            providers = _model_configured_providers(config)
++            return _model_reply(
++                ctx,
++                metadata,
++                f"Unknown provider `{provider}`. See `/model providers` "
++                f"(known: {', '.join(providers) or 'none'}).",
++            )
++        context_window = _lookup_context_window(config, provider, model)
++        try:
++            name = _model_ensure_preset(
++                config, provider, model, context_window_tokens=context_window
++            )
++        except _ModelPickError as exc:
++            return _model_reply(ctx, metadata, f"Could not select `{provider}:{model}`: {exc}")
++        save_config(config, get_config_path())
++        loop.runtime_resolver.invalidate()
++        try:
++            runtime = loop.set_session_model_preset(ctx.key, name)
++        except (KeyError, ValueError) as exc:
++            return _model_reply(
++                ctx,
++                metadata,
++                f"Preset saved but could not switch: {_command_error_message(exc)}",
++            )
++        return _model_reply(ctx, metadata, _model_switched_message(runtime))
++
++    # An existing preset name (or "default") -> switch as before.
+     name = args
+-    try:
+-        runtime = loop.set_session_model_preset(ctx.key, name)
+-    except (KeyError, ValueError) as exc:
+-        names = _model_preset_names(loop)
+-        return OutboundMessage(
+-            channel=ctx.msg.channel,
+-            chat_id=ctx.msg.chat_id,
+-            content=(
++    preset_names = set(loop.model_presets)
++    if name == "default" or name in preset_names or any(
++        name.lower() == candidate.lower() for candidate in preset_names
++    ):
++        try:
++            runtime = loop.set_session_model_preset(ctx.key, name)
++        except (KeyError, ValueError) as exc:
++            names = _model_preset_names(loop)
++            return _model_reply(
++                ctx,
++                metadata,
+                 f"Could not switch model preset: {_command_error_message(exc)}\n\n"
+-                f"Available presets: {_format_preset_names(names)}"
+-            ),
+-            metadata=metadata,
+-        )
++                f"Available presets: {_format_preset_names(names)}",
++            )
++        return _model_reply(ctx, metadata, _model_switched_message(runtime))
+ 
+-    max_tokens = runtime.generation.max_tokens
+-    lines = [
+-        f"Switched model preset to `{runtime.model_preset}`.",
+-        "- Scope: current session",
+-        f"- Model: `{runtime.model}`",
+-        f"- Context window: {runtime.context_window_tokens}",
+-    ]
+-    lines.append(f"- Max output tokens: {max_tokens}")
+-    return OutboundMessage(
+-        channel=ctx.msg.channel,
+-        chat_id=ctx.msg.chat_id,
+-        content="\n".join(lines),
+-        metadata=metadata,
++    # A provider name -> list its live models.
++    config = load_config(get_config_path())
++    if _model_is_provider(config, name):
++        import httpx
++
++        try:
++            payload = _model_list_models(config, name, httpx.get)
++        except Exception as exc:  # noqa: BLE001 - report, do not crash the turn
++            return _model_reply(ctx, metadata, f"Could not fetch models for `{name}`: {exc}")
++        status = payload.get("status")
++        if status != "available":
++            return _model_reply(
++                ctx,
++                metadata,
++                f"## {name} models\n- {payload.get('message') or f'status: {status}'}\n"
++                "- You can still pick manually with `/model <provider>:<model>`.",
++            )
++        models = [row for row in payload.get("models", []) if row.get("id")]
++        shown = models[:40]
++        lines = [f"## {name} models ({payload.get('model_count', len(models))})"]
++        lines += [f"- `{row['id']}`" for row in shown]
++        if len(models) > len(shown):
++            lines.append(f"- … {len(models) - len(shown)} more")
++        lines.append(f"\nPick with `/model {name}:<model>`.")
++        return _model_reply(ctx, metadata, "\n".join(lines))
++
++    # Unknown -> helpful error.
++    names = _model_preset_names(loop)
++    return _model_reply(
++        ctx,
++        metadata,
++        f"Unknown preset, provider, or pick: `{name}`\n\n"
++        f"Available presets: {_format_preset_names(names)}\n"
++        "Browse providers with `/model providers`.",
+     )
+ 
+ 
+#+END_SRC
+
 #+BEGIN_SRC python :tangle all/.local/share/dotcortex/tests/test-nanobot-mistral-compat.py :comments no
 """Offline regressions for Mistral subscription history and safe validation errors."""
 import copy
