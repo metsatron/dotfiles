@@ -67,7 +67,8 @@ CACHE_REPORT_ONLY=(
   redstone-9x
 )
 
-KNOWN_TARGETS=(npm-cache npx-cache user-cache)
+KNOWN_TARGETS=(npm-cache npx-cache user-cache tmp-offload worktrees podman-images guix-generations)
+ALWAYS=0
 SKIPPED=()
 TOTAL_FREED=0
 ACTIONS=0
@@ -75,10 +76,12 @@ FAILURES=0
 
 usage() {
   cat <<'EOF'
-Usage: disk-janitor [--report|--apply] [--min-free-gb N] [--skip NAME]...
+Usage: disk-janitor [--report|--apply] [--always] [--min-free-gb N] [--skip NAME]...
 
-Deterministic cleaner for clearly regenerable caches under ~/.npm and
-~/.cache. Disk detection lives in fleet-health-alerts; this tool only cleans.
+Deterministic routine cleaner for Kikin's root disk (R-0088). Regenerable
+caches are removed; anything that is not regenerable is moved to the scratch
+disk after a checksum-verified copy and logged in its manifest. Disk detection
+lives in fleet-health-alerts; this tool only cleans.
 
 Modes:
   (none) | --report  print per-target bytes that would be freed and why;
@@ -88,7 +91,8 @@ Modes:
 
 Options:
   --min-free-gb N    --apply acts only when / has less than N GB free (default 15)
-  --skip NAME        skip one target (npm-cache, npx-cache, user-cache); repeatable
+  --always           --apply acts whatever the free space (the daily routine run)
+  --skip NAME        skip one target (see Targets); repeatable
   -h, --help         show this help and exit 0
 
 Targets:
@@ -96,11 +100,24 @@ Targets:
   npx-cache    entries under ~/.npm/_npx/ with mtime older than 7 days
   user-cache   entries directly under ~/.cache/ older than 30 days, except the
                CACHE_ALLOWLIST names at the top of this script
+  tmp-offload  entries directly under /tmp owned by this user, idle over 7 days,
+               not open or used by a live process and holding no socket: MOVED
+               to /srv/scratch/kikin-offload/tmp-sweep-<date>/
+  worktrees    worktrees under ~/worktrees of each repo in DISK_JANITOR_REPOS
+               (default ~/DotCortex): all commits on master, nothing
+               uncommitted and idle 24h -> git worktree remove (never --force;
+               branch kept); unlanded or uncommitted and idle 72h -> MOVED to
+               /srv/scratch/worktrees/ and git worktree repair. Locked trees, trees
+               in use and trees holding .janitor-keep are never touched.
+  podman-images  podman image prune -f (dangling images only)
+  guix-generations  Guix profile and pull generations older than 30 days are
+               deleted (never the current one), then guix gc
 
-Safety: only paths whose realpath resolves inside ~/.npm or ~/.cache and that
-are owned by the current uid are ever removed. Never touches /tmp, worktrees,
-git repositories, the Guix store, Flatpak, or containers; Guix and Flatpak are
-only reported. No sudo.
+Safety: cache removals only for paths whose realpath resolves inside ~/.npm or
+~/.cache, owned by the current uid. Moves happen only onto a writable offload
+root on a different device from / with room to spare, and the original is
+removed only after an rsync --checksum comparison finds no difference; every
+move gets a manifest row with its restore path. Flatpak is only reported. No sudo.
 EOF
 }
 
@@ -196,6 +213,8 @@ in_use_paths() {
     readlink -- "$p/cwd" 2>/dev/null
     tr '\0' '\n' < "$p/cmdline" 2>/dev/null | grep '^/' || true
     awk '$6 ~ /^\// { print $6 }' "$p/maps" 2>/dev/null || true
+    # open files too: a /tmp or worktree entry a process holds open is in use whatever its age
+    find "$p/fd" -mindepth 1 -maxdepth 1 -printf '%l\n' 2>/dev/null | grep '^/' || true
   done | sort -u > "$IN_USE_FILE"
 }
 entry_in_use() { # entry_in_use <path>: true when a live process of this uid uses anything under it
@@ -398,6 +417,231 @@ report_external_sizes() {
   fi
 }
 
+# --- routine targets (R-0088, Telegram 13987 and 14024) -----------------------
+# "Everything that can be routinely cleared needs to be cleared." Anything that is not
+# regenerable is MOVED to the scratch disk (a loop image on the Seagate, not the root
+# disk), checksum-verified before its original is removed, and logged in the offload
+# manifest in the format Honey Badger began on 2026-12-01. Only Guix generations older
+# than 30 days, dangling container images and fully merged clean worktrees (whose branch
+# is kept) are removed outright: each is recreatable.
+
+OFFLOAD_ROOT="${DISK_JANITOR_OFFLOAD_ROOT:-/srv/scratch/kikin-offload}"
+WORKTREE_OFFLOAD_ROOT="${DISK_JANITOR_WORKTREE_OFFLOAD_ROOT:-/srv/scratch/worktrees}"
+TMP_ROOT="${DISK_JANITOR_TMP_ROOT:-/tmp}"
+WORKTREE_ROOT="${DISK_JANITOR_WORKTREE_ROOT:-$HOME/worktrees}"
+read -r -a JANITOR_REPOS <<<"${DISK_JANITOR_REPOS:-$HOME/DotCortex}"
+TMP_MAX_AGE_DAYS=7
+WORKTREE_RETIRE_IDLE_HOURS=24
+WORKTREE_OFFLOAD_IDLE_HOURS=72
+GUIX_KEEP_DAYS=30
+OFFLOAD_SPARE_BYTES=$((1024 * 1024 * 1024))
+# /tmp entries that belong to live session plumbing, whatever their age.
+TMP_KEEP_PATTERNS=(
+  'claude-*' 'tmux-*' 'ssh-*' '.X*' '.ICE-unix' '.font-unix' 'systemd-*'
+  'pulse-*' 'emacs*' 'guix-*' 'dbus-*' 'runtime-*' 'xdg-*' '*.sock' '*.socket' '*.pid' '*.lock'
+)
+# A worktree holding this file is never retired or moved.
+WORKTREE_KEEP_MARKER=".janitor-keep"
+
+device_of() { stat -c %d -- "$1" 2>/dev/null || echo x; }
+
+free_bytes_at() { df -kP -- "$1" 2>/dev/null | awk 'NR==2 { print $4 * 1024 }'; }
+
+offload_ready() { # offload_ready <root> <bytes>: the root exists, is ours to write, is not the root disk, and has room
+  local root="$1" bytes="$2" free
+  [ -d "$root" ] && [ -w "$root" ] || { echo "no writable offload root at $root"; return 1; }
+  if [ "${DISK_JANITOR_ALLOW_SAME_DEVICE:-0}" != 1 ] && [ "$(device_of "$root")" = "$(device_of "${DISK_JANITOR_ROOT_DEVICE_PATH:-/}")" ]; then
+    echo "offload root $root is on the root disk; moving there frees nothing"; return 1
+  fi
+  free="$(free_bytes_at "$root")"
+  [ -n "$free" ] && [ "$free" -gt $(( bytes + OFFLOAD_SPARE_BYTES )) ] || { echo "offload root $root lacks room for $bytes bytes"; return 1; }
+  return 0
+}
+
+manifest_row() { # manifest_row <root> <item> <src> <dst> <bytes> <files> <verification>
+  local manifest="$1/MANIFEST.md"
+  [ -f "$manifest" ] || printf '# offload manifest\n\nMoved by disk-janitor. To bring an item back: `rsync -aHAX <now at>/ <original path>/`; for a worktree, then `git -C <repo> worktree repair <path>`.\n\n| date | item | original path | now at | size | files | verification |\n|---|---|---|---|---|---|---|\n' >"$manifest"
+  printf '| %s | %s | `%s` | `%s` | %s | %s | %s |\n' "$(date +%Y-%m-%d)" "$2" "$3" "$4" "$5" "$6" "$7" >>"$manifest"
+}
+
+# offload_move <target> <src> <dest-dir> <manifest-root> <item>: copy, verify by checksum, then remove the
+# original. Sets OFFLOAD_DST on success (no command substitution: the counters must stay in this shell).
+# The original stays whenever the copy cannot be proven equal.
+OFFLOAD_DST=""
+offload_move() {
+  local target="$1" src="$2" destdir="$3" mroot="$4" item="$5" dst bytes files diffs a b
+  bytes="$(path_bytes "$src")"
+  dst="$destdir/$(basename -- "$src")"
+  [ -e "$dst" ] && dst="$dst.$(date +%Y%m%d%H%M%S)"
+  mkdir -p -- "$destdir" || return 1
+  if [ -d "$src" ] && [ ! -L "$src" ]; then a="$src/"; b="$dst/"; else a="$src"; b="$dst"; fi
+  files="$(find "$src" -xdev 2>/dev/null | wc -l)"
+  rsync -aHAX -- "$a" "$b" >/dev/null 2>&1 || { say "  copy failed, original kept: $src"; FAILURES=$(( FAILURES + 1 )); return 1; }
+  diffs="$(rsync -aHAX --checksum --dry-run --itemize-changes -- "$a" "$b" 2>/dev/null | wc -l)" || diffs=x
+  if [ "$diffs" != 0 ]; then
+    say "  copy differs from the original ($diffs differences), original kept: $src"
+    FAILURES=$(( FAILURES + 1 )); return 1
+  fi
+  rm -rf -- "$src" || { say "  verified copy at $dst but the original could not be removed: $src"; FAILURES=$(( FAILURES + 1 )); return 1; }
+  manifest_row "$mroot" "$item" "$src" "$dst" "$bytes" "$files" "rsync -aHAX --checksum dry-run: 0 differences (disk-janitor $target)"
+  log_action "$target" "$src" "$bytes" "moved to $dst after a checksum-verified copy"
+  TOTAL_FREED=$(( TOTAL_FREED + bytes )); ACTIONS=$(( ACTIONS + 1 ))
+  OFFLOAD_DST="$dst"
+}
+
+tmp_keep() {
+  local name pat
+  name="$(basename -- "$1")"
+  for pat in "${TMP_KEEP_PATTERNS[@]}"; do
+    # shellcheck disable=SC2053
+    [[ $name == $pat ]] && return 0
+  done
+  return 1
+}
+
+holds_socket_or_fifo() { [ -n "$(find "$1" -xdev \( -type s -o -type p \) -print -quit 2>/dev/null)" ]; }
+
+run_tmp_offload() {
+  local target="tmp-offload" max_age=$(( TMP_MAX_AGE_DAYS * DAY_SECONDS )) entry age bytes count=0 sum=0 destdir why
+  [ -d "$TMP_ROOT" ] || { say "target $target: 0 bytes (no $TMP_ROOT)"; return 0; }
+  destdir="$OFFLOAD_ROOT/tmp-sweep-$(date +%Y%m%d)"
+  local -a picked=()
+  while IFS= read -r -d '' entry; do
+    tmp_keep "$entry" && continue
+    path_owned_by_current_uid "$entry" || continue
+    [ -L "$entry" ] && continue
+    path_is_mountpoint "$entry" && continue
+    age="$(entry_age_seconds "$entry")"
+    [ "$age" -gt "$max_age" ] || continue
+    if entry_in_use "$entry"; then say "  in use by a live process (kept): $entry"; continue; fi
+    if holds_socket_or_fifo "$entry"; then say "  holds a socket or pipe (kept): $entry"; continue; fi
+    picked+=("$entry"); sum=$(( sum + $(path_bytes "$entry") ))
+  done < <(find "$TMP_ROOT" -mindepth 1 -maxdepth 1 -print0 2>/dev/null | sort -z)
+  if [ "${#picked[@]}" -eq 0 ]; then say "target $target: nothing idle for over $TMP_MAX_AGE_DAYS days"; return 0; fi
+  if [ "$MODE" != apply ]; then
+    say "target $target: would move $sum bytes in ${#picked[@]} entries from $TMP_ROOT to $destdir (idle over $TMP_MAX_AGE_DAYS days, not in use)"
+    TOTAL_FREED=$(( TOTAL_FREED + sum )); ACTIONS=$(( ACTIONS + ${#picked[@]} )); return 0
+  fi
+  if ! why="$(offload_ready "$OFFLOAD_ROOT" "$sum")"; then say "target $target: skipped ($why)"; return 0; fi
+  for entry in "${picked[@]}"; do
+    offload_move "$target" "$entry" "$destdir" "$OFFLOAD_ROOT" "tmp:$(basename -- "$entry")" && count=$(( count + 1 ))
+  done
+  say "target $target: moved $count of ${#picked[@]} entries to $destdir"
+}
+
+# Newest activity inside a worktree, its private git dir included (index, HEAD, logs).
+worktree_idle_for() { # worktree_idle_for <path> <gitdir> <hours>
+  local stamp rc=0
+  stamp="$(mktemp)"
+  touch -d "@$(( $(date +%s) - $3 * 3600 ))" -- "$stamp"
+  if [ -n "$(find "$1" "$2" -xdev -newer "$stamp" -print -quit 2>/dev/null)" ]; then rc=1; fi
+  rm -f -- "$stamp"
+  return "$rc"
+}
+
+run_worktrees() {
+  local repo wt gitdir head dirty master_ref name dst retire=0 moved=0 sum=0 why canon_root
+  [ -d "$WORKTREE_ROOT" ] || { say "target worktrees: none (no $WORKTREE_ROOT)"; return 0; }
+  canon_root="$(canonical "$WORKTREE_ROOT")"
+  for repo in "${JANITOR_REPOS[@]}"; do
+    [ -d "$repo" ] || continue
+    master_ref="$(git -C "$repo" rev-parse --verify -q refs/heads/master 2>/dev/null)" || { say "  $repo has no master; skipped"; continue; }
+    while IFS= read -r wt; do
+      case "$(canonical "$wt")" in "$canon_root"/*) ;; *) continue ;; esac
+      name="$(basename -- "$wt")"
+      [ -e "$wt/$WORKTREE_KEEP_MARKER" ] && { say "  kept by $WORKTREE_KEEP_MARKER: $wt"; continue; }
+      gitdir="$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null)" || { say "  unreadable worktree (kept): $wt"; continue; }
+      [ -e "$gitdir/locked" ] && { say "  locked (kept): $wt"; continue; }
+      if entry_in_use "$wt"; then say "  in use by a live process (kept): $wt"; continue; fi
+      # Idleness is read before any git status: status may refresh the index and make the tree look fresh.
+      worktree_idle_for "$wt" "$gitdir" "$WORKTREE_RETIRE_IDLE_HOURS" || continue
+      head="$(git -C "$wt" rev-parse HEAD 2>/dev/null)" || continue
+      dirty="$(git --no-optional-locks -C "$wt" status --porcelain 2>/dev/null | wc -l)"
+      if git -C "$repo" merge-base --is-ancestor "$head" "$master_ref" 2>/dev/null && [ "$dirty" -eq 0 ]; then
+        if [ "$MODE" != apply ]; then
+          say "  would retire (all commits on master, nothing uncommitted, idle ${WORKTREE_RETIRE_IDLE_HOURS}h+; branch kept): $wt"
+          sum=$(( sum + $(path_bytes "$wt") )); retire=$(( retire + 1 )); continue
+        fi
+        local bytes; bytes="$(path_bytes "$wt")"
+        if git -C "$repo" worktree remove -- "$wt" >/dev/null 2>&1; then
+          log_action worktree-retire "$wt" "$bytes" "HEAD $head on master, clean, idle; branch kept"
+          TOTAL_FREED=$(( TOTAL_FREED + bytes )); ACTIONS=$(( ACTIONS + 1 )); retire=$(( retire + 1 ))
+        else
+          say "  git worktree remove refused (kept): $wt"; FAILURES=$(( FAILURES + 1 ))
+        fi
+        continue
+      fi
+      worktree_idle_for "$wt" "$gitdir" "$WORKTREE_OFFLOAD_IDLE_HOURS" || continue
+      local bytes2 st0 st1; bytes2="$(path_bytes "$wt")"
+      if [ "$MODE" != apply ]; then
+        say "  would move to $WORKTREE_OFFLOAD_ROOT (unlanded or uncommitted work, idle ${WORKTREE_OFFLOAD_IDLE_HOURS}h+): $wt"
+        sum=$(( sum + bytes2 )); moved=$(( moved + 1 )); continue
+      fi
+      if ! why="$(offload_ready "$WORKTREE_OFFLOAD_ROOT" "$bytes2")"; then say "  skipped $wt ($why)"; continue; fi
+      st0="$(git --no-optional-locks -C "$wt" status --porcelain 2>/dev/null | md5sum)"
+      if offload_move worktree-offload "$wt" "$WORKTREE_OFFLOAD_ROOT" "$OFFLOAD_ROOT" "B:$name"; then
+        dst="$OFFLOAD_DST"
+        git -C "$repo" worktree repair -- "$dst" >/dev/null 2>&1 || true
+        st1="$(git --no-optional-locks -C "$dst" status --porcelain 2>/dev/null | md5sum)"
+        if [ "$(git -C "$dst" rev-parse HEAD 2>/dev/null)" = "$head" ] && [ "$st0" = "$st1" ]; then
+          moved=$(( moved + 1 ))
+        else
+          say "  moved $wt to $dst but HEAD or status differ after repair; check it by hand"; FAILURES=$(( FAILURES + 1 ))
+        fi
+      fi
+    done < <(git -C "$repo" worktree list --porcelain 2>/dev/null | awk '/^worktree /{ sub(/^worktree /, ""); print }' | tail -n +2)
+  done
+  if [ "$MODE" = apply ]; then
+    say "target worktrees: retired $retire, moved $moved to $WORKTREE_OFFLOAD_ROOT"
+  else
+    say "target worktrees: would retire $retire and move $moved ($sum bytes)"
+    TOTAL_FREED=$(( TOTAL_FREED + sum )); ACTIONS=$(( ACTIONS + retire + moved ))
+  fi
+}
+
+run_guix_generations() {
+  local target="guix-generations" guix_bin="${DISK_JANITOR_GUIX_BIN:-guix}" p before after old=0 link
+  command -v "$guix_bin" >/dev/null 2>&1 || { say "target $target: guix not on PATH; skipped"; return 0; }
+  local -a profiles=()
+  mapfile -t profiles < <(timeout 60 "$guix_bin" package --list-profiles 2>/dev/null)
+  for p in "${profiles[@]}"; do
+    for link in "$p"-*-link; do
+      [ -L "$link" ] || continue
+      [ "$(readlink -- "$p")" = "$(basename -- "$link")" ] && continue
+      [ $(( $(date +%s) - $(stat -c %Y -- "$link") )) -gt $(( GUIX_KEEP_DAYS * DAY_SECONDS )) ] && old=$(( old + 1 ))
+    done
+  done
+  if [ "$MODE" != apply ]; then
+    say "target $target: $old generation(s) older than $GUIX_KEEP_DAYS days across ${#profiles[@]} profiles would be deleted, then guix gc"
+    return 0
+  fi
+  before="$(root_free_bytes)"
+  for p in "${profiles[@]}"; do
+    timeout 600 "$guix_bin" package -p "$p" --delete-generations="${GUIX_KEEP_DAYS}d" >/dev/null 2>&1 || true
+  done
+  timeout 600 "$guix_bin" pull --delete-generations="${GUIX_KEEP_DAYS}d" >/dev/null 2>&1 || true
+  timeout 3600 "$guix_bin" gc >/dev/null 2>&1 || { say "target $target: guix gc failed"; FAILURES=$(( FAILURES + 1 )); }
+  after="$(root_free_bytes)"
+  local freed=$(( after - before )); [ "$freed" -lt 0 ] && freed=0
+  log_action "$target" "guix generations older than ${GUIX_KEEP_DAYS}d, then guix gc" "$freed" "R-0088"
+  TOTAL_FREED=$(( TOTAL_FREED + freed )); ACTIONS=$(( ACTIONS + 1 ))
+  say "target $target: freed about $freed bytes"
+}
+
+run_podman_images() {
+  local target="podman-images" podman_bin="${DISK_JANITOR_PODMAN_BIN:-podman}" n before after
+  command -v "$podman_bin" >/dev/null 2>&1 || { say "target $target: podman not on PATH; skipped"; return 0; }
+  n="$(timeout 60 "$podman_bin" images -q -f dangling=true 2>/dev/null | wc -l)"
+  if [ "$MODE" != apply ]; then say "target $target: $n dangling image(s) would be pruned (tagged and in-use images never)"; return 0; fi
+  [ "$n" -gt 0 ] || { say "target $target: no dangling images"; return 0; }
+  before="$(root_free_bytes)"
+  timeout 600 "$podman_bin" image prune -f >/dev/null 2>&1 || { say "target $target: podman image prune failed"; FAILURES=$(( FAILURES + 1 )); return 0; }
+  after="$(root_free_bytes)"
+  local freed=$(( after - before )); [ "$freed" -lt 0 ] && freed=0
+  log_action "$target" "podman image prune -f ($n dangling)" "$freed" "dangling images only"
+  TOTAL_FREED=$(( TOTAL_FREED + freed )); ACTIONS=$(( ACTIONS + 1 ))
+}
+
 # --- argument parsing and main ------------------------------------------------
 
 validate_gb() {
@@ -410,6 +654,7 @@ validate_gb() {
 parse_args() {
   MODE="report"
   MIN_FREE_GB=15
+  ALWAYS=0
   SKIPPED=()
   local seen_mode=0
   while [ "$#" -gt 0 ]; do
@@ -425,6 +670,7 @@ parse_args() {
       --min-free-gb=*)
         validate_gb "${1#*=}" || exit 2
         MIN_FREE_GB="${1#*=}" ;;
+      --always) ALWAYS=1 ;;
       --skip)
         if [ "$#" -lt 2 ]; then echo "$TAG: --skip needs a target name" >&2; exit 2; fi
         if ! is_known_target "$2"; then
@@ -450,13 +696,13 @@ main() {
   free_gb=$(( free_bytes / 1073741824 ))
   if [ "$MODE" = apply ]; then
     umask 077
-    if [ "$free_bytes" -ge $(( MIN_FREE_GB * 1073741824 )) ]; then
+    if [ "$ALWAYS" != 1 ] && [ "$free_bytes" -ge $(( MIN_FREE_GB * 1073741824 )) ]; then
       echo "$TAG: / has ${free_gb} GB free, at or above the ${MIN_FREE_GB} GB threshold; nothing to do"
       return 0
     fi
     mkdir -p "$LOG_DIR"
     chmod 700 "$LOG_DIR"
-    say "free on /: ${free_gb} GB (below the ${MIN_FREE_GB} GB threshold); applying"
+    say "free on /: ${free_gb} GB (threshold ${MIN_FREE_GB} GB, always=$ALWAYS); applying"
   else
     say "free on /: ${free_gb} GB (apply threshold: ${MIN_FREE_GB} GB)"
   fi
@@ -470,6 +716,10 @@ main() {
       npm-cache) run_npm_cache ;;
       npx-cache) sweep_dir "$t" "$HOME/.npm/_npx" "$NPX_MAX_AGE_DAYS" 0 ;;
       user-cache) sweep_dir "$t" "$HOME/.cache" "$CACHE_MAX_AGE_DAYS" 1 ;;
+      tmp-offload) run_tmp_offload ;;
+      worktrees) run_worktrees ;;
+      podman-images) run_podman_images ;;
+      guix-generations) run_guix_generations ;;
     esac
   done
   report_external_sizes
@@ -510,8 +760,10 @@ usage() {
   cat <<'EOF'
 Usage: disk-janitor-cron-apply [--check|--dry-run]
 
-Install or verify the Kikin daily 04:40 disk-janitor run in
-/etc/cron.d/helmcortex-disk-janitor. The installer is host-gated to
+Install or verify the Kikin disk-janitor runs in
+/etc/cron.d/helmcortex-disk-janitor: the daily 04:40 routine run (--always)
+and an hourly run at :25 that acts only below the free-space threshold. Both
+share one flock, so runs never overlap. The installer is host-gated to
 kikin-kushi; --check never changes the target.
 
 Options:
@@ -563,7 +815,8 @@ cat >"$rendered" <<EOF
 # HelmCortex disk-janitor; managed by $TAG.
 SHELL=/bin/sh
 PATH=$CRON_PATH
-40 4 * * * $USER_NAME umask 077; mkdir -p $STATE_DIR && HOME=$TARGET_HOME PATH=$CRON_PATH $JANITOR --apply --min-free-gb $MIN_FREE_GB >>$STATE_DIR/cron.log 2>&1
+40 4 * * * $USER_NAME umask 077; mkdir -p $STATE_DIR && HOME=$TARGET_HOME PATH=$CRON_PATH flock -n $STATE_DIR/run.lock $JANITOR --apply --always >>$STATE_DIR/cron.log 2>&1
+25 * * * * $USER_NAME umask 077; mkdir -p $STATE_DIR && HOME=$TARGET_HOME PATH=$CRON_PATH flock -n $STATE_DIR/run.lock $JANITOR --apply --min-free-gb $MIN_FREE_GB >>$STATE_DIR/cron.log 2>&1
 EOF
 
 case "$MODE" in
@@ -648,13 +901,32 @@ class DiskJanitorTests(unittest.TestCase):
         )
         fake_npm.chmod(0o755)
         fake_guix = self.bin / "guix"
+        self.guix_log = self.root / "guix.log"
         fake_guix.write_text(
             "#!/bin/sh\n"
+            'printf "%s\\n" "$*" >> "' + str(self.root / "guix.log") + '"\n'
+            'case "$1" in package|pull) exit 0 ;; esac\n'
             'printf "/gnu/store/dead-a\\n/gnu/store/dead-b\\n"\n'
             "exit 0\n",
             encoding="utf-8",
         )
         fake_guix.chmod(0o755)
+        self.podman_log = self.root / "podman.log"
+        fake_podman = self.bin / "podman"
+        fake_podman.write_text(
+            "#!/bin/sh\n"
+            'printf "%s\\n" "$*" >> "' + str(self.podman_log) + '"\n'
+            'case "$1" in images) printf "deadbeef\\n" ;; esac\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        fake_podman.chmod(0o755)
+        self.tmproot = self.root / "tmproot"
+        self.tmproot.mkdir()
+        self.offload = self.root / "offload"
+        self.offload.mkdir()
+        self.offload_wt = self.root / "offload-worktrees"
+        self.offload_wt.mkdir()
         self.df = self.root / "df.txt"
 
     def tearDown(self) -> None:
@@ -671,6 +943,14 @@ class DiskJanitorTests(unittest.TestCase):
                 "DISK_JANITOR_GUIX_BIN": str(self.bin / "guix"),
                 # the live host's own npm/npx processes must not leak into these tests
                 "DISK_JANITOR_PGREP": "false",
+                # the routine targets never see the real /tmp, worktrees, podman or scratch disk
+                "DISK_JANITOR_TMP_ROOT": str(self.tmproot),
+                "DISK_JANITOR_OFFLOAD_ROOT": str(self.offload),
+                "DISK_JANITOR_WORKTREE_OFFLOAD_ROOT": str(self.offload_wt),
+                "DISK_JANITOR_WORKTREE_ROOT": str(self.home / "worktrees"),
+                "DISK_JANITOR_REPOS": str(self.home / "repo"),
+                "DISK_JANITOR_PODMAN_BIN": str(self.bin / "podman"),
+                "DISK_JANITOR_ALLOW_SAME_DEVICE": "1",
             }
         )
         return env
@@ -945,6 +1225,147 @@ class DiskJanitorTests(unittest.TestCase):
         self.assertEqual(log.read_bytes(), b"small")
         self.assertEqual((log_dir / "actions.log.1").read_bytes(), big)
 
+    # --- routine targets (R-0088) ---------------------------------------------
+
+    def age_tree(self, path: Path, days: float) -> None:
+        stamp = time.time() - days * DAY
+        for dirpath, dirnames, filenames in os.walk(path):
+            for name in filenames + dirnames:
+                os.utime(os.path.join(dirpath, name), (stamp, stamp), follow_symlinks=False)
+        os.utime(path, (stamp, stamp))
+
+    def git(self, cwd: Path, *args: str) -> str:
+        env = os.environ.copy()
+        env.update({"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+                    "GIT_COMMITTER_EMAIL": "t@t", "HOME": str(self.home)})
+        return subprocess.run(["git", "-C", str(cwd), *args], env=env, text=True,
+                              capture_output=True, check=True).stdout.strip()
+
+    def make_repo(self) -> Path:
+        repo = self.home / "repo"
+        repo.mkdir(parents=True)
+        self.git(repo, "init", "-q", "-b", "master")
+        (repo / "a.txt").write_text("a\n")
+        self.git(repo, "add", "a.txt")
+        self.git(repo, "commit", "-q", "-m", "base")
+        return repo
+
+    def add_worktree(self, repo: Path, name: str) -> Path:
+        wt = self.home / "worktrees" / name
+        wt.parent.mkdir(parents=True, exist_ok=True)
+        self.git(repo, "worktree", "add", "-q", "-b", "b/" + name, str(wt), "master")
+        return wt
+
+    def age_worktree(self, repo: Path, wt: Path, days: float) -> None:
+        self.age_tree(wt, days)
+        self.age_tree(repo / ".git" / "worktrees" / wt.name, days)
+
+    def test_tmp_offload_moves_only_idle_unheld_entries_with_a_manifest(self) -> None:
+        old = self.make_entry(self.tmproot, "old-build", 10, 4096)
+        young = self.make_entry(self.tmproot, "young-build", 1, 4096)
+        kept = self.make_entry(self.tmproot, "claude-1000", 30, 4096)
+        result = self.run_cleaner("--report")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("would move", result.stdout)
+        self.assertTrue(old.exists(), "report mode must change nothing")
+        result = self.run_cleaner("--apply", "--skip", "worktrees", "--skip", "guix-generations")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(old.exists())
+        self.assertTrue(young.exists())
+        self.assertTrue(kept.exists(), "session plumbing patterns are never moved")
+        moved = list(self.offload.glob("tmp-sweep-*/old-build/data.bin"))
+        self.assertEqual(len(moved), 1)
+        self.assertEqual(moved[0].read_bytes(), b"x" * 4096)
+        manifest = (self.offload / "MANIFEST.md").read_text()
+        self.assertIn(str(old), manifest)
+        self.assertIn("0 differences", manifest)
+
+    def test_tmp_offload_keeps_an_entry_holding_a_socket(self) -> None:
+        import socket
+        holder = self.make_entry(self.tmproot, "sock-dir", 10, 16)
+        sock = socket.socket(socket.AF_UNIX)
+        sock.bind(str(holder / "s"))
+        sock.close()
+        self.age_tree(holder, 10)
+        result = self.run_cleaner("--apply", "--skip", "worktrees", "--skip", "guix-generations")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((holder / "s").exists())
+        self.assertIn("socket", result.stderr)
+
+    def test_offload_refuses_a_root_on_the_root_disk_and_keeps_the_original(self) -> None:
+        old = self.make_entry(self.tmproot, "old-build", 10, 64)
+        env = self.env()
+        env["DISK_JANITOR_ALLOW_SAME_DEVICE"] = "0"
+        env["DISK_JANITOR_ROOT_DEVICE_PATH"] = str(self.root)
+        result = subprocess.run([str(CLEANER), "--apply", "--skip", "worktrees", "--skip", "guix-generations"],
+                                env=env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(old.exists())
+        self.assertIn("frees nothing", result.stderr)
+        self.assertEqual(list(self.offload.iterdir()), [])
+
+    def test_worktrees_retire_merged_clean_move_unlanded_and_keep_the_rest(self) -> None:
+        repo = self.make_repo()
+        merged = self.add_worktree(repo, "merged-clean")
+        unlanded = self.add_worktree(repo, "unlanded")
+        (unlanded / "u.txt").write_text("u\n")
+        self.git(unlanded, "add", "u.txt")
+        self.git(unlanded, "commit", "-q", "-m", "unlanded work")
+        unlanded_head = self.git(unlanded, "rev-parse", "HEAD")
+        dirty_young = self.add_worktree(repo, "dirty-young")
+        (dirty_young / "a.txt").write_text("changed\n")
+        marked = self.add_worktree(repo, "marked")
+        (marked / ".janitor-keep").write_text("")
+        for wt in (merged, marked):
+            self.age_worktree(repo, wt, 2)
+        self.age_worktree(repo, unlanded, 4)
+        result = self.run_cleaner("--report")
+        self.assertIn("would retire", result.stdout)
+        self.assertTrue(merged.exists(), "report mode must change nothing")
+        result = self.run_cleaner("--apply", "--skip", "tmp-offload", "--skip", "guix-generations")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(merged.exists())
+        self.assertEqual(self.git(repo, "branch", "--list", "b/merged-clean"), "b/merged-clean")
+        self.assertFalse(unlanded.exists())
+        dst = self.offload_wt / "unlanded"
+        self.assertEqual(self.git(dst, "rev-parse", "HEAD"), unlanded_head)
+        self.assertIn(str(dst.resolve()), self.git(repo, "worktree", "list"))
+        self.assertEqual((dst / "u.txt").read_text(), "u\n")
+        self.assertIn("B:unlanded", (self.offload / "MANIFEST.md").read_text())
+        self.assertTrue(dirty_young.exists())
+        self.assertEqual((dirty_young / "a.txt").read_text(), "changed\n")
+        self.assertTrue(marked.exists())
+
+    def test_a_merged_tree_with_uncommitted_work_is_moved_not_removed(self) -> None:
+        repo = self.make_repo()
+        wt = self.add_worktree(repo, "merged-dirty")
+        (wt / "a.txt").write_text("precious\n")
+        self.age_worktree(repo, wt, 4)
+        result = self.run_cleaner("--apply", "--skip", "tmp-offload", "--skip", "guix-generations")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.offload_wt / "merged-dirty" / "a.txt").read_text(), "precious\n")
+
+    def test_guix_generations_and_podman_run_only_on_apply(self) -> None:
+        self.run_cleaner("--report")
+        self.assertFalse(self.podman_log.exists() and "prune" in self.podman_log.read_text())
+        self.assertFalse(self.guix_log.exists() and "--delete-generations" in self.guix_log.read_text())
+        result = self.run_cleaner("--apply", "--skip", "tmp-offload", "--skip", "worktrees")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("image prune -f", self.podman_log.read_text())
+        guix = self.guix_log.read_text()
+        self.assertIn("pull --delete-generations=30d", guix)
+        self.assertIn("gc", guix.splitlines()[-1])
+
+    def test_always_applies_above_the_threshold(self) -> None:
+        old = self.make_entry(self.tmproot, "old-build", 10, 64)
+        result = self.run_cleaner("--apply", avail_kb=ABOVE_THRESHOLD_AVAIL_KB)
+        self.assertIn("nothing to do", result.stdout)
+        self.assertTrue(old.exists())
+        result = self.run_cleaner("--apply", "--always", "--skip", "worktrees", "--skip", "guix-generations",
+                                  avail_kb=ABOVE_THRESHOLD_AVAIL_KB)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(old.exists())
+
     def installer_env(self, target: Path) -> dict[str, str]:
         env = os.environ.copy()
         env.update(
@@ -968,8 +1389,10 @@ class DiskJanitorTests(unittest.TestCase):
             "# HelmCortex disk-janitor; managed by disk-janitor-cron-apply.\n"
             "SHELL=/bin/sh\n"
             "PATH=%s\n"
-            "40 4 * * * test-user umask 077; mkdir -p %s && HOME=%s PATH=%s %s --apply --min-free-gb 15 >>%s/cron.log 2>&1\n"
-            % (cron_path, state_dir, self.home, cron_path, CLEANER, state_dir)
+            "40 4 * * * test-user umask 077; mkdir -p %s && HOME=%s PATH=%s flock -n %s/run.lock %s --apply --always >>%s/cron.log 2>&1\n"
+            "25 * * * * test-user umask 077; mkdir -p %s && HOME=%s PATH=%s flock -n %s/run.lock %s --apply --min-free-gb 15 >>%s/cron.log 2>&1\n"
+            % (cron_path, state_dir, self.home, cron_path, state_dir, CLEANER, state_dir,
+               state_dir, self.home, cron_path, state_dir, CLEANER, state_dir)
         )
 
     def test_installer_check_is_non_mutating(self) -> None:
@@ -997,7 +1420,8 @@ class DiskJanitorTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, self.expected_entry())
         self.assertIn("40 4 * * *", result.stdout)
-        self.assertIn("--apply", result.stdout)
+        self.assertIn("--apply --always", result.stdout)
+        self.assertIn("25 * * * *", result.stdout)
         self.assertFalse(target.exists())
 
     def test_installer_refuses_other_hosts(self) -> None:
