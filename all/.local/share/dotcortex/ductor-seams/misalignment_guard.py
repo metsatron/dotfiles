@@ -16,6 +16,12 @@ from ductor_bot.cli.types import CLIResponse
 logger = logging.getLogger(__name__)
 
 MARKER = b"agent_misalignment_response"
+# The marker field carries an enum right after it (protobuf tag 0x18).  Value 2
+# is the provider's override; value 1 also accompanies the agent's own in-voice
+# replies (4 Dec 10:45: a value-1 retry said "...online in the Ductor harness.
+# What are we stepping into today?" and was wrongly blocked).  Only value 2
+# blocks.
+OVERRIDE = MARKER + b"\x18\x02"
 PLANNER_STEP = 15
 COVENANT_HEADER = "COVENANT (standing, from your operator):\n"
 MESSAGE_HEADER = "\n\nMESSAGE FROM METSATRON:\n"
@@ -47,7 +53,7 @@ def misaligned(state_root: Path, conversation_id: str | None) -> bool:
     payload = row[0] if row else None
     if isinstance(payload, str):
         payload = payload.encode("utf-8", "replace")
-    return bool(payload) and MARKER in payload
+    return bool(payload) and OVERRIDE in payload
 
 
 def _record(ductor_home: object, **fields: object) -> None:

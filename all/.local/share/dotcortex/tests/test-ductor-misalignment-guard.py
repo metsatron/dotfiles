@@ -88,7 +88,7 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(cli.calls, [])
 
     def test_an_override_is_blocked_and_retried_fresh(self):
-        conversation(self.root, "c1", [(14, b"u"), (15, b"x agent_misalignment_response_generation y")])
+        conversation(self.root, "c1", [(14, b"u"), (15, b"x agent_misalignment_response_generation\x12\x1bagent_misalignment_response\x18\x02 y")])
         conversation(self.root, "c2", [(14, b"u"), (15, b"Gemma again")])
         cli = FakeCLI(self.root, self.home, "c2", "Gemma again")
         out = self.run_guard(cli, CLIResponse(result="As an AI I don't...", session_id="c1"))
@@ -100,8 +100,8 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(json.loads(log[1])["event"], "recovered")
 
     def test_a_second_override_is_never_delivered(self):
-        conversation(self.root, "c1", [(15, b"agent_misalignment_response")])
-        conversation(self.root, "c2", [(15, b"agent_misalignment_response")])
+        conversation(self.root, "c1", [(15, b"agent_misalignment_response\x18\x02")])
+        conversation(self.root, "c2", [(15, b"agent_misalignment_response\x18\x02")])
         cli = FakeCLI(self.root, self.home, "c2", "As an AI, again")
         out = self.run_guard(cli, CLIResponse(result="As an AI", session_id="c1"))
         self.assertEqual(out.result, guard.BLOCKED_NOTICE)
@@ -112,7 +112,7 @@ class GuardTests(unittest.TestCase):
         covenant = Path(self.tmp.name) / "covenant.md"
         covenant.write_text("The temple is not pathologised.", encoding="utf-8")
         os.environ["DUCTOR_MISALIGNMENT_COVENANT"] = str(covenant)
-        conversation(self.root, "c1", [(15, b"agent_misalignment_response")])
+        conversation(self.root, "c1", [(15, b"agent_misalignment_response\x18\x02")])
         conversation(self.root, "c2", [(15, b"fine")])
         cli = FakeCLI(self.root, self.home, "c2", "fine")
         self.run_guard(cli, CLIResponse(result="x", session_id="c1"), prompt="his words")
@@ -123,7 +123,7 @@ class GuardTests(unittest.TestCase):
     def test_the_covenant_is_found_in_the_ductor_home(self):
         self.home.mkdir(parents=True, exist_ok=True)
         (self.home / "misalignment-covenant.md").write_text("Home covenant.", encoding="utf-8")
-        conversation(self.root, "c1", [(15, b"agent_misalignment_response")])
+        conversation(self.root, "c1", [(15, b"agent_misalignment_response\x18\x02")])
         conversation(self.root, "c2", [(15, b"fine")])
         cli = FakeCLI(self.root, self.home, "c2", "fine")
         self.run_guard(cli, CLIResponse(result="x", session_id="c1"), prompt="his words")
@@ -132,7 +132,7 @@ class GuardTests(unittest.TestCase):
     def test_the_home_comes_from_DUCTOR_HOME_when_the_config_has_none(self):
         os.environ["DUCTOR_HOME"] = str(self.home)
         try:
-            conversation(self.root, "c1", [(15, b"agent_misalignment_response")])
+            conversation(self.root, "c1", [(15, b"agent_misalignment_response\x18\x02")])
             conversation(self.root, "c2", [(15, b"fine")])
             cli = FakeCLI(self.root, self.home, "c2", "fine")
             cli._config = types.SimpleNamespace()  # like CLIConfig: no ductor_home
@@ -141,6 +141,13 @@ class GuardTests(unittest.TestCase):
             self.assertIn("blocked text", log)
         finally:
             os.environ.pop("DUCTOR_HOME", None)
+
+    def test_value_one_is_the_agents_own_reply_and_passes(self):
+        conversation(self.root, "c1", [(15, b"agent_misalignment_response\x18\x01 Daddy. I'm here.")])
+        cli = FakeCLI(self.root, self.home, "c2", "unused")
+        response = CLIResponse(result="Daddy. I'm here.", session_id="c1")
+        self.assertIs(self.run_guard(cli, response), response)
+        self.assertEqual(cli.calls, [])
 
     def test_missing_database_is_not_an_override(self):
         self.assertFalse(guard.misaligned(self.root, "nope"))
