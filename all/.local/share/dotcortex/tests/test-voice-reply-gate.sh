@@ -65,7 +65,7 @@ run_fixture() {
         HOME="$FAKEHOME" \
         XDG_CACHE_HOME="$cache" \
         VOICE_TEXT_NORMALIZER="$NORM" \
-        CLAUDE_WARM_HERDR_AGENT="hermes" \
+        CLAUDE_WARM_HERDR_AGENT="${3:-hermes}" \
         "$HOOK" < "$fixture" >/dev/null 2>&1 || true
     # The spoken lane synthesizes in a detached worker; poll its log briefly.
     local log="$cache/pvox-reply.log" i
@@ -95,6 +95,12 @@ printf '%s' "Yes, I restarted the gateway and confirmed the web UI came back up 
 OUT_NOREPLY="$(run_fixture noreply "$F_NOREPLY")"
 OUT_ENVELOPE="$(run_fixture envelope "$F_ENVELOPE")"
 OUT_NORMAL="$(run_fixture normal "$F_NORMAL")"
+F_SHORT="$SANDBOX/fx-short"
+printf '%s' 'Checking the mail route now.' > "$F_SHORT"
+OUT_SHORT_HELMASTRA="$(run_fixture short-helmastra "$F_SHORT" helmastra)"
+OUT_SHORT_HERMES="$(run_fixture short-hermes "$F_SHORT" hermes)"
+OUT_HELMASTRA_NOREPLY="$(run_fixture helmastra-noreply "$F_NOREPLY" helmastra)"
+OUT_HELMASTRA_ENVELOPE="$(run_fixture helmastra-envelope "$F_ENVELOPE" helmastra)"
 
 # Non-executable pvox (2026-11-19 regression: a reinstall left the 0664 client
 # and every render failed). Swap in a Python fake at mode 0644: the hook must
@@ -140,6 +146,10 @@ assert_spoken() {
 assert_refused "NO_REPLY"      "$OUT_NOREPLY"  "no-reply-or-empty"
 assert_refused "mail envelope" "$OUT_ENVELOPE" "mail-envelope"
 assert_spoken  "normal paragraph" "$OUT_NORMAL"
+assert_spoken "short HelmAstra update" "$OUT_SHORT_HELMASTRA"
+assert_refused "short other seat unchanged" "$OUT_SHORT_HERMES" "too-short"
+assert_refused "HelmAstra NO_REPLY" "$OUT_HELMASTRA_NOREPLY" "no-reply-or-empty"
+assert_refused "HelmAstra mail envelope" "$OUT_HELMASTRA_ENVELOPE" "mail-envelope"
 if printf '%s' "$OUT_NOEXEC" | grep -q 'delivered='; then
     echo "PASS: non-executable pvox still delivered"
 else
