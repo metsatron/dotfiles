@@ -59,15 +59,18 @@ class NormalizerTests(unittest.TestCase):
         self.assertNotIn("`", spoken)
         self.assertNotIn("*", spoken)
 
-    def test_long_fence_is_omitted_and_short_fence_is_kept(self):
+    def test_every_fence_is_omitted_whatever_its_length(self):
         long_block = "before\n```python\n" + ("print('too long')\n" * 80) + "```\nafter"
         spoken = self.normalize(long_block)
         self.assertIn("before", spoken)
         self.assertIn("code block omitted", spoken)
         self.assertIn("after", spoken)
         self.assertNotIn("too long", spoken)
-        short = self.normalize("```python\nprint('kept')\n```")
-        self.assertIn("print('kept')", short)
+        short = self.normalize("run this:\n```\nsudo ls -l /home/x/.env\n```\ndone")
+        self.assertIn("code block omitted", short)
+        self.assertNotIn("sudo", short)
+        self.assertIn("run this", short)
+        self.assertIn("done", short)
         self.assertNotIn("`", short)
 
     def test_identifiers_keep_internal_underscores_and_forbidden_symbols_never_survive(self):
