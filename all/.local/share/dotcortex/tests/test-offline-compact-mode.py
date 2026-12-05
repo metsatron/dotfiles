@@ -3338,7 +3338,7 @@ class CapacityTriggerTests(AlarmLeakGuard):
             owner.usage_limit_until=None
             owner.cache_idle_seconds=3300
             owner.transcript_gate_active=lambda:False
-            owner._offline_compact_trigger=lambda:(True,"size-trigger")
+            owner._offline_compact_trigger=lambda manual=False:(True,"size-trigger")
             owner._offline_idle_age=lambda:10.0
             events=[]
             owner._guard_offline=lambda event,**kw:events.append(event)
@@ -4393,6 +4393,211 @@ class BeforeStopFailureRemovesInstalledCopy(AlarmLeakGuard):
         self.assertTrue(events)
         self.assertIn("veto", events[-1])
         self.assertEqual(events[-1]["veto"], "queued-input")
+
+
+class CompactionBusyTests(unittest.TestCase):
+    """What holds a requested pass: genuine work, never a background shell."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "claude_warm_busy_tests")
+
+    def owner(self, **overrides):
+        base = dict(compacting=False, turn_open=False, status="idle",
+                    activity_only_active=False, transcript_path=None)
+        base.update(overrides)
+        return types.SimpleNamespace(**base)
+
+    def test_busy_waits_background_does_not(self):
+        warm = self.warm
+        self.assertEqual(warm.compaction_busy(self.owner(turn_open=True)), "turn-open")
+        self.assertEqual(warm.compaction_busy(self.owner(status="active")), "session-active")
+        self.assertIsNone(warm.compaction_busy(self.owner(status="active", activity_only_active=True)))
+        self.assertEqual(warm.compaction_busy(self.owner(compacting=True)), "already-compacting")
+
+    def test_an_open_tool_use_holds_a_requested_pass(self):
+        warm = self.warm
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name) / "session.jsonl"
+            record = {"type": "assistant", "sessionId": SESSION, "message": {"content": [
+                {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}]}}
+            path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+            owner = self.owner(transcript_path=str(path))
+            self.assertEqual(warm.compaction_busy(owner, time.time()), "tool-use-open")
+
+class NoCountdownTests(AlarmLeakGuard):
+    """R-0093: compaction follows real idle; nothing counts down while in use."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "claude_warm_no_countdown")
+
+    def setUp(self):
+        super().setUp()
+        self.directory = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.directory.name)
+        self.harnesses = []
+
+    def tearDown(self):
+        for harness in self.harnesses:
+            harness.close()
+        self.directory.cleanup()
+
+    def seat(self, *, outcome="landed"):
+        warm = self.warm
+        harness = Harness(
+            warm, self.tmp / ("h%d" % len(self.harnesses)), mode="deterministic"
+        )
+        self.harnesses.append(harness)
+        obj = harness.obj
+        # real implementations the fixture fakes; only the run dir and state
+        # writes stay local to the test
+        obj._refresh_cache_policy_for_action = (
+            lambda: warm.Supervisor._refresh_cache_policy_for_action(obj)
+        )
+        obj._idle_window_open = lambda: warm.Supervisor._idle_window_open(obj)
+        obj._injection_idle_boundary = lambda purpose: obj.last_normal_stop or 1.0
+        obj.cache_policy = {"mode": "fallback"}
+        obj.calls = []
+        obj.manual_flags = []
+        obj.socket_path = str(self.tmp / "ctl.sock")
+        obj.channel_specs = ()
+        obj.state = lambda: {}  # the control reply's state block is not under test
+
+        def attempt_pass(manual=False):
+            # the trigger is real; the pass itself is replaced by its verdict
+            obj.manual_flags.append(manual)
+            due, reason = obj._offline_compact_trigger(manual=manual)
+            obj.calls.append((due, reason))
+            return (outcome, "test") if due else ("not-due", reason)
+
+        obj._offline_compact_attempt = attempt_pass
+        return harness
+
+    def used_seat(self, *, idle_age):
+        """A seat launched long ago, many turns since, last turn idle_age ago."""
+        harness = self.seat()
+        obj = harness.obj
+        obj.cache_idle_seconds = 3300
+        obj.last_normal_stop = time.time() - idle_age
+        obj.timer_deadline = None
+        obj.timer_kind = "compact"
+        return harness
+
+    def test_a_seat_in_use_is_never_compacted_however_long_it_has_run(self):
+        obj = self.used_seat(idle_age=61.0).obj
+        due, reason = obj._offline_compact_trigger()
+        self.assertEqual((due, reason), (False, "cache-warm"))
+
+    def test_every_new_turn_restarts_the_whole_wait(self):
+        warm = self.warm
+        fake = types.SimpleNamespace(
+            enabled=True, dirty=True, status="idle", compacting=False,
+            pid=os.getpid(), transcript_quiescence_deadline=None,
+            recovery_pending=False, cache_profile="long", cache_idle_seconds=3300,
+            cache_ttl_seconds=3600, cache_policy={"mode": "fallback"},
+            current_model=None, channel="claude-fake", timer_generation=0,
+            _read_snapshot=lambda: ({}, None),
+            _guard_log=lambda event, **fields: None,
+            _debug=lambda message: None, _write_state=lambda: None,
+        )
+        real_now, clock = warm.now, [1_000_000.0]
+        warm.now = lambda: clock[0]
+        try:
+            for turn in range(20):            # ten hours of steady work
+                clock[0] += 1800.0
+                fake.last_normal_stop, fake.timer_deadline = clock[0], None
+                warm.Supervisor.arm(fake)
+                self.assertGreater(fake.timer_deadline, clock[0] + 3000, turn)
+        finally:
+            warm.now = real_now
+
+    def test_a_countdown_left_on_disk_by_the_old_code_is_never_read(self):
+        for name in ("compact_latch_arm", "compact_latch_note_failure"):
+            self.assertFalse(hasattr(self.warm, name), name)
+        for name in ("_load_compact_latch", "_save_compact_latch"):
+            self.assertFalse(hasattr(self.warm.Supervisor, name), name)
+
+    def test_a_seat_idle_past_the_window_is_due(self):
+        obj = self.used_seat(idle_age=3400.0).obj
+        due, reason = obj._offline_compact_trigger()
+        self.assertEqual((due, reason), (True, "cache-cold"))
+
+    def warm_seat(self):
+        """A seat whose cache window has NOT elapsed."""
+        harness = self.seat()
+        obj = harness.obj
+        obj.cache_idle_seconds = 3600  # warm: the idle wait is still ahead
+        obj.last_normal_stop = time.time() - 5.0
+        obj.timer_deadline = None
+        return harness
+
+    def test_manual_runs_on_a_warm_cache_and_the_timer_still_waits(self):
+        harness = self.warm_seat()
+        obj = harness.obj
+        # the timer-driven pass is not due yet: the policy refresh re-arms the
+        # timer and returns before the pass, which is the 10/55 wait itself
+        self.assertFalse(
+            obj.attempt(expected_generation=obj.timer_generation,
+                        command="/compact", purpose="compact")
+        )
+        self.assertEqual(obj.calls, [])
+        self.assertIsNotNone(obj.timer_deadline)
+        # a person asking for it now skips the wait, not the pass
+        self.assertTrue(
+            obj.attempt(expected_generation=obj.timer_generation,
+                        command="/compact", purpose="compact", manual=True)
+        )
+        self.assertEqual(obj.calls[-1], (True, "manual"))
+        self.assertTrue(obj.manual_flags[-1])
+
+    def test_the_control_trigger_is_manual_and_the_reason_says_so(self):
+        harness = self.warm_seat()
+        obj = harness.obj
+        reply = obj._handle_control(
+            {"kind": "control", "channel": obj.channel, "command": "trigger"}
+        )
+        self.assertTrue(reply.get("ok"), reply)
+        self.assertEqual(obj.calls[-1], (True, "manual"))
+        self.assertTrue(obj.manual_flags[-1])
+
+    def test_manual_still_refuses_a_genuinely_busy_seat(self):
+        """The busy read is real here, not the stubbed pass verdict."""
+        with self.subTest(busy="open turn"):
+            harness = self.warm_seat()
+            obj = harness.obj
+            obj.turn_open = True
+            outcome, reason = self.warm.Supervisor._offline_compact_pass(obj, manual=True)
+            self.assertEqual((outcome, reason), ("refused", "turn-open"))
+        with self.subTest(busy="unanswered tool"):
+            harness = self.warm_seat()
+            obj = harness.obj
+            record = {"type": "assistant", "sessionId": SESSION,
+                      "message": {"content": [
+                          {"type": "tool_use", "id": "toolu_manual",
+                           "name": "Bash", "input": {}}]}}
+            obj.transcript_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+            outcome, reason = self.warm.Supervisor._offline_compact_pass(obj, manual=True)
+            self.assertEqual((outcome, reason), ("refused", "tool-use-open"))
+
+    def test_the_due_rule_takes_manual_but_never_over_a_live_turn(self):
+        due = self.warm.offline_compact_due
+        self.assertEqual(
+            due(status="idle", idle_age=10, cache_idle_seconds=3300,
+                usage_limited=False, manual=True),
+            (True, "manual"),
+        )
+        self.assertEqual(
+            due(status="active", idle_age=10, cache_idle_seconds=3300,
+                usage_limited=False, manual=True),
+            (False, "seat-active"),
+        )
+        # without the flag the same inputs still wait for the window
+        self.assertEqual(
+            due(status="idle", idle_age=10, cache_idle_seconds=3300,
+                usage_limited=False),
+            (False, "cache-warm"),
+        )
 
 
 if __name__ == "__main__":

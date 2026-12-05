@@ -135,6 +135,9 @@ TRANSCRIPT_INTERNAL_TYPES = frozenset(
         "api-request",
         "api-request-blob",
         "api-request-shape",
+        # Joined the same family on 2026-12-05: unlisted, each row latched the
+        # transcript gate and the seat refused every MailCortex wake.
+        "api-request-route",
         "agent-name",
         "dev-mods",
         "cost-state",
@@ -152,6 +155,12 @@ TRANSCRIPT_INTERNAL_TYPES = frozenset(
         # Claude seat (Fable, Telegram 12569; Admiral 12576).
         "data-flow-records",
         "derived-from",
+        # 2026-12-06 (Claude Code 2.1.337): written when a resumed session's
+        # event records are incomplete -- type, sessionId, numeric codes and
+        # sometimes a "[collapsed N ...]" placeholder.  Not a turn.  Unknown, it
+        # latched the transcript gate for up to an hour after a relaunch, which
+        # refuses MailCortex wakes and idle compaction (Telegram 12646).
+        "data-flow-incomplete",
     }
 )
 COMPACTION_FAILURE_MARKER = "not enough messages"
@@ -400,7 +409,13 @@ def transcript_entry_classification(entry: object) -> str:
         return "unknown"
     entry_type = entry.get("type")
     if entry_type == "user":
-        if entry.get("isMeta") is True or entry.get("isSidechain") is True:
+        # queueTranscriptOnly is a harness notice written to the transcript
+        # only (a dead background task, reported on resume): no turn starts.
+        # Read as a turn it cleared MailCortex startup readiness one second
+        # after it was armed, so a relaunched seat admitted no mail at all
+        # (Auryn 04:11, Fable 05:10, 6 Dec).
+        if (entry.get("isMeta") is True or entry.get("isSidechain") is True
+                or entry.get("queueTranscriptOnly") is True):
             return "internal-user-metadata"
         return "user-turn"
     if entry_type == "assistant":
@@ -595,11 +610,21 @@ OFFLINE_COMPACT_FOLD_PROSE = env_int("CLAUDE_IDLE_COMPACT_FOLD_PROSE", 1, 0)
 # CLAUDE_IDLE_COMPACT_STRATEGY; any other value keeps "fold".
 # Default "index" on every seat (Telegram 13057: "I do want it on all the
 # seats"): the conversation stays, tool calls go, the whole session is indexed.
-OFFLINE_COMPACT_STRATEGY = (
-    os.environ.get("CLAUDE_IDLE_COMPACT_STRATEGY", "index").strip().lower()
-)
-if OFFLINE_COMPACT_STRATEGY not in {"fold", "page", "index"}:
-    OFFLINE_COMPACT_STRATEGY = "index"
+# An unknown value fails loud (Bunta's review, MUST FIX 2): a typo must never
+# silently select a path.  The strategy is None and every offline pass refuses
+# with the error until the setting is corrected.
+def offline_compact_strategy(raw):
+    value = (raw if raw is not None else "index").strip().lower() or "index"
+    if value in {"fold", "page", "index"}:
+        return value, None
+    return None, ("unknown CLAUDE_IDLE_COMPACT_STRATEGY %r: offline compaction refuses "
+                  "rather than guess (fold, page or index)" % raw)
+
+
+OFFLINE_COMPACT_STRATEGY, OFFLINE_COMPACT_STRATEGY_ERROR = offline_compact_strategy(
+    os.environ.get("CLAUDE_IDLE_COMPACT_STRATEGY"))
+if OFFLINE_COMPACT_STRATEGY_ERROR:
+    print("claude-warm: " + OFFLINE_COMPACT_STRATEGY_ERROR, file=sys.stderr)
 OFFLINE_COMPACT_PAGE_FILL = env_float("CLAUDE_IDLE_COMPACT_PAGE_FILL", 0.5, 0.05)
 OFFLINE_COMPACT_STOP_GRACE_SECONDS = env_float(
     "CLAUDE_IDLE_COMPACT_STOP_GRACE_SECONDS", 5.0, 0.1
@@ -640,6 +665,7 @@ def offline_compact_due(
     usage_limited: bool,
     current_tokens: int | None = None,
     context_window_tokens: int | None = None,
+    manual: bool = False,
 ) -> tuple[bool, str]:
     """Is the deterministic pass due?  Delegated to compaction_settings.py (D4b
     size trigger included); without the lib the cold-boundary rule alone runs."""
@@ -652,11 +678,14 @@ def offline_compact_due(
             usage_limited=usage_limited,
             current_tokens=current_tokens,
             context_window_tokens=context_window_tokens,
+            manual=manual,
         )
     if status == "active":
         return False, "seat-active"
     if usage_limited:
         return True, "usage-limited"
+    if manual:
+        return True, "manual"
     if idle_age is None or cache_idle_seconds is None:
         return True, "cache-unmeasured"
     if idle_age < cache_idle_seconds:
@@ -670,6 +699,30 @@ def compact_deadline(anchor: float, cache_idle_seconds: float) -> float:
     seat's last turn ended -- and never later than the measured cache
     boundary."""
     return anchor + min(cache_idle_seconds, CACHE_WINDOW_COMPACT_SECONDS)
+
+
+def compaction_busy(owner: object, at: float | None = None) -> str | None:
+    """Why a requested pass must wait, or None to run now.
+
+    Busy means an open turn, a tool_use with no result, or a recent subagent
+    write.  Background shells and notifications are not busy.
+    """
+    if getattr(owner, "compacting", False):
+        return "already-compacting"
+    if getattr(owner, "turn_open", False):
+        return "turn-open"
+    if getattr(owner, "status", None) == "active" and not getattr(owner, "activity_only_active", False):
+        return "session-active"
+    transcript = getattr(owner, "transcript_path", None)
+    if transcript:
+        path = pathlib.Path(transcript)
+        if transcript_has_open_tool_use(path):
+            return "tool-use-open"
+        sidechain = newest_sidechain_write(path)
+        moment = now() if at is None else at
+        if sidechain is not None and moment - sidechain < TRANSCRIPT_TURN_QUIET_MINUTES * 60:
+            return "subagent-writing"
+    return None
 
 
 def compaction_mode() -> str:
@@ -2091,12 +2144,17 @@ def dialog_cue_legend(visible):
     return None
 
 
-def _dialog_owner_busy(owner):
+def _dialog_owner_busy(owner, dialog_id=None):
+    allowed = {"active", "idle"}
+    if dialog_id == "resume-conversation":
+        # This prompt only ever appears at launch.  Refusing it there left it to
+        # a person, whose Enter then vetoed startup readiness until a message.
+        allowed.add("starting")
     return bool(getattr(owner, "compacting", False)
                 or getattr(owner, "recovery_pending", False)
                 or getattr(owner, "recovery_awaiting", False)
                 or getattr(owner, "mailcortex_input_dirty", True)
-                or getattr(owner, "status", None) not in {"active", "idle"})
+                or getattr(owner, "status", None) not in allowed)
 
 
 def dismiss_expired_dialog(owner, timer, dialog, read_screen, now, ledger_write):
@@ -2120,11 +2178,11 @@ def dismiss_expired_dialog(owner, timer, dialog, read_screen, now, ledger_write)
             if not all(callable(guard) for guard in (pending, barrier, drain)):
                 timer.clear()
                 return False
-            if _dialog_owner_busy(owner) or pending():
+            if _dialog_owner_busy(owner, dialog.dialog_id) or pending():
                 timer.clear()
                 return False
             with barrier():
-                if drain() or _dialog_owner_busy(owner) or pending():
+                if drain() or _dialog_owner_busy(owner, dialog.dialog_id) or pending():
                     timer.clear()
                     return False
                 visible = read_screen()
@@ -2134,7 +2192,7 @@ def dismiss_expired_dialog(owner, timer, dialog, read_screen, now, ledger_write)
                 fd = owner.master_fd
                 if os.get_blocking(fd):
                     raise ValueError("PTY dismiss requires a nonblocking owner descriptor")
-                if drain() or _dialog_owner_busy(owner) or pending():
+                if drain() or _dialog_owner_busy(owner, dialog.dialog_id) or pending():
                     timer.clear()
                     return False
                 if os.write(fd, dialog.dismiss_key) != len(dialog.dismiss_key):
@@ -4688,9 +4746,12 @@ class Supervisor:
             self.starting_seen_at = None
             self.starting_stall_alerted = False
             return
-        if getattr(self, "mailcortex_admission_lock", None) is None:
+        if not callable(getattr(self, "_mailcortex_poll_screen", None)):
             # A plain seat stays at starting until its first turn and refuses
             # nothing; only a MailCortex seat turns wakes away while starting.
+            # The admission LOCK is no test of that: plain claude-warm creates
+            # it too, for the PTY hold, and paged a healthy plain seat as stuck
+            # (Haiku, 6 Dec 05:06).
             return
         current = monotonic()
         seen = getattr(self, "starting_seen_at", None)
@@ -5074,7 +5135,7 @@ class Supervisor:
         anchor = self._idle_anchor()
         return None if anchor is None else max(0.0, now() - anchor)
 
-    def _offline_compact_trigger(self) -> tuple[bool, str]:
+    def _offline_compact_trigger(self, manual: bool = False) -> tuple[bool, str]:
         """Ask the cold-boundary rule whether this pass is due, and say why."""
         cache_idle = getattr(self, "cache_idle_seconds", None)
         if cache_idle is None:
@@ -5103,6 +5164,7 @@ class Supervisor:
             usage_limited=usage_limited,
             current_tokens=self.current_tokens,
             context_window_tokens=getattr(self, "current_context_window_tokens", None),
+            manual=manual,
         )
 
     def _infer_scope(self) -> str:
@@ -5179,19 +5241,19 @@ class Supervisor:
         self.harness_baseline_cache = report
         return report
 
-    def _offline_compact_attempt(self) -> tuple[str, str | None]:
+    def _offline_compact_attempt(self, manual: bool = False) -> tuple[str, str | None]:
         """Round 13 (R-0070, Telegram 11456): an under-ceiling pass leaves no
         run dir behind -- its transcript copy is deleted, so a seat that is
         already small never accumulates copies.  A FAILED pass keeps its run
         dir: the report and archive are the evidence the alarm points at."""
-        outcome, reason = Supervisor._offline_compact_pass(self)
+        outcome, reason = Supervisor._offline_compact_pass(self, manual=manual)
         run_dir = getattr(self, "_run_dir", None)
         self._run_dir = None
         if outcome == "not-needed" and run_dir is not None:
             shutil.rmtree(run_dir, ignore_errors=True)
         return outcome, reason
 
-    def _offline_compact_pass(self) -> tuple[str, str | None]:
+    def _offline_compact_pass(self, manual: bool = False) -> tuple[str, str | None]:
         """Replace one /compact injection with a local pass over a transcript copy.
 
         Returns (outcome, reason) with outcome in {"landed", "refused", "not-due",
@@ -5235,6 +5297,12 @@ class Supervisor:
             return "refused", "already-running"
         if not self.enabled:
             return "refused", "session-disabled"
+        if manual:
+            # A person asked for the pass now: skip the WAIT, never the busy
+            # read (an open turn, an unanswered tool_use, a writing subagent).
+            busy = compaction_busy(self)
+            if busy is not None:
+                return "refused", busy
         # Round 7: idle is the Stop boundary plus the safety checks, NOT
         # background work.  A seat marked active only by non-turn activity
         # (a background task's Notification) is still idle here; a genuinely
@@ -5257,7 +5325,7 @@ class Supervisor:
         # the trigger.  R-0032 makes the cold cache boundary the trigger, below.
         if self.current_tokens is not None and self.current_tokens < MIN_TOKENS:
             return "refused", "below-token-threshold"
-        due, trigger = self._offline_compact_trigger()
+        due, trigger = self._offline_compact_trigger(manual=manual)
         self._guard_offline(
             "trigger",
             due=due,
@@ -5308,7 +5376,10 @@ class Supervisor:
         out_path = workdir / "compacted.jsonl"
         harness = self.harness_baseline()
         try:
-            if OFFLINE_COMPACT_STRATEGY == "index" and hasattr(module, "index_fold"):
+            if OFFLINE_COMPACT_STRATEGY is None:
+                result = module.CompactResult(False, "unknown-strategy",
+                                              {"error": OFFLINE_COMPACT_STRATEGY_ERROR})
+            elif OFFLINE_COMPACT_STRATEGY == "index" and hasattr(module, "index_fold"):
                 result = module.index_fold(
                     copy_path,
                     out_path,
@@ -5889,6 +5960,7 @@ class Supervisor:
         expected_generation: int | None = None,
         command: str = "/compact",
         purpose: str = "compact",
+        manual: bool = False,
     ) -> bool:
         """Run the final gate and inject one validated command through the PTY."""
         if expected_generation is not None and expected_generation != self.timer_generation:
@@ -5919,8 +5991,13 @@ class Supervisor:
                 self._debug(f"retry-refused:{reason} channel={short_id(self.channel)}")
                 self._write_state()
                 return False
-        if (purpose == "compact" and expected_generation is not None
+        if (purpose == "compact" and not manual and expected_generation is not None
                 and not self._refresh_cache_policy_for_action()):
+            # A MANUAL pass does not pass through the policy refresh: the
+            # refresh exists to stop a STALE AUTOMATIC decision from firing
+            # early, and a person asking now has no automatic decision left to
+            # correct.  It would also re-arm the timer and return False, which
+            # is exactly the 10/55 wait a manual run is allowed to skip.
             return False
         # Deterministic mode replaces THIS injection, not the trigger: the same
         # Stop-driven funnel calls in, and no /compact ever reaches the PTY.
@@ -5934,7 +6011,7 @@ class Supervisor:
             size_settings = _compaction_settings_module()
             if size_settings is not None and size_settings.size_due(self):
                 self.offline_size_attempt_epoch = (self.session_id, getattr(self, "completed_turn_epoch", None))
-            outcome, offline_reason = self._offline_compact_attempt()
+            outcome, offline_reason = self._offline_compact_attempt(manual=manual)
             if outcome == "landed":
                 return True
             if outcome == "not-due":
@@ -6580,7 +6657,7 @@ class Supervisor:
         elif command == "cancel":
             self._abort_recovery("manual-cancel")
         elif command == "trigger":
-            success = self.attempt()
+            success = self.attempt(manual=True)
             self._write_state()
             return {"ok": success, "state": self.state()}
         elif command == "inject":
@@ -6588,7 +6665,9 @@ class Supervisor:
             if not validate_inject_command(text, self.watched_servers, self.recovery_command):
                 return {"ok": False, "error": "inject-command-refused", "state": self.state()}
             purpose = "compact" if text == "/compact" else "manual"
-            success = self.attempt(command=text, purpose=purpose)
+            success = self.attempt(
+                command=text, purpose=purpose, manual=(purpose == "compact")
+            )
             self._write_state()
             return {"ok": success, "state": self.state()}
         self._write_state()

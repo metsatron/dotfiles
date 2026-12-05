@@ -383,6 +383,9 @@ TRANSCRIPT_INTERNAL_TYPES = frozenset(
         "api-request",
         "api-request-blob",
         "api-request-shape",
+        # Joined the same family on 2026-12-05: unlisted, each row latched the
+        # transcript gate and the seat refused every MailCortex wake.
+        "api-request-route",
         "agent-name",
         "dev-mods",
         "cost-state",
@@ -400,6 +403,12 @@ TRANSCRIPT_INTERNAL_TYPES = frozenset(
         # Claude seat (Fable, Telegram 12569; Admiral 12576).
         "data-flow-records",
         "derived-from",
+        # 2026-12-06 (Claude Code 2.1.337): written when a resumed session's
+        # event records are incomplete -- type, sessionId, numeric codes and
+        # sometimes a "[collapsed N ...]" placeholder.  Not a turn.  Unknown, it
+        # latched the transcript gate for up to an hour after a relaunch, which
+        # refuses MailCortex wakes and idle compaction (Telegram 12646).
+        "data-flow-incomplete",
     }
 )
 COMPACTION_FAILURE_MARKER = "not enough messages"
@@ -648,7 +657,13 @@ def transcript_entry_classification(entry: object) -> str:
         return "unknown"
     entry_type = entry.get("type")
     if entry_type == "user":
-        if entry.get("isMeta") is True or entry.get("isSidechain") is True:
+        # queueTranscriptOnly is a harness notice written to the transcript
+        # only (a dead background task, reported on resume): no turn starts.
+        # Read as a turn it cleared MailCortex startup readiness one second
+        # after it was armed, so a relaunched seat admitted no mail at all
+        # (Auryn 04:11, Fable 05:10, 6 Dec).
+        if (entry.get("isMeta") is True or entry.get("isSidechain") is True
+                or entry.get("queueTranscriptOnly") is True):
             return "internal-user-metadata"
         return "user-turn"
     if entry_type == "assistant":
@@ -843,11 +858,21 @@ OFFLINE_COMPACT_FOLD_PROSE = env_int("CLAUDE_IDLE_COMPACT_FOLD_PROSE", 1, 0)
 # CLAUDE_IDLE_COMPACT_STRATEGY; any other value keeps "fold".
 # Default "index" on every seat (Telegram 13057: "I do want it on all the
 # seats"): the conversation stays, tool calls go, the whole session is indexed.
-OFFLINE_COMPACT_STRATEGY = (
-    os.environ.get("CLAUDE_IDLE_COMPACT_STRATEGY", "index").strip().lower()
-)
-if OFFLINE_COMPACT_STRATEGY not in {"fold", "page", "index"}:
-    OFFLINE_COMPACT_STRATEGY = "index"
+# An unknown value fails loud (Bunta's review, MUST FIX 2): a typo must never
+# silently select a path.  The strategy is None and every offline pass refuses
+# with the error until the setting is corrected.
+def offline_compact_strategy(raw):
+    value = (raw if raw is not None else "index").strip().lower() or "index"
+    if value in {"fold", "page", "index"}:
+        return value, None
+    return None, ("unknown CLAUDE_IDLE_COMPACT_STRATEGY %r: offline compaction refuses "
+                  "rather than guess (fold, page or index)" % raw)
+
+
+OFFLINE_COMPACT_STRATEGY, OFFLINE_COMPACT_STRATEGY_ERROR = offline_compact_strategy(
+    os.environ.get("CLAUDE_IDLE_COMPACT_STRATEGY"))
+if OFFLINE_COMPACT_STRATEGY_ERROR:
+    print("claude-warm: " + OFFLINE_COMPACT_STRATEGY_ERROR, file=sys.stderr)
 OFFLINE_COMPACT_PAGE_FILL = env_float("CLAUDE_IDLE_COMPACT_PAGE_FILL", 0.5, 0.05)
 OFFLINE_COMPACT_STOP_GRACE_SECONDS = env_float(
     "CLAUDE_IDLE_COMPACT_STOP_GRACE_SECONDS", 5.0, 0.1
@@ -888,6 +913,7 @@ def offline_compact_due(
     usage_limited: bool,
     current_tokens: int | None = None,
     context_window_tokens: int | None = None,
+    manual: bool = False,
 ) -> tuple[bool, str]:
     """Is the deterministic pass due?  Delegated to compaction_settings.py (D4b
     size trigger included); without the lib the cold-boundary rule alone runs."""
@@ -900,11 +926,14 @@ def offline_compact_due(
             usage_limited=usage_limited,
             current_tokens=current_tokens,
             context_window_tokens=context_window_tokens,
+            manual=manual,
         )
     if status == "active":
         return False, "seat-active"
     if usage_limited:
         return True, "usage-limited"
+    if manual:
+        return True, "manual"
     if idle_age is None or cache_idle_seconds is None:
         return True, "cache-unmeasured"
     if idle_age < cache_idle_seconds:
@@ -918,6 +947,30 @@ def compact_deadline(anchor: float, cache_idle_seconds: float) -> float:
     seat's last turn ended -- and never later than the measured cache
     boundary."""
     return anchor + min(cache_idle_seconds, CACHE_WINDOW_COMPACT_SECONDS)
+
+
+def compaction_busy(owner: object, at: float | None = None) -> str | None:
+    """Why a requested pass must wait, or None to run now.
+
+    Busy means an open turn, a tool_use with no result, or a recent subagent
+    write.  Background shells and notifications are not busy.
+    """
+    if getattr(owner, "compacting", False):
+        return "already-compacting"
+    if getattr(owner, "turn_open", False):
+        return "turn-open"
+    if getattr(owner, "status", None) == "active" and not getattr(owner, "activity_only_active", False):
+        return "session-active"
+    transcript = getattr(owner, "transcript_path", None)
+    if transcript:
+        path = pathlib.Path(transcript)
+        if transcript_has_open_tool_use(path):
+            return "tool-use-open"
+        sidechain = newest_sidechain_write(path)
+        moment = now() if at is None else at
+        if sidechain is not None and moment - sidechain < TRANSCRIPT_TURN_QUIET_MINUTES * 60:
+            return "subagent-writing"
+    return None
 
 
 def compaction_mode() -> str:
@@ -2346,12 +2399,17 @@ def dialog_cue_legend(visible):
     return None
 
 
-def _dialog_owner_busy(owner):
+def _dialog_owner_busy(owner, dialog_id=None):
+    allowed = {"active", "idle"}
+    if dialog_id == "resume-conversation":
+        # This prompt only ever appears at launch.  Refusing it there left it to
+        # a person, whose Enter then vetoed startup readiness until a message.
+        allowed.add("starting")
     return bool(getattr(owner, "compacting", False)
                 or getattr(owner, "recovery_pending", False)
                 or getattr(owner, "recovery_awaiting", False)
                 or getattr(owner, "mailcortex_input_dirty", True)
-                or getattr(owner, "status", None) not in {"active", "idle"})
+                or getattr(owner, "status", None) not in allowed)
 
 
 def dismiss_expired_dialog(owner, timer, dialog, read_screen, now, ledger_write):
@@ -2375,11 +2433,11 @@ def dismiss_expired_dialog(owner, timer, dialog, read_screen, now, ledger_write)
             if not all(callable(guard) for guard in (pending, barrier, drain)):
                 timer.clear()
                 return False
-            if _dialog_owner_busy(owner) or pending():
+            if _dialog_owner_busy(owner, dialog.dialog_id) or pending():
                 timer.clear()
                 return False
             with barrier():
-                if drain() or _dialog_owner_busy(owner) or pending():
+                if drain() or _dialog_owner_busy(owner, dialog.dialog_id) or pending():
                     timer.clear()
                     return False
                 visible = read_screen()
@@ -2389,7 +2447,7 @@ def dismiss_expired_dialog(owner, timer, dialog, read_screen, now, ledger_write)
                 fd = owner.master_fd
                 if os.get_blocking(fd):
                     raise ValueError("PTY dismiss requires a nonblocking owner descriptor")
-                if drain() or _dialog_owner_busy(owner) or pending():
+                if drain() or _dialog_owner_busy(owner, dialog.dialog_id) or pending():
                     timer.clear()
                     return False
                 if os.write(fd, dialog.dismiss_key) != len(dialog.dismiss_key):
@@ -4950,9 +5008,12 @@ class Supervisor:
             self.starting_seen_at = None
             self.starting_stall_alerted = False
             return
-        if getattr(self, "mailcortex_admission_lock", None) is None:
+        if not callable(getattr(self, "_mailcortex_poll_screen", None)):
             # A plain seat stays at starting until its first turn and refuses
             # nothing; only a MailCortex seat turns wakes away while starting.
+            # The admission LOCK is no test of that: plain claude-warm creates
+            # it too, for the PTY hold, and paged a healthy plain seat as stuck
+            # (Haiku, 6 Dec 05:06).
             return
         current = monotonic()
         seen = getattr(self, "starting_seen_at", None)
@@ -5339,7 +5400,7 @@ class Supervisor:
         anchor = self._idle_anchor()
         return None if anchor is None else max(0.0, now() - anchor)
 
-    def _offline_compact_trigger(self) -> tuple[bool, str]:
+    def _offline_compact_trigger(self, manual: bool = False) -> tuple[bool, str]:
         """Ask the cold-boundary rule whether this pass is due, and say why."""
         cache_idle = getattr(self, "cache_idle_seconds", None)
         if cache_idle is None:
@@ -5368,6 +5429,7 @@ class Supervisor:
             usage_limited=usage_limited,
             current_tokens=self.current_tokens,
             context_window_tokens=getattr(self, "current_context_window_tokens", None),
+            manual=manual,
         )
 
     def _infer_scope(self) -> str:
@@ -5444,19 +5506,19 @@ class Supervisor:
         self.harness_baseline_cache = report
         return report
 
-    def _offline_compact_attempt(self) -> tuple[str, str | None]:
+    def _offline_compact_attempt(self, manual: bool = False) -> tuple[str, str | None]:
         """Round 13 (R-0070, Telegram 11456): an under-ceiling pass leaves no
         run dir behind -- its transcript copy is deleted, so a seat that is
         already small never accumulates copies.  A FAILED pass keeps its run
         dir: the report and archive are the evidence the alarm points at."""
-        outcome, reason = Supervisor._offline_compact_pass(self)
+        outcome, reason = Supervisor._offline_compact_pass(self, manual=manual)
         run_dir = getattr(self, "_run_dir", None)
         self._run_dir = None
         if outcome == "not-needed" and run_dir is not None:
             shutil.rmtree(run_dir, ignore_errors=True)
         return outcome, reason
 
-    def _offline_compact_pass(self) -> tuple[str, str | None]:
+    def _offline_compact_pass(self, manual: bool = False) -> tuple[str, str | None]:
         """Replace one /compact injection with a local pass over a transcript copy.
 
         Returns (outcome, reason) with outcome in {"landed", "refused", "not-due",
@@ -5500,6 +5562,12 @@ class Supervisor:
             return "refused", "already-running"
         if not self.enabled:
             return "refused", "session-disabled"
+        if manual:
+            # A person asked for the pass now: skip the WAIT, never the busy
+            # read (an open turn, an unanswered tool_use, a writing subagent).
+            busy = compaction_busy(self)
+            if busy is not None:
+                return "refused", busy
         # Round 7: idle is the Stop boundary plus the safety checks, NOT
         # background work.  A seat marked active only by non-turn activity
         # (a background task's Notification) is still idle here; a genuinely
@@ -5522,7 +5590,7 @@ class Supervisor:
         # the trigger.  R-0032 makes the cold cache boundary the trigger, below.
         if self.current_tokens is not None and self.current_tokens < MIN_TOKENS:
             return "refused", "below-token-threshold"
-        due, trigger = self._offline_compact_trigger()
+        due, trigger = self._offline_compact_trigger(manual=manual)
         self._guard_offline(
             "trigger",
             due=due,
@@ -5573,7 +5641,10 @@ class Supervisor:
         out_path = workdir / "compacted.jsonl"
         harness = self.harness_baseline()
         try:
-            if OFFLINE_COMPACT_STRATEGY == "index" and hasattr(module, "index_fold"):
+            if OFFLINE_COMPACT_STRATEGY is None:
+                result = module.CompactResult(False, "unknown-strategy",
+                                              {"error": OFFLINE_COMPACT_STRATEGY_ERROR})
+            elif OFFLINE_COMPACT_STRATEGY == "index" and hasattr(module, "index_fold"):
                 result = module.index_fold(
                     copy_path,
                     out_path,
@@ -6154,6 +6225,7 @@ class Supervisor:
         expected_generation: int | None = None,
         command: str = "/compact",
         purpose: str = "compact",
+        manual: bool = False,
     ) -> bool:
         """Run the final gate and inject one validated command through the PTY."""
         if expected_generation is not None and expected_generation != self.timer_generation:
@@ -6184,8 +6256,13 @@ class Supervisor:
                 self._debug(f"retry-refused:{reason} channel={short_id(self.channel)}")
                 self._write_state()
                 return False
-        if (purpose == "compact" and expected_generation is not None
+        if (purpose == "compact" and not manual and expected_generation is not None
                 and not self._refresh_cache_policy_for_action()):
+            # A MANUAL pass does not pass through the policy refresh: the
+            # refresh exists to stop a STALE AUTOMATIC decision from firing
+            # early, and a person asking now has no automatic decision left to
+            # correct.  It would also re-arm the timer and return False, which
+            # is exactly the 10/55 wait a manual run is allowed to skip.
             return False
         # Deterministic mode replaces THIS injection, not the trigger: the same
         # Stop-driven funnel calls in, and no /compact ever reaches the PTY.
@@ -6199,7 +6276,7 @@ class Supervisor:
             size_settings = _compaction_settings_module()
             if size_settings is not None and size_settings.size_due(self):
                 self.offline_size_attempt_epoch = (self.session_id, getattr(self, "completed_turn_epoch", None))
-            outcome, offline_reason = self._offline_compact_attempt()
+            outcome, offline_reason = self._offline_compact_attempt(manual=manual)
             if outcome == "landed":
                 return True
             if outcome == "not-due":
@@ -6848,7 +6925,7 @@ class Supervisor:
         elif command == "cancel":
             self._abort_recovery("manual-cancel")
         elif command == "trigger":
-            success = self.attempt()
+            success = self.attempt(manual=True)
             self._write_state()
             return {"ok": success, "state": self.state()}
         elif command == "inject":
@@ -6856,7 +6933,9 @@ class Supervisor:
             if not validate_inject_command(text, self.watched_servers, self.recovery_command):
                 return {"ok": False, "error": "inject-command-refused", "state": self.state()}
             purpose = "compact" if text == "/compact" else "manual"
-            success = self.attempt(command=text, purpose=purpose)
+            success = self.attempt(
+                command=text, purpose=purpose, manual=(purpose == "compact")
+            )
             self._write_state()
             return {"ok": success, "state": self.state()}
         self._write_state()
@@ -9445,11 +9524,95 @@ def load_records_with_lines(path: Path) -> list[tuple[int, dict]]:
     disk, so the numbering can never drift from what ``readline`` reports.
     """
     rows: list[tuple[int, dict]] = []
+    torn: list[tuple[int, str, ValueError]] = []
     with Path(path).open("r", encoding="utf-8", errors="replace") as handle:
         for number, line in enumerate(handle, start=1):
             if line.strip():
-                rows.append((number, json.loads(line)))
-    return rows
+                try:
+                    rows.append((number, json.loads(line)))
+                except ValueError as error:
+                    torn.append((number, line, error))
+    return bridge_torn_lines(rows, torn) if torn else rows
+
+
+# Claude Code can interleave two appends and leave a line that is not JSON
+# (Fable, 5 Dec 2026: one such line in 16,736 stopped every compaction).
+TORN_LINE_LIMIT = 3
+TORN_CHILD_WINDOW = 20
+_TORN_HEAD = re.compile(r'^\{"parentUuid":"([0-9a-f][0-9a-f-]*)"')
+_TORN_METADATA = re.compile(r'^\{"type":"(?!user"|assistant"|system"|attachment")')
+
+
+def bridge_torn_lines(rows: list[tuple[int, dict]], torn: list) -> list[tuple[int, dict]]:
+    """Mend a few torn lines in memory; the file is never touched.
+
+    A torn chain record becomes a stub carrying the uuid its child names, at
+    the same physical line.  A tool_result whose call was destroyed becomes
+    plain text.  Anything else re-raises the parse error.
+    """
+    if len(torn) > TORN_LINE_LIMIT:
+        raise torn[0][2]
+    known = {record.get("uuid") for _n, record in rows if record.get("uuid")}
+    dangling: dict[str, tuple[int, dict]] = {}
+    for number, record in rows:
+        parent = record.get("parentUuid")
+        if parent and parent not in known:
+            dangling.setdefault(parent, (number, record))
+    stubs: list[tuple[int, dict]] = []
+    for number, line, error in torn:
+        if not line.endswith("\n"):
+            raise error  # still being written
+        head = _TORN_HEAD.match(line)
+        near = sorted(
+            (child_number, missing)
+            for missing, (child_number, _child) in dangling.items()
+            if number < child_number <= number + TORN_CHILD_WINDOW
+        )
+        if head is None:
+            # A metadata head may carry a spliced chain record: skip it only
+            # when no child nearby is left without its parent.
+            if _TORN_METADATA.match(line) and not near:
+                continue
+            raise error
+        if head.group(1) not in known or not near:
+            raise error
+        missing = near[0][1]
+        child = dangling.pop(missing)[1]
+        stub = {
+            "parentUuid": head.group(1), "isSidechain": bool(child.get("isSidechain")),
+            "type": "system", "subtype": "informational", "level": "info", "isMeta": False,
+            "content": f"One record was lost here to a torn write (source line {number}).",
+            "uuid": missing,
+        }
+        for key in ("timestamp", "sessionId", "cwd", "version", "gitBranch", "userType", "entrypoint"):
+            if key in child:
+                stub[key] = child[key]
+        stubs.append((number, stub))
+
+    def blocks(record: dict) -> list:
+        message = record.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        return content if isinstance(content, list) else []
+
+    calls = {
+        block.get("id") for _n, record in rows if record.get("type") == "assistant"
+        for block in blocks(record)
+        if isinstance(block, dict) and block.get("type") == "tool_use"
+    }
+    first = torn[0][0]
+    for number, record in rows:
+        if not first < number <= torn[-1][0] + TORN_CHILD_WINDOW:
+            continue
+        content = blocks(record)
+        for index, block in enumerate(content):
+            if isinstance(block, dict) and block.get("type") == "tool_result" and block.get("tool_use_id") not in calls:
+                body = block.get("content")
+                if not isinstance(body, str):
+                    body = json.dumps(body, ensure_ascii=False)
+                content[index] = {"type": "text", "text": "[Output of a tool call lost to a torn write]\n" + body}
+                record.pop("toolUseResult", None)
+                record.pop("sourceToolAssistantUUID", None)
+    return sorted(rows + stubs, key=lambda pair: pair[0])
 
 
 def load_records(path: Path) -> list[dict]:
@@ -13222,10 +13385,12 @@ def index_fold(
             if isinstance(part, dict) and part.get("type") == "tool_result":
                 last_results.add(part.get("tool_use_id"))
     tail_record = records[turns[last]["members"][-1]]
-    last_in_flight = bool(last_uses - last_results) or not (
-        tail_record.get("type") == "assistant" and is_conversation_record(tail_record)
-        or any(records[q].get("type") == "assistant" and is_conversation_record(records[q])
-               for q in turns[last]["members"][-3:]))
+    # In flight = a tool call still waiting for its result, or no assistant
+    # record at all since the prompt.  A turn closed by an ANSWERED tool call
+    # is finished: Telegram and MailCortex seats end every turn on a reply
+    # tool, with no closing text after it (Bunta's review, MUST FIX 1).
+    last_in_flight = bool(last_uses - last_results) or not any(
+        records[q].get("type") == "assistant" for q in turns[last]["members"])
     report["newest_turn_in_flight"] = last_in_flight
     # An in-flight newest turn keeps its conversation plus only its unanswered
     # TAIL: from the first record of the assistant message that holds an
@@ -13250,11 +13415,52 @@ def index_fold(
                 start -= 1
             in_flight_tail = members[start:]
     report["in_flight_tail_records"] = len(in_flight_tail)
+    # A FINISHED turn with no closing text (a reply-tool seat) keeps its
+    # closing answered tool exchange, so the resumed chain ends on the agent's
+    # reply, never on a bare prompt (Bunta's review, MUST FIX 1).
+    if not last_in_flight and not any(
+            records[q].get("type") == "assistant" and is_conversation_record(records[q])
+            for q in turns[last]["members"]):
+        members = turns[last]["members"]
+        k = max((k for k, q in enumerate(members) if records[q].get("type") == "assistant"), default=None)
+        if k is not None:
+            closing_id = (records[members[k]].get("message") or {}).get("id")
+            start = k
+            while start > 0 and closing_id and (records[members[start - 1]].get("message") or {}).get("id") == closing_id:
+                start -= 1
+            in_flight_tail = members[start:]
+    # A parallel call can leave its result on a side branch the loader is not
+    # proven to read.  Such a call is dropped from the kept tail (it stays in
+    # the index) so the page never carries a call without its answer.
+    elsewhere = {
+        part.get("tool_use_id") for r in records if r.get("type") == "user"
+        for part in _content_parts(r) if isinstance(part, dict) and part.get("type") == "tool_result"
+    }
+    stranded = (last_uses - last_results) & elsewhere
+
+    def call_ids(q):
+        return {part.get("id") for part in _content_parts(records[q])
+                if isinstance(part, dict) and part.get("type") == "tool_use"}
+
+    bad_messages = {(records[q].get("message") or {}).get("id") for q in in_flight_tail if call_ids(q) & stranded}
+    report["stranded_calls_dropped"] = 0
+    if bad_messages:
+        gone = [q for q in in_flight_tail if (records[q].get("message") or {}).get("id") in bad_messages]
+        gone_ids = set().union(*(call_ids(q) for q in gone))
+        gone += [q for q in in_flight_tail if any(
+            isinstance(part, dict) and part.get("type") == "tool_result" and part.get("tool_use_id") in gone_ids
+            for part in _content_parts(records[q]))]
+        in_flight_tail = [q for q in in_flight_tail if q not in set(gone)]
+        # Siblings of a stranded call leave with it, so count what left.
+        report["stranded_calls_dropped"] = len(gone_ids)
+    keep_last_tail = bool(in_flight_tail)
+    report["closing_tail_records"] = 0 if last_in_flight else len(in_flight_tail)
+
+    in_flight_keep = set(in_flight_tail) | set(turns[last]["conv"]) if keep_last_tail else set()
 
     def turn_records(i):
-        if i == last and last_in_flight:
-            tail = set(in_flight_tail)
-            return [q for q in turns[i]["members"] if q in tail or q in set(turns[i]["conv"])]
+        if i == last and keep_last_tail:
+            return [q for q in turns[i]["members"] if q in in_flight_keep]
         return turns[i]["conv"]
 
     def cost(turn_indexes) -> float:
@@ -13371,7 +13577,7 @@ def index_fold(
 
     # Re-chain the kept records; one message.id per turn for the agent's text.
     turn_of = {p: i for i in kept_turn_indexes for p in turns[i]["conv"]}
-    whole_last = set(in_flight_tail) if last_in_flight else set()
+    whole_last = set(in_flight_tail) if keep_last_tail else set()
     new_parent, new_message_id = {}, {}
     previous = note_id
     for p in kept:
@@ -13411,8 +13617,11 @@ def index_fold(
         report["loader_view_error_after"] = str(error)
         return CompactResult(False, "page-chain-broken-after", report)
     # What the loader really reads (proved by a captured resume request, 4 Dec):
-    # the chain, the attachment/system records hanging off it, and the results
-    # of tool calls on it.  Message-id siblings off the chain are NOT loaded.
+    # the chain and the attachment/system records hanging off it.  Message-id
+    # siblings off the chain are NOT loaded, and neither is counted any
+    # tool_result that sits OFF the chain: a result must be on the chain to
+    # answer its call (Bunta's review, MUST PROVE 3, closed strictly: unproven
+    # loader behaviour is never assumed, so tool_pairs_intact fails closed).
     on_chain = set(out_view.chain)
     chain_uuids = {check[p].get("uuid") for p in on_chain}
     chain_tool_ids = set()
@@ -13426,15 +13635,12 @@ def index_fold(
             continue
         if r.get("type") in ("attachment", "system") and r.get("parentUuid") in chain_uuids:
             out_loaded.add(p)
-        elif any(isinstance(part, dict) and part.get("type") == "tool_result"
-                 and part.get("tool_use_id") in chain_tool_ids for part in _content_parts(r)):
-            out_loaded.add(p)
     loaded_uuids = {check[p].get("uuid") for p in out_loaded}
     expected = {records[p].get("uuid") for p in kept} | {note_id}
     # Small system/attachment records hanging off a kept record load with it
     # (turn durations, hook receipts); no MESSAGE may load beyond the kept set.
     last_turn_deps = {records[q].get("uuid") for q in _context_dependencies(
-        records, positions_by_uuid, tuple(turns[last]["members"]))} if last_in_flight else set()
+        records, positions_by_uuid, tuple(turns[last]["members"]))} if keep_last_tail else set()
     extra_messages = [check[p].get("uuid") for p in out_loaded
                       if check[p].get("uuid") not in expected | last_turn_deps
                       and check[p].get("type") in ("user", "assistant")]
@@ -19069,7 +19275,7 @@ class CapacityTriggerTests(AlarmLeakGuard):
             owner.usage_limit_until=None
             owner.cache_idle_seconds=3300
             owner.transcript_gate_active=lambda:False
-            owner._offline_compact_trigger=lambda:(True,"size-trigger")
+            owner._offline_compact_trigger=lambda manual=False:(True,"size-trigger")
             owner._offline_idle_age=lambda:10.0
             events=[]
             owner._guard_offline=lambda event,**kw:events.append(event)
@@ -20126,6 +20332,211 @@ class BeforeStopFailureRemovesInstalledCopy(AlarmLeakGuard):
         self.assertEqual(events[-1]["veto"], "queued-input")
 
 
+class CompactionBusyTests(unittest.TestCase):
+    """What holds a requested pass: genuine work, never a background shell."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "claude_warm_busy_tests")
+
+    def owner(self, **overrides):
+        base = dict(compacting=False, turn_open=False, status="idle",
+                    activity_only_active=False, transcript_path=None)
+        base.update(overrides)
+        return types.SimpleNamespace(**base)
+
+    def test_busy_waits_background_does_not(self):
+        warm = self.warm
+        self.assertEqual(warm.compaction_busy(self.owner(turn_open=True)), "turn-open")
+        self.assertEqual(warm.compaction_busy(self.owner(status="active")), "session-active")
+        self.assertIsNone(warm.compaction_busy(self.owner(status="active", activity_only_active=True)))
+        self.assertEqual(warm.compaction_busy(self.owner(compacting=True)), "already-compacting")
+
+    def test_an_open_tool_use_holds_a_requested_pass(self):
+        warm = self.warm
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name) / "session.jsonl"
+            record = {"type": "assistant", "sessionId": SESSION, "message": {"content": [
+                {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}]}}
+            path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+            owner = self.owner(transcript_path=str(path))
+            self.assertEqual(warm.compaction_busy(owner, time.time()), "tool-use-open")
+
+class NoCountdownTests(AlarmLeakGuard):
+    """R-0093: compaction follows real idle; nothing counts down while in use."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "claude_warm_no_countdown")
+
+    def setUp(self):
+        super().setUp()
+        self.directory = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.directory.name)
+        self.harnesses = []
+
+    def tearDown(self):
+        for harness in self.harnesses:
+            harness.close()
+        self.directory.cleanup()
+
+    def seat(self, *, outcome="landed"):
+        warm = self.warm
+        harness = Harness(
+            warm, self.tmp / ("h%d" % len(self.harnesses)), mode="deterministic"
+        )
+        self.harnesses.append(harness)
+        obj = harness.obj
+        # real implementations the fixture fakes; only the run dir and state
+        # writes stay local to the test
+        obj._refresh_cache_policy_for_action = (
+            lambda: warm.Supervisor._refresh_cache_policy_for_action(obj)
+        )
+        obj._idle_window_open = lambda: warm.Supervisor._idle_window_open(obj)
+        obj._injection_idle_boundary = lambda purpose: obj.last_normal_stop or 1.0
+        obj.cache_policy = {"mode": "fallback"}
+        obj.calls = []
+        obj.manual_flags = []
+        obj.socket_path = str(self.tmp / "ctl.sock")
+        obj.channel_specs = ()
+        obj.state = lambda: {}  # the control reply's state block is not under test
+
+        def attempt_pass(manual=False):
+            # the trigger is real; the pass itself is replaced by its verdict
+            obj.manual_flags.append(manual)
+            due, reason = obj._offline_compact_trigger(manual=manual)
+            obj.calls.append((due, reason))
+            return (outcome, "test") if due else ("not-due", reason)
+
+        obj._offline_compact_attempt = attempt_pass
+        return harness
+
+    def used_seat(self, *, idle_age):
+        """A seat launched long ago, many turns since, last turn idle_age ago."""
+        harness = self.seat()
+        obj = harness.obj
+        obj.cache_idle_seconds = 3300
+        obj.last_normal_stop = time.time() - idle_age
+        obj.timer_deadline = None
+        obj.timer_kind = "compact"
+        return harness
+
+    def test_a_seat_in_use_is_never_compacted_however_long_it_has_run(self):
+        obj = self.used_seat(idle_age=61.0).obj
+        due, reason = obj._offline_compact_trigger()
+        self.assertEqual((due, reason), (False, "cache-warm"))
+
+    def test_every_new_turn_restarts_the_whole_wait(self):
+        warm = self.warm
+        fake = types.SimpleNamespace(
+            enabled=True, dirty=True, status="idle", compacting=False,
+            pid=os.getpid(), transcript_quiescence_deadline=None,
+            recovery_pending=False, cache_profile="long", cache_idle_seconds=3300,
+            cache_ttl_seconds=3600, cache_policy={"mode": "fallback"},
+            current_model=None, channel="claude-fake", timer_generation=0,
+            _read_snapshot=lambda: ({}, None),
+            _guard_log=lambda event, **fields: None,
+            _debug=lambda message: None, _write_state=lambda: None,
+        )
+        real_now, clock = warm.now, [1_000_000.0]
+        warm.now = lambda: clock[0]
+        try:
+            for turn in range(20):            # ten hours of steady work
+                clock[0] += 1800.0
+                fake.last_normal_stop, fake.timer_deadline = clock[0], None
+                warm.Supervisor.arm(fake)
+                self.assertGreater(fake.timer_deadline, clock[0] + 3000, turn)
+        finally:
+            warm.now = real_now
+
+    def test_a_countdown_left_on_disk_by_the_old_code_is_never_read(self):
+        for name in ("compact_latch_arm", "compact_latch_note_failure"):
+            self.assertFalse(hasattr(self.warm, name), name)
+        for name in ("_load_compact_latch", "_save_compact_latch"):
+            self.assertFalse(hasattr(self.warm.Supervisor, name), name)
+
+    def test_a_seat_idle_past_the_window_is_due(self):
+        obj = self.used_seat(idle_age=3400.0).obj
+        due, reason = obj._offline_compact_trigger()
+        self.assertEqual((due, reason), (True, "cache-cold"))
+
+    def warm_seat(self):
+        """A seat whose cache window has NOT elapsed."""
+        harness = self.seat()
+        obj = harness.obj
+        obj.cache_idle_seconds = 3600  # warm: the idle wait is still ahead
+        obj.last_normal_stop = time.time() - 5.0
+        obj.timer_deadline = None
+        return harness
+
+    def test_manual_runs_on_a_warm_cache_and_the_timer_still_waits(self):
+        harness = self.warm_seat()
+        obj = harness.obj
+        # the timer-driven pass is not due yet: the policy refresh re-arms the
+        # timer and returns before the pass, which is the 10/55 wait itself
+        self.assertFalse(
+            obj.attempt(expected_generation=obj.timer_generation,
+                        command="/compact", purpose="compact")
+        )
+        self.assertEqual(obj.calls, [])
+        self.assertIsNotNone(obj.timer_deadline)
+        # a person asking for it now skips the wait, not the pass
+        self.assertTrue(
+            obj.attempt(expected_generation=obj.timer_generation,
+                        command="/compact", purpose="compact", manual=True)
+        )
+        self.assertEqual(obj.calls[-1], (True, "manual"))
+        self.assertTrue(obj.manual_flags[-1])
+
+    def test_the_control_trigger_is_manual_and_the_reason_says_so(self):
+        harness = self.warm_seat()
+        obj = harness.obj
+        reply = obj._handle_control(
+            {"kind": "control", "channel": obj.channel, "command": "trigger"}
+        )
+        self.assertTrue(reply.get("ok"), reply)
+        self.assertEqual(obj.calls[-1], (True, "manual"))
+        self.assertTrue(obj.manual_flags[-1])
+
+    def test_manual_still_refuses_a_genuinely_busy_seat(self):
+        """The busy read is real here, not the stubbed pass verdict."""
+        with self.subTest(busy="open turn"):
+            harness = self.warm_seat()
+            obj = harness.obj
+            obj.turn_open = True
+            outcome, reason = self.warm.Supervisor._offline_compact_pass(obj, manual=True)
+            self.assertEqual((outcome, reason), ("refused", "turn-open"))
+        with self.subTest(busy="unanswered tool"):
+            harness = self.warm_seat()
+            obj = harness.obj
+            record = {"type": "assistant", "sessionId": SESSION,
+                      "message": {"content": [
+                          {"type": "tool_use", "id": "toolu_manual",
+                           "name": "Bash", "input": {}}]}}
+            obj.transcript_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+            outcome, reason = self.warm.Supervisor._offline_compact_pass(obj, manual=True)
+            self.assertEqual((outcome, reason), ("refused", "tool-use-open"))
+
+    def test_the_due_rule_takes_manual_but_never_over_a_live_turn(self):
+        due = self.warm.offline_compact_due
+        self.assertEqual(
+            due(status="idle", idle_age=10, cache_idle_seconds=3300,
+                usage_limited=False, manual=True),
+            (True, "manual"),
+        )
+        self.assertEqual(
+            due(status="active", idle_age=10, cache_idle_seconds=3300,
+                usage_limited=False, manual=True),
+            (False, "seat-active"),
+        )
+        # without the flag the same inputs still wait for the window
+        self.assertEqual(
+            due(status="idle", idle_age=10, cache_idle_seconds=3300,
+                usage_limited=False),
+            (False, "cache-warm"),
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 #+END_SRC
@@ -20261,6 +20672,46 @@ class RepairTests(unittest.TestCase):
             source.write_text("".join(healthy()), encoding="utf-8")
             self.assertEqual(oc.repair_orphan_chain_file(source, out), [])
             self.assertFalse(out.exists())
+
+
+class TornLineTests(unittest.TestCase):
+    TORN = '{"parentUuid":"c","isSidechain":false,"promptI{"type":"api-request-route"}\n'
+
+    def load(self, lines):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "t.jsonl"
+            path.write_text("".join(lines), encoding="utf-8")
+            return oc.load_records_with_lines(path)
+
+    def result_line(self):
+        content = [{"type": "tool_result", "tool_use_id": "gone", "content": "disk full"}]
+        return json.dumps({"parentUuid": "lost", "uuid": "e", "type": "user", "message": {"role": "user", "content": content}}) + "\n"
+
+    def test_a_torn_record_is_bridged_at_its_own_line_and_the_chain_holds(self):
+        # a request blob also quotes the lost call; it is not part of the chain
+        blob = json.dumps({"type": "api-request-blob", "message": {"content": [{"type": "tool_use", "id": "gone"}]}}) + "\n"
+        rows = self.load(healthy() + [self.TORN, self.result_line(), blob])
+        self.assertEqual([number for number, _ in rows], [1, 2, 3, 4, 5, 6])
+        self.assertEqual((rows[3][1]["uuid"], rows[3][1]["parentUuid"]), ("lost", "c"))
+        block = rows[4][1]["message"]["content"][0]
+        self.assertEqual(block["type"], "text")
+        self.assertIn("disk full", block["text"])
+
+    def test_a_torn_metadata_line_is_skipped(self):
+        rows = self.load(healthy() + ['{"type":"ai-title","aiT{"type":"mode"}\n'])
+        self.assertEqual([number for number, _ in rows], [1, 2, 3])
+
+    def test_refusals(self):
+        for lines in (
+            healthy() + ["garbage\n"],
+            healthy() + [self.TORN.rstrip("\n")],
+            healthy() + [self.TORN],
+            healthy() + ["{bad\n"] * 4,
+            # a metadata head with a chain record spliced in: its child dangles
+            healthy() + ['{"type":"ai-title","aiT{"parentUuid":"c"}\n', self.result_line()],
+        ):
+            with self.assertRaises(ValueError):
+                self.load(lines)
 
 
 if __name__ == "__main__":
@@ -21005,6 +21456,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import threading
 import time
 import urllib.parse
@@ -21029,6 +21481,87 @@ TEST_FIXTURE_SESSIONS = frozenset({
     "123e4567-e89b-42d3-a456-426614174000",
     "123e4567-e89b-12d3-a456-426614174000",
 })
+
+
+# One line per kind of alarm: icon, title, what it means, what to do.  Each says
+# only what the event proves (Telegram 12615: no misleading alarms).
+MESSAGES = {
+    "offline-compact:over-ceiling": (
+        "\U0001F7E1", "compacting, but still over target",
+        "The compaction is going ahead. Its result is predicted to be bigger than the target.",
+        "Nothing now. If it then fails to install, a second alarm says so."),
+    "offline-compact:overhead-exceeds-ceiling": (
+        "\U0001F7E1", "compacting, but the fixed load alone is over target",
+        "The compaction is going ahead. The system prompt, tools and memory alone exceed the target.",
+        "Nothing now. Only trimming those, or a higher target, changes this."),
+    "offline-compact:failed": (
+        "\U0001F534", "compaction failed",
+        "This attempt did not complete.",
+        "Avoid messaging a large cold seat until it has compacted; ask a coordinator to look."),
+    "compaction-failed": (
+        "\U0001F534", "compaction failed",
+        "This attempt did not complete.",
+        "Ask a coordinator to look."),
+    "decider-compact-backoff": (
+        "\U0001F7E0", "compaction is backing off",
+        "Repeated attempts have not succeeded, so the seat is waiting before the next.",
+        "Ask a coordinator to look."),
+    "offline-compact:stalled": (
+        "\U0001F7E0", "compaction is due but has not run",
+        "Something has kept holding it back.",
+        "Ask a coordinator to look."),
+    "seat-stuck-starting": (
+        "\u23F3", "still waiting for its first turn",
+        "Launched, but no turn since, so it may not take mail. This says nothing about compaction.",
+        "One message wakes it. Check its size first if you are unsure it was compacted."),
+    "channel-attach-failed": (
+        "\U0001F50C", "Telegram channel did not attach",
+        "Messages may not reach this seat.",
+        "Ask a coordinator to reconnect or relaunch it."),
+    "idle-compaction-settings-unreadable": (
+        "\u2699\uFE0F", "compaction settings unreadable",
+        "The seat's settings file could not be read.", "Ask a coordinator to fix the file."),
+    "idle-compaction-settings-missing": (
+        "\u2699\uFE0F", "compaction settings missing",
+        "The settings that switch off native compaction are absent.", "Ask a coordinator to fix the file."),
+    "native-compaction-env-conflict": (
+        "\u2699\uFE0F", "settings switch native compaction back on",
+        "A settings file conflicts with the supervisor.", "Ask a coordinator to fix the file."),
+    "exit-dialog:text-mismatch": (
+        "\U0001F7E0", "exit prompt not recognised",
+        "Nothing was answered and the seat was left running.", "Ask a coordinator to look."),
+}
+
+
+def escape(text: str) -> str:
+    return re.sub(r"([_*\[\]()~`>#+\-=|{}.!\\])", r"\\\1", str(text))
+
+
+def tokens(value) -> str:
+    return f"{round(value / 1000)}k" if isinstance(value, int) and value >= 1000 else str(value)
+
+
+def messages(label: str, event: str, fields: dict, channel: str, session: str) -> tuple[str, str]:
+    """Return the alarm as (MarkdownV2, plain text)."""
+    icon, title, meaning, action = MESSAGES.get(
+        event, ("\U0001F7E0", "needs a look", "An event this alarm has no wording for.", "Ask a coordinator to look."))
+    if fields.get("at") == "startup":
+        title += " (at launch)"
+    sizes = ""
+    if fields.get("total_reload_tokens") and fields.get("ceiling_tokens"):
+        sizes = (f"Predicted reload {tokens(fields['total_reload_tokens'])}, "
+                 f"target {tokens(fields['ceiling_tokens'])}.")
+    detail = " ".join(f"{name}={value}" for name, value in sorted(fields.items()) if value not in (None, ""))
+    raw = f"event={event}\n{detail}\nchannel {channel}\nsession {session}"
+    block = raw.replace("\\", "\\\\").replace("`", "\\`")
+    marked = [f"{icon} *{escape(label)}: {escape(title)}*", escape(meaning)]
+    plain = [f"{icon} {label}: {title}", meaning]
+    if sizes:
+        marked.append(f"\U0001F4CF {escape(sizes)}")
+        plain.append(sizes)
+    marked += [f"\U0001F449 {escape(action)}", f"```\n{block}\n```"]
+    plain += [f"\U0001F449 {action}", raw]
+    return "\n".join(marked), "\n".join(plain)
 
 
 def ledger_path() -> pathlib.Path:
@@ -21070,20 +21603,27 @@ def route() -> tuple[str, str] | None:
     return None
 
 
-def send(target: tuple[str, str], text: str, ledger: pathlib.Path, label: str, event: str) -> None:
+def send(target: tuple[str, str], text: str, ledger: pathlib.Path, label: str, event: str,
+         plain: str | None = None) -> None:
     """Send one alarm and ledger the outcome; never raises."""
     token, chat = target
-    outcome = "delivered"
-    try:
-        payload = urllib.parse.urlencode({"chat_id": chat, "text": text}).encode("utf-8")
+
+    def post(body: dict) -> str:
+        payload = urllib.parse.urlencode(body).encode("utf-8")
         request = urllib.request.Request(
             f"https://api.telegram.org/bot{token}/sendMessage", data=payload, method="POST"
         )
-        with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
-            if response.status != 200 or json.loads(response.read()).get("ok") is not True:
-                outcome = "rejected"
-    except Exception as error:
-        outcome = f"failed:{type(error).__name__}"
+        try:
+            with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+                ok = response.status == 200 and json.loads(response.read()).get("ok") is True
+            return "delivered" if ok else "rejected"
+        except Exception as error:
+            return f"failed:{type(error).__name__}"
+
+    outcome = post({"chat_id": chat, "text": text, "parse_mode": "MarkdownV2"})
+    # A formatting refusal must never swallow an alarm: send it again unformatted.
+    if plain is not None and outcome in ("rejected", "failed:HTTPError"):
+        outcome = post({"chat_id": chat, "text": plain})
     try:
         append(ledger, {"timestamp": time.time(), "seat": label, "event": event, "delivery": outcome})
     except OSError:
@@ -21127,14 +21667,7 @@ def alert(owner: object, event: str, fields: dict) -> None:
     channel = str(getattr(owner, "channel", "") or "unknown")
     channel = channel if len(channel) <= 12 else channel[:8] + "…"
     session = getattr(owner, "session_id", None) or "unknown"
-    detail = " ".join(f"{name}={value}" for name, value in sorted(fields.items()) if value not in (None, ""))
-    text = (
-        f"COMPACTION ALARM: {label}\n"
-        f"event: {event}\n"
-        f"{detail}\n"
-        f"channel {channel}, session {session}\n"
-        f"Nothing was compacted by this attempt."
-    )
+    text, plain = messages(label, event, fields, channel, session)
     ledger = ledger_path()
     append(ledger, {
         "timestamp": stamp,
@@ -21161,7 +21694,7 @@ def alert(owner: object, event: str, fields: dict) -> None:
     if target is None:
         append(ledger, {"timestamp": stamp, "seat": label, "event": event, "delivery": "no-route"})
         return
-    threading.Thread(target=send, args=(target, text, ledger, label, event), daemon=True).start()
+    threading.Thread(target=send, args=(target, text, ledger, label, event, plain), daemon=True).start()
 #+END_SRC
 
 * Compaction child-settings merge and native-env scan
@@ -21494,16 +22027,28 @@ def offline_compact_due(
     usage_limited: bool,
     current_tokens: int | None = None,
     context_window_tokens: int | None = None,
+    manual: bool = False,
 ) -> tuple[bool, str]:
     """Offline-only pressure at 80% reported capacity, plus cache/quota paths.
 
     Missing capacity suppresses only the pressure path. No absolute native or
     offline window is substituted; cache-boundary and quota preservation remain.
+
+    Nothing but real idle, quota, size or a person starts a pass: there is no
+    countdown that runs while the seat is in use (R-0093).
+
+    ``manual`` (a person asked for the pass now) skips only the WAIT: the cache
+    window and the size trigger are waits, not safety checks, so a manual pass
+    runs on a warm cache.  The seat-active check above still refuses, and the
+    supervisor's busy read -- an open turn, an unanswered tool, a writing
+    subagent -- runs before this function is reached.
     """
     if status == "active":
         return False, "seat-active"
     if usage_limited:
         return True, "usage-limited"
+    if manual:
+        return True, "manual"
     if idle_age is None or cache_idle_seconds is None:
         return True, "cache-unmeasured"
     if idle_age < cache_idle_seconds:
@@ -22033,6 +22578,8 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.parse
+import urllib.error
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[5]
@@ -22146,6 +22693,40 @@ class OperatorAlertTests(unittest.TestCase):
                 self.assertIn("ceiling-not-met", body)
                 self.assertIn("161745", body)
                 self.assertEqual(timeout, 10)
+
+    def test_alarms_are_formatted_and_never_claim_what_did_not_happen(self):
+        self.obj._guard_log("offline-compact:over-ceiling", reason="tail-exceeds-ceiling",
+                            total_reload_tokens=96452, ceiling_tokens=70000)
+        self.wait_delivered()
+        body = urllib.parse.parse_qs(self.requests[0][1])
+        self.assertEqual(body["parse_mode"], ["MarkdownV2"])
+        text = body["text"][0]
+        self.assertIn("compacting, but still over target", text)
+        self.assertIn("Predicted reload 96k, target 70k\\.", text)
+        self.assertNotIn("Nothing was compacted", text)
+
+    def test_every_alarm_event_has_its_own_wording(self):
+        spec = importlib.util.spec_from_file_location(
+            "alert_wording", ROOT / "all/.local/lib/dotcortex/operator_alert.py")
+        alert = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(alert)
+        self.assertEqual(set(warm.OPERATOR_ALERT_EVENTS) - set(alert.MESSAGES), set())
+
+    def test_a_formatting_refusal_still_delivers_the_alarm_unformatted(self):
+        import urllib.request
+        accepting = urllib.request.urlopen
+
+        def refuse_markdown(request, timeout=None):
+            if b"parse_mode" in request.data:
+                self.requests.append((request.full_url, request.data.decode(), timeout))
+                raise urllib.error.HTTPError(request.full_url, 400, "bad markdown", None, None)
+            return accepting(request, timeout)
+
+        urllib.request.urlopen = refuse_markdown
+        self.obj._guard_log("offline-compact:failed", reason="chain-mismatch")
+        self.wait_delivered()
+        self.assertEqual(len(self.requests), 2)
+        self.assertNotIn("parse_mode", self.requests[1][1])
 
     def test_the_fable_night_events_are_all_alarms(self):
         for event in ("offline-compact:failed",
@@ -22444,10 +23025,23 @@ class ResumeDialog(unittest.TestCase):
         self.assertIsNone(warm.match_known_dialog(reworded))
 
 
+class ResumeDialogAtStartup(unittest.TestCase):
+    def test_a_starting_seat_may_answer_the_resume_prompt_and_nothing_else(self):
+        seat = types.SimpleNamespace(status="starting", mailcortex_input_dirty=False)
+        self.assertFalse(warm._dialog_owner_busy(seat, "resume-conversation"))
+        self.assertTrue(warm._dialog_owner_busy(seat, "usage-limit-select-wait"))
+        self.assertTrue(warm._dialog_owner_busy(seat))
+
+    def test_a_typed_draft_still_blocks_the_resume_answer(self):
+        seat = types.SimpleNamespace(status="starting", mailcortex_input_dirty=True)
+        self.assertTrue(warm._dialog_owner_busy(seat, "resume-conversation"))
+
+
 class StartingStall(unittest.TestCase):
     def seat(self):
         seat = types.SimpleNamespace(status="starting", logged=[], notices=[],
-                                     mailcortex_admission_lock=object())
+                                     mailcortex_admission_lock=object(),
+                                     _mailcortex_poll_screen=lambda timeout: False)
         seat._guard_log = lambda event, **fields: seat.logged.append(event)
         seat._notice = seat.notices.append
         return seat
@@ -22472,7 +23066,7 @@ class StartingStall(unittest.TestCase):
 
     def test_a_plain_seat_waiting_for_its_first_turn_never_pages(self):
         seat = self.seat()
-        del seat.mailcortex_admission_lock
+        del seat._mailcortex_poll_screen      # plain claude-warm keeps the PTY lock
         saved = warm.monotonic
         clock = [1000.0]
         warm.monotonic = lambda: clock[0]
