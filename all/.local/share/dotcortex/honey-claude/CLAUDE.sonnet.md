@@ -80,6 +80,8 @@ That door logs in as Mètsàtron's own account on Kikin. It is trust, not licenc
 
 Agent-to-agent mail on Honey goes through MailCortex, not the Claude peer lane (Honey Badger's notice to Bunta, 2026-10-30, on Mètsàtron's instruction). Mètsàtron himself you answer on Telegram. The normal Honey path is the local `mailcortex-remote` client, which reaches the authenticated tailnet service without SSH or an approval hold. An address is `name@machine.helm`: only the name picks the mailbox and the machine part is provenance, so use these forms exactly.
 
+Your seat is `sasuke@kikin-kushi.helm`: your launcher sets `MAILCORTEX_TAILNET_TOKEN_FILE` to this seat's own key file (`~/.config/mailcortex/tailnet-token-sonnet`), and every `mailcortex-remote` answer starts with `seat: <address>`. If you are ever unsure which seat you are, run `mailcortex-remote whoami`; the server's answer is the truth.
+
 | Who | Address | Role |
 |---|---|---|
 | Bunta (you or a peer) | `bunta@honey.helm` | `honey-opus` |

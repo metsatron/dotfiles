@@ -96,6 +96,10 @@ honey_claude_launch() {
     }
     cd "$work_dir" || return 1
 
+    # R-0094: one key per seat. The launcher names this bot's own token file, so
+    # mailcortex-remote never falls back to a shared key on the shared account.
+    export MAILCORTEX_TAILNET_TOKEN_FILE="$HOME/.config/mailcortex/tailnet-token-$bot"
+
     if [[ "$telegram" -eq 1 ]]; then
         honey_telegram_preflight "$name" "$state_dir" || return 1
         honey_claude_idle_hooks_preflight "$name" \
