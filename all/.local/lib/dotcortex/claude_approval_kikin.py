@@ -2338,6 +2338,30 @@ def _mailcortex_remote_shell_free(command):
     return quote is None
 
 
+def _mailcortex_remote_lstat(path):
+    """The ownership read for the pinned executable; a seam the tests monkeypatch
+    instead of needing root."""
+    return os.lstat(path)
+
+
+def _mailcortex_remote_root_owned(path):
+    """True only if path and every ancestor directory up to / are owned by root
+    (uid 0) and not writable by group or other. Every component is lstat'ed, so
+    a symlink anywhere on the path refuses."""
+    current = path
+    while True:
+        try:
+            info = _mailcortex_remote_lstat(current)
+        except OSError:
+            return False
+        if stat.S_ISLNK(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            return False
+        parent = posixpath.dirname(current)
+        if parent == current:
+            return True
+        current = parent
+
+
 def _mailcortex_remote_match(event, manifest):
     """The Honey manifest's exact local MailCortex transport allow entry."""
     entry = manifest["entries"].get("mailcortex_remote")
@@ -2351,7 +2375,17 @@ def _mailcortex_remote_match(event, manifest):
         words = shlex.split(tool_input["command"], posix=True)
     except ValueError:
         return False
-    if not words or words[0] != "mailcortex-remote":
+    # The allow pins one absolute executable: the root-owned system checkout's
+    # client. A bare word or any other path is refused, so a copy planted in a
+    # seat-writable PATH directory (e.g. ~/.local/bin, which precedes the system
+    # checkout on the Honey seats) is never approved. The executable and every
+    # ancestor directory must be root-owned and not group/other-writable at
+    # match time, and no component may be a symlink.
+    executable = entry.get("executable")
+    if (not isinstance(executable, str) or not executable.startswith("/")
+            or any(part in {"", ".", ".."} for part in executable.split("/")[1:])
+            or not words or words[0] != executable
+            or not _mailcortex_remote_root_owned(executable)):
         return False
     verbs = entry.get("verbs")
     if not isinstance(verbs, list) or any(not isinstance(value, str) for value in verbs):
