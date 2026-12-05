@@ -346,10 +346,10 @@ class PageCutTests(unittest.TestCase):
         result = self.fold(ceiling_tokens=15000, fill=0.9)
         self.assertTrue(result.report["newest_turn_in_flight"])
 
-    def test_index_fold_an_off_chain_tool_result_splits_the_pair_and_refuses(self):
-        """Bunta's MUST PROVE 3, closed strictly: a tool_result that sits OFF the
-        chain never counts as loaded, so a kept tool_use whose result is off-chain
-        refuses with page-splits-tool-pair instead of assuming the loader fetches it."""
+    def test_index_fold_drops_a_call_whose_result_is_off_chain(self):
+        """MUST PROVE 3 kept: an off-chain tool_result never counts as loaded.  The
+        page therefore leaves its call out (it stays in the index) instead of
+        refusing the whole compaction."""
         rows = [json.loads(line) for line in self.source.read_text().splitlines()]
         # The NEWEST turn stays whole (kept); make ITS tool_result off-chain.
         # rows: 44 human, 45 tool_use (toolu_0011), 46 tool_result, 47 assistant.
@@ -364,8 +364,13 @@ class PageCutTests(unittest.TestCase):
         result_row["parentUuid"] = rows[1]["uuid"]
         self.source.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
         result = self.fold(ceiling_tokens=1500, fill=0.9)
-        self.assertFalse(result.ok)
-        self.assertEqual(result.reason, "page-splits-tool-pair")
+        self.assertTrue(result.ok, result.reason)
+        self.assertTrue(result.report["tool_pairs_intact"])
+        self.assertEqual(result.report["stranded_calls_dropped"], 1)
+        out = [json.loads(line) for line in (self.dir / "fold.jsonl").read_text().splitlines()]
+        chain, _orphans = oc.main_chain(out)
+        loaded = json.dumps([out[position].get("message") for position in chain])
+        self.assertNotIn("toolu_0011", loaded)
 
     def test_unknown_compaction_strategy_fails_loud_instead_of_falling_back(self):
         """Bunta's MUST FIX 2: a typo must not silently select the newest path."""
