@@ -605,11 +605,93 @@ def load_records_with_lines(path: Path) -> list[tuple[int, dict]]:
     disk, so the numbering can never drift from what ``readline`` reports.
     """
     rows: list[tuple[int, dict]] = []
+    torn: list[tuple[int, str, ValueError]] = []
     with Path(path).open("r", encoding="utf-8", errors="replace") as handle:
         for number, line in enumerate(handle, start=1):
             if line.strip():
-                rows.append((number, json.loads(line)))
-    return rows
+                try:
+                    rows.append((number, json.loads(line)))
+                except ValueError as error:
+                    torn.append((number, line, error))
+    return bridge_torn_lines(rows, torn) if torn else rows
+
+
+# Claude Code can interleave two appends and leave a line that is not JSON
+# (Fable, 5 Dec 2026: one such line in 16,736 stopped every compaction).
+TORN_LINE_LIMIT = 3
+TORN_CHILD_WINDOW = 20
+_TORN_HEAD = re.compile(r'^\{"parentUuid":"([0-9a-f][0-9a-f-]*)"')
+_TORN_METADATA = re.compile(r'^\{"type":"(?!user"|assistant"|system"|attachment")')
+
+
+def bridge_torn_lines(rows: list[tuple[int, dict]], torn: list) -> list[tuple[int, dict]]:
+    """Mend a few torn lines in memory; the file is never touched.
+
+    A torn chain record becomes a stub carrying the uuid its child names, at
+    the same physical line.  A tool_result whose call was destroyed becomes
+    plain text.  Anything else re-raises the parse error.
+    """
+    if len(torn) > TORN_LINE_LIMIT:
+        raise torn[0][2]
+    known = {record.get("uuid") for _n, record in rows if record.get("uuid")}
+    dangling: dict[str, tuple[int, dict]] = {}
+    for number, record in rows:
+        parent = record.get("parentUuid")
+        if parent and parent not in known:
+            dangling.setdefault(parent, (number, record))
+    stubs: list[tuple[int, dict]] = []
+    for number, line, error in torn:
+        if not line.endswith("\n"):
+            raise error  # still being written
+        head = _TORN_HEAD.match(line)
+        if head is None:
+            if _TORN_METADATA.match(line):
+                continue
+            raise error
+        near = sorted(
+            (child_number, missing)
+            for missing, (child_number, _child) in dangling.items()
+            if number < child_number <= number + TORN_CHILD_WINDOW
+        )
+        if head.group(1) not in known or not near:
+            raise error
+        missing = near[0][1]
+        child = dangling.pop(missing)[1]
+        stub = {
+            "parentUuid": head.group(1), "isSidechain": bool(child.get("isSidechain")),
+            "type": "system", "subtype": "informational", "level": "info", "isMeta": False,
+            "content": f"One record was lost here to a torn write (source line {number}).",
+            "uuid": missing,
+        }
+        for key in ("timestamp", "sessionId", "cwd", "version", "gitBranch", "userType", "entrypoint"):
+            if key in child:
+                stub[key] = child[key]
+        stubs.append((number, stub))
+
+    def blocks(record: dict) -> list:
+        message = record.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        return content if isinstance(content, list) else []
+
+    calls = {
+        block.get("id") for _n, record in rows if record.get("type") == "assistant"
+        for block in blocks(record)
+        if isinstance(block, dict) and block.get("type") == "tool_use"
+    }
+    first = torn[0][0]
+    for number, record in rows:
+        if not first < number <= torn[-1][0] + TORN_CHILD_WINDOW:
+            continue
+        content = blocks(record)
+        for index, block in enumerate(content):
+            if isinstance(block, dict) and block.get("type") == "tool_result" and block.get("tool_use_id") not in calls:
+                body = block.get("content")
+                if not isinstance(body, str):
+                    body = json.dumps(body, ensure_ascii=False)
+                content[index] = {"type": "text", "text": "[Output of a tool call lost to a torn write]\n" + body}
+                record.pop("toolUseResult", None)
+                record.pop("sourceToolAssistantUUID", None)
+    return sorted(rows + stubs, key=lambda pair: pair[0])
 
 
 def load_records(path: Path) -> list[dict]:
@@ -4426,6 +4508,28 @@ def index_fold(
             while start > 0 and closing_id and (records[members[start - 1]].get("message") or {}).get("id") == closing_id:
                 start -= 1
             in_flight_tail = members[start:]
+    # A parallel call can leave its result on a side branch the loader is not
+    # proven to read.  Such a call is dropped from the kept tail (it stays in
+    # the index) so the page never carries a call without its answer.
+    elsewhere = {
+        part.get("tool_use_id") for r in records if r.get("type") == "user"
+        for part in _content_parts(r) if isinstance(part, dict) and part.get("type") == "tool_result"
+    }
+    stranded = (last_uses - last_results) & elsewhere
+
+    def call_ids(q):
+        return {part.get("id") for part in _content_parts(records[q])
+                if isinstance(part, dict) and part.get("type") == "tool_use"}
+
+    bad_messages = {(records[q].get("message") or {}).get("id") for q in in_flight_tail if call_ids(q) & stranded}
+    if bad_messages:
+        gone = [q for q in in_flight_tail if (records[q].get("message") or {}).get("id") in bad_messages]
+        gone_ids = set().union(*(call_ids(q) for q in gone))
+        gone += [q for q in in_flight_tail if any(
+            isinstance(part, dict) and part.get("type") == "tool_result" and part.get("tool_use_id") in gone_ids
+            for part in _content_parts(records[q]))]
+        in_flight_tail = [q for q in in_flight_tail if q not in set(gone)]
+    report["stranded_calls_dropped"] = len(stranded) if bad_messages else 0
     keep_last_tail = bool(in_flight_tail)
     report["closing_tail_records"] = 0 if last_in_flight else len(in_flight_tail)
 

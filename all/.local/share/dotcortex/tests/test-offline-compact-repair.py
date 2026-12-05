@@ -128,5 +128,43 @@ class RepairTests(unittest.TestCase):
             self.assertFalse(out.exists())
 
 
+class TornLineTests(unittest.TestCase):
+    TORN = '{"parentUuid":"c","isSidechain":false,"promptI{"type":"api-request-route"}\n'
+
+    def load(self, lines):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "t.jsonl"
+            path.write_text("".join(lines), encoding="utf-8")
+            return oc.load_records_with_lines(path)
+
+    def result_line(self):
+        content = [{"type": "tool_result", "tool_use_id": "gone", "content": "disk full"}]
+        return json.dumps({"parentUuid": "lost", "uuid": "e", "type": "user", "message": {"role": "user", "content": content}}) + "\n"
+
+    def test_a_torn_record_is_bridged_at_its_own_line_and_the_chain_holds(self):
+        # a request blob also quotes the lost call; it is not part of the chain
+        blob = json.dumps({"type": "api-request-blob", "message": {"content": [{"type": "tool_use", "id": "gone"}]}}) + "\n"
+        rows = self.load(healthy() + [self.TORN, self.result_line(), blob])
+        self.assertEqual([number for number, _ in rows], [1, 2, 3, 4, 5, 6])
+        self.assertEqual((rows[3][1]["uuid"], rows[3][1]["parentUuid"]), ("lost", "c"))
+        block = rows[4][1]["message"]["content"][0]
+        self.assertEqual(block["type"], "text")
+        self.assertIn("disk full", block["text"])
+
+    def test_a_torn_metadata_line_is_skipped(self):
+        rows = self.load(healthy() + ['{"type":"ai-title","aiT{"type":"mode"}\n'])
+        self.assertEqual([number for number, _ in rows], [1, 2, 3])
+
+    def test_refusals(self):
+        for lines in (
+            healthy() + ["garbage\n"],
+            healthy() + [self.TORN.rstrip("\n")],
+            healthy() + [self.TORN],
+            healthy() + ["{bad\n"] * 4,
+        ):
+            with self.assertRaises(ValueError):
+                self.load(lines)
+
+
 if __name__ == "__main__":
     unittest.main()
