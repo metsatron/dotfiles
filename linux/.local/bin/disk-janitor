@@ -36,7 +36,7 @@ CACHE_REPORT_ONLY=(
   redstone-9x
 )
 
-KNOWN_TARGETS=(npm-cache npx-cache user-cache tmp-offload worktrees podman-images guix-generations)
+KNOWN_TARGETS=(npm-cache npx-cache user-cache tmp-offload tmp-durability worktrees podman-images guix-generations)
 ALWAYS=0
 SKIPPED=()
 TOTAL_FREED=0
@@ -72,7 +72,12 @@ Targets:
   tmp-offload  entries directly under /tmp owned by this user, idle over 7 days,
                not open or used by a live process and holding no socket: MOVED
                to /srv/scratch/kikin-offload/tmp-sweep-<date>/
-  worktrees    worktrees under ~/worktrees of each repo in DISK_JANITOR_REPOS
+  tmp-durability  names /tmp folders that look like real work kept there (over
+               100 MB or 1,000 files, holding files older than a day) and, on
+               --apply, mails the list to Hermes once (R-0089). Removes nothing.
+  worktrees    (the daily --always run also mails each lane, once, its unlanded
+               or uncommitted worktrees idle over a day: the landing reminder)
+               worktrees under ~/worktrees of each repo in DISK_JANITOR_REPOS
                (default ~/DotCortex): all commits on master, nothing
                uncommitted and idle 24h -> git worktree remove (never --force;
                branch kept); unlanded or uncommitted and idle 72h -> MOVED to
@@ -81,6 +86,14 @@ Targets:
   podman-images  podman image prune -f (dangling images only)
   guix-generations  Guix profile and pull generations older than 30 days are
                deleted (never the current one), then guix gc
+
+Holds: a /tmp directory or worktree containing .janitor-keep, or any path
+matching a line of ~/.config/disk-janitor/keep (absolute path or glob), is
+never moved or retired. /tmp/bunta (the Bunta 2.5 quarantine) is held by name.
+
+Limit: the in-use check sees only this user's processes. A process of another
+uid (an agent-* account) using one of this user's /tmp entries or worktrees is
+not seen; every move is reversible from the offload MANIFEST.md.
 
 Safety: cache removals only for paths whose realpath resolves inside ~/.npm or
 ~/.cache, owned by the current uid. Moves happen only onto a writable offload
@@ -409,8 +422,26 @@ TMP_KEEP_PATTERNS=(
   'claude-*' 'tmux-*' 'ssh-*' '.X*' '.ICE-unix' '.font-unix' 'systemd-*'
   'pulse-*' 'emacs*' 'guix-*' 'dbus-*' 'runtime-*' 'xdg-*' '*.sock' '*.socket' '*.pid' '*.lock'
 )
-# A worktree holding this file is never retired or moved.
+# Standing holds the janitor cannot infer (Hermes's review of c01fd94cb): /tmp/bunta is the
+# "Bunta 2.5" quarantine every seat honours.
+TMP_KEEP_PATTERNS+=('bunta')
+# A /tmp directory or worktree holding this file is never moved or retired.
 WORKTREE_KEEP_MARKER=".janitor-keep"
+# One absolute path or glob per line; '#' starts a comment. Any /tmp entry or worktree it
+# matches is never moved or retired: the way to hold a plain file, or a tree you cannot write into.
+KEEP_LIST="${DISK_JANITOR_KEEP_LIST:-$HOME/.config/disk-janitor/keep}"
+
+on_keep_list() {
+  [ -f "$KEEP_LIST" ] || return 1
+  local line
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%%#*}"; line="${line#"${line%%[![:space:]]*}"}"; line="${line%"${line##*[![:space:]]}"}"
+    [ -n "$line" ] || continue
+    # shellcheck disable=SC2053
+    [[ $1 == $line ]] && return 0
+  done <"$KEEP_LIST"
+  return 1
+}
 
 device_of() { stat -c %d -- "$1" 2>/dev/null || echo x; }
 
@@ -477,6 +508,7 @@ run_tmp_offload() {
   local -a picked=()
   while IFS= read -r -d '' entry; do
     tmp_keep "$entry" && continue
+    if [ -e "$entry/$WORKTREE_KEEP_MARKER" ] || on_keep_list "$entry"; then say "  held by $WORKTREE_KEEP_MARKER or the keep list (kept): $entry"; continue; fi
     path_owned_by_current_uid "$entry" || continue
     [ -L "$entry" ] && continue
     path_is_mountpoint "$entry" && continue
@@ -498,6 +530,47 @@ run_tmp_offload() {
   say "target $target: moved $count of ${#picked[@]} entries to $destdir"
 }
 
+# R-0089 (Telegram 14179): work worth keeping never lives in /tmp; it lives under git or Borg.
+# This target removes nothing. It names every /tmp folder that looks like real work being kept
+# there (big, holding files older than a day, still touched within the sweep age) so its seat moves
+# it somewhere durable long before the sweep would. /tmp/bunta would have been named for weeks.
+DURABILITY_MIN_BYTES=$((100 * 1024 * 1024))
+DURABILITY_MIN_FILES=1000
+DURABILITY_TO="${DISK_JANITOR_DURABILITY_TO:-hermes@kikin.helm}"
+DURABILITY_FROM="${DISK_JANITOR_DURABILITY_FROM:-mailcortex@kikin.helm}"
+DURABILITY_REPORT="$LOG_DIR/tmp-durability.txt"
+run_tmp_durability() {
+  local target="tmp-durability" entry bytes files oldest now found=0
+  [ -d "$TMP_ROOT" ] || return 0
+  now="$(date +%s)"
+  local report=""
+  while IFS= read -r -d '' entry; do
+    [ -d "$entry" ] && [ ! -L "$entry" ] || continue
+    tmp_keep "$entry" && [ "$(basename -- "$entry")" != bunta ] && continue
+    path_owned_by_current_uid "$entry" || continue
+    files="$(find "$entry" -xdev -type f 2>/dev/null | wc -l)"
+    bytes="$(path_bytes "$entry")"
+    [ "$bytes" -ge "$DURABILITY_MIN_BYTES" ] || [ "$files" -ge "$DURABILITY_MIN_FILES" ] || continue
+    # min by awk, not sort | head: head closing the pipe would kill the run under pipefail
+    oldest="$(find "$entry" -xdev -type f -printf '%T@\n' 2>/dev/null | awk 'NR == 1 || $1 < m { m = $1 } END { if (NR) print m }')"; oldest="${oldest%%.*}"
+    [ -n "$oldest" ] && [ $(( now - oldest )) -gt "$DAY_SECONDS" ] || continue
+    report+="$entry  $bytes bytes  $files files  oldest $(( (now - oldest) / DAY_SECONDS )) days"$'\n'
+    found=$(( found + 1 ))
+  done < <(find "$TMP_ROOT" -mindepth 1 -maxdepth 1 -print0 2>/dev/null | sort -z)
+  if [ "$found" -eq 0 ]; then say "target $target: no /tmp folder looks like kept work"; return 0; fi
+  say "target $target: $found /tmp folder(s) look like work kept in /tmp (R-0089: move to git or a Borg-covered path):"
+  say "${report%$'\n'}"
+  [ "$MODE" = apply ] || return 0
+  mkdir -p "$LOG_DIR"; printf '%s' "$report" >"$DURABILITY_REPORT"
+  local mc="${DISK_JANITOR_MAILCORTEX_BIN:-mailcortex}"
+  if command -v "$mc" >/dev/null 2>&1; then
+    printf 'These /tmp folders on %s look like real work kept in /tmp: large, holding files older than a day. R-0089: work worth keeping lives under git or a Borg-covered path, never /tmp. Please route each to its seat to move it somewhere durable, or hold it with .janitor-keep if it is truly disposable but still needed.\n\n%s\nReport: %s\n' \
+      "$(hostname -s 2>/dev/null || hostname)" "$report" "$DURABILITY_REPORT" |
+      "$mc" send --from "$DURABILITY_FROM" --to "$DURABILITY_TO" --subject "[disk-janitor] $found /tmp folder(s) hold work with no durable home (R-0089)" --body-file /dev/stdin >/dev/null 2>&1 ||
+      say "  mail to $DURABILITY_TO failed; report kept at $DURABILITY_REPORT"
+  fi
+}
+
 # Newest activity inside a worktree, its private git dir included (index, HEAD, logs).
 worktree_idle_for() { # worktree_idle_for <path> <gitdir> <hours>
   local stamp rc=0
@@ -506,6 +579,32 @@ worktree_idle_for() { # worktree_idle_for <path> <gitdir> <hours>
   if [ -n "$(find "$1" "$2" -xdev -newer "$stamp" -print -quit 2>/dev/null)" ]; then rc=1; fi
   rm -f -- "$stamp"
   return "$rc"
+}
+
+# Landing reminders (Telegram 14187): MailCortex is where consorts are reminded to land their
+# worktrees. The daily routine run mails each lane, once, the unlanded or uncommitted worktrees it
+# has left idle for a day, before the 72-hour move to the scratch disk.
+declare -A REMIND=()
+lane_address() { # lane_address <branch> <dir-name>: the seat that owns a worktree, by branch prefix, else dir prefix
+  local key="${1%%/*}"
+  [ "$key" != "$1" ] && [ -n "$1" ] || key="${2%%-*}"
+  case "$key" in
+    hermes|helmastra|auryn|nano|gemma|ecco|fable|bunta|claudeificus) echo "$key@kikin.helm" ;;
+    orca) echo "orcinus-orca@kikin.helm" ;;
+    *) echo "hermes@kikin.helm" ;;
+  esac
+}
+send_reminders() {
+  [ "$MODE" = apply ] && [ "$ALWAYS" = 1 ] || return 0
+  local mc="${DISK_JANITOR_MAILCORTEX_BIN:-mailcortex}" to
+  command -v "$mc" >/dev/null 2>&1 || return 0
+  for to in "${!REMIND[@]}"; do
+    printf 'These worktrees of yours have unlanded commits or uncommitted work and have been idle for over a day. Land each one (commit on master by exact pathspec, then git worktree remove; never --force, branch kept), retire it if it is already on master, or hold it with a .janitor-keep file and a reason. Anything still idle at 72 hours moves to %s with a manifest row (promptgolf-worktree-lifecycle; R-0088).\n\n%s' \
+      "$WORKTREE_OFFLOAD_ROOT" "${REMIND[$to]}" |
+      "$mc" send --from "${DISK_JANITOR_DURABILITY_FROM:-mailcortex@kikin.helm}" --to "$to" \
+        --subject "[disk-janitor] land your idle worktrees" --body-file /dev/stdin >/dev/null 2>&1 ||
+      say "  reminder to $to failed"
+  done
 }
 
 run_worktrees() {
@@ -518,7 +617,7 @@ run_worktrees() {
     while IFS= read -r wt; do
       case "$(canonical "$wt")" in "$canon_root"/*) ;; *) continue ;; esac
       name="$(basename -- "$wt")"
-      [ -e "$wt/$WORKTREE_KEEP_MARKER" ] && { say "  kept by $WORKTREE_KEEP_MARKER: $wt"; continue; }
+      if [ -e "$wt/$WORKTREE_KEEP_MARKER" ] || on_keep_list "$wt"; then say "  held by $WORKTREE_KEEP_MARKER or the keep list (kept): $wt"; continue; fi
       gitdir="$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null)" || { say "  unreadable worktree (kept): $wt"; continue; }
       [ -e "$gitdir/locked" ] && { say "  locked (kept): $wt"; continue; }
       if entry_in_use "$wt"; then say "  in use by a live process (kept): $wt"; continue; fi
@@ -540,6 +639,10 @@ run_worktrees() {
         fi
         continue
       fi
+      local lane ahead
+      lane="$(lane_address "$(git -C "$wt" branch --show-current 2>/dev/null)" "$name")"
+      ahead="$(git -C "$repo" rev-list --count "$master_ref..$head" 2>/dev/null || echo '?')"
+      REMIND[$lane]+="- $wt: $ahead commit(s) not on master, $dirty uncommitted path(s)"$'\n'
       worktree_idle_for "$wt" "$gitdir" "$WORKTREE_OFFLOAD_IDLE_HOURS" || continue
       local bytes2 st0 st1; bytes2="$(path_bytes "$wt")"
       if [ "$MODE" != apply ]; then
@@ -686,7 +789,8 @@ main() {
       npx-cache) sweep_dir "$t" "$HOME/.npm/_npx" "$NPX_MAX_AGE_DAYS" 0 ;;
       user-cache) sweep_dir "$t" "$HOME/.cache" "$CACHE_MAX_AGE_DAYS" 1 ;;
       tmp-offload) run_tmp_offload ;;
-      worktrees) run_worktrees ;;
+      tmp-durability) run_tmp_durability ;;
+      worktrees) run_worktrees; send_reminders ;;
       podman-images) run_podman_images ;;
       guix-generations) run_guix_generations ;;
     esac
