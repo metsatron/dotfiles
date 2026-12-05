@@ -156,6 +156,18 @@ class ResumeDialog(unittest.TestCase):
         self.assertIsNone(warm.match_known_dialog(reworded))
 
 
+class ResumeDialogAtStartup(unittest.TestCase):
+    def test_a_starting_seat_may_answer_the_resume_prompt_and_nothing_else(self):
+        seat = types.SimpleNamespace(status="starting", mailcortex_input_dirty=False)
+        self.assertFalse(warm._dialog_owner_busy(seat, "resume-conversation"))
+        self.assertTrue(warm._dialog_owner_busy(seat, "usage-limit-select-wait"))
+        self.assertTrue(warm._dialog_owner_busy(seat))
+
+    def test_a_typed_draft_still_blocks_the_resume_answer(self):
+        seat = types.SimpleNamespace(status="starting", mailcortex_input_dirty=True)
+        self.assertTrue(warm._dialog_owner_busy(seat, "resume-conversation"))
+
+
 class StartingStall(unittest.TestCase):
     def seat(self):
         seat = types.SimpleNamespace(status="starting", logged=[], notices=[],
