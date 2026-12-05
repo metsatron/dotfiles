@@ -2035,6 +2035,7 @@ class ClaudeWarmTests(unittest.TestCase):
             "api-request",
             "api-request-blob",
             "api-request-shape",
+            "api-request-route",
             "agent-name",
             "dev-mods",
             "cost-state",
