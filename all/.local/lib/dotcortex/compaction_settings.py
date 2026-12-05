@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import time
 
 # Verified in Claude Code 2.1.332: idleCompaction "Set to false to stop Claude
@@ -850,3 +851,96 @@ def schedule_offline_refusal_recheck(owner) -> bool:
     )
     owner._write_state()
     return True
+
+def _resume_id(argv):
+    for index, token in enumerate(argv):
+        if token in {"--resume", "-r"} and index + 1 < len(argv):
+            return argv[index + 1]
+        if token.startswith("--resume="):
+            return token.split("=", 1)[1]
+    return None
+
+
+def startup_compact(owner, module) -> str:
+    """Before the first launch, fold a resumed session too large to wake cold.
+
+    A fresh supervisor has seen no turn and knows no size, so nothing else would
+    compact until a message had already paid for the whole cold context
+    (Telegram 12584, 06 Dec 2026).  No model call.  Whatever goes wrong, argv
+    is left alone and the caller launches as before.
+    """
+    import datetime, hashlib, shutil, uuid
+
+    sid = _resume_id(owner.argv)
+    if module is None or not owner.enabled or not sid or not re.fullmatch(r"[A-Za-z0-9-]{8,64}", sid):
+        return "not-applicable"
+    found = [p for p in owner.compact_projects_dir.glob(f"*/{sid}.jsonl") if p.is_file() and not p.is_symlink()]
+    if len(found) != 1:
+        return "no-transcript"
+    source = found[0]
+    records = module.load_records(source)
+    chain = module.parent_chain(records)
+    loaded = set(chain)
+    # Measure what a resume loads.  A folded file still carries the old, large
+    # usage figures, so those cannot say how big it is now.
+    chars = sum(len(json.dumps((r.get("message") or {}).get("content", ""), ensure_ascii=False))
+                for r in records if r.get("uuid") in loaded)
+    if chars / owner.offline_compact_chars_per_token <= owner.offline_compact_ceiling:
+        return "small"
+    stamps = [r.get("timestamp") for r in records
+              if r.get("type") == "assistant" and (r.get("message") or {}).get("usage") and r.get("timestamp")]
+    if stamps:
+        last = datetime.datetime.fromisoformat(stamps[-1].replace("Z", "+00:00")).timestamp()
+        if time.time() - last < owner.cache_idle_seconds:
+            return "warm"
+
+    def failed(reason):
+        owner._guard_offline("failed", at="startup", reason=reason)
+        return "failed"
+
+    workdir = owner._compaction_workdir()
+    owner._guard_offline("start", at="startup", source=source.name, workdir=str(workdir))
+    copy, out = workdir / "source.jsonl", workdir / "compacted.jsonl"
+    shutil.copyfile(source, copy)
+    os.chmod(copy, 0o600)
+    result = module.index_fold(
+        copy, out, workdir / "archive",
+        ceiling_tokens=owner.offline_compact_ceiling,
+        chars_per_token=owner.offline_compact_chars_per_token,
+        harness=owner.harness_baseline(), pointer_source=str(source),
+        fixed_overhead_tokens=owner.fixed_overhead_tokens(),
+        pinned_uuids=module.load_pins(sid), facts=module.load_facts(sid),
+    )
+    report = result.report or {}
+    if not result.ok:
+        if result.reason == "no-elision-needed":
+            owner.offline_compact_stage = None
+            return "small"
+        return failed(str(result.reason))
+    if not human_relocation_accepted(report):
+        return failed("human-words-changed")
+    if report.get("identity_preserved") is not True:
+        return failed("identity-not-preserved")
+    if not report.get("ceiling_met"):
+        if report.get("ceiling_reason") not in {"tail-exceeds-ceiling", "overhead-exceeds-ceiling"}:
+            return failed("ceiling-not-met")
+        owner._guard_log("offline-compact:over-ceiling", at="startup", reason=report.get("ceiling_reason"),
+                         total_reload_tokens=report.get("total_reload_tokens"),
+                         ceiling_tokens=owner.offline_compact_ceiling)
+    if hashlib.sha256(source.read_bytes()).digest() != hashlib.sha256(copy.read_bytes()).digest():
+        return failed("source-or-input-changed")
+    new = str(uuid.uuid4())
+    installed = module.install_as_session(out, source.parent, new)
+    after = module.load_records(installed)
+    kept = module.parent_chain(after)
+    ids = {r.get("uuid") for r in after if r.get("uuid")}
+    note = report.get("page_note_uuid")
+    if not (kept and note and kept[-1] == note and chain and chain[0] in kept
+            and set(kept[:-1]) <= set(chain)
+            and all(r.get("parentUuid") in (None, "") or r.get("parentUuid") in ids for r in after)):
+        installed.unlink()
+        return failed("chain-mismatch")
+    owner.session_override = new
+    owner._guard_offline("swap", at="startup", from_session=sid[:8], to_session=new)
+    owner.offline_compact_stage = None
+    return "compacted"
