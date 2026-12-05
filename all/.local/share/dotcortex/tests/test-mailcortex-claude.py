@@ -3,6 +3,9 @@
 import importlib.machinery
 import importlib.util
 import json
+import contextlib
+import io
+import sys
 import os
 import shutil
 import subprocess
@@ -972,6 +975,20 @@ class ClaudeWakeTests(unittest.TestCase):
         self.assertEqual(rejected["state"], "quarantined")
         self.assertEqual(self.w.locked_scan(self.registry, a, now=12), 1)
         self.assertEqual(self.receipt(1)["wake_state"], "injected")
+
+    def test_the_real_mail_wrapper_defines_what_the_stall_alarm_tests_for(self):
+        """claude-warm only reports a seat stuck at starting when this method exists."""
+        with mock.patch.dict(os.environ, {"MAILCORTEX_CLAUDE_WAKE": "1"}), \
+                mock.patch.dict(sys.modules), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                self.c.launch(["--help"])
+            except SystemExit:
+                pass
+            warm = sys.modules["mailcortex_warm_owner"]
+            self.assertEqual(warm.Supervisor.__name__, "MailOwner")
+            self.assertTrue(callable(warm.Supervisor.__dict__.get("_mailcortex_poll_screen")))
+            self.assertFalse(hasattr(warm.Supervisor.__bases__[0], "_mailcortex_poll_screen"))
 
     def test_disabled_launcher_execs_original_with_exact_argv_and_environment(self):
         args = ["--resume", "saved-session", "--control", "state"]
