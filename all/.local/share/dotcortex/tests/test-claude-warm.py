@@ -2065,6 +2065,23 @@ class ClaudeWarmTests(unittest.TestCase):
             ),
             "internal-data-flow-incomplete",
         )
+        # A harness notice that starts no turn must not read as one.
+        self.assertEqual(
+            module.transcript_entry_classification(
+                {"type": "user", "queueTranscriptOnly": True, "promptSource": "system",
+                 "origin": {"kind": "task-notification"},
+                 "message": {"role": "user", "content": "<task-notification>x</task-notification>"}}
+            ),
+            "internal-user-metadata",
+        )
+        # A task notification that does start a turn is still one.
+        self.assertEqual(
+            module.transcript_entry_classification(
+                {"type": "user", "origin": {"kind": "task-notification"},
+                 "message": {"role": "user", "content": "<task-notification>x</task-notification>"}}
+            ),
+            "user-turn",
+        )
         # A genuinely unrecognised record still fails closed.
         self.assertEqual(
             module.transcript_entry_classification({"type": "not-a-real-record"}),
