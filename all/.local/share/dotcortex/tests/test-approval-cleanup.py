@@ -498,9 +498,24 @@ class QueueTornLineTests(unittest.TestCase):
         self.assertEqual(self.ids(),['a','c'])
         self.assertEqual([p.read_text() for p in self.home.glob('queue.jsonl.torn-*')],[torn])
 
-    def test_complete_last_line_without_newline_is_kept(self):
-        self.queue.write_text(self.good.rstrip('\n'))
+    def test_complete_last_line_without_newline_is_set_aside_too(self):
+        tail=json.dumps({'id':'b','status':'replay_claimed','revision':1})
+        self.queue.write_text(self.good+tail)
         self.assertEqual(self.ids(),['a'])
+        self.assertEqual(self.queue.read_text(),self.good)
+        self.assertEqual([p.read_text() for p in self.home.glob('queue.jsonl.torn-*')],[tail])
+
+    def test_paired_records_roll_back_together(self):
+        self.queue.write_text(self.good)
+        real=os.write
+        def full(fd,data):
+            if full.calls:raise OSError(28,'No space left on device')
+            full.calls+=1
+            return real(fd,bytes(data[:len(data)-5]))
+        full.calls=0
+        with runtime._morning_queue_file() as stream:
+            with patch.object(runtime.os,'write',full),self.assertRaises(OSError):
+                runtime._queue_append_many(stream,{'id':'target','status':'open'},{'id':'merged','status':'obsolete'})
         self.assertEqual(self.queue.read_text(),self.good)
 
     def test_damage_before_the_last_line_still_fails(self):
