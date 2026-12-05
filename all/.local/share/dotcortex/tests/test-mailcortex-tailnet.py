@@ -121,6 +121,22 @@ class TailnetAcceptanceTests(unittest.TestCase):
         self.assertEqual(run.call_args_list[1].args[0][1], "shoukichi")
         send = run.call_args_list[2].args[0]
         self.assertEqual(send[send.index("--from") + 1], "shoukichi@honey.helm")
+        self.assertIn("--to=fable@kikin.helm", send)
+        self.assertIn("--subject=hello", send)
+        self.assertNotIn("--to", send)
+        self.assertNotIn("--subject", send)
+
+    def test_subject_and_recipient_ride_as_single_option_words(self):
+        completed = lambda args: __import__("subprocess").CompletedProcess(args, 0, "", "")
+        with mock.patch.object(SERVER, "_run_cli", side_effect=completed) as run:
+            SERVER.dispatch("shoukichi@honey.helm", "send", {
+                "to": "fable@kikin.helm", "subject": "-- urgent", "body": "b",
+            })
+        send = run.call_args_list[0].args[0]
+        self.assertIn("--subject=-- urgent", send)
+        self.assertIn("--to=fable@kikin.helm", send)
+        self.assertNotIn("--subject", send)
+        self.assertNotIn("--to", send)
         with self.assertRaises(SERVER.RequestError):
             SERVER.validate_payload("inbox", {"address": "bunta@honey.helm"})
         with self.assertRaises(SERVER.RequestError):
@@ -143,9 +159,11 @@ class TailnetAcceptanceTests(unittest.TestCase):
                 SERVER.validate_payload("receipt", {"message_id": "<one@example.helm>", "verdict": bad_verdict})
 
     def test_whois_trusts_assigned_names_never_the_self_reported_hostname(self):
-        whois = {"Node": {"Name": "beelink.example.ts.net.", "ComputedName": "beelink",
+        whois = {"Node": {"Name": "beelink.example.ts.net.", "ComputedName": "beelink-2",
                           "Hostinfo": {"Hostname": "honey"}}}
-        self.assertEqual(SERVER._node_names(whois), {"beelink.example.ts.net", "beelink"})
+        self.assertEqual(SERVER._node_names(whois), {"beelink.example.ts.net", "beelink-2"})
+        self.assertEqual(SERVER._node_names({"Node": {"Name": "beelink.example.ts.net."}}),
+                         {"beelink.example.ts.net"})
         self.assertEqual(SERVER._node_names({"Hostinfo": {"Hostname": "honey"}}), set())
 
     def test_cli_refusal_carries_its_reason_and_body_never_rides_argv(self):
@@ -243,6 +261,18 @@ class ClientAcceptanceTests(unittest.TestCase):
             CLIENT.parse_command(["mailcortex-remote", "send", "--to", "fable@kikin.helm",
                                   "--subject", "Re", "--body-file", str(link)])
 
+    def test_hard_linked_files_are_refused(self):
+        body = self.root / "reply.txt"
+        body.write_text("hello\n")
+        twin = self.root / "twin.txt"
+        os.link(body, twin)
+        with self.assertRaisesRegex(CLIENT.ClientError, "hard links"):
+            CLIENT.parse_command(["mailcortex-remote", "send", "--to", "fable@kikin.helm",
+                                  "--subject", "Re", "--body-file", str(twin)])
+        with self.assertRaisesRegex(CLIENT.ClientError, "hard links"):
+            CLIENT.parse_command(["mailcortex-remote", "send", "--to", "fable@kikin.helm",
+                                  "--subject", "Re", "--body", "x", "--attach", str(body)])
+
     def test_client_has_no_network_in_suite_and_reports_refused_actions(self):
         with mock.patch.object(CLIENT, "urlopen", side_effect=OSError("offline")):
             with self.assertRaisesRegex(CLIENT.ClientError, "cannot reach"):
@@ -287,6 +317,15 @@ class HoneyApprovalEntryTests(unittest.TestCase):
         self.assertFalse(self.allowed("mailcortex-remote inbox | tee x"))
         self.assertFalse(self.allowed("mailcortex inbox shoukichi@honey.helm"))
         self.assertFalse(self.allowed("mailcortex-remote send --to fable@kikin.helm --subject Re --body x --from bunta@honey.helm"))
+
+    def test_glob_brace_and_tilde_outside_quotes_are_refused(self):
+        self.assertFalse(self.allowed("mailcortex-remote send --to fable@kikin.helm --subject ab* --body x"))
+        self.assertFalse(self.allowed("mailcortex-remote send --to fable@kikin.helm --subject 'a b'? --body x"))
+        self.assertFalse(self.allowed("mailcortex-remote send --to fable@kikin.helm --subject Re --body-file ~/x"))
+        self.assertFalse(self.allowed("mailcortex-remote send --to fable@kikin.helm --subject Re --body-file {self.root}/x"))
+        self.assertTrue(self.allowed("mailcortex-remote send --to fable@kikin.helm --subject 'ab*' --body x"))
+        self.assertTrue(self.allowed("mailcortex-remote send --to fable@kikin.helm --subject \"a{b}\" --body x"))
+        self.assertTrue(self.allowed("mailcortex-remote receipt '<a*b@kikin.helm>' handling_completed"))
 
     def test_body_and_attachment_paths_stay_inside_reviewed_roots(self):
         self.assertFalse(self.allowed("mailcortex-remote send --to fable@kikin.helm --subject Re --body-file /etc/passwd"))
