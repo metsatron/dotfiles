@@ -326,13 +326,33 @@ def with_record(action):
         os.close(lock)
         reg.close()
 
+# Stored names: the suffix is chosen only from the file's own bytes (image_suffix).
+STORED_NAME = re.compile(r'attachment-[a-f0-9]{48}\.(?:bin|jpg|png|gif|webp)\Z')
+
+
+def image_suffix(buf):
+    """Images keep an image extension, chosen only from their own magic bytes, so the
+    agent's image reader can open them; everything else stays .bin. The sender's
+    filename and MIME are never consulted. 5 Dec 2026: every photo was stored as
+    .bin and no Claude seat could see it."""
+    if buf.startswith(b'\xff\xd8\xff'):
+        return '.jpg'
+    if buf.startswith(b'\x89PNG\r\n\x1a\n'):
+        return '.png'
+    if buf[:6] in (b'GIF87a', b'GIF89a'):
+        return '.gif'
+    if len(buf) >= 12 and buf[:4] == b'RIFF' and buf[8:12] == b'WEBP':
+        return '.webp'
+    return '.bin'
+
+
 def verified_bytes(index, r, fid):
     now = time.time()
     require(fid in r['receipts'] and 0 <= now-r['receipts'][fid]['at'] < TTL)
     matches = [(name, rec) for name, rec in r['files'].items() if rec['id'] == fid]
     require(bool(matches))
     name, rec = matches[-1]
-    require(re.fullmatch(r'attachment-[a-f0-9]{48}\.(?:bin|jpg|png|gif|webp)', name) and 0 <= now-rec['at'] < TTL)
+    require(STORED_NAME.fullmatch(name) and 0 <= now-rec['at'] < TTL)
     inbox = Directory(index['state'] + '/inbox')
     try:
         anchor = os.stat(r['anchor'])
@@ -402,20 +422,7 @@ def producer(op, data):
         try:
             anchor_stat = os.stat(r['anchor'])
             require((anchor_stat.st_dev, anchor_stat.st_ino) == (inbox.info.st_dev, inbox.info.st_ino))
-            # Images keep an image extension, chosen only from their own magic bytes,
-            # so the agent's image reader can open them; everything else stays .bin.
-            # 5 Dec 2026: every photo was stored as .bin and no Claude seat could see it.
-            if buf.startswith(b'\xff\xd8\xff'):
-                suffix = '.jpg'
-            elif buf.startswith(b'\x89PNG\r\n\x1a\n'):
-                suffix = '.png'
-            elif buf[:6] in (b'GIF87a', b'GIF89a'):
-                suffix = '.gif'
-            elif buf[:4] == b'RIFF' and buf[8:12] == b'WEBP':
-                suffix = '.webp'
-            else:
-                suffix = '.bin'
-            name = 'attachment-' + secrets.token_hex(24) + suffix
+            name = 'attachment-' + secrets.token_hex(24) + image_suffix(buf)
             fd = inbox.regular(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
             with os.fdopen(fd, 'wb') as f:
                 f.write(buf)
@@ -499,7 +506,7 @@ if __name__ == '__main__':
     "receipt_ttl_seconds": 900,
     "receipts": 128
   },
-  "custody_sha256": "eb07e4a3e6788b8bcdfaf6457259d0b2d97500b50937de22ac9cc45406f44d41",
+  "custody_sha256": "ac01201ca68af97d46fb533ec7ae4f391cae18ae8d50c7223ca28e9cb5d2f402",
   "upstream_metadata": {
     ".mcp.json": "0ee637b9a76aa35b3b9eb9a76b4b8fb036bc61651711e1af72badedde5e3c875",
     "package.json": "5e8b32eab6f4e168524204955a9458158401bc1c369816076b1a8dc9f9727c72"
@@ -1836,6 +1843,7 @@ void (async () => {
 """Provider-free actual extracted producer/handler + native FS + hook tests.
 No plugin import, bot startup, credentials, real file IDs or network.
 """
+import base64
 import hashlib
 import importlib.util
 import json
@@ -1926,6 +1934,30 @@ def extract_plugin(source):
     return (PLUGIN_PREFIX+custody+'\nfunction gate(ctx: any): any {'+gate+
             '\nasync function handleInbound('+inbound+'\n'+handlers+'\n'+PLUGIN_SUFFIX)
 
+class ImageSuffixTests(unittest.TestCase):
+    # Pure checks of the custody helper's naming; no plugin fixture needed.
+    @classmethod
+    def setUpClass(cls):
+        spec=importlib.util.spec_from_file_location('image_suffix_custody',ASSETS/'custody.py')
+        cls.c=importlib.util.module_from_spec(spec);spec.loader.exec_module(cls.c)
+    def test_image_suffix_comes_only_from_magic_bytes(self):
+        s=self.c.image_suffix
+        self.assertEqual(s(b'\xff\xd8\xff\xe0'+b'x'*20),'.jpg')
+        self.assertEqual(s(b'\x89PNG\r\n\x1a\n'+b'x'*20),'.png')
+        self.assertEqual(s(b'GIF89a'+b'x'*20),'.gif')
+        self.assertEqual(s(b'GIF87a'+b'x'*20),'.gif')
+        self.assertEqual(s(b'RIFF\x00\x00\x00\x00WEBPVP8 '),'.webp')
+        self.assertEqual(s(b'RIFF\x00\x00\x00\x00WAVEfmt '),'.bin')  # RIFF that is not WebP
+        self.assertEqual(s(b'RIFF\x00\x00\x00\x00WEB'),'.bin')       # short buffer
+        self.assertEqual(s(b'synthetic payload'),'.bin')
+        self.assertEqual(s(b''),'.bin')
+    def test_stored_name_rejects_every_other_spelling(self):
+        ok='attachment-'+'a'*48
+        for good in ('.bin','.jpg','.png','.gif','.webp'):
+            self.assertTrue(self.c.STORED_NAME.fullmatch(ok+good),good)
+        for bad in (ok+'.jpeg',ok+'.JPG',ok+'.png.exe',ok+'.jpg.png','attachment-'+'a'*47+'.jpg',ok+'.jpg\n','x'+ok+'.jpg'):
+            self.assertIsNone(self.c.STORED_NAME.fullmatch(bad),bad)
+
 class CustodyTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -2007,6 +2039,20 @@ class CustodyTests(unittest.TestCase):
         try:
             r=proof.read(index['nonce']+'.json');fn(r);proof.write(index['nonce']+'.json',r,True)
         finally:proof.close()
+    def test_an_image_round_trips_through_verified_bytes(self):
+        jpeg=b'\xff\xd8\xff\xe0\x00\x10JFIF'+bytes(range(256))
+        self.grant()
+        result=self.call('download',args={'file_id':'SyntheticAttachment_123'},bytes=base64.b64encode(jpeg).decode())
+        self.assertTrue(result['ok'],result)
+        reg=self.c.registry()
+        try:index=reg.read(self.c.key(self.c.owner()))
+        finally:reg.close()
+        proof=self.c.generation(index['state'],index['nonce'])
+        try:record=proof.read(index['nonce']+'.json')
+        finally:proof.close()
+        name=list(record['files'])[-1]
+        self.assertTrue(name.endswith('.jpg'),name)
+        self.assertEqual(self.c.verified_bytes(index,record,'SyntheticAttachment_123'),jpeg)
     def test_native_incoming_download_read_chain(self):
         path,result=self.download()
         self.assertEqual(path.read_bytes(),b'synthetic payload')

@@ -189,13 +189,33 @@ def with_record(action):
         os.close(lock)
         reg.close()
 
+# Stored names: the suffix is chosen only from the file's own bytes (image_suffix).
+STORED_NAME = re.compile(r'attachment-[a-f0-9]{48}\.(?:bin|jpg|png|gif|webp)\Z')
+
+
+def image_suffix(buf):
+    """Images keep an image extension, chosen only from their own magic bytes, so the
+    agent's image reader can open them; everything else stays .bin. The sender's
+    filename and MIME are never consulted. 5 Dec 2026: every photo was stored as
+    .bin and no Claude seat could see it."""
+    if buf.startswith(b'\xff\xd8\xff'):
+        return '.jpg'
+    if buf.startswith(b'\x89PNG\r\n\x1a\n'):
+        return '.png'
+    if buf[:6] in (b'GIF87a', b'GIF89a'):
+        return '.gif'
+    if len(buf) >= 12 and buf[:4] == b'RIFF' and buf[8:12] == b'WEBP':
+        return '.webp'
+    return '.bin'
+
+
 def verified_bytes(index, r, fid):
     now = time.time()
     require(fid in r['receipts'] and 0 <= now-r['receipts'][fid]['at'] < TTL)
     matches = [(name, rec) for name, rec in r['files'].items() if rec['id'] == fid]
     require(bool(matches))
     name, rec = matches[-1]
-    require(re.fullmatch(r'attachment-[a-f0-9]{48}\.(?:bin|jpg|png|gif|webp)', name) and 0 <= now-rec['at'] < TTL)
+    require(STORED_NAME.fullmatch(name) and 0 <= now-rec['at'] < TTL)
     inbox = Directory(index['state'] + '/inbox')
     try:
         anchor = os.stat(r['anchor'])
@@ -265,20 +285,7 @@ def producer(op, data):
         try:
             anchor_stat = os.stat(r['anchor'])
             require((anchor_stat.st_dev, anchor_stat.st_ino) == (inbox.info.st_dev, inbox.info.st_ino))
-            # Images keep an image extension, chosen only from their own magic bytes,
-            # so the agent's image reader can open them; everything else stays .bin.
-            # 5 Dec 2026: every photo was stored as .bin and no Claude seat could see it.
-            if buf.startswith(b'\xff\xd8\xff'):
-                suffix = '.jpg'
-            elif buf.startswith(b'\x89PNG\r\n\x1a\n'):
-                suffix = '.png'
-            elif buf[:6] in (b'GIF87a', b'GIF89a'):
-                suffix = '.gif'
-            elif buf[:4] == b'RIFF' and buf[8:12] == b'WEBP':
-                suffix = '.webp'
-            else:
-                suffix = '.bin'
-            name = 'attachment-' + secrets.token_hex(24) + suffix
+            name = 'attachment-' + secrets.token_hex(24) + image_suffix(buf)
             fd = inbox.regular(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
             with os.fdopen(fd, 'wb') as f:
                 f.write(buf)
