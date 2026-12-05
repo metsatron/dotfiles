@@ -431,6 +431,32 @@ def is_usage_limit_text(text: object) -> bool:
     return isinstance(text, str) and bool(re.search(r"hit your [\w -]*limit\b", text, re.IGNORECASE))
 
 
+def usage_limit_entry_text(entry: object) -> str | None:
+    """The refusal text of Claude's synthetic usage-limit record on a NORMAL
+    turn (isApiErrorMessage, error rate_limit), or None.
+
+    4 Dec 2026: Auryn's mail-wake turn hit the 5-hour limit at 10:50; only a
+    limit met by /compact set the hold, so at 11:45 the cold-cache pass ran
+    with usage_limited=False, stopped her, and cancelled Claude's own
+    "continue automatically at 12:20"."""
+    if not isinstance(entry, dict) or entry.get("type") != "assistant":
+        return None
+    if not entry.get("isApiErrorMessage"):
+        return None
+    message = entry.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    texts = []
+    if isinstance(content, str):
+        texts.append(content)
+    elif isinstance(content, list):
+        texts.extend(part.get("text") for part in content
+                     if isinstance(part, dict) and isinstance(part.get("text"), str))
+    for text in texts:
+        if is_usage_limit_text(text):
+            return text
+    return None
+
+
 def parse_usage_limit_reset(text: object, *, at: float | None = None) -> float | None:
     """The reset instant named by a usage-limit refusal, or None if unreadable.
 
@@ -815,11 +841,13 @@ OFFLINE_COMPACT_FOLD_PROSE = env_int("CLAUDE_IDLE_COMPACT_FOLD_PROSE", 1, 0)
 # drops whole old turns from the loaded chain in one cut and leaves one
 # orientation note (offline_compact.page_cut).  Selected per seat by
 # CLAUDE_IDLE_COMPACT_STRATEGY; any other value keeps "fold".
+# Default "index" on every seat (Telegram 13057: "I do want it on all the
+# seats"): the conversation stays, tool calls go, the whole session is indexed.
 OFFLINE_COMPACT_STRATEGY = (
-    os.environ.get("CLAUDE_IDLE_COMPACT_STRATEGY", "fold").strip().lower()
+    os.environ.get("CLAUDE_IDLE_COMPACT_STRATEGY", "index").strip().lower()
 )
-if OFFLINE_COMPACT_STRATEGY not in {"fold", "page"}:
-    OFFLINE_COMPACT_STRATEGY = "fold"
+if OFFLINE_COMPACT_STRATEGY not in {"fold", "page", "index"}:
+    OFFLINE_COMPACT_STRATEGY = "index"
 OFFLINE_COMPACT_PAGE_FILL = env_float("CLAUDE_IDLE_COMPACT_PAGE_FILL", 0.5, 0.05)
 OFFLINE_COMPACT_STOP_GRACE_SECONDS = env_float(
     "CLAUDE_IDLE_COMPACT_STOP_GRACE_SECONDS", 5.0, 0.1
@@ -1135,6 +1163,11 @@ CHANNEL_ATTACH_WAIT_SECONDS = env_int(
 LIFECYCLE_WAIT_SECONDS = env_int(
     "CLAUDE_IDLE_LIFECYCLE_WAIT_SECONDS", 180, 1
 )
+# A live seat that stays at status "starting" this long pages the operator
+# once (seat-stuck-starting): wakes are refused the whole time.
+STARTING_STALL_SECONDS = env_int(
+    "CLAUDE_IDLE_STARTING_STALL_SECONDS", 600, 60
+)
 CHANNEL_RECOVERY_COOLDOWN_SECONDS = env_int(
     "CLAUDE_IDLE_CHANNEL_RECOVERY_COOLDOWN_SECONDS", 3, 0
 )
@@ -1190,7 +1223,7 @@ def now() -> float:
 # operator.  The sender lives in lib/dotcortex/operator_alert.py, because this
 # source block sits at the size where org-babel's block regexp overflows.
 OPERATOR_ALERT_EVENTS = frozenset({
-    "offline-compact:failed", "compaction-failed",
+    "offline-compact:failed", "compaction-failed", "seat-stuck-starting",
     "decider-compact-backoff", "channel-attach-failed",
     "idle-compaction-settings-unreadable", "idle-compaction-settings-missing",
     "native-compaction-env-conflict",
@@ -2370,6 +2403,24 @@ KNOWN_BLOCKING_DIALOGS = (
         b"\r",
         allow_blocked=True,
     ),
+    # "Resume this conversation?" (captured 2026-12-03 on Auryn after an
+    # offline relaunch): Claude asks before reloading a long idle session, and
+    # nothing answered it (Bunta, R-0077).  The supervisor only ever launches
+    # with --resume on purpose, so the highlighted "1. Resume" is its own
+    # choice; Esc resumes too.  "Start a new conversation" is never reachable.
+    BlockingDialog(
+        "resume-conversation",
+        (
+            "resume this conversation?",
+            "this conversation has been inactive for",
+            "❯ 1. resume",
+            "2. start a new conversation",
+            "enter to confirm",
+            "esc to resume",
+        ),
+        b"\r",
+        allow_blocked=True,
+    ),
 )
 
 
@@ -3347,6 +3398,9 @@ class Supervisor:
         self.hold_timer = None  # created on first permission-prompt sighting
         self.dialog_timer = None  # settle timer for known non-permission dialogs
         self.usage_limit_until = None  # /compact is refused until this reset instant
+        # True while the hold came from a live turn: Claude's own "continue
+        # automatically" is pending, and stopping the child cancels it.
+        self.usage_limit_turn_pending = False
         # Deterministic offline compaction: what replaces the paid /compact
         # injection, and the paths the pass needs.  CLAUDE_PROJECTS_DIR and
         # CLAUDE_IDLE_COMPACT_STATE_DIR are overridable so a test never reads
@@ -4208,11 +4262,16 @@ class Supervisor:
             self.transcript_offset = 0
             self.transcript_partial = b""
 
-    def _hold_for_usage_limit(self, text: object) -> None:
-        """Stop injecting /compact until the limit Claude named has reset."""
+    def _hold_for_usage_limit(self, text: object, *, turn: bool = False) -> None:
+        """Stop injecting /compact until the limit Claude named has reset.
+
+        turn=True: a normal turn met the limit, so Claude's own automatic
+        continue is pending and no pass may stop the child before the reset."""
         reset = parse_usage_limit_reset(text, at=now())
         self.usage_limit_until = reset if reset is not None else now() + USAGE_LIMIT_UNPARSED_HOLD_SECONDS
-        self._guard_log("usage-limit-hold", until=int(self.usage_limit_until), parsed=reset is not None)
+        self.usage_limit_turn_pending = bool(turn)
+        self._guard_log("usage-limit-hold", until=int(self.usage_limit_until),
+                        parsed=reset is not None, source="turn" if turn else "compact")
 
     def _compaction_failed(self, reason: str) -> None:
         """Clear an asynchronous compaction failure without making it dirty twice."""
@@ -4679,6 +4738,9 @@ class Supervisor:
                     self._compaction_failed("usage-limited" if limited else "transcript-rejected")
                 self._record_transcript_observation("compaction-transcript")
                 continue
+            limit_text = usage_limit_entry_text(entry)
+            if limit_text is not None:
+                self._hold_for_usage_limit(limit_text, turn=True)
             classification = transcript_entry_classification(entry)
             if (
                 classification == "assistant-output"
@@ -4745,6 +4807,15 @@ class Supervisor:
             self.terminal_attributes = termios.tcgetattr(fd)
             tty.setraw(fd)
         os.set_blocking(fd, False)
+        # An offline-compaction relaunch installs the terminal again while
+        # stdin is still registered from the first launch: register() then
+        # raised KeyError AFTER pty.fork(), so the relaunch and its restore
+        # both failed and left two Claude children (Auryn, 4 Dec 11:46: the
+        # orphan held her Telegram poller on an unwatched PTY).
+        try:
+            self.selector.unregister(sys.stdin)
+        except (KeyError, ValueError, OSError):
+            pass
         try:
             self.selector.register(sys.stdin, selectors.EVENT_READ, "stdin")
         except OSError:
@@ -5016,6 +5087,31 @@ class Supervisor:
                 self.lifecycle_alarm_path.unlink()
             except OSError:
                 pass
+
+    def _check_starting_stall(self) -> None:
+        """Page the operator once when a live seat stays at status starting.
+
+        4 Dec 2026, Auryn: a failed offline relaunch left the supervisor at
+        "starting" from 11:46 to 13:14 with a live child; every wake was
+        refused as status-starting and nothing raised an alarm."""
+        if self.status != "starting":
+            self.starting_seen_at = None
+            self.starting_stall_alerted = False
+            return
+        if getattr(self, "mailcortex_admission_lock", None) is None:
+            # A plain seat stays at starting until its first turn and refuses
+            # nothing; only a MailCortex seat turns wakes away while starting.
+            return
+        current = monotonic()
+        seen = getattr(self, "starting_seen_at", None)
+        if seen is None:
+            self.starting_seen_at = current
+            return
+        if getattr(self, "starting_stall_alerted", False) or current - seen < STARTING_STALL_SECONDS:
+            return
+        self.starting_stall_alerted = True
+        self._guard_log("seat-stuck-starting", waited=int(current - seen))
+        self._notice("seat has stayed at status starting; wakes are refused until it settles")
 
     def _check_lifecycle_hooks(self) -> None:
         """Flag a session whose Claude never sends a lifecycle event after launch.
@@ -5414,6 +5510,12 @@ class Supervisor:
             except Exception:
                 cache_idle = None
         usage_limited = bool(self.usage_limit_until and now() < self.usage_limit_until)
+        if usage_limited and getattr(self, "usage_limit_turn_pending", False):
+            # A live turn met the limit: the pass would stop the child and
+            # cancel Claude's own automatic continue.  Wait out the reset.
+            return False, "usage-limit-turn-wait"
+        if not usage_limited:
+            self.usage_limit_turn_pending = False
         # Round 7: background activity does not make the seat active for the
         # due decision either -- idle is the Stop boundary plus safety checks.
         status = "idle" if self._compaction_seat_idle() else self.status
@@ -5646,7 +5748,23 @@ class Supervisor:
         out_path = workdir / "compacted.jsonl"
         harness = self.harness_baseline()
         try:
-            if OFFLINE_COMPACT_STRATEGY == "page" and hasattr(module, "page_cut"):
+            if OFFLINE_COMPACT_STRATEGY == "index" and hasattr(module, "index_fold"):
+                result = module.index_fold(
+                    copy_path,
+                    out_path,
+                    workdir / "archive",
+                    ceiling_tokens=self.offline_compact_ceiling,
+                    chars_per_token=self.offline_compact_chars_per_token,
+                    harness=harness,
+                    pointer_source=str(source),
+                    fixed_overhead_tokens=self.fixed_overhead_tokens(),
+                    fill=min(1.0, OFFLINE_COMPACT_PAGE_FILL),
+                    pinned_uuids=module.load_pins(self.session_id)
+                    if self.session_id and hasattr(module, "load_pins") else None,
+                    facts=module.load_facts(self.session_id)
+                    if self.session_id and hasattr(module, "load_facts") else None,
+                )
+            elif OFFLINE_COMPACT_STRATEGY == "page" and hasattr(module, "page_cut"):
                 result = module.page_cut(
                     copy_path,
                     out_path,
@@ -5867,7 +5985,7 @@ class Supervisor:
             or record.get("parentUuid") in installed_uuids
             for record in installed_records
         )
-        if report.get("strategy") == "page":
+        if report.get("strategy") in ("page", "index"):
             # A page cut SHORTENS the chain by design: the installed chain must
             # end at the page note, still reach the source's tip, and hold
             # nothing but the note and source records.
@@ -7369,6 +7487,7 @@ class Supervisor:
                 self._expire_development_channel_acceptance()
                 if not child_exited:
                     self._check_lifecycle_hooks()
+                    self._check_starting_stall()
                 self._flush_input_classifier()
                 if (
                     self.transcript_quiescence_deadline is not None
@@ -13176,6 +13295,498 @@ def page_cut(
 
 
 # --------------------------------------------------------------------------
+# index fold: conversation stays, tool calls go, the whole session is indexed
+# --------------------------------------------------------------------------
+#
+# Mètsàtron's brief (Telegram 13057, 4 Dec 2026), in his order:
+#   - index the WHOLE session, not just what is in context;
+#   - drop the tool calls; keep the conversation as much as it can;
+#   - prioritise the pinned parts of the conversation;
+#   - leave up to eight of the most recent turns, without the tool calls;
+#   - fold the pins under pressure (oldest first);
+#   - an index, not stubs.
+#
+# Mechanism.  Only CONVERSATION records are re-chained under one index note:
+# a user record with words (his messages, channel messages, mail wakes), his
+# voice transcripts (hook_additional_context attachments carrying "voice
+# transcript"), and the agent's text replies.  Tool calls, tool output,
+# thinking, other attachments and old summaries leave the chain.  Each kept
+# record's parentUuid points at the previous kept record; every kept
+# assistant text record of one turn gets one shared message.id so its replies
+# resume as one assistant message and no tool_use sibling travels with it.
+# Every source record stays in the file byte-exact apart from those two
+# declared fields, and the whole session is archived and indexed first.
+
+INDEX_NOTE_PREFIX = "[session index]"
+DEFAULT_INDEX_RECENT_TURNS = 8
+
+
+def _is_voice_attachment(record: dict) -> bool:
+    payload = attachment_payload(record)
+    if payload is None or payload.get("type") != "hook_additional_context":
+        return False
+    return "voice transcript" in json.dumps(payload, ensure_ascii=False).lower()
+
+
+def is_conversation_record(record: dict) -> bool:
+    """True for words a human or the agent wrote; False for tools and plumbing."""
+    if record.get("isSidechain") or record.get("isCompactSummary") or record.get(PAGE_NOTE_MARK):
+        return False
+    if record.get("type") == "attachment":
+        return _is_voice_attachment(record)
+    if record.get("type") == "user":
+        return is_page_turn_start(record)
+    if record.get("type") == "assistant":
+        parts = _content_parts(record)
+        kinds = {part.get("type") for part in parts if isinstance(part, dict)}
+        return bool(parts) and kinds == {"text"} and any(
+            isinstance(part.get("text"), str) and part["text"].strip() for part in parts)
+    return False
+
+
+def index_note_text(*, turns_indexed: int, records_indexed: int, kept_turns: int, recent_turns: int,
+                    pinned: list[dict], dropped_tool_records: int, oldest_kept: str | None,
+                    pointer_name: str, archive_dir: Path, facts: list[str] | None,
+                    recent_labels: list[dict]) -> str:
+    lines = [
+        INDEX_NOTE_PREFIX + " This session is indexed in full: {:,} turns, {:,} records, every word "
+        "byte-exact in {}. Nothing was summarised or edited.".format(turns_indexed, records_indexed, pointer_name),
+        "In context now: the conversation of {} turns (the {} most recent, pinned turns, and older "
+        "conversation back to {}), without tool calls. {:,} tool-call and tool-output records left "
+        "the context; they are in the index.".format(kept_turns, recent_turns, oldest_kept or "?",
+                                                     dropped_tool_records),
+        "Search and read anything, including tool output:",
+        "  claude-compact-index --archive {} find \"<words>\"".format(archive_dir),
+        "  claude-compact-index --archive {} show --key <turn key>".format(archive_dir),
+        "Pin what must stay: claude-compact-pin pin --last | --find \"words\"; note facts: claude-compact-pin fact add \"...\"",
+    ]
+    if recent_labels:
+        lines.append("Turns no longer in context, newest last (key, time, opening words):")
+        for turn in recent_labels[-PAGE_NOTE_MAX_LABELS:]:
+            lines.append("  {} {}: {}".format(turn["key"], turn.get("timestamp") or "?", turn["label"] or "(no words)"))
+    if facts:
+        kept_facts: list[str] = []
+        budget = SCRATCH_PAD_MAX_CHARS
+        for fact in reversed(facts):
+            if len(fact) + 3 > budget:
+                break
+            kept_facts.append(fact)
+            budget -= len(fact) + 3
+        kept_facts.reverse()
+        lines.append("Your scratch pad (facts you saved):")
+        if len(kept_facts) < len(facts):
+            lines.append("  ({} older facts did not fit; claude-compact-pin fact list shows all.)".format(
+                len(facts) - len(kept_facts)))
+        lines.extend("  - " + fact for fact in kept_facts)
+    if pinned:
+        lines.append("Pinned turns kept in context:")
+        for pin in pinned:
+            lines.append("  {} {}: {}".format(str(pin.get("uuid"))[:8], pin.get("timestamp") or "?",
+                                              pin.get("label") or "(no words)"))
+    return "\n".join(lines)
+
+
+def index_fold(
+    source: Path,
+    out: Path,
+    archive_dir: Path,
+    *,
+    ceiling_tokens: int = DEFAULT_CEILING_TOKENS,
+    chars_per_token: float = DEFAULT_CHARS_PER_TOKEN,
+    harness: dict | None = None,
+    pointer_source: str | None = None,
+    fixed_overhead_tokens: int | None = None,
+    fill: float = DEFAULT_PAGE_FILL,
+    recent_turns: int = DEFAULT_INDEX_RECENT_TURNS,
+    note_uuid: str | None = None,
+    pinned_uuids=None,
+    facts: list[str] | None = None,
+) -> CompactResult:
+    """Fold a transcript COPY into ``out`` per the brief above (strategy "index")."""
+    import uuid as _uuid
+
+    source = Path(source).expanduser()
+    out = Path(out).expanduser()
+    archive_dir = Path(archive_dir).expanduser()
+    harness_tokens = max(0, int(dict(harness or {}).get("harness_tokens") or 0))
+    pointer_name = str(pointer_source) if pointer_source else str(source)
+    facts = [f for f in (facts or []) if isinstance(f, str) and f.strip()]
+    report: dict = {
+        "schema": "dotcortex.offline-compact.v1", "strategy": "index", "source": str(source),
+        "out": str(out), "archive": str(archive_dir), "ceiling_tokens": int(ceiling_tokens),
+        "chars_per_token": float(chars_per_token), "tokenizer": tokenizer_label(chars_per_token),
+        "pointer_source": pointer_name, "harness_tokens": harness_tokens,
+        "selector": "index-fold", "decider_status": "not-used", "page_fill": float(fill),
+    }
+    if source.is_symlink() or not source.is_file():
+        return CompactResult(False, "source-not-regular-file", report)
+    if out == source:
+        return CompactResult(False, "out-equals-source", report)
+    if out.exists():
+        return CompactResult(False, "out-exists", report)
+    try:
+        rows = load_records_with_lines(source)
+    except (OSError, ValueError) as error:
+        report["error"] = type(error).__name__
+        return CompactResult(False, "source-unreadable", report)
+    records = [record for _n, record in rows]
+    line_of = [n for n, _r in rows]
+    try:
+        chain_before, orphans = main_chain(records)
+        excluded = {item["position"] for item in orphans}
+        view = loader_visible_positions(records, chain_before, excluded)
+    except ChainError as error:
+        report["chain_error"] = str(error)
+        return CompactResult(False, "chain-broken-before", report)
+    chain = list(view.chain)
+    positions_by_uuid = {
+        r["uuid"]: p for p, r in enumerate(records)
+        if p not in excluded and isinstance(r.get("uuid"), str) and r["uuid"]
+    }
+
+    def loaded(chain_positions):
+        deps = _context_dependencies(records, positions_by_uuid, tuple(chain_positions))
+        return set(chain_positions) | set(deps)
+
+    loaded_before = loaded(chain)
+    chars_before = sum(all_text(records[p]) + attachment_chars(records[p]) for p in loaded_before)
+    tokens_before = estimate_tokens(chars_before, chars_per_token)
+    real_tokens, _basis = newest_usage_tokens(records, view.positions)
+    fit_points, points_basis = usage_fit_points(records, chain_before, chars_per_token)
+    fit = fit_reload_model(fit_points, harness_tokens, fixed_overhead_tokens)
+    fixed = float(fit["fixed_overhead_tokens"])
+    slope = float(fit["conversation_slope"])
+    predicted_before = fixed + slope * tokens_before
+    target = fixed + max(0.0, float(ceiling_tokens) - fixed) * max(0.05, min(1.0, float(fill)))
+    report.update({
+        "records": len(records), "chain_length": len(chain_before), "source_bytes": source.stat().st_size,
+        "loader_visible_records": len(loaded_before), "text_chars_before": chars_before,
+        "est_tokens_before": tokens_before, "real_context_tokens": real_tokens,
+        "fixed_overhead_tokens": fixed, "conversation_slope": slope, "calibration_k": round(slope, 4),
+        "calibration_basis": str(fit["fit_basis"]), "fit_points": int(fit["fit_points"]),
+        "fit_points_basis": points_basis, "fit_residual_tokens": fit["fit_residual_tokens"],
+        "predicted_reload_tokens_before": int(math.ceil(predicted_before)),
+        "page_target_tokens": int(math.ceil(target)),
+    })
+    if predicted_before <= int(ceiling_tokens):
+        report.update({"est_tokens_after": tokens_before, "total_reload_tokens": int(math.ceil(predicted_before)),
+                       "calibrated_total_reload_tokens": int(math.ceil(predicted_before)),
+                       "ceiling_met": True, "elided_blocks": 0, "index_entries": 0})
+        return CompactResult(False, "no-elision-needed", report)
+
+    # Turns over the loaded chain, after any spliced native-preserved block.
+    spliced = {positions_by_uuid[u] for u in view.preserved_uuids if u in positions_by_uuid}
+    if view.anchor_uuid in positions_by_uuid:
+        spliced.add(positions_by_uuid[view.anchor_uuid])
+    floor = max((i for i, p in enumerate(chain) if p in spliced), default=-1)
+    starts = [i for i, p in enumerate(chain) if i > floor and is_page_turn_start(records[p])]
+    if not starts:
+        return CompactResult(False, "page-no-turn-boundary", report)
+    turns = []
+    for n, begin in enumerate(starts):
+        end = starts[n + 1] if n + 1 < len(starts) else len(chain)
+        members = chain[begin:end]
+        turns.append({"start": chain[begin], "members": members,
+                      "conv": [p for p in members if is_conversation_record(records[p])]})
+    note_allowance = 600 * PAGE_NOTE_MAX_LABELS // 4 + 2500 + min(
+        SCRATCH_PAD_MAX_CHARS, sum(len(f) + 3 for f in facts))
+
+    count = len(turns)
+    last = count - 1
+    # The newest turn stays whole ONLY while it is in flight: a tool call with
+    # no result yet, or no closing reply from the agent.  A finished turn (the
+    # normal state at an idle compaction) keeps its conversation like the rest.
+    last_uses, last_results = set(), set()
+    for q in turns[last]["members"]:
+        for part in _content_parts(records[q]):
+            if isinstance(part, dict) and part.get("type") == "tool_use":
+                last_uses.add(part.get("id"))
+            if isinstance(part, dict) and part.get("type") == "tool_result":
+                last_results.add(part.get("tool_use_id"))
+    tail_record = records[turns[last]["members"][-1]]
+    last_in_flight = bool(last_uses - last_results) or not (
+        tail_record.get("type") == "assistant" and is_conversation_record(tail_record)
+        or any(records[q].get("type") == "assistant" and is_conversation_record(records[q])
+               for q in turns[last]["members"][-3:]))
+    report["newest_turn_in_flight"] = last_in_flight
+    # An in-flight newest turn keeps its conversation plus only its unanswered
+    # TAIL: from the first record of the assistant message that holds an
+    # unanswered tool call onward.  Its completed tool pairs fold like any
+    # other turn's (Haiku, 4 Dec: an interrupted turn kept whole was 93.7k).
+    in_flight_tail = []
+    if last_in_flight:
+        members = turns[last]["members"]
+        unanswered = last_uses - last_results
+        first_open = None
+        for k, q in enumerate(members):
+            if any(isinstance(part, dict) and part.get("type") == "tool_use" and part.get("id") in unanswered
+                   for part in _content_parts(records[q])):
+                first_open = k
+                break
+        if first_open is None:
+            in_flight_tail = list(members)
+        else:
+            open_id = (records[members[first_open]].get("message") or {}).get("id")
+            start = first_open
+            while start > 0 and open_id and (records[members[start - 1]].get("message") or {}).get("id") == open_id:
+                start -= 1
+            in_flight_tail = members[start:]
+    report["in_flight_tail_records"] = len(in_flight_tail)
+
+    def turn_records(i):
+        if i == last and last_in_flight:
+            tail = set(in_flight_tail)
+            return [q for q in turns[i]["members"] if q in tail or q in set(turns[i]["conv"])]
+        return turns[i]["conv"]
+
+    def cost(turn_indexes) -> float:
+        chars = sum(all_text(records[p]) + attachment_chars(records[p])
+                    for i in turn_indexes for p in turn_records(i))
+        return fixed + slope * estimate_tokens(chars + note_allowance, chars_per_token)
+
+    # Priority, highest first (R-0075, 30 Nov; Telegram 13057, 4 Dec): the
+    # newest turn always; pinned turns, newest pin first (a pin is preferred
+    # over a newer unpinned turn, and under pressure the OLDEST pin folds
+    # first); the rest of the eight most recent turns, newest first; then older
+    # conversation, newest first, while it fits.
+    chosen = {last}
+    wanted = {str(u) for u in (pinned_uuids or ()) if isinstance(u, str) and u}
+    pinned_idx = [i for i in range(count) if i != last and records[turns[i]["start"]].get("uuid") in wanted]
+    report["pins_requested"] = len(wanted)
+    report["pins_unknown"] = sorted(wanted - {records[t["start"]].get("uuid") for t in turns})[:10]
+    kept_pins = []
+    for i in sorted(pinned_idx, reverse=True):
+        if cost(chosen | {i}) <= target:
+            chosen.add(i)
+            kept_pins.append(i)
+    report["pins_kept"] = len(kept_pins)
+    report["pins_dropped_no_room"] = len(pinned_idx) - len(kept_pins)
+    window = list(range(max(0, count - max(1, int(recent_turns))), count))
+    for i in reversed(window):
+        if i in chosen:
+            continue
+        if cost(chosen | {i}) > target:
+            break
+        chosen.add(i)
+    recent = [i for i in window if i in chosen]
+    for i in range(min(window) - 1, -1, -1):
+        if i in chosen:
+            continue
+        if cost(chosen | {i}) > target:
+            break
+        chosen.add(i)
+    kept_turn_indexes = sorted(chosen)
+    # The NEWEST turn stays whole, tool calls included: it may still be in
+    # flight, and the resume tip is its last record.  Every other kept turn
+    # keeps its conversation only.
+    kept = [p for i in kept_turn_indexes for p in turn_records(i)]
+    if not kept:
+        return CompactResult(False, "page-no-turn-boundary", report)
+
+    # Index the WHOLE session file: every context record, grouped into turns in
+    # file order, plus every human block that leaves the context under the
+    # gate's own key, before anything is written.
+    index = ElisionIndex(archive_dir)
+    file_starts = [p for p, r in enumerate(records) if is_page_turn_start(r)]
+    if not file_starts or file_starts[0] != 0:
+        file_starts = [0] + file_starts
+    turns_indexed = records_indexed = index_entries = 0
+    key_of_start = {}
+    for n, begin in enumerate(file_starts):
+        end = file_starts[n + 1] if n + 1 < len(file_starts) else len(records)
+        members = [p for p in range(begin, end) if records[p].get("type") in ("user", "assistant", "attachment")]
+        if not members:
+            continue
+        head = records[begin]
+        key = "turn-{}".format(str(head.get("uuid") or begin)[:8])
+        index.add(key, _turn_body(records, members), line_of[begin])
+        key_of_start[begin] = key
+        turns_indexed += 1
+        records_indexed += len(members)
+        index_entries += 1
+    kept_set = set(kept)
+    dropped_loaded = sorted(loaded_before - kept_set)
+    changed_keys, originals = [], {}
+    for p in dropped_loaded:
+        record = records[p]
+        message = record.get("message")
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        content = message.get("content")
+        blocks = ([(-1, content)] if isinstance(content, str) else [
+            (i, part.get("text", "")) for i, part in enumerate(content if isinstance(content, list) else [])
+            if isinstance(part, dict) and part.get("type") == "text"])
+        for block_index, text in blocks:
+            hkey = "{}:{}".format(record.get("uuid"), block_index)
+            index.add(hkey, text, line_of[p])
+            index_entries += 1
+            originals[hkey] = text
+            changed_keys.append(hkey)
+    missing = [k for k in changed_keys if index.body(k) is None]
+    mismatch = [k for k in changed_keys if k not in missing and index.body(k) != originals[k]]
+    index.close()
+
+    dropped_turn_labels = []
+    for i in range(count):
+        if i in chosen:
+            continue
+        head = records[turns[i]["start"]]
+        start_pos = turns[i]["start"]
+        dropped_turn_labels.append({"key": key_of_start.get(start_pos, "turn-{}".format(str(head.get("uuid"))[:8])),
+                                    "timestamp": head.get("timestamp"), "label": _turn_label(head)})
+    dropped_tool_records = sum(1 for p in dropped_loaded if not is_conversation_record(records[p]))
+    note_id = note_uuid or str(_uuid.uuid4())
+    first = records[kept[0]]
+    note_text = index_note_text(
+        turns_indexed=turns_indexed, records_indexed=records_indexed, kept_turns=len(kept_turn_indexes),
+        recent_turns=len(recent), pinned=[{"uuid": records[turns[i]["start"]].get("uuid"),
+                                           "timestamp": records[turns[i]["start"]].get("timestamp"),
+                                           "label": _turn_label(records[turns[i]["start"]])} for i in sorted(kept_pins)],
+        dropped_tool_records=dropped_tool_records, oldest_kept=first.get("timestamp"),
+        pointer_name=pointer_name, archive_dir=archive_dir, facts=facts, recent_labels=dropped_turn_labels)
+    note = {"parentUuid": None, "isSidechain": False, "type": "user",
+            "message": {"role": "user", "content": note_text}, "uuid": note_id,
+            "timestamp": first.get("timestamp"), PAGE_NOTE_MARK: 1}
+    for field_name in ("userType", "cwd", "sessionId", "version", "gitBranch", "entrypoint"):
+        if field_name in first:
+            note[field_name] = first[field_name]
+
+    # Re-chain the kept records; one message.id per turn for the agent's text.
+    turn_of = {p: i for i in kept_turn_indexes for p in turns[i]["conv"]}
+    whole_last = set(in_flight_tail) if last_in_flight else set()
+    new_parent, new_message_id = {}, {}
+    previous = note_id
+    for p in kept:
+        if records[p].get("parentUuid") != previous:
+            new_parent[p] = previous
+        # message.id is NEVER rewritten: Claude Code sends the last assistant
+        # id back as diagnostics.previous_message_id and the API rejects any
+        # id it did not issue (Auryn, 4 Dec 09:2x).  A real resume proved the
+        # loader does not pull tool_use siblings in by message.id from off
+        # the chain, so the original ids are kept.
+        previous = records[p].get("uuid")
+    identities_before = identity_snapshot(records)
+    written = []
+    for p, record in enumerate(records):
+        if p == kept[0]:
+            written.append(note)
+        if p in new_parent or p in new_message_id:
+            record = json.loads(json.dumps(record))
+            if p in new_parent:
+                record["parentUuid"] = new_parent[p]
+            if p in new_message_id and isinstance(record.get("message"), dict):
+                record["message"]["id"] = new_message_id[p]
+        written.append(record)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(out), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        for record in written:
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+
+    check = load_records(out)
+    try:
+        out_chain, out_orphans = main_chain(check)
+        out_view = loader_visible_positions(check, out_chain, {o["position"] for o in out_orphans})
+    except ChainError as error:
+        report["loader_view_error_after"] = str(error)
+        return CompactResult(False, "page-chain-broken-after", report)
+    # What the loader really reads (proved by a captured resume request, 4 Dec):
+    # the chain, the attachment/system records hanging off it, and the results
+    # of tool calls on it.  Message-id siblings off the chain are NOT loaded.
+    on_chain = set(out_view.chain)
+    chain_uuids = {check[p].get("uuid") for p in on_chain}
+    chain_tool_ids = set()
+    for p in on_chain:
+        for part in _content_parts(check[p]):
+            if isinstance(part, dict) and part.get("type") == "tool_use":
+                chain_tool_ids.add(part.get("id"))
+    out_loaded = set(on_chain)
+    for p, r in enumerate(check):
+        if p in on_chain:
+            continue
+        if r.get("type") in ("attachment", "system") and r.get("parentUuid") in chain_uuids:
+            out_loaded.add(p)
+        elif any(isinstance(part, dict) and part.get("type") == "tool_result"
+                 and part.get("tool_use_id") in chain_tool_ids for part in _content_parts(r)):
+            out_loaded.add(p)
+    loaded_uuids = {check[p].get("uuid") for p in out_loaded}
+    expected = {records[p].get("uuid") for p in kept} | {note_id}
+    # Small system/attachment records hanging off a kept record load with it
+    # (turn durations, hook receipts); no MESSAGE may load beyond the kept set.
+    last_turn_deps = {records[q].get("uuid") for q in _context_dependencies(
+        records, positions_by_uuid, tuple(turns[last]["members"]))} if last_in_flight else set()
+    extra_messages = [check[p].get("uuid") for p in out_loaded
+                      if check[p].get("uuid") not in expected | last_turn_deps
+                      and check[p].get("type") in ("user", "assistant")]
+    source_unanswered = set()
+    src_uses, src_results = set(), set()
+    for p in loaded_before:
+        for part in _content_parts(records[p]):
+            if isinstance(part, dict) and part.get("type") == "tool_use":
+                src_uses.add(part.get("id"))
+            if isinstance(part, dict) and part.get("type") == "tool_result":
+                src_results.add(part.get("tool_use_id"))
+    source_unanswered = src_uses - src_results
+    uses, results = set(), set()
+    for p in out_loaded:
+        for part in _content_parts(check[p]):
+            if isinstance(part, dict) and part.get("type") == "tool_use":
+                uses.add(part.get("id"))
+            if isinstance(part, dict) and part.get("type") == "tool_result":
+                results.add(part.get("tool_use_id"))
+    chars_after = sum(all_text(check[p]) + attachment_chars(check[p]) for p in out_loaded)
+    tokens_after = estimate_tokens(chars_after, chars_per_token)
+    identities_after = identity_snapshot([r for r in check if r.get("uuid") != note_id])
+    declared_heads = {records[p].get("uuid") for p in new_parent}
+    declared = [(a, b) for a, b in zip(identities_before, identities_after) if a != b]
+    identity_ok = len(identities_before) == len(identities_after) and all(
+        a[0] in declared_heads and a[0] == b[0] and a[2:] == b[2:] for a, b in declared)
+    predicted_after = fixed + slope * tokens_after
+    total = int(math.ceil(predicted_after))
+    ceiling_met = predicted_after <= int(ceiling_tokens)
+    root = check[out_view.chain[0]] if out_view.chain else {}
+    report.update({
+        "page_note_uuid": note_id, "page_note_chars": len(note_text), "page_cut_turn_uuid": first.get("uuid"),
+        "turns_in_session_indexed": turns_indexed, "records_indexed": records_indexed,
+        "turns_on_chain": count, "kept_turns": len(kept_turn_indexes), "recent_turns_kept": len(recent),
+        "kept_records": len(kept), "paged_turns": count - len(kept_turn_indexes),
+        "paged_records": len(dropped_loaded), "dropped_tool_records": dropped_tool_records,
+        "scratch_pad_facts": len(facts), "loader_root_is_note": root.get("uuid") == note_id,
+        "loaded_set_matches": expected <= loaded_uuids and not extra_messages,
+        "extra_loaded_messages": extra_messages[:5],
+        "tool_pairs_intact": not (results - uses) and (uses - results) <= source_unanswered,
+        "text_chars_after": chars_after,
+        "est_tokens_after": tokens_after, "total_reload_tokens": total, "predicted_reload_tokens": total,
+        "calibrated_tokens_after": total, "calibrated_total_reload_tokens": total,
+        "ceiling_met": ceiling_met, "ceiling_headroom_tokens": int(ceiling_tokens) - total,
+        "ceiling_reason": None if ceiling_met else (
+            "overhead-exceeds-ceiling" if fixed >= int(ceiling_tokens) else "tail-exceeds-ceiling"),
+        "size_after_bytes": out.stat().st_size, "elided_blocks": len(dropped_loaded),
+        "index_entries": index_entries, "index_path": str(archive_dir),
+        "pointer_stubs": 0, "pointers_verified": 0, "pointer_mismatch_count": 0,
+        "human_words_changed": len(changed_keys), "human_words_changed_keys": sorted(set(changed_keys)),
+        "human_blocks_relocated_keys": sorted(set(changed_keys)),
+        "human_relocation_missing": missing[:10], "human_relocation_mismatch": mismatch[:10],
+        "identity_preserved": identity_ok,
+        "identity_declared_changes": len(declared), "message_ids_rewritten": len(new_message_id),
+        "loader_view_recheck": "index-fold",
+    })
+    if not report["loader_root_is_note"] or not report["loaded_set_matches"]:
+        return CompactResult(False, "page-loaded-set-wrong", report)
+    if not report["tool_pairs_intact"]:
+        return CompactResult(False, "page-splits-tool-pair", report)
+    if missing or mismatch:
+        return CompactResult(False, "page-index-incomplete", report)
+    if not identity_ok:
+        return CompactResult(False, "page-identity-changed", report)
+    if not ceiling_met and tokens_after >= tokens_before:
+        return CompactResult(False, "ceiling-not-met", report)
+    return CompactResult(True, None, report, out_path=out, index_path=archive_dir)
+
+
+# --------------------------------------------------------------------------
 # installation
 # --------------------------------------------------------------------------
 
@@ -15422,6 +16033,11 @@ import sqlite3
 import stat
 import subprocess
 import sys
+
+# These tests specify the FOLD engine's install contract through claude-warm.
+# claude-warm's default strategy became "index" (Telegram 13057); pin "fold"
+# here before claude-warm is loaded so every fold assertion stays as written.
+os.environ.setdefault("CLAUDE_IDLE_COMPACT_STRATEGY", "fold")
 import tempfile
 import time
 import types
@@ -22418,6 +23034,221 @@ class OperatorAlertTests(unittest.TestCase):
         self.obj.operator_alert_sent = {}
         self.obj._guard_log("compaction-failed", reason="timeout")
         self.wait_delivered()
+
+
+if __name__ == "__main__":
+    unittest.main()
+#+END_SRC
+
+** A live turn's usage limit holds the offline pass (4 Dec 2026)
+
+Auryn's mail-wake turn met the 5-hour limit at 10:50, and Claude set itself to continue automatically at 12:20.  The hold was only ever set when /compact met the limit, so at 11:45 the cold-cache pass ran with ~usage_limited=False~, stopped her child, and cancelled that automatic continue.  Claude's synthetic limit record on a normal turn now sets the hold too, marked as a live-turn hold, and while it stands the offline pass is not due (~usage-limit-turn-wait~).  A hold set by /compact keeps its old meaning.
+
+#+BEGIN_SRC python :tangle all/.local/share/dotcortex/tests/test-claude-warm-usage-limit.py :comments no :shebang "#!/usr/bin/env python3"
+"""A live turn's usage limit must hold the offline pass until the reset."""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import sys
+import types
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[5]
+WARM = ROOT / "all/.local/bin/claude-warm"
+
+
+def load_warm():
+    loader = importlib.machinery.SourceFileLoader("claude_warm_usage_limit_test", str(WARM))
+    spec = importlib.util.spec_from_loader("claude_warm_usage_limit_test", loader)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["claude_warm_usage_limit_test"] = module
+    loader.exec_module(module)
+    return module
+
+
+warm = load_warm()
+
+# The record Claude wrote on Auryn's seat at 2026-12-03T23:50:42Z, trimmed.
+LIMIT_RECORD = {
+    "type": "assistant", "isApiErrorMessage": True,
+    "error": "rate_limit", "apiError": "usage_limit_reached",
+    "message": {"model": "<synthetic>", "role": "assistant", "content": [
+        {"type": "text", "text": "You've hit your 5-hour limit · resets 12:20pm "
+                                 "(Australia/Melbourne) · out of usage credits"}]},
+}
+
+
+class Seat:
+    """Just the state _offline_compact_trigger and _hold_for_usage_limit read."""
+
+    def __init__(self):
+        self.cache_idle_seconds = 3300.0
+        self.cache_profile = "long"
+        self.current_model = "claude-sonnet-5-5"
+        self.usage_limit_until = None
+        self.usage_limit_turn_pending = False
+        self.status = "idle"
+        self.current_tokens = None
+        self.logged = []
+
+    def _compaction_seat_idle(self):
+        return True
+
+    def _offline_idle_age(self):
+        return 4000.0  # past the cold boundary: due unless something holds it
+
+    def _guard_log(self, event, **fields):
+        self.logged.append((event, fields))
+
+    trigger = warm.Supervisor._offline_compact_trigger
+    hold = warm.Supervisor._hold_for_usage_limit
+
+
+class UsageLimitEntry(unittest.TestCase):
+    def test_the_real_limit_record_is_recognised(self):
+        self.assertIn("hit your 5-hour limit", warm.usage_limit_entry_text(LIMIT_RECORD))
+
+    def test_ordinary_and_unrelated_error_records_are_not(self):
+        ordinary = {"type": "assistant", "message": {"content": [
+            {"type": "text", "text": "You've hit your 5-hour limit, as you said."}]}}
+        self.assertIsNone(warm.usage_limit_entry_text(ordinary))
+        other_error = dict(LIMIT_RECORD, message={"content": [
+            {"type": "text", "text": "API Error: 500 overloaded"}]})
+        self.assertIsNone(warm.usage_limit_entry_text(other_error))
+        self.assertIsNone(warm.usage_limit_entry_text({"type": "user", "isApiErrorMessage": True}))
+        self.assertIsNone(warm.usage_limit_entry_text(None))
+
+
+class OfflinePassHold(unittest.TestCase):
+    def test_cold_seat_is_due_without_a_hold(self):
+        due, reason = Seat().trigger()
+        self.assertTrue(due, reason)
+
+    def test_a_live_turn_limit_holds_the_pass_until_the_reset(self):
+        seat = Seat()
+        seat.hold(LIMIT_RECORD["message"]["content"][0]["text"], turn=True)
+        self.assertTrue(seat.usage_limit_turn_pending)
+        self.assertEqual(seat.logged[-1][1]["source"], "turn")
+        due, reason = seat.trigger()
+        self.assertFalse(due)
+        self.assertEqual(reason, "usage-limit-turn-wait")
+
+    def test_after_the_reset_the_pass_is_due_again_and_the_mark_clears(self):
+        seat = Seat()
+        seat.usage_limit_until = warm.now() - 1
+        seat.usage_limit_turn_pending = True
+        due, reason = seat.trigger()
+        self.assertTrue(due, reason)
+        self.assertFalse(seat.usage_limit_turn_pending)
+
+    def test_a_compact_limit_keeps_its_old_meaning(self):
+        seat = Seat()
+        seat.hold(LIMIT_RECORD["message"]["content"][0]["text"])
+        self.assertFalse(seat.usage_limit_turn_pending)
+        self.assertNotEqual(seat.trigger()[1], "usage-limit-turn-wait")
+
+
+class TerminalReinstall(unittest.TestCase):
+    """A relaunch installs the terminal a second time; it must not raise."""
+
+    def test_installing_the_terminal_twice_keeps_one_stdin_registration(self):
+        import os
+        import selectors
+        read_fd, write_fd = os.pipe()
+        stdin = os.fdopen(read_fd)
+        seat = types.SimpleNamespace(
+            selector=selectors.DefaultSelector(), stdin_flags=None,
+            terminal_attributes=None, _debug=lambda message: None, _resize=lambda: None)
+        saved = sys.stdin
+        sys.stdin = stdin
+        try:
+            warm.Supervisor._install_terminal(seat)
+            warm.Supervisor._install_terminal(seat)  # raised KeyError before the fix
+            registered = [key for key in seat.selector.get_map().values() if key.data == "stdin"]
+            self.assertEqual(len(registered), 1)
+        finally:
+            sys.stdin = saved
+            seat.selector.close()
+            stdin.close()
+            os.close(write_fd)
+
+
+RESUME_SCREEN = """\u273b Cooked for 6s \u00b7 done 5:35 AM
+  Resume this conversation?
+  This conversation has been inactive for 1h 52m and is 903.8k tokens long. Resuming it
+  will use about 12% of your 5-hour usage limit.
+  \u276f 1. Resume
+    2. Start a new conversation  Claude can look this one up if you refer to it later
+  Enter to confirm \u00b7 Esc to resume
+"""
+
+
+class ResumeDialog(unittest.TestCase):
+    def test_the_captured_resume_dialog_is_answered_with_enter(self):
+        dialog = warm.match_known_dialog(RESUME_SCREEN)
+        self.assertIsNotNone(dialog)
+        self.assertEqual(dialog.dialog_id, "resume-conversation")
+        self.assertEqual(dialog.dismiss_key, b"\r")
+        self.assertEqual(warm.ClaudeScreenClassifier()._classify(RESUME_SCREEN), "blocked")
+        self.assertTrue(dialog.allow_blocked)
+
+    def test_a_new_conversation_highlight_or_a_rewording_is_never_keyed(self):
+        moved = RESUME_SCREEN.replace("\u276f 1. Resume", "  1. Resume").replace(
+            "    2. Start a new", "  \u276f 2. Start a new")
+        self.assertIsNone(warm.match_known_dialog(moved))
+        reworded = RESUME_SCREEN.replace("Resume this conversation?", "Continue this session?")
+        self.assertIsNone(warm.match_known_dialog(reworded))
+
+
+class StartingStall(unittest.TestCase):
+    def seat(self):
+        seat = types.SimpleNamespace(status="starting", logged=[], notices=[],
+                                     mailcortex_admission_lock=object())
+        seat._guard_log = lambda event, **fields: seat.logged.append(event)
+        seat._notice = seat.notices.append
+        return seat
+
+    def test_a_seat_stuck_at_starting_pages_once(self):
+        seat = self.seat()
+        clock = [1000.0]
+        saved = warm.monotonic
+        warm.monotonic = lambda: clock[0]
+        try:
+            warm.Supervisor._check_starting_stall(seat)          # first sight
+            clock[0] += warm.STARTING_STALL_SECONDS - 1
+            warm.Supervisor._check_starting_stall(seat)
+            self.assertEqual(seat.logged, [])
+            clock[0] += 2
+            warm.Supervisor._check_starting_stall(seat)
+            warm.Supervisor._check_starting_stall(seat)
+            self.assertEqual(seat.logged, ["seat-stuck-starting"])
+            self.assertIn("seat-stuck-starting", warm.OPERATOR_ALERT_EVENTS)
+        finally:
+            warm.monotonic = saved
+
+    def test_a_plain_seat_waiting_for_its_first_turn_never_pages(self):
+        seat = self.seat()
+        del seat.mailcortex_admission_lock
+        saved = warm.monotonic
+        clock = [1000.0]
+        warm.monotonic = lambda: clock[0]
+        try:
+            warm.Supervisor._check_starting_stall(seat)
+            clock[0] += warm.STARTING_STALL_SECONDS * 3
+            warm.Supervisor._check_starting_stall(seat)
+            self.assertEqual(seat.logged, [])
+        finally:
+            warm.monotonic = saved
+
+    def test_leaving_starting_resets_the_watch(self):
+        seat = self.seat()
+        seat.starting_seen_at, seat.starting_stall_alerted = 1.0, True
+        seat.status = "idle"
+        warm.Supervisor._check_starting_stall(seat)
+        self.assertIsNone(seat.starting_seen_at)
+        self.assertFalse(seat.starting_stall_alerted)
 
 
 if __name__ == "__main__":

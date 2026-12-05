@@ -1405,9 +1405,10 @@ class TelegramAgentHostColdStartTest(unittest.TestCase):
 
     def test_deepseek_harness_pins_neuralwatt_flex_defaults(self) -> None:
         manager_text = MANAGER.read_text(encoding="utf-8")
-        self.assertIn('DSH_TELEGRAM_MODEL_PROVIDER:-neuralwatt', manager_text)
-        self.assertIn('DSH_TELEGRAM_MODEL:-deepseek-v4.1-flash-flex', manager_text)
-        self.assertIn('DSH_TELEGRAM_PROVIDER_BASE_URL:-https://api.neuralwatt.com/v1', manager_text)
+        self.assertIn('DSH_TELEGRAM_MODEL_PROVIDER:-helmcortex-opencode-go', manager_text)
+        self.assertIn('DSH_TELEGRAM_MODEL:-glm-5.3', manager_text)
+        self.assertIn('DSH_TELEGRAM_PROVIDER_BASE_URL:-https://opencode.ai/zen/go/v1', manager_text)
+        self.assertIn('helmcortex-opencode-go/glm-5.3/https://opencode.ai/zen/go/v1', manager_text)
         self.assertIn('neuralwatt/deepseek-v4.1-flash-flex/https://api.neuralwatt.com/v1', manager_text)
         self.assertIn('helmcortex-opencode-go/deepseek-v4.1-flash/https://opencode.ai/zen/go/v1', manager_text)
         self.assertIn('IFS= read -r NEURALWATT_API_KEY < "$NEURALWATT_API_KEY_FILE"', manager_text)
@@ -1420,6 +1421,9 @@ class TelegramAgentHostColdStartTest(unittest.TestCase):
         routes = [
             ("neuralwatt", "deepseek-v4.1-flash-flex", "https://api.neuralwatt.com/v1", 0),
             ("helmcortex-opencode-go", "deepseek-v4.1-flash", "https://opencode.ai/zen/go/v1", 0),
+            ("helmcortex-opencode-go", "glm-5.3", "https://opencode.ai/zen/go/v1", 0),
+            ("helmcortex-opencode-go", "glm-5.3-flash", "https://opencode.ai/zen/go/v1", 1),
+            ("neuralwatt", "glm-5.3", "https://api.neuralwatt.com/v1", 1),
             ("neuralwatt", "deepseek-v4.1-flash", "https://api.neuralwatt.com/v1", 1),
             ("helmcortex-opencode-go", "deepseek-v4.1-flash-flex", "https://opencode.ai/zen/go/v1", 1),
             ("neuralwatt", "deepseek-v4.1-flash-flex", "https://opencode.ai/zen/go/v1", 1),
@@ -1443,9 +1447,13 @@ class TelegramAgentHostColdStartTest(unittest.TestCase):
             self.assertNotIn("x-opencode-session", neural)
             self.assertIn("apiKeyEnv: OPENCODE_GO_API_KEY", go)
             self.assertIn("x-opencode-session: helmcortex-deepseek-harness", go)
-        self.assertIn("    provider: neuralwatt\n    model: deepseek-v4.1-flash-flex", patch)
+        self.assertIn("    provider: helmcortex-opencode-go\n    model: glm-5.3", patch)
+        for catalog in (settings, patch):
+            go = catalog.split("    helmcortex-opencode-go:", 1)[1]
+            self.assertIn("id: glm-5.3", go)
+            self.assertNotIn("glm-5.3-flash", go)
         config = json.loads((templates / "deepseek-harness-telegram.json").read_text())
-        self.assertEqual(config["model"], {"provider": "neuralwatt", "model": "deepseek-v4.1-flash-flex"})
+        self.assertEqual(config["model"], {"provider": "helmcortex-opencode-go", "model": "glm-5.3"})
         env = (templates / "deepseek-harness-telegram.env").read_text()
         self.assertIn("DSH_TELEGRAM_MODEL_PROVIDER=neuralwatt", env)
         self.assertIn("OPENCODE_GO_API_KEY_FILE=YOUR_HELMCORTEX_OPENCODE_GO_KEY_FILE", env)
