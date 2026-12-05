@@ -1,0 +1,683 @@
+#!/usr/bin/env python3
+"""Authenticated MailCortex HTTP service on one tailnet address.
+
+The service is intentionally boring at the trust boundary: the bearer token
+selects the seat, tailscale whois proves the peer node, and every mailcortex
+argv is assembled here.  No request field can select a sender or mailbox.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import binascii
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import re
+import secrets
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+
+
+# RFC 6598 shared address space, the range Tailscale assigns from; built from integers
+# so no literal network address sits in this public source.
+TAILNET_NETWORK = ipaddress.IPv4Network(((100 << 24) | (64 << 16), 10))
+TAILNET_PORT = 8831
+API_PREFIX = "/v1/"
+
+MAX_REQUEST_BYTES = 12 * 1024 * 1024
+MAX_BODY_BYTES = 256 * 1024
+MAX_CLI_ERROR_CHARS = 2000
+MAX_SUBJECT_CHARS = 998
+MAX_ATTACHMENTS = 4
+MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024
+MAX_ATTACHMENTS_BYTES = 8 * 1024 * 1024
+WHOIS_CACHE_SECONDS = 60
+CLI_TIMEOUT_SECONDS = 30
+
+ADDRESS_RE = re.compile(
+    r"^(?:(?:consort|seat|machine|sanctuary)\+)?"
+    r"[a-z0-9][a-z0-9._-]*@[a-z0-9][a-z0-9.-]*\.helm$"
+)
+SEAT_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+NODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
+FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:,=+\-]{0,200}$")
+MESSAGE_ID_RE = re.compile(r"^<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,200}@[A-Za-z0-9.-]{1,100}>$")
+VERDICTS = frozenset({
+    "handling_completed", "handling_deferred", "handling_failed", "handling_rejected",
+})
+VERBS = frozenset({"inbox", "new", "read", "receipt", "send"})
+
+
+class RequestError(Exception):
+    """A malformed or disallowed authenticated request."""
+
+
+class ServiceError(Exception):
+    """The local MailCortex CLI or private runtime was unavailable."""
+
+
+class CliRefusal(Exception):
+    """The MailCortex CLI ran and refused; its own message names the next action."""
+
+
+def private_path(name: str, fallback: str) -> Path:
+    return Path(os.environ.get(name, fallback)).expanduser()
+
+
+def registry_path() -> Path:
+    return private_path("MAILCORTEX_TAILNET_REGISTRY", "~/.config/mailcortex/tailnet-seats.json")
+
+
+def token_directory() -> Path:
+    return private_path("MAILCORTEX_TAILNET_TOKEN_DIR", "~/.config/mailcortex/tailnet-tokens")
+
+
+def state_directory() -> Path:
+    return private_path("MAILCORTEX_TAILNET_STATE", "~/.local/state/mailcortex/tailnetd")
+
+
+def log_path() -> Path:
+    return private_path("MAILCORTEX_TAILNET_LOG", "~/.local/state/mailcortex/tailnetd.log")
+
+
+def cli_path() -> str:
+    return os.environ.get("MAILCORTEX_TAILNET_CLI", str(Path.home() / ".local/bin/mailcortex"))
+
+
+def tailscale_path() -> str:
+    return os.environ.get("MAILCORTEX_TAILNET_TAILSCALE", "tailscale")
+
+
+def normalized_address(value: object) -> str:
+    if not isinstance(value, str) or not ADDRESS_RE.fullmatch(value.lower()):
+        raise RequestError("address is invalid")
+    return value.lower()
+
+
+def normalized_seat(value: str) -> str:
+    if not SEAT_RE.fullmatch(value.lower()):
+        raise RequestError("seat is invalid")
+    return value.lower()
+
+
+def normalized_node(value: str) -> str:
+    if not NODE_RE.fullmatch(value) or value in {".", ".."}:
+        raise RequestError("node is invalid")
+    return value
+
+
+def seat_local(address: str) -> str:
+    return address.split("@", 1)[0].split("+", 1)[-1]
+
+
+def token_digest(token: str) -> str:
+    return hashlib.sha256(token.encode("ascii")).hexdigest()
+
+
+def _valid_registry(raw: object) -> dict:
+    if not isinstance(raw, dict) or raw.get("schema") != "mailcortex.tailnet-seats.v1":
+        raise ServiceError("private seat registry is unavailable")
+    tokens = raw.get("tokens")
+    if not isinstance(tokens, dict):
+        raise ServiceError("private seat registry is unavailable")
+    checked = {}
+    for digest, entry in tokens.items():
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ServiceError("private seat registry is unavailable")
+        if not isinstance(entry, dict) or set(entry) != {"seat", "nodes"}:
+            raise ServiceError("private seat registry is unavailable")
+        try:
+            address = normalized_address(entry["seat"])
+        except RequestError as error:
+            raise ServiceError("private seat registry is unavailable") from error
+        nodes = entry["nodes"]
+        if (not isinstance(nodes, list) or not nodes
+                or any(not isinstance(node, str) or not NODE_RE.fullmatch(node) for node in nodes)):
+            raise ServiceError("private seat registry is unavailable")
+        checked[digest] = {"seat": address, "nodes": tuple(nodes)}
+    return checked
+
+
+def load_registry() -> dict:
+    try:
+        raw = json.loads(registry_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ServiceError("private seat registry is unavailable") from error
+    return _valid_registry(raw)
+
+
+_whois_cache: dict[str, tuple[float, frozenset[str]]] = {}
+
+
+def _node_names(value: object) -> set[str]:
+    """Names the coordination server assigned to the peer node: Node.Name (its MagicDNS
+    FQDN, and that FQDN's first label) and Node.ComputedName.  Never Hostinfo.Hostname,
+    which the node reports about itself."""
+    names: set[str] = set()
+    node = value.get("Node") if isinstance(value, dict) else None
+    if not isinstance(node, dict):
+        return names
+    fqdn = node.get("Name")
+    if isinstance(fqdn, str) and NODE_RE.fullmatch(fqdn.rstrip(".")):
+        names.add(fqdn.rstrip(".").casefold())
+        names.add(fqdn.rstrip(".").split(".", 1)[0].casefold())
+    computed = node.get("ComputedName")
+    if isinstance(computed, str) and NODE_RE.fullmatch(computed):
+        names.add(computed.casefold())
+    return names
+
+
+def peer_nodes(peer: str) -> frozenset[str]:
+    now = time.monotonic()
+    cached = _whois_cache.get(peer)
+    if cached and cached[0] > now:
+        return cached[1]
+    try:
+        result = subprocess.run(
+            [tailscale_path(), "whois", "--json", peer],
+            capture_output=True, text=True, check=False, timeout=5,
+        )
+        if result.returncode != 0:
+            return frozenset()
+        names = frozenset(_node_names(json.loads(result.stdout)))
+    except (OSError, ValueError, TypeError, subprocess.TimeoutExpired):
+        return frozenset()
+    _whois_cache[peer] = (now + WHOIS_CACHE_SECONDS, names)
+    return names
+
+
+def authorize(authorization: object, peer: str) -> tuple[int, str | None]:
+    """Return HTTP status and the token-selected seat, without diagnostic detail."""
+    if not isinstance(authorization, str) or not re.fullmatch(r"Bearer [A-Za-z0-9_-]{32,128}", authorization):
+        return 401, None
+    token = authorization[7:]
+    try:
+        expected = token_digest(token)
+        entries = load_registry()
+    except (ServiceError, UnicodeEncodeError):
+        return 401, None
+    match = None
+    for digest, entry in entries.items():
+        if hmac.compare_digest(digest, expected):
+            match = entry
+    if match is None:
+        return 401, None
+    allowed_nodes = {node.casefold().rstrip(".") for node in match["nodes"]}
+    if not allowed_nodes.intersection(peer_nodes(peer)):
+        return 403, None
+    return 200, match["seat"]
+
+
+def _text(value: object, label: str, limit: int, *, one_line: bool = False) -> str:
+    if not isinstance(value, str) or not value or len(value) > limit:
+        raise RequestError(f"{label} is invalid")
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise RequestError(f"{label} is invalid")
+    if one_line and any(char in value for char in "\r\n"):
+        raise RequestError(f"{label} is invalid")
+    return value
+
+
+def _body(value: object) -> str:
+    if not isinstance(value, str) or len(value.encode("utf-8")) > MAX_BODY_BYTES:
+        raise RequestError("body is too large")
+    return value
+
+
+def _filename(value: object) -> str:
+    if (not isinstance(value, str) or not FILENAME_RE.fullmatch(value)
+            or value in {".", ".."} or Path(value).name != value):
+        raise RequestError("message filename is invalid")
+    return value
+
+
+def _message_selector(value: object) -> str:
+    if value == "next":
+        return "next"
+    if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,3}", value):
+        return value
+    return _filename(value)
+
+
+def _message_id(value: object) -> str:
+    if not isinstance(value, str) or not MESSAGE_ID_RE.fullmatch(value):
+        raise RequestError("message id is invalid")
+    return value
+
+
+def _keys(payload: object, allowed: set[str]) -> dict:
+    if not isinstance(payload, dict) or not set(payload) <= allowed:
+        raise RequestError("request fields are invalid")
+    return payload
+
+
+def _attachments(value: object) -> list[tuple[str, bytes]]:
+    if value is None:
+        return []
+    if not isinstance(value, list) or len(value) > MAX_ATTACHMENTS:
+        raise RequestError("attachments are invalid")
+    result = []
+    total = 0
+    for item in value:
+        if not isinstance(item, dict) or set(item) != {"name", "data"}:
+            raise RequestError("attachments are invalid")
+        name = item["name"]
+        if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", name)
+                or Path(name).name != name):
+            raise RequestError("attachments are invalid")
+        encoded = item["data"]
+        if not isinstance(encoded, str) or len(encoded) > MAX_ATTACHMENT_BYTES * 2:
+            raise RequestError("attachments are invalid")
+        try:
+            data = base64.b64decode(encoded.encode("ascii"), validate=True)
+        except (ValueError, UnicodeEncodeError, binascii.Error) as error:
+            raise RequestError("attachments are invalid") from error
+        if len(data) > MAX_ATTACHMENT_BYTES or total + len(data) > MAX_ATTACHMENTS_BYTES:
+            raise RequestError("attachments are too large")
+        total += len(data)
+        result.append((name, data))
+    return result
+
+
+def validate_payload(verb: str, payload: object) -> dict:
+    if verb not in VERBS:
+        raise RequestError("verb is invalid")
+    if verb in {"inbox", "new"}:
+        return _keys(payload, set())
+    if verb == "read":
+        data = _keys(payload, {"message"})
+        if set(data) != {"message"}:
+            raise RequestError("read needs a message")
+        return {"message": _message_selector(data["message"])}
+    if verb == "receipt":
+        data = _keys(payload, {"message_id", "verdict"})
+        if set(data) != {"message_id", "verdict"} or data["verdict"] not in VERDICTS:
+            raise RequestError("receipt is invalid")
+        return {"message_id": _message_id(data["message_id"]), "verdict": data["verdict"]}
+    data = _keys(payload, {"to", "subject", "body", "in_reply_to", "reply_expected", "attachments"})
+    required = {"to", "subject", "body"}
+    if not required <= set(data):
+        raise RequestError("send needs to, subject and body")
+    if "reply_expected" in data and type(data["reply_expected"]) is not bool:
+        raise RequestError("reply_expected is invalid")
+    return {
+        "to": normalized_address(data["to"]),
+        "subject": _text(data["subject"], "subject", MAX_SUBJECT_CHARS, one_line=True),
+        "body": _body(data["body"]),
+        "in_reply_to": _message_id(data["in_reply_to"]) if "in_reply_to" in data else None,
+        "reply_expected": data.get("reply_expected", False),
+        "attachments": _attachments(data.get("attachments")),
+    }
+
+
+def _run_cli(arguments: list[str]) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            [cli_path(), *arguments], capture_output=True, text=True,
+            check=False, timeout=CLI_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ServiceError("MailCortex CLI is unavailable") from error
+
+
+def _inbox_rows(address: str) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+    result = _run_cli(["inbox", address])
+    if result.returncode != 0:
+        raise ServiceError("MailCortex inbox is unavailable")
+    rows = [line.split("\t") for line in result.stdout.splitlines() if line.count("\t") >= 1]
+    return result, rows
+
+
+def _resolve_message(address: str, selector: str) -> str:
+    _result, rows = _inbox_rows(address)
+    names = [row[1] for row in rows if len(row) > 1 and FILENAME_RE.fullmatch(row[1])]
+    if selector == "next":
+        for row in rows:
+            if row and row[0] == "new" and len(row) > 1:
+                return _filename(row[1])
+        raise RequestError("there is no unread mail")
+    if selector.isdigit():
+        index = int(selector) - 1
+        if 0 <= index < len(names):
+            return names[index]
+        raise RequestError("that inbox row does not exist; run inbox and choose a listed row")
+    if selector in names:
+        return selector
+    raise RequestError("that message is not in this seat's inbox")
+
+
+def _shape(verb: str, payload: object) -> str:
+    if not isinstance(payload, dict):
+        return "fields=0"
+    fields = [f"fields={len(payload)}"]
+    for key in ("message", "message_id", "to", "subject", "body", "in_reply_to", "verdict"):
+        value = payload.get(key)
+        if isinstance(value, str):
+            fields.append(f"{key}_len={len(value)}")
+    attachments = payload.get("attachments")
+    if isinstance(attachments, list):
+        fields.append(f"attachments={len(attachments)}")
+    return " ".join(fields)
+
+
+def _log(seat: str, verb: str, outcome: str, shape: str) -> None:
+    try:
+        path = log_path()
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(descriptor, "a", encoding="utf-8") as stream:
+            stream.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} seat={seat or '-'} "
+                         f"verb={verb or '-'} outcome={outcome} {shape}\n")
+    except OSError:
+        pass
+
+
+@contextmanager
+def _staged_attachments(items: list[tuple[str, bytes]]):
+    if not items:
+        yield []
+        return
+    directory = state_directory()
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    paths = []
+    try:
+        for name, data in items:
+            descriptor, raw_path = tempfile.mkstemp(prefix="attachment-", dir=directory)
+            path = Path(raw_path)
+            os.fchmod(descriptor, 0o600)
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(data)
+            renamed = directory / f"{path.name}-{name}"
+            os.replace(path, renamed)
+            paths.append(renamed)
+        yield paths
+    finally:
+        for path in paths:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+
+def dispatch(seat: str, verb: str, raw_payload: object) -> dict[str, object]:
+    """Validate and execute one token-bound operation."""
+    payload = validate_payload(verb, raw_payload)
+    address = normalized_address(seat)
+    if verb == "inbox":
+        result = _run_cli(["inbox", address])
+    elif verb == "new":
+        result, rows = _inbox_rows(address)
+        result = subprocess.CompletedProcess(result.args, result.returncode,
+                                             "\n".join("\t".join(row) for row in rows if row and row[0] == "new")
+                                             + ("\n" if any(row and row[0] == "new" for row in rows) else ""),
+                                             result.stderr)
+    elif verb == "read":
+        name = _resolve_message(address, payload["message"])
+        result = _run_cli(["read", address, name])
+    elif verb == "receipt":
+        result = _run_cli(["receipt", seat_local(address), payload["message_id"], payload["verdict"]])
+    else:
+        arguments = ["send", "--from", address, "--to", payload["to"], "--subject", payload["subject"]]
+        if payload["in_reply_to"] is not None:
+            arguments.extend(["--in-reply-to", payload["in_reply_to"]])
+        if payload["reply_expected"]:
+            arguments.append("--reply-expected")
+        body_item = [("body.txt", payload["body"].encode("utf-8"))]
+        with _staged_attachments(body_item) as body_paths, _staged_attachments(payload["attachments"]) as paths:
+            arguments.extend(["--body-file", str(body_paths[0])])
+            for path in paths:
+                arguments.extend(["--attach", str(path)])
+            result = _run_cli(arguments)
+    if result.returncode != 0:
+        raise CliRefusal((result.stderr or result.stdout or "MailCortex refused the operation")
+                         .strip()[:MAX_CLI_ERROR_CHARS])
+    return {"stdout": result.stdout, "stderr": result.stderr, "exit_code": result.returncode}
+
+
+def _json_response(handler: BaseHTTPRequestHandler, status: int, body: dict[str, object]) -> None:
+    encoded = json.dumps(body, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    handler.send_response(status)
+    handler.send_header("Content-Type", "application/json")
+    handler.send_header("Content-Length", str(len(encoded)))
+    handler.end_headers()
+    handler.wfile.write(encoded)
+
+
+class MailCortexHandler(BaseHTTPRequestHandler):
+    server_version = "mailcortex-tailnetd/1"
+    timeout = 30
+
+    def log_message(self, *_args: object) -> None:
+        return
+
+    def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+        path = urlsplit(self.path).path
+        verb = path.removeprefix(API_PREFIX) if path.startswith(API_PREFIX) else ""
+        seat = ""
+        shape = "fields=0"
+        outcome = "rejected"
+        try:
+            status, seat = authorize(self.headers.get("Authorization"), self.client_address[0])
+            if status != 200:
+                _json_response(self, status, {"error": "request not authorized"})
+                outcome = "unauthorized" if status == 401 else "forbidden"
+                return
+            if verb not in VERBS or path != f"{API_PREFIX}{verb}":
+                _json_response(self, 404, {"error": "request rejected"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "-1"))
+            except ValueError:
+                length = -1
+            if length < 0 or length > MAX_REQUEST_BYTES:
+                _json_response(self, 413, {"error": "request is too large"})
+                return
+            raw = self.rfile.read(length)
+            payload = json.loads(raw.decode("utf-8"))
+            shape = _shape(verb, payload)
+            result = dispatch(seat, verb, payload)
+            _json_response(self, 200, {"ok": True, **result})
+            outcome = "accepted"
+        except (UnicodeDecodeError, json.JSONDecodeError, RequestError):
+            _json_response(self, 400, {"error": "request rejected; check the documented verb shape"})
+            outcome = "invalid"
+        except CliRefusal as refusal:
+            _json_response(self, 422, {"error": str(refusal)})
+            outcome = "cli-refused"
+        except ServiceError:
+            _json_response(self, 502, {"error": "MailCortex unavailable; retry or ask Mètsàtron"})
+            outcome = "service-error"
+        finally:
+            _log(seat, verb, outcome, shape)
+
+    def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+        verb = urlsplit(self.path).path.removeprefix(API_PREFIX)
+        _json_response(self, 405, {"error": "POST is required for MailCortex operations"})
+        _log("", verb, "method", "fields=0")
+
+
+class TailnetHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = False
+
+
+def tailnet_address() -> str | None:
+    """This host's own tailnet IPv4, from tailscale, only if it lies in TAILNET_NETWORK."""
+    try:
+        result = subprocess.run([tailscale_path(), "ip", "-4"], capture_output=True, text=True,
+                                check=False, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    lines = result.stdout.split()
+    if result.returncode != 0 or not lines:
+        return None
+    try:
+        address = ipaddress.ip_address(lines[0])
+    except ValueError:
+        return None
+    return str(address) if address.version == 4 and address in TAILNET_NETWORK else None
+
+
+def tailnet_address_configured(address: str | None) -> bool:
+    if not address:
+        return False
+    try:
+        result = subprocess.run(
+            [os.environ.get("MAILCORTEX_TAILNET_IP", "ip"), "-o", "-4", "addr", "show"],
+            capture_output=True, text=True, check=False, timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    needle = re.compile(rf"\binet\s+{re.escape(address)}/")
+    return result.returncode == 0 and any(needle.search(line) for line in result.stdout.splitlines())
+
+
+def build_server() -> TailnetHTTPServer:
+    address = tailnet_address()
+    if not tailnet_address_configured(address):
+        raise RuntimeError("this host's tailnet address is not configured; refusing to bind")
+    try:
+        return TailnetHTTPServer((address, TAILNET_PORT), MailCortexHandler)
+    except OSError as error:
+        raise RuntimeError(f"could not bind {address}:{TAILNET_PORT}") from error
+
+
+def write_private_json(path: Path, value: object) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump(value, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    except Exception:
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def enroll(seat_arg: str, node: str) -> int:
+    node = normalized_node(node)
+    if "@" in seat_arg:
+        seat_address = normalized_address(seat_arg)
+    else:
+        seat = normalized_seat(seat_arg)
+        domain = os.environ.get("MAILCORTEX_TAILNET_DOMAIN", "honey.helm")
+        seat_address = normalized_address(f"{seat}@{domain}")
+    try:
+        entries = load_registry()
+    except ServiceError:
+        entries = {}
+    if any(entry["seat"] == seat_address for entry in entries.values()):
+        raise ServiceError("seat is already enrolled; revoke it before enrolling again")
+    token = secrets.token_urlsafe(32)
+    token_path = token_directory() / f"{seat_local(seat_address)}.token"
+    token_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        descriptor = os.open(token_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(descriptor, "w", encoding="ascii") as stream:
+            stream.write(token + "\n")
+    except FileExistsError as error:
+        raise ServiceError("token file already exists; move it aside before enrolling") from error
+    updated = {"schema": "mailcortex.tailnet-seats.v1", "tokens": {
+        digest: {"seat": entry["seat"], "nodes": list(entry["nodes"])}
+        for digest, entry in entries.items()
+    }}
+    updated["tokens"][token_digest(token)] = {"seat": seat_address, "nodes": [node]}
+    try:
+        write_private_json(registry_path(), updated)
+    except Exception:
+        token_path.unlink(missing_ok=True)
+        raise
+    print(f"enrolled {seat_address}; token written to {token_path}")
+    return 0
+
+
+def revoke(seat_arg: str) -> int:
+    seat_address = normalized_address(seat_arg) if "@" in seat_arg else normalized_address(
+        f"{normalized_seat(seat_arg)}@{os.environ.get('MAILCORTEX_TAILNET_DOMAIN', 'honey.helm')}"
+    )
+    entries = load_registry()
+    kept = {digest: entry for digest, entry in entries.items() if entry["seat"] != seat_address}
+    if len(kept) == len(entries):
+        raise ServiceError("seat is not enrolled")
+    write_private_json(registry_path(), {"schema": "mailcortex.tailnet-seats.v1", "tokens": {
+        digest: {"seat": entry["seat"], "nodes": list(entry["nodes"])}
+        for digest, entry in kept.items()
+    }})
+    try:
+        (token_directory() / f"{seat_local(seat_address)}.token").unlink()
+    except FileNotFoundError:
+        pass
+    print(f"revoked {seat_address}")
+    return 0
+
+
+def ensure() -> int:
+    """Boot/self-heal entrypoint; all mutation stays in this private runtime."""
+    pid_path = state_directory() / "tailnetd.pid"
+    try:
+        pid = int(pid_path.read_text(encoding="ascii").strip())
+        os.kill(pid, 0)
+        return 0
+    except (FileNotFoundError, ValueError, ProcessLookupError, PermissionError):
+        pass
+    state_directory().mkdir(mode=0o700, parents=True, exist_ok=True)
+    with pid_path.open("w", encoding="ascii") as stream:
+        process = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "serve"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        stream.write(str(process.pid))
+    os.chmod(pid_path, 0o600)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="mailcortex-tailnetd")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers.add_parser("serve")
+    subparsers.add_parser("ensure")
+    enroll_parser = subparsers.add_parser("enroll")
+    enroll_parser.add_argument("seat")
+    enroll_parser.add_argument("--node", required=True)
+    revoke_parser = subparsers.add_parser("revoke")
+    revoke_parser.add_argument("seat")
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "serve":
+            server = build_server()
+            try:
+                server.serve_forever()
+            finally:
+                server.server_close()
+            return 0
+        if args.command == "ensure":
+            return ensure()
+        if args.command == "enroll":
+            return enroll(args.seat, args.node)
+        return revoke(args.seat)
+    except (RequestError, ServiceError, RuntimeError, OSError) as error:
+        print(f"mailcortex-tailnetd: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

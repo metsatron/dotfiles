@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""MailCortex tailnet client for a remote seat."""
+from __future__ import annotations
+
+import argparse
+import base64
+import ipaddress
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
+import json
+
+
+# RFC 6598 shared address space, the range Tailscale assigns from; built from integers
+# so no literal network address sits in this public source.
+TAILNET_NETWORK = ipaddress.IPv4Network(((100 << 24) | (64 << 16), 10))
+TAILNET_PORT = 8831
+MAX_BODY_BYTES = 256 * 1024
+MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024
+MAX_ATTACHMENTS = 4
+ADDRESS_RE = re.compile(
+    r"^(?:(?:consort|seat|machine|sanctuary)\+)?"
+    r"[a-z0-9][a-z0-9._-]*@[a-z0-9][a-z0-9.-]*\.helm$"
+)
+FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:,=+\-]{0,200}$")
+MESSAGE_ID_RE = re.compile(r"^<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,200}@[A-Za-z0-9.-]{1,100}>$")
+VERDICTS = ("handling_completed", "handling_deferred", "handling_failed", "handling_rejected")
+TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
+
+
+class ClientError(Exception):
+    pass
+
+
+def _path(env: str, fallback: str) -> Path:
+    return Path(os.environ.get(env, fallback)).expanduser()
+
+
+def _address(value: str) -> str:
+    if not ADDRESS_RE.fullmatch(value.lower()):
+        raise ClientError("address is invalid")
+    return value.lower()
+
+
+def _message_id(value: str) -> str:
+    if not MESSAGE_ID_RE.fullmatch(value):
+        raise ClientError("message id is invalid")
+    return value
+
+
+def _read_private_file(path: Path, limit: int, label: str) -> bytes:
+    try:
+        info = path.lstat()
+    except OSError as error:
+        raise ClientError(f"{label} is missing; ask Mètsàtron to provision it") from error
+    if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode) or info.st_mode & 0o077:
+        raise ClientError(f"{label} must be a private regular file; fix its mode and retry")
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(descriptor, "rb") as stream:
+            data = stream.read(limit + 1)
+    except OSError as error:
+        raise ClientError(f"{label} cannot be read; ask Mètsàtron to check it") from error
+    if len(data) > limit:
+        raise ClientError(f"{label} is too large")
+    return data
+
+
+def endpoint() -> str:
+    if os.environ.get("MAILCORTEX_TAILNET_ENDPOINT"):
+        raw = os.environ["MAILCORTEX_TAILNET_ENDPOINT"]
+    else:
+        path = _path("MAILCORTEX_TAILNET_ENDPOINT_FILE", "~/.config/mailcortex/tailnet-endpoint")
+        try:
+            raw = path.read_text(encoding="ascii").strip()
+        except OSError as error:
+            raise ClientError("endpoint is missing; ask Mètsàtron to provision tailnet-endpoint") from error
+    parsed = urlsplit(raw)
+    try:
+        host = ipaddress.ip_address(parsed.hostname or "")
+    except ValueError:
+        host = None
+    if (parsed.scheme != "http" or host is None or host.version != 4 or host not in TAILNET_NETWORK
+            or parsed.port != TAILNET_PORT or parsed.path not in ("", "/")
+            or parsed.query or parsed.fragment or parsed.username or parsed.password):
+        raise ClientError(f"endpoint must be http://<tailnet IPv4>:{TAILNET_PORT}, the MailCortex host's tailnet service")
+    return raw.rstrip("/")
+
+
+def token() -> str:
+    path = _path("MAILCORTEX_TAILNET_TOKEN_FILE", "~/.config/mailcortex/tailnet-token")
+    raw = _read_private_file(path, 256, "tailnet token file").decode("ascii", "strict").strip()
+    if not TOKEN_RE.fullmatch(raw):
+        raise ClientError("tailnet token file is malformed; ask Mètsàtron to re-enroll this seat")
+    return raw
+
+
+def _local_file(path_text: str, limit: int, label: str) -> bytes:
+    """A body or attachment: a regular file, not a link.  Unlike the token it need not be
+    private; an agent's scratch file is normally 0644."""
+    path = Path(path_text).expanduser()
+    try:
+        info = path.lstat()
+    except OSError as error:
+        raise ClientError(f"{label} {path} does not exist") from error
+    if not stat.S_ISREG(info.st_mode):
+        raise ClientError(f"{label} {path} must be a regular file, not a link or directory")
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(descriptor, "rb") as stream:
+            data = stream.read(limit + 1)
+    except OSError as error:
+        raise ClientError(f"{label} {path} cannot be read") from error
+    if len(data) > limit:
+        raise ClientError(f"{label} {path} is larger than {limit} bytes")
+    return data
+
+
+def parse_command(argv: list[str]) -> tuple[str, dict[str, object]]:
+    parser = argparse.ArgumentParser(prog="mailcortex-remote")
+    commands = parser.add_subparsers(dest="verb", required=True)
+    for name in ("inbox", "new"):
+        commands.add_parser(name)
+    read = commands.add_parser("read")
+    read.add_argument("message", nargs="?", default="next")
+    receipt = commands.add_parser("receipt")
+    receipt.add_argument("message_id", type=_message_id)
+    receipt.add_argument("verdict", choices=VERDICTS)
+    send = commands.add_parser("send")
+    send.add_argument("--to", required=True, type=_address)
+    send.add_argument("--subject", required=True)
+    body = send.add_mutually_exclusive_group(required=True)
+    body.add_argument("--body")
+    body.add_argument("--body-file")
+    send.add_argument("--in-reply-to", type=_message_id)
+    send.add_argument("--reply-expected", action="store_true")
+    send.add_argument("--attach", action="append", default=[])
+    args = parser.parse_args(argv[1:])
+    if args.verb in {"inbox", "new"}:
+        return args.verb, {}
+    if args.verb == "read":
+        if args.message != "next" and not re.fullmatch(r"[1-9][0-9]{0,3}", args.message) and not FILENAME_RE.fullmatch(args.message):
+            raise ClientError("message must be next, a row number, or a Maildir filename")
+        return "read", {"message": args.message}
+    if args.verb == "receipt":
+        return "receipt", {"message_id": args.message_id, "verdict": args.verdict}
+    if any(char in args.subject for char in "\r\n") or not args.subject or len(args.subject) > 998:
+        raise ClientError("subject must be one non-empty line of at most 998 characters")
+    if args.body_file is not None:
+        body_bytes = _local_file(args.body_file, MAX_BODY_BYTES, "body file")
+        body_text = body_bytes.decode("utf-8", "strict")
+    else:
+        body_text = args.body
+        if len(body_text.encode("utf-8")) > MAX_BODY_BYTES:
+            raise ClientError("body is too large; use a shorter message")
+    attachments = []
+    if len(args.attach) > MAX_ATTACHMENTS:
+        raise ClientError("too many attachments")
+    for path_text in args.attach:
+        path = Path(path_text).expanduser()
+        data = _local_file(path_text, MAX_ATTACHMENT_BYTES, "attachment")
+        attachments.append({"name": path.name, "data": base64.b64encode(data).decode("ascii")})
+    payload = {"to": args.to, "subject": args.subject, "body": body_text,
+               "reply_expected": args.reply_expected, "attachments": attachments}
+    if args.in_reply_to is not None:
+        payload["in_reply_to"] = args.in_reply_to
+    return "send", payload
+
+
+def request(verb: str, payload: dict[str, object]) -> dict[str, object]:
+    body = json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    prepared = Request(
+        f"{endpoint()}/v1/{verb}", data=body,
+        headers={"Authorization": f"Bearer {token()}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urlopen(prepared, timeout=15) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except HTTPError as error:
+        if error.code == 401:
+            raise ClientError("token rejected; ask Mètsàtron to re-enroll this seat") from error
+        if error.code == 403:
+            raise ClientError("this node is not enrolled for the token; ask Mètsàtron to enroll this Honey node") from error
+        if error.code == 422:
+            try:
+                detail = json.loads(error.read().decode("utf-8")).get("error", "")
+            except (OSError, ValueError, AttributeError):
+                detail = ""
+            raise ClientError(f"MailCortex refused: {detail or 'no reason given'}") from error
+        if error.code in (400, 404, 413):
+            raise ClientError("request rejected; check the documented mailcortex-remote verb shape") from error
+        raise ClientError("MailCortex service failed; retry or ask Mètsàtron") from error
+    except (OSError, URLError, ValueError) as error:
+        raise ClientError("cannot reach the tailnet MailCortex service; check tailnet and endpoint, then retry") from error
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv if argv is None else argv)
+    try:
+        verb, payload = parse_command(argv)
+        result = request(verb, payload)
+    except (ClientError, UnicodeDecodeError) as error:
+        print(f"mailcortex-remote: {error}", file=sys.stderr)
+        return 2
+    if result.get("stdout"):
+        sys.stdout.write(str(result["stdout"]))
+    if result.get("stderr"):
+        sys.stderr.write(str(result["stderr"]))
+    return int(result.get("exit_code", 0))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

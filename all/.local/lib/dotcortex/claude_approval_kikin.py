@@ -23,7 +23,7 @@ VERSION = "claude-approval-canary.kikin.v1"
 # classes (v1 four-class shape) loads them as disabled-and-inert.
 CLASS_NAMES = (
     "local_read", "git_observe", "centre_render", "safe_commit",
-    "ssh_readonly", "local_test_run", "outbound_tool",
+    "ssh_readonly", "local_test_run", "outbound_tool", "mailcortex_remote",
 )
 ALLOW_OUTPUT = {
     "hookSpecificOutput": {
@@ -2287,6 +2287,107 @@ def _approval_queue_safe(event):
     return bool(re.fullmatch(r'[A-Za-z0-9_-]{1,128}', words[2])) and all(len(word) <= 2048 for word in words[3:])
 
 
+REMOTE_ADDRESS = re.compile(
+    r"^(?:(?:consort|seat|machine|sanctuary)\+)?"
+    r"[a-z0-9][a-z0-9._-]*@[a-z0-9][a-z0-9.-]*\.helm$"
+)
+REMOTE_FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:,=+\-]{0,200}$")
+REMOTE_MESSAGE_ID = re.compile(r"^<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,200}@[A-Za-z0-9.-]{1,100}>$")
+REMOTE_VERDICTS = {"handling_completed", "handling_deferred", "handling_failed", "handling_rejected"}
+
+
+def _mailcortex_remote_shell_free(command):
+    """Permit quoted RFC Message-IDs while rejecting shell syntax outside quotes."""
+    quote = None
+    for char in command:
+        if quote == "'":
+            if char == "'":
+                quote = None
+            continue
+        if quote == '"':
+            if char == '"':
+                quote = None
+            elif char in {"\\", "$", "`", "\n", "\r"}:
+                return False
+            continue
+        if char in {"'", '"'}:
+            quote = char
+        elif char in {"\n", "\r", ";", "&", "|", "<", ">", "`", "$", "\\", "(", ")"}:
+            return False
+    return quote is None
+
+
+def _mailcortex_remote_match(event, manifest):
+    """The Honey manifest's exact local MailCortex transport allow entry."""
+    entry = manifest["entries"].get("mailcortex_remote")
+    tool_input, cwd = event.get("tool_input"), event.get("cwd")
+    if (entry is None or not isinstance(tool_input, dict) or set(tool_input) != {"command"}
+            or not isinstance(tool_input["command"], str) or not isinstance(cwd, str)
+            or not _mailcortex_remote_shell_free(tool_input["command"])):
+        return False
+    try:
+        words = shlex.split(tool_input["command"], posix=True)
+    except ValueError:
+        return False
+    if not words or words[0].rsplit("/", 1)[-1] != "mailcortex-remote":
+        return False
+    verbs = entry.get("verbs")
+    if not isinstance(verbs, list) or any(not isinstance(value, str) for value in verbs):
+        return False
+    verb = words[1] if len(words) > 1 else ""
+    if verb not in verbs:
+        return False
+    if verb in {"inbox", "new"}:
+        return len(words) == 2
+    if verb == "read":
+        if len(words) == 2:
+            return True
+        if len(words) != 3:
+            return False
+        return (words[2] == "next" or re.fullmatch(r"[1-9][0-9]{0,3}", words[2])
+                or bool(REMOTE_FILENAME.fullmatch(words[2])))
+    if verb == "receipt":
+        return (len(words) == 4 and bool(REMOTE_MESSAGE_ID.fullmatch(words[2]))
+                and words[3] in REMOTE_VERDICTS)
+    if verb != "send":
+        return False
+    value_options = {"--to", "--subject", "--body", "--body-file", "--in-reply-to", "--attach"}
+    seen = set()
+    index = 2
+    while index < len(words):
+        option = words[index]
+        if option == "--reply-expected":
+            if option in seen:
+                return False
+            seen.add(option)
+            index += 1
+            continue
+        if option not in value_options or (option in seen and option != "--attach") or index + 1 >= len(words):
+            return False
+        value = words[index + 1]
+        if not value or "\x00" in value:
+            return False
+        if option == "--to" and not REMOTE_ADDRESS.fullmatch(value.lower()):
+            return False
+        if option == "--subject" and (len(value) > 998 or any(char in value for char in "\r\n")):
+            return False
+        if option == "--body" and len(value.encode("utf-8")) > 8 * 1024:
+            return False
+        if option == "--in-reply-to" and not REMOTE_MESSAGE_ID.fullmatch(value):
+            return False
+        # A body or attachment is read on this host and sent to another seat, so it must be a
+        # reviewed, unprotected path under the manifest's roots: never ~/.ssh, a token or
+        # another user's file (review of the tailnet branch, 5 Dec 2026).
+        if option in {"--body-file", "--attach"} and (
+                value.startswith("-") or any(part in {".", ".."} for part in Path(value).parts)
+                or _path(value, cwd, _read_roots(manifest)) is None):
+            return False
+        seen.add(option)
+        index += 2
+    body = {"--body", "--body-file"}.intersection(seen)
+    return {"--to", "--subject"} <= seen and len(body) == 1
+
+
 def _git_match(event, manifest):
     entry = manifest["entries"].get("git_observe")
     tool_input, cwd = event.get("tool_input"), event.get("cwd")
@@ -2653,7 +2754,8 @@ def _compound(event, manifest):
                 and _landing_merge_words(shlex.join(words)) is not None):
             used.append(coordinator_match)
             continue
-        for matcher, name in ((_local_match, "local_read"), (_git_match, "git_observe")):
+        for matcher, name in ((_local_match, "local_read"), (_git_match, "git_observe"),
+                              (_mailcortex_remote_match, "mailcortex_remote")):
             if (matcher(stage, manifest, words) if matcher is _local_match else matcher(stage, manifest)):
                 if manifest["entries"][name]["enabled"] is not True:
                     return False, f"{name}_disabled"
@@ -6127,12 +6229,14 @@ def _classify_single(event, manifest):
             return False, "coordinator_refused"
         return False, "no_match_decider" if reason == "no_match" else reason
     for matcher in (_local_match, _git_match, _centre_match, _safe_commit,
-                    _ssh_readonly_match, _local_test_match, _outbound_tool_match):
+                    _ssh_readonly_match, _local_test_match, _outbound_tool_match,
+                    _mailcortex_remote_match):
         if matcher(event, manifest):
             name = {"_local_match": "local_read", "_git_match": "git_observe",
                     "_centre_match": "centre_render", "_safe_commit": "safe_commit",
                     "_ssh_readonly_match": "ssh_readonly", "_local_test_match": "local_test_run",
-                    "_outbound_tool_match": "outbound_tool"}[matcher.__name__]
+                    "_outbound_tool_match": "outbound_tool",
+                    "_mailcortex_remote_match": "mailcortex_remote"}[matcher.__name__]
             if manifest["entries"][name]["enabled"] is True:
                 return True, name
             return False, f"{name}_disabled"
