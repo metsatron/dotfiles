@@ -228,6 +228,14 @@ class TailnetAcceptanceTests(unittest.TestCase):
 
 
 class ClientAcceptanceTests(unittest.TestCase):
+    def test_client_runs_isolated_from_the_seat_writable_python_user_site(self):
+        # Bunta, 6 Dec 2026: with "#!/usr/bin/env python3" a seat could plant
+        # ~/.local/lib/python3.X/site-packages/usercustomize.py and the approved,
+        # root-owned client would import it at startup.  -I drops the user site,
+        # PYTHON* variables and the script's own directory.
+        first = (ROOT / "all/.local/bin/mailcortex-remote").read_text(encoding="utf-8").splitlines()[0]
+        self.assertEqual(first, "#!/usr/bin/python3 -I")
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="mailcortex-remote-test-")
         self.root = Path(self.temp.name)
