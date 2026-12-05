@@ -1010,7 +1010,8 @@ class ClaudeWakeTests(unittest.TestCase):
         self.addCleanup(lambda: shutil.rmtree(path, ignore_errors=True))
         return path
 
-    def start_pty(self, admission_race=False, fresh=False, startup_screen="❯ ", expected_status="idle", paint_before_session=False):
+    def start_pty(self, admission_race=False, fresh=False, startup_screen="❯ ", expected_status="idle", paint_before_session=False,
+                  relaunch_signal=False):
         import pty
         import select
         import time
@@ -1062,6 +1063,20 @@ class ClaudeWakeTests(unittest.TestCase):
                 " assert select.select([owner.master_fd],[],[],2)[0]\n"
                 " with original(owner): yield\n"
                 "c.paused_child=raced\n"
+                "raise SystemExit(c.launch(sys.argv[1:]))\n")
+            launcher.chmod(0o755)
+        if relaunch_signal:
+            # Drive the real owner through the stop-and-launch an offline swap does.
+            launcher = self.base / 'relaunch-launcher'
+            launcher.write_text("#!/usr/bin/env python3\n"
+                "import gc,signal,sys\n"
+                "sys.path.insert(0," + repr(str(BIN)) + ")\n"
+                "import mailcortex_claude as c\n"
+                "def swap(*_):\n"
+                " owner=next(o for o in gc.get_objects() if type(o).__name__=='MailOwner')\n"
+                " assert owner._stop_child_for_relaunch()\n"
+                " owner.launch()\n"
+                "signal.signal(signal.SIGUSR2,swap)\n"
                 "raise SystemExit(c.launch(sys.argv[1:]))\n")
             launcher.chmod(0o755)
         process = subprocess.Popen([str(launcher)], stdin=slave,
@@ -1390,6 +1405,53 @@ class ClaudeWakeTests(unittest.TestCase):
         drain(1.3)
         self.assertEqual(self.c.socket_request(control, request)['status'], 'busy')
         self.assertNotIn(b'RECEIVED:short wake', output)
+
+    def test_real_pty_swapped_child_admits_a_wake_with_no_human_turn(self):
+        import signal
+        # A repaint that clears first, as a real TUI redraws its prompt box.
+        control, request, event, master, output, drain, path = self.start_pty(
+            relaunch_signal=True, startup_screen='\x1b[2J\x1b[H❯ \r\n' + '─' * 8 + '\x1b[1A\r\x1b[2C')
+        before = json.loads(path.read_text())
+        # A turn has ended, and a bad record has latched the transcript gate.
+        with Path(before['transcript_path']).open('a') as stream:
+            stream.write('{bad-json}\n')
+        drain(0.3)
+        self.assertEqual(self.c.socket_request(control, request)['status'], 'busy')
+        os.kill(before['supervisor_pid'], signal.SIGUSR2)
+        for _ in range(100):
+            drain(0.1)
+            state = json.loads(path.read_text())
+            if state['pid'] and state['pid'] != before['pid']:
+                break
+        self.assertNotEqual(state['pid'], before['pid'])
+        drain(0.5)
+        self.assertTrue(event('session-start')['ok'])
+        os.kill(state['pid'], signal.SIGUSR2)
+        request['owner']['epoch'] = 0
+        status = dict(request, command='mailcortex-status'); status.pop('text')
+        for _ in range(50):
+            drain(0.1)
+            if self.c.socket_request(control, status)['status'] == 'idle':
+                break
+        self.assertEqual(self.c.socket_request(control, request)['status'], 'accepted')
+        drain(0.3)
+        self.assertIn(b'RECEIVED:short wake', output)
+
+    def test_relaunched_child_can_become_ready_for_mail_again(self):
+        owner = self.fake_owner()
+        owner._reset_transcript_cursor = mock.Mock()
+        owner.completed_turn_epoch = 7
+        owner.last_local_input = 5
+        owner.mailcortex_input_dirty = True
+        self.c.forget_previous_child(owner)
+        self.assertTrue(owner.mailcortex_relaunched)
+        self.assertEqual(owner.status, 'starting')
+        self.assertIsNone(self.c.wake_idle_boundary(owner))
+        # Every term of the startup-ready check that the old child had poisoned.
+        self.assertEqual((owner.completed_turn_epoch, owner.last_normal_stop,
+                          owner.last_local_input, owner.mailcortex_input_dirty), (0, None, None, False))
+        owner.mailcortex_startup_idle_at = 40
+        self.assertEqual(self.c.wake_idle_boundary(owner), 40)
 
 
 if __name__ == "__main__":
