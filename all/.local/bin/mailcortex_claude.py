@@ -740,6 +740,30 @@ def wake_idle_boundary(owner):
     return None
 
 
+def forget_previous_child(owner):
+    """A relaunch (offline-compaction swap or its restore) is a new child under an old owner.
+
+    The swap binds the new session id before it launches, so SessionStart looked
+    like a re-announcement: startup readiness never armed and the old child's
+    turn history stayed.  The seat sat at "starting" refusing every wake until a
+    human typed (Auryn 4 Dec 2026, Bunta 5 Dec).  Drafts and turns died with the
+    old child; the new one must still prove an empty, quiet prompt.
+    """
+    owner.mailcortex_relaunched = True
+    owner.completed_turn_epoch = 0
+    owner.last_normal_stop = None
+    owner.last_local_input = None
+    owner.mailcortex_input_dirty = False
+    owner.mailcortex_startup_pending = False
+    owner.mailcortex_startup_idle_at = None
+    owner.mailcortex_post_compact_idle_at = None
+    owner.mailcortex_hold_idle_at = None
+    owner.mailcortex_hold_notice = None
+    owner.status = "starting"
+    owner.screen_state = None
+    owner.screen_classifier.reset()
+
+
 def admission_refusal_reason(owner):
     """Name the first term that refuses admission, or None when the seat is free.
 
@@ -950,6 +974,13 @@ def launch(argv):
             self.mailcortex_hold_notice_next = 0.0
             super().__init__(*args, **kwargs)
 
+        def launch(self):
+            if getattr(self, "mailcortex_launched", False):
+                with self.mailcortex_admission_lock:
+                    forget_previous_child(self)
+            self.mailcortex_launched = True
+            return super().launch()
+
         def state(self):
             value = super().state()
             value["supervisor_start_time"] = self.mailcortex_start_time
@@ -1085,8 +1116,11 @@ def launch(argv):
                     self.mailcortex_hold_idle_at = None
                     self.mailcortex_hold_notice = None
                 self.mailcortex_startup_idle_at = None
+                new_child = previous_session is None or getattr(self, "mailcortex_relaunched", False)
+                if message.get("event") == "session-start":
+                    self.mailcortex_relaunched = False
                 self.mailcortex_startup_pending = (
-                    message.get("event") == "session-start" and previous_session is None
+                    message.get("event") == "session-start" and new_child
                     and not self.mailcortex_input_dirty and self.last_local_input is None)
                 if message.get("event") == "user-prompt-submit":
                     self.mailcortex_input_dirty = False
