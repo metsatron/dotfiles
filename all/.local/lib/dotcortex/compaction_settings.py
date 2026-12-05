@@ -318,7 +318,6 @@ def offline_compact_due(
     usage_limited: bool,
     current_tokens: int | None = None,
     context_window_tokens: int | None = None,
-    latch_due: bool = False,
     manual: bool = False,
 ) -> tuple[bool, str]:
     """Offline-only pressure at 80% reported capacity, plus cache/quota paths.
@@ -326,10 +325,8 @@ def offline_compact_due(
     Missing capacity suppresses only the pressure path. No absolute native or
     offline window is substituted; cache-boundary and quota preservation remain.
 
-    ``latch_due`` (R-0077) reports the supervisor's due latch: a seat that has
-    waited a full window with work arriving between turns is due even while the
-    cache is warm.  It is read AFTER the seat-active check, so a genuinely open
-    turn still refuses.
+    Nothing but real idle, quota, size or a person starts a pass: there is no
+    countdown that runs while the seat is in use (R-0093).
 
     ``manual`` (a person asked for the pass now) skips only the WAIT: the cache
     window and the size trigger are waits, not safety checks, so a manual pass
@@ -339,8 +336,6 @@ def offline_compact_due(
     """
     if status == "active":
         return False, "seat-active"
-    if latch_due:
-        return True, "latch-due"
     if usage_limited:
         return True, "usage-limited"
     if manual:
