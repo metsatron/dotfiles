@@ -11,7 +11,9 @@ Run with the gateway venv interpreter:
 from __future__ import annotations
 
 import asyncio
+import re
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -117,6 +119,41 @@ class ModelPickerHelperTest(unittest.TestCase):
         self.assertIn("glm53", names)
         self.assertIn("default", names)
 
+    def test_pick_refusal_normalises_provider_prefixed_ids(self):
+        # R-0078: the wall keys on the resolved id — a provider prefix must
+        # not smuggle a banned route past the match.
+        for model in (
+            "mistral/mistral-medium-latest",
+            "openrouter/mistralai/devstral-medium-latest",
+            "PROV/GPT-5.6-LUNA",
+            "prov/gpt-6-luna",
+        ):
+            self.assertTrue(builtin._model_pick_refused(model), model)
+        self.assertFalse(builtin._model_pick_refused("prov/glm-5.3"))
+        self.assertFalse(builtin._model_pick_refused("mistral/glm-5.3"))
+
+    def test_luna_ids_are_refused(self):
+        self.assertTrue(builtin._model_pick_refused("gpt-5.6-luna"))
+        self.assertTrue(builtin._model_pick_refused("gpt-6-luna"))
+
+    def test_deny_list_pins_nanobot_apply_config_prep(self):
+        """R-0078: the picker wall and nanobot-apply's config-prep wall
+        refuse the same enumerable ids — one list, two enforcement points.
+        Drift on either side fails here."""
+        repo = Path(__file__).resolve().parents[5]
+        apply_src = (repo / "linux/.local/bin/nanobot-apply").read_text()
+        segment = apply_src.split("def resolve_model", 1)[1]
+        segment = segment.split("refused = {}", 1)[0]
+        tuples = re.findall(r"bare in \(([^)]*)\)", segment)
+        apply_ids = {
+            literal.strip().strip("'\"")
+            for group in tuples
+            for literal in group.split(",")
+            if literal.strip().strip("'\"")
+        }
+        self.assertEqual(apply_ids, set(builtin._REFUSED_MODEL_IDS))
+        self.assertIn('bare.startswith("devstral")', segment)
+
 
 class ModelPickerCommandTest(unittest.TestCase):
     def test_space_form_picks_provider_and_model(self):
@@ -152,6 +189,41 @@ class ModelPickerCommandTest(unittest.TestCase):
         out = run_model(loop, "")
         self.assertNotIn("mistral-medium", out.content)
         self.assertIn("`ok`", out.content)
+
+    def test_refused_preset_with_prefixed_model_is_refused(self):
+        loop = make_loop({"smuggled": SimpleNamespace(model="mistral/mistral-medium-latest")})
+        out = run_model(loop, "smuggled")
+        self.assertTrue(out.content.startswith("Refusing to switch"), out.content)
+        self.assertIn("R-0078", out.content)
+
+    def test_case_differing_refused_preset_is_refused(self):
+        loop = make_loop({"mistral-medium": SimpleNamespace(model="mistral-medium-latest")})
+        out = run_model(loop, "Mistral-Medium")
+        self.assertTrue(out.content.startswith("Refusing to switch"), out.content)
+        self.assertIn("R-0078", out.content)
+
+    def test_refused_prefixed_pick_is_refused(self):
+        out = run_model(make_loop(), "prov openrouter/mistralai/devstral-medium-latest")
+        self.assertIn("Could not select", out.content)
+        self.assertIn("R-0078", out.content)
+
+    def test_case_differing_preset_switch_uses_the_matched_name(self):
+        received = []
+
+        def capture(key, name):
+            received.append(name)
+            return SimpleNamespace(
+                model_preset=name,
+                model="glm-5.3",
+                context_window_tokens=200_000,
+                generation=SimpleNamespace(max_tokens=8_192),
+            )
+
+        loop = make_loop({"chosen": SimpleNamespace(model="glm-5.3")})
+        loop.set_session_model_preset = capture
+        out = run_model(loop, "Chosen")
+        self.assertIn("Switched model preset", out.content)
+        self.assertEqual(received, ["chosen"])
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -310,6 +311,117 @@ class PageCutTests(unittest.TestCase):
         self.assertEqual(result.report["human_relocation_missing"], [])
         self.assertEqual(result.report["human_relocation_mismatch"], [])
         self.assertTrue(result.report["identity_preserved"])
+
+    def end_on_answered_reply_tool(self):
+        """Bunta's MUST FIX 1: a Telegram/MailCortex turn ends with an answered reply TOOL call."""
+        rows = [json.loads(line) for line in self.source.read_text().splitlines()]
+        rows = rows[:-1]  # drop the closing assistant text of the newest turn
+        previous = rows[-1]["uuid"]
+        for kind, content in (
+            ("assistant", [{"type": "tool_use", "id": "toolu_reply", "name": "mcp__plugin_telegram_telegram__reply",
+                            "input": {"chat_id": "1", "text": "done"}}]),
+            ("user", [{"type": "tool_result", "tool_use_id": "toolu_reply", "content": "sent (id: 1)"}]),
+        ):
+            uid = str(uuid.uuid4())
+            rows.append({"type": kind, "uuid": uid, "parentUuid": previous, "sessionId": SESSION,
+                         "timestamp": "2026-12-04T01:00:00Z", "message": {"role": kind, "content": content}})
+            previous = uid
+        self.source.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+    def test_index_fold_a_turn_closed_by_an_answered_reply_tool_is_not_in_flight(self):
+        self.end_on_answered_reply_tool()
+        result = self.fold(ceiling_tokens=15000, fill=0.9)
+        self.assertTrue(result.ok, result.reason)
+        self.assertFalse(result.report["newest_turn_in_flight"])
+        # it still ends on the agent's answered reply, never on the bare prompt
+        self.assertEqual(result.report["closing_tail_records"], 2)
+        tail = self.resume_order(self.dir / "fold.jsonl")[-2:]
+        self.assertEqual(tail[0]["message"]["content"][0]["id"], "toolu_reply")
+        self.assertEqual(tail[1]["message"]["content"][0]["tool_use_id"], "toolu_reply")
+
+    def test_index_fold_an_unanswered_tool_call_is_still_in_flight(self):
+        rows = [json.loads(line) for line in self.source.read_text().splitlines()]
+        rows = rows[:-2]  # the newest turn stops at its tool_use: no result yet
+        self.source.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        result = self.fold(ceiling_tokens=15000, fill=0.9)
+        self.assertTrue(result.report["newest_turn_in_flight"])
+
+    def test_index_fold_drops_a_call_whose_result_is_off_chain(self):
+        """MUST PROVE 3 kept: an off-chain tool_result never counts as loaded.  The
+        page therefore leaves its call out (it stays in the index) instead of
+        refusing the whole compaction."""
+        rows = [json.loads(line) for line in self.source.read_text().splitlines()]
+        # The NEWEST turn stays whole (kept); make ITS tool_result off-chain.
+        # rows: 44 human, 45 tool_use (toolu_0011), 46 tool_result, 47 assistant.
+        result_row = rows[46]
+        self.assertEqual(result_row["message"]["content"][0]["type"], "tool_result")
+        self.assertEqual(result_row["message"]["content"][0]["tool_use_id"], "toolu_0011")
+        # Take the result OFF the chain without breaking the chain walk: the leaf
+        # (rows[47]) is re-parented directly onto the tool_use (rows[45]), and the
+        # result (rows[46]) hangs off the turn-0 human.  Chain runs ...44,45,47;
+        # toolu_0011's call is on-chain, its answer is off-chain.
+        rows[47]["parentUuid"] = rows[45]["uuid"]
+        result_row["parentUuid"] = rows[1]["uuid"]
+        self.source.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        result = self.fold(ceiling_tokens=1500, fill=0.9)
+        self.assertTrue(result.ok, result.reason)
+        self.assertTrue(result.report["tool_pairs_intact"])
+        self.assertEqual(result.report["stranded_calls_dropped"], 1)
+        out = [json.loads(line) for line in (self.dir / "fold.jsonl").read_text().splitlines()]
+        chain, _orphans = oc.main_chain(out)
+        on_chain = set(chain)
+        loaded = json.dumps([r.get("message") for r in out if r.get("uuid") in on_chain])
+        self.assertTrue(on_chain)
+        self.assertNotIn("toolu_0011", loaded)
+        # The rest of the newest turn survives the gap: prompt and final reply.
+        self.assertIn(rows[44]["uuid"], on_chain)
+        self.assertIn(rows[47]["uuid"], on_chain)
+
+    def test_index_fold_still_refuses_a_kept_result_whose_call_is_cut_away(self):
+        """The strict lock stays red where the drop does not reach: two parallel
+        calls, the first answered after the second was issued.  The kept tail
+        starts at the open call and would carry the other call's result alone."""
+        rows = [json.loads(line) for line in self.source.read_text().splitlines()]
+        use, result_row = rows[45], rows[46]
+
+        def call(base, uuid, parent, call_id, message_id):
+            row = json.loads(json.dumps(base))
+            row["uuid"], row["parentUuid"] = uuid, parent
+            row["message"]["id"] = message_id
+            row["message"]["content"][0]["id"] = call_id
+            return row
+
+        first = call(use, "par-a", rows[44]["uuid"], "toolu_par_a", "msg_par_a")
+        second = call(use, "par-b", "par-a", "toolu_par_b", "msg_par_b")
+        answer = json.loads(json.dumps(result_row))
+        answer["uuid"], answer["parentUuid"] = "par-a-result", "par-b"
+        answer["message"]["content"][0]["tool_use_id"] = "toolu_par_a"
+        rows = rows[:45] + [first, second, answer]
+        self.source.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        result = self.fold(ceiling_tokens=15000, fill=0.9)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "page-splits-tool-pair")
+
+    def test_unknown_compaction_strategy_fails_loud_instead_of_falling_back(self):
+        """Bunta's MUST FIX 2: a typo must not silently select the newest path."""
+        import importlib.machinery
+        warm_path = MODULE_PATH.parents[2] / "bin" / "claude-warm"
+        old = os.environ.get("CLAUDE_IDLE_COMPACT_STRATEGY")
+        try:
+            for raw, expected in (("indx", None), ("", "index"), ("Fold", "fold"), ("page", "page")):
+                os.environ["CLAUDE_IDLE_COMPACT_STRATEGY"] = raw
+                loader = importlib.machinery.SourceFileLoader("claude_warm_strategy_%s" % (raw or "empty"), str(warm_path))
+                spec = importlib.util.spec_from_loader(loader.name, loader)
+                warm = importlib.util.module_from_spec(spec)
+                loader.exec_module(warm)
+                self.assertEqual(warm.OFFLINE_COMPACT_STRATEGY, expected, raw)
+                if expected is None:
+                    self.assertIn("indx", warm.OFFLINE_COMPACT_STRATEGY_ERROR)
+        finally:
+            if old is None:
+                os.environ.pop("CLAUDE_IDLE_COMPACT_STRATEGY", None)
+            else:
+                os.environ["CLAUDE_IDLE_COMPACT_STRATEGY"] = old
 
     def test_refuses_existing_output_and_symlinked_source(self):
         (self.dir / "out.jsonl").write_text("")

@@ -2035,6 +2035,7 @@ class ClaudeWarmTests(unittest.TestCase):
             "api-request",
             "api-request-blob",
             "api-request-shape",
+            "api-request-route",
             "agent-name",
             "dev-mods",
             "cost-state",
@@ -2042,6 +2043,7 @@ class ClaudeWarmTests(unittest.TestCase):
             "session-owner",
             "data-flow-records",
             "derived-from",
+            "data-flow-incomplete",
         ):
             entry = {"type": record_type, "sessionId": "fixture-session"}
             self.assertEqual(
@@ -2054,6 +2056,31 @@ class ClaudeWarmTests(unittest.TestCase):
                 {"type": "system", "subtype": "informational", "isMeta": True}
             ),
             "internal-system",
+        )
+        # Its placeholder message must not read as a new user turn.
+        self.assertEqual(
+            module.transcript_entry_classification(
+                {"type": "data-flow-incomplete", "codes": [9], "message": {
+                    "role": "user", "content": [{"type": "text", "text": "[collapsed 9 turns]"}]}}
+            ),
+            "internal-data-flow-incomplete",
+        )
+        # A harness notice that starts no turn must not read as one.
+        self.assertEqual(
+            module.transcript_entry_classification(
+                {"type": "user", "queueTranscriptOnly": True, "promptSource": "system",
+                 "origin": {"kind": "task-notification"},
+                 "message": {"role": "user", "content": "<task-notification>x</task-notification>"}}
+            ),
+            "internal-user-metadata",
+        )
+        # A task notification that does start a turn is still one.
+        self.assertEqual(
+            module.transcript_entry_classification(
+                {"type": "user", "origin": {"kind": "task-notification"},
+                 "message": {"role": "user", "content": "<task-notification>x</task-notification>"}}
+            ),
+            "user-turn",
         )
         # A genuinely unrecognised record still fails closed.
         self.assertEqual(
