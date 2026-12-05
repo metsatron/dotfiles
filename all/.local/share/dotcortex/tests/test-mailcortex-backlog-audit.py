@@ -104,6 +104,42 @@ class BacklogAudit(unittest.TestCase):
         self.assertEqual(w.backlog_audit_gate("ecco", self.record, self.mailbox, now=1e9 + 9), (None, set()))
         self.assertIsNone(w.backlog_audit_load("ecco"))
 
+    def test_wake_lost_on_the_audit_mail_closes_the_gate(self):
+        old = [self.mail(n) for n in ("a", "b", "c")]
+        audit_mid, _ = w.backlog_audit_gate("ecco", self.record, self.mailbox, now=1e9)
+        snapshot = w.backlog_audit_load("ecco")["snapshot"]  # mailbox order, not creation order
+        self.assertCountEqual(snapshot, old)
+        self.receipts[audit_mid] = {"wake_state": "wake_lost", "handling_state": None}
+        newer = self.mail("arrived-later")
+        audit_mid2, audited = w.backlog_audit_gate("ecco", self.record, self.mailbox, now=1e9 + 60)
+        state = w.backlog_audit_load("ecco")
+        self.assertIsNone(audit_mid2)
+        self.assertEqual(state["outcome"], "wake_lost")
+        self.assertTrue(state["done"])
+        self.assertEqual(state["snapshot"], snapshot)
+        self.assertEqual(audited, set(old))
+        self.assertNotIn(newer, audited)
+        self.assertNotEqual(self.receipts[audit_mid].get("handling_state"), "handling_completed")
+
+    def test_an_open_wake_on_the_audit_mail_keeps_the_gate_active(self):
+        for name in ("a", "b", "c"):
+            self.mail(name)
+        audit_mid, _ = w.backlog_audit_gate("ecco", self.record, self.mailbox, now=1e9)
+        self.receipts[audit_mid] = {"wake_state": "injected", "handling_state": None}
+        again, audited = w.backlog_audit_gate("ecco", self.record, self.mailbox, now=1e9 + 60)
+        self.assertEqual(again, audit_mid)
+        self.assertFalse(w.backlog_audit_load("ecco")["done"])
+
+    def test_wake_lost_outcome_is_not_recorded_as_handling_completed(self):
+        for name in ("a", "b", "c"):
+            self.mail(name)
+        audit_mid, _ = w.backlog_audit_gate("ecco", self.record, self.mailbox, now=1e9)
+        self.receipts[audit_mid] = {"wake_state": "wake_lost"}
+        w.backlog_audit_gate("ecco", self.record, self.mailbox, now=1e9 + 30)
+        state = w.backlog_audit_load("ecco")
+        self.assertEqual(state["outcome"], "wake_lost")
+        self.assertEqual(self.receipts[audit_mid].get("handling_state"), None)
+
 
 if __name__ == "__main__":
     unittest.main()

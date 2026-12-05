@@ -156,10 +156,23 @@ class ResumeDialog(unittest.TestCase):
         self.assertIsNone(warm.match_known_dialog(reworded))
 
 
+class ResumeDialogAtStartup(unittest.TestCase):
+    def test_a_starting_seat_may_answer_the_resume_prompt_and_nothing_else(self):
+        seat = types.SimpleNamespace(status="starting", mailcortex_input_dirty=False)
+        self.assertFalse(warm._dialog_owner_busy(seat, "resume-conversation"))
+        self.assertTrue(warm._dialog_owner_busy(seat, "usage-limit-select-wait"))
+        self.assertTrue(warm._dialog_owner_busy(seat))
+
+    def test_a_typed_draft_still_blocks_the_resume_answer(self):
+        seat = types.SimpleNamespace(status="starting", mailcortex_input_dirty=True)
+        self.assertTrue(warm._dialog_owner_busy(seat, "resume-conversation"))
+
+
 class StartingStall(unittest.TestCase):
     def seat(self):
         seat = types.SimpleNamespace(status="starting", logged=[], notices=[],
-                                     mailcortex_admission_lock=object())
+                                     mailcortex_admission_lock=object(),
+                                     _mailcortex_poll_screen=lambda timeout: False)
         seat._guard_log = lambda event, **fields: seat.logged.append(event)
         seat._notice = seat.notices.append
         return seat
@@ -184,7 +197,7 @@ class StartingStall(unittest.TestCase):
 
     def test_a_plain_seat_waiting_for_its_first_turn_never_pages(self):
         seat = self.seat()
-        del seat.mailcortex_admission_lock
+        del seat._mailcortex_poll_screen      # plain claude-warm keeps the PTY lock
         saved = warm.monotonic
         clock = [1000.0]
         warm.monotonic = lambda: clock[0]

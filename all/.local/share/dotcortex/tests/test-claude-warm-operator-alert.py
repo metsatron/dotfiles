@@ -10,6 +10,8 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.parse
+import urllib.error
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[5]
@@ -123,6 +125,40 @@ class OperatorAlertTests(unittest.TestCase):
                 self.assertIn("ceiling-not-met", body)
                 self.assertIn("161745", body)
                 self.assertEqual(timeout, 10)
+
+    def test_alarms_are_formatted_and_never_claim_what_did_not_happen(self):
+        self.obj._guard_log("offline-compact:over-ceiling", reason="tail-exceeds-ceiling",
+                            total_reload_tokens=96452, ceiling_tokens=70000)
+        self.wait_delivered()
+        body = urllib.parse.parse_qs(self.requests[0][1])
+        self.assertEqual(body["parse_mode"], ["MarkdownV2"])
+        text = body["text"][0]
+        self.assertIn("compacting, but still over target", text)
+        self.assertIn("Predicted reload 96k, target 70k\\.", text)
+        self.assertNotIn("Nothing was compacted", text)
+
+    def test_every_alarm_event_has_its_own_wording(self):
+        spec = importlib.util.spec_from_file_location(
+            "alert_wording", ROOT / "all/.local/lib/dotcortex/operator_alert.py")
+        alert = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(alert)
+        self.assertEqual(set(warm.OPERATOR_ALERT_EVENTS) - set(alert.MESSAGES), set())
+
+    def test_a_formatting_refusal_still_delivers_the_alarm_unformatted(self):
+        import urllib.request
+        accepting = urllib.request.urlopen
+
+        def refuse_markdown(request, timeout=None):
+            if b"parse_mode" in request.data:
+                self.requests.append((request.full_url, request.data.decode(), timeout))
+                raise urllib.error.HTTPError(request.full_url, 400, "bad markdown", None, None)
+            return accepting(request, timeout)
+
+        urllib.request.urlopen = refuse_markdown
+        self.obj._guard_log("offline-compact:failed", reason="chain-mismatch")
+        self.wait_delivered()
+        self.assertEqual(len(self.requests), 2)
+        self.assertNotIn("parse_mode", self.requests[1][1])
 
     def test_the_fable_night_events_are_all_alarms(self):
         for event in ("offline-compact:failed",

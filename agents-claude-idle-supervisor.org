@@ -383,6 +383,9 @@ TRANSCRIPT_INTERNAL_TYPES = frozenset(
         "api-request",
         "api-request-blob",
         "api-request-shape",
+        # Joined the same family on 2026-12-05: unlisted, each row latched the
+        # transcript gate and the seat refused every MailCortex wake.
+        "api-request-route",
         "agent-name",
         "dev-mods",
         "cost-state",
@@ -400,6 +403,12 @@ TRANSCRIPT_INTERNAL_TYPES = frozenset(
         # Claude seat (Fable, Telegram 12569; Admiral 12576).
         "data-flow-records",
         "derived-from",
+        # 2026-12-06 (Claude Code 2.1.337): written when a resumed session's
+        # event records are incomplete -- type, sessionId, numeric codes and
+        # sometimes a "[collapsed N ...]" placeholder.  Not a turn.  Unknown, it
+        # latched the transcript gate for up to an hour after a relaunch, which
+        # refuses MailCortex wakes and idle compaction (Telegram 12646).
+        "data-flow-incomplete",
     }
 )
 COMPACTION_FAILURE_MARKER = "not enough messages"
@@ -648,7 +657,13 @@ def transcript_entry_classification(entry: object) -> str:
         return "unknown"
     entry_type = entry.get("type")
     if entry_type == "user":
-        if entry.get("isMeta") is True or entry.get("isSidechain") is True:
+        # queueTranscriptOnly is a harness notice written to the transcript
+        # only (a dead background task, reported on resume): no turn starts.
+        # Read as a turn it cleared MailCortex startup readiness one second
+        # after it was armed, so a relaunched seat admitted no mail at all
+        # (Auryn 04:11, Fable 05:10, 6 Dec).
+        if (entry.get("isMeta") is True or entry.get("isSidechain") is True
+                or entry.get("queueTranscriptOnly") is True):
             return "internal-user-metadata"
         return "user-turn"
     if entry_type == "assistant":
@@ -898,7 +913,6 @@ def offline_compact_due(
     usage_limited: bool,
     current_tokens: int | None = None,
     context_window_tokens: int | None = None,
-    latch_due: bool = False,
     manual: bool = False,
 ) -> tuple[bool, str]:
     """Is the deterministic pass due?  Delegated to compaction_settings.py (D4b
@@ -912,13 +926,10 @@ def offline_compact_due(
             usage_limited=usage_limited,
             current_tokens=current_tokens,
             context_window_tokens=context_window_tokens,
-            latch_due=latch_due,
             manual=manual,
         )
     if status == "active":
         return False, "seat-active"
-    if latch_due:
-        return True, "latch-due"
     if usage_limited:
         return True, "usage-limited"
     if manual:
@@ -938,35 +949,8 @@ def compact_deadline(anchor: float, cache_idle_seconds: float) -> float:
     return anchor + min(cache_idle_seconds, CACHE_WINDOW_COMPACT_SECONDS)
 
 
-def compact_latch_arm(owner: object, at: float) -> tuple[float | None, float | None, str]:
-    """R-0077: decide the due latch when a compaction timer is about to arm.
-
-    The deadline alone never helps a seat that receives work more often than
-    every cache window: each Stop re-arms a fresh window and the pass never
-    starts.  first_armed_at is set once per completed pass or launch and
-    activity never moves it; when a full window has elapsed since it, the
-    pass is due and stays due until it runs or is cleared.
-    """
-    first = getattr(owner, "compact_latch_first_armed_at", None)
-    due = getattr(owner, "compact_latch_due_since", None)
-    if due is not None:
-        reason = "already-due"
-    elif first is None:
-        first = at
-        owner.compact_latch_next_attempt_at = None
-        reason = "armed"
-    elif at >= first + CACHE_WINDOW_COMPACT_SECONDS:
-        due = at
-        reason = "became-due"
-    else:
-        reason = "armed"
-    owner.compact_latch_first_armed_at = first
-    owner.compact_latch_due_since = due
-    return first, due, reason
-
-
-def compact_latch_busy(owner: object, at: float | None = None) -> str | None:
-    """R-0077: the reason a due pass must still wait, or None to run now.
+def compaction_busy(owner: object, at: float | None = None) -> str | None:
+    """Why a requested pass must wait, or None to run now.
 
     Busy means an open turn, a tool_use with no result, or a recent subagent
     write.  Background shells and notifications are not busy.
@@ -987,48 +971,6 @@ def compact_latch_busy(owner: object, at: float | None = None) -> str | None:
         if sidechain is not None and moment - sidechain < TRANSCRIPT_TURN_QUIET_MINUTES * 60:
             return "subagent-writing"
     return None
-
-
-def compact_latch_retry_hold(owner: object, at: float) -> float | None:
-    """R-0077/D4 round 3: the retry floor still ahead of ``at``, else None.
-
-    A failure floor is a WAIT, not a stall and not a refusal to be rechecked
-    every minute; the pass runs when the floor has elapsed.
-    """
-    floor = getattr(owner, "compact_latch_next_attempt_at", None)
-    if isinstance(floor, (int, float)) and not isinstance(floor, bool) and at < float(floor):
-        return float(floor)
-    return None
-
-
-def compact_latch_note_failure(
-    owner: object, at: float, delays: tuple[float, ...] | None = None
-) -> float | None:
-    """R-0077/D4 round 3: a failed due pass waits out the LATCH's own backoff.
-
-    due stays set across a failure, so without a floor the next Stop would arm
-    a full pass at once and a busy seat could start one after every turn.  The
-    count is the latch's own: a Stop (which resets the pass retry budget)
-    must not turn every failure into a first failure, or the wait stays at the
-    shortest delay and a busy seat restarts about once a minute -- each restart
-    a full-price reload and each failure a page to the operator.  The count and
-    next_attempt_at are written immediately, so a supervisor restart keeps
-    both.  Only _clear_compact_latch (completed, not-needed, disable, manual)
-    resets the count.
-    """
-    if delays is None:
-        delays = COMPACT_LATCH_RETRY_DELAYS
-    if getattr(owner, "compact_latch_due_since", None) is None:
-        return None
-    count = int(getattr(owner, "compact_latch_failure_count", 0) or 0) + 1
-    owner.compact_latch_failure_count = count
-    index = min(count - 1, len(delays) - 1)
-    next_at = at + float(delays[index])
-    owner.compact_latch_next_attempt_at = next_at
-    save = getattr(owner, "_save_compact_latch", None)
-    if callable(save):
-        save()
-    return next_at
 
 
 def compaction_mode() -> str:
@@ -1076,11 +1018,6 @@ COMPACT_RETRY_SECONDS = env_int("CLAUDE_IDLE_COMPACT_RETRY_SECONDS", 5 * 60, 1)
 COMPACT_TIMEOUT_SECONDS = env_int("CLAUDE_IDLE_COMPACT_TIMEOUT_SECONDS", 15 * 60, 1)
 # D4a: a failed pass retries once after 60 s, then once after 600 s.
 OFFLINE_COMPACT_RETRY_DELAYS = (60.0, 600.0)
-# R-0077/D4 round 3: the LATCH keeps its own failure count, so a Stop can never
-# reset the backoff.  A latch-held pass waits at least 10 minutes after the
-# first failure and 55 minutes after every later one; only a completed pass,
-# not-needed, disable or a manual pass clears the count.
-COMPACT_LATCH_RETRY_DELAYS = (10 * 60.0, 55 * 60.0)
 # Round 7: a REFUSED fired trigger (idle or size) is never terminal either --
 # it re-checks every OFFLINE_REFUSAL_RECHECK_SECONDS until it runs or a
 # genuinely new turn starts (prompt-submit).  A seat armed and due but unrun
@@ -2462,12 +2399,17 @@ def dialog_cue_legend(visible):
     return None
 
 
-def _dialog_owner_busy(owner):
+def _dialog_owner_busy(owner, dialog_id=None):
+    allowed = {"active", "idle"}
+    if dialog_id == "resume-conversation":
+        # This prompt only ever appears at launch.  Refusing it there left it to
+        # a person, whose Enter then vetoed startup readiness until a message.
+        allowed.add("starting")
     return bool(getattr(owner, "compacting", False)
                 or getattr(owner, "recovery_pending", False)
                 or getattr(owner, "recovery_awaiting", False)
                 or getattr(owner, "mailcortex_input_dirty", True)
-                or getattr(owner, "status", None) not in {"active", "idle"})
+                or getattr(owner, "status", None) not in allowed)
 
 
 def dismiss_expired_dialog(owner, timer, dialog, read_screen, now, ledger_write):
@@ -2491,11 +2433,11 @@ def dismiss_expired_dialog(owner, timer, dialog, read_screen, now, ledger_write)
             if not all(callable(guard) for guard in (pending, barrier, drain)):
                 timer.clear()
                 return False
-            if _dialog_owner_busy(owner) or pending():
+            if _dialog_owner_busy(owner, dialog.dialog_id) or pending():
                 timer.clear()
                 return False
             with barrier():
-                if drain() or _dialog_owner_busy(owner) or pending():
+                if drain() or _dialog_owner_busy(owner, dialog.dialog_id) or pending():
                     timer.clear()
                     return False
                 visible = read_screen()
@@ -2505,7 +2447,7 @@ def dismiss_expired_dialog(owner, timer, dialog, read_screen, now, ledger_write)
                 fd = owner.master_fd
                 if os.get_blocking(fd):
                     raise ValueError("PTY dismiss requires a nonblocking owner descriptor")
-                if drain() or _dialog_owner_busy(owner) or pending():
+                if drain() or _dialog_owner_busy(owner, dialog.dialog_id) or pending():
                     timer.clear()
                     return False
                 if os.write(fd, dialog.dismiss_key) != len(dialog.dismiss_key):
@@ -3354,12 +3296,6 @@ class Supervisor:
         self.timer_deadline: float | None = None
         self.timer_kind: str | None = None
         self.timer_generation = 0
-        self.compact_latch_first_armed_at: float | None = None
-        self.compact_latch_due_since: float | None = None
-        self.compact_latch_next_attempt_at: float | None = None
-        # R-0077/D4 round 3: the latch's OWN failure count.  A Stop resets the
-        # pass retry budget, never this one.
-        self.compact_latch_failure_count = 0
         self.last_cancellation_reason: str | None = None
         self.last_gate_rejection_reason: str | None = None
         self.last_injection_result: str | None = None
@@ -3600,9 +3536,6 @@ class Supervisor:
             "cache_policy": self.cache_policy,
             "timer_deadline": self.timer_deadline,
             "timer_kind": self.timer_kind,
-            "compact_latch_first_armed_at": getattr(self, "compact_latch_first_armed_at", None),
-            "compact_latch_due_since": getattr(self, "compact_latch_due_since", None),
-            "compact_latch_next_attempt_at": getattr(self, "compact_latch_next_attempt_at", None),
             "timer_generation": self.timer_generation,
             "offline_retry_timer": getattr(self, "offline_retry_timer", False),
             "offline_compact_retry_count": getattr(self, "offline_compact_retry_count", 0),
@@ -3806,21 +3739,7 @@ class Supervisor:
         # R-0070: the deadline is capped at CACHE_WINDOW_COMPACT_SECONDS (about
         # 55 min) after the last turn ended, so the pass always fires inside
         # the prompt-cache window, never later than the measured boundary.
-        latch_before = (getattr(self, "compact_latch_first_armed_at", None),
-                        getattr(self, "compact_latch_due_since", None))
-        first, due, latch_reason = compact_latch_arm(self, now())
-        if (first, due) != latch_before:
-            if due is not None:
-                self._guard_log("compact-latch:due", reason=latch_reason, first_armed_at=first)
-            self._save_compact_latch()
-        if getattr(self, "compact_latch_due_since", None) is not None:
-            # R-0077: due stays due -- fire at the first not-busy moment
-            # instead of arming a window that activity would push again.
-            # D4: a failed pass still waits out its retry delay.
-            floor = getattr(self, "compact_latch_next_attempt_at", None) or 0.0
-            self.timer_deadline = max(now(), float(floor))
-        else:
-            self.timer_deadline = compact_deadline(self.last_normal_stop, self.cache_idle_seconds)
+        self.timer_deadline = compact_deadline(self.last_normal_stop, self.cache_idle_seconds)
         self.timer_kind = "compact"
         self.last_state_transition = "armed"
         self._debug(
@@ -3886,13 +3805,6 @@ class Supervisor:
         size_settings = _compaction_settings_module()
         if snapshot_error is None and size_settings is not None and size_settings.size_due(self):
             return True
-        if getattr(self, "compact_latch_due_since", None) is not None:
-            # R-0077/D1: a due pass must not be pushed back by a freshly
-            # computed window.  The policy is refreshed above; only the re-arm
-            # is skipped, so the pass fires at this attempt.
-            self._guard_log("policy-refreshed-latch-due", **fields)
-            self._write_state()
-            return True
         if refreshed_deadline is not None and refreshed_deadline > now():
             self.timer_generation += 1
             self.timer_deadline = refreshed_deadline
@@ -3948,19 +3860,11 @@ class Supervisor:
             return
         anchor = self._idle_anchor()
         delay = float(COMPACT_RETRY_SECONDS)
-        if getattr(self, "compact_latch_due_since", None) is not None:
-            # R-0077: a due seat no longer waits for a cache window; the retry
-            # cadence is the whole delay, so the next not-busy moment runs.
-            anchor = None
         if anchor is not None:
             # R-0070: same cache-window cap as arm()
             delay = max(delay, compact_deadline(anchor, self.cache_idle_seconds) - now())
         if self.decider_compact_hold_until and self._decider_summary_ready():
             delay = max(delay, self.decider_compact_hold_until - now())
-        if getattr(self, "compact_latch_due_since", None) is not None:
-            floor = getattr(self, "compact_latch_next_attempt_at", None)
-            if floor:
-                delay = max(delay, float(floor) - now())
         self.offline_retry_timer = False  # round 9: a rearm is not a retry
         self.timer_generation += 1
         self.timer_deadline = now() + delay
@@ -3995,10 +3899,6 @@ class Supervisor:
             and self.timer_kind == "compact"
             and self.last_rearm_reason == reason
         ):
-            if getattr(self, "compact_latch_due_since", None) is not None:
-                # R-0077/D3: typing must not push a due pass back; the pass's
-                # own busy check holds it while a turn is genuinely open.
-                return
             anchor = self._idle_anchor()
             if anchor is not None:
                 # R-0070: same cache-window cap as arm()
@@ -5108,9 +5008,12 @@ class Supervisor:
             self.starting_seen_at = None
             self.starting_stall_alerted = False
             return
-        if getattr(self, "mailcortex_admission_lock", None) is None:
+        if not callable(getattr(self, "_mailcortex_poll_screen", None)):
             # A plain seat stays at starting until its first turn and refuses
             # nothing; only a MailCortex seat turns wakes away while starting.
+            # The admission LOCK is no test of that: plain claude-warm creates
+            # it too, for the PTY hold, and paged a healthy plain seat as stuck
+            # (Haiku, 6 Dec 05:06).
             return
         current = monotonic()
         seen = getattr(self, "starting_seen_at", None)
@@ -5300,25 +5203,16 @@ class Supervisor:
         # Activity after the last Stop only blocks while it is younger than
         # the idle threshold; old activity has had its full idle window.
         window_open = self._idle_window_open()
-        # R-0077: a due latch is never pushed back by activity -- only genuine
-        # busy (an open turn, an unanswered tool, a writing subagent) waits.
-        latch_due = getattr(self, "compact_latch_due_since", None) is not None
-        if latch_due:
-            busy = compact_latch_busy(self)
-            if busy:
-                return busy
-        elif self.status == "active" and window_open:
+        if self.status == "active" and window_open:
             return "session-active"
         if (
-            not latch_due
-            and window_open
+            window_open
             and self.last_lifecycle_activity
             and self.last_lifecycle_activity > idle_boundary
         ):
             return "lifecycle-activity"
         if (
-            not latch_due
-            and window_open
+            window_open
             and self.last_local_input
             and self.last_local_input > idle_boundary
         ):
@@ -5339,8 +5233,7 @@ class Supervisor:
             if self.recovery_pending:
                 return "channel-recovery-pending"
             if (
-                not latch_due
-                and window_open
+                window_open
                 and self.transcript_activity_at
                 and self.transcript_activity_at > self.last_normal_stop
             ):
@@ -5536,7 +5429,6 @@ class Supervisor:
             usage_limited=usage_limited,
             current_tokens=self.current_tokens,
             context_window_tokens=getattr(self, "current_context_window_tokens", None),
-            latch_due=getattr(self, "compact_latch_due_since", None) is not None,
             manual=manual,
         )
 
@@ -5672,10 +5564,8 @@ class Supervisor:
             return "refused", "session-disabled"
         if manual:
             # A person asked for the pass now: skip the WAIT, never the busy
-            # read.  The latch's busy check is the authoritative one (an open
-            # turn, an unanswered tool_use, a writing subagent), so it runs
-            # here even when no latch is due.
-            busy = compact_latch_busy(self)
+            # read (an open turn, an unanswered tool_use, a writing subagent).
+            busy = compaction_busy(self)
             if busy is not None:
                 return "refused", busy
         # Round 7: idle is the Stop boundary plus the safety checks, NOT
@@ -5688,13 +5578,6 @@ class Supervisor:
             return "refused", "session-not-running"
         if self.compacting:
             return "refused", "already-compacting"
-        if getattr(self, "compact_latch_due_since", None) is not None:
-            # R-0077/D2: a due pass waits only for genuine busy -- an open
-            # turn, an unanswered tool_use or a writing subagent -- never for
-            # mere activity between turns.
-            busy = compact_latch_busy(self)
-            if busy is not None:
-                return "refused", busy
         if not self.dirty:
             return "refused", "clean"
         if not self.pid or not child_alive(self.pid):
@@ -6381,37 +6264,6 @@ class Supervisor:
             # correct.  It would also re-arm the timer and return False, which
             # is exactly the 10/55 wait a manual run is allowed to skip.
             return False
-        if (purpose == "compact"
-                and getattr(self, "compact_latch_due_since", None) is not None):
-            # R-0077/D2: a due pass waits only for genuine busy -- an open
-            # turn, an unanswered tool_use or a writing subagent -- never for
-            # mere activity between turns.  The deterministic branch below
-            # returns before _gate_reason(), so the latch's busy check belongs
-            # on this funnel.
-            busy = compact_latch_busy(self)
-            floor = None if busy is not None else compact_latch_retry_hold(self, now())
-            if busy is None and floor is not None:
-                busy = "retry-delay"
-            if busy is not None:
-                self.last_gate_rejection_reason = busy
-                self.last_state_transition = f"offline-compact:refused:{busy}"
-                self._guard_log("offline-compact:refused", reason=busy)
-                # D4 round 3: a genuinely busy seat -- or one waiting out its
-                # own failure floor -- is WORKING, not stalled.  Holding it
-                # must never page the operator about a normal long turn.
-                self.offline_stall_due_at = None
-                if busy == "retry-delay" and expected_generation is not None:
-                    # the floor is a timer, not a 60 s re-check loop
-                    self.timer_deadline = float(floor)
-                    self.timer_kind = "compact"
-                    self.offline_retry_timer = False
-                elif expected_generation is not None and busy != "already-compacting":
-                    # a held pass is never terminal: re-check like any refusal
-                    _s = _compaction_settings_module()
-                    if _s is not None:
-                        _s.schedule_offline_refusal_recheck(self)
-                self._write_state()
-                return False
         # Deterministic mode replaces THIS injection, not the trigger: the same
         # Stop-driven funnel calls in, and no /compact ever reaches the PTY.
         # compaction_mode() only ever returns "deterministic" (a configured
@@ -6426,7 +6278,6 @@ class Supervisor:
                 self.offline_size_attempt_epoch = (self.session_id, getattr(self, "completed_turn_epoch", None))
             outcome, offline_reason = self._offline_compact_attempt(manual=manual)
             if outcome == "landed":
-                self._clear_compact_latch("completed")
                 return True
             if outcome == "not-due":
                 self.offline_compact_stage = None
@@ -6447,7 +6298,6 @@ class Supervisor:
                 # next check is about 55 min after that turn ends.
                 self.offline_compact_stage = None
                 self.last_gate_rejection_reason = None
-                self._clear_compact_latch("not-needed")
                 self.last_state_transition = "offline-compact:not-needed"
                 self.offline_stall_due_at = None
                 self._write_state()
@@ -6504,7 +6354,6 @@ class Supervisor:
             _s = _compaction_settings_module()
             if _s is not None:
                 _s.schedule_offline_retry(self, OFFLINE_COMPACT_RETRY_DELAYS)
-            compact_latch_note_failure(self, now())
             self._write_state()
             return False
         # Every governor caller, including the idle timer and preservation,
@@ -6700,7 +6549,6 @@ class Supervisor:
             self.session_id = session_id
             if new_session:
                 self._load_preservation()
-                self._load_compact_latch()
                 self._record_last_session("session-bound")
                 self.completed_turn_epoch = 0
                 self.status_snapshot_epoch = None
@@ -6939,67 +6787,6 @@ class Supervisor:
 
 #+BEGIN_SRC python :tangle all/.local/bin/claude-warm :comments no
 # Source continuation; this column-zero comment preserves Python indentation.
-    def _compact_latch_path(self) -> pathlib.Path | None:
-        """Per-session latch record so a supervisor restart keeps the due state."""
-        session_id = getattr(self, "session_id", None)
-        state_root = getattr(self, "state_root", None)
-        if not session_id or state_root is None:
-            return None
-        digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:32]
-        return state_root / "latch" / (digest + ".json")
-
-    def _save_compact_latch(self) -> None:
-        path = self._compact_latch_path()
-        if path is None:
-            return
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            atomic_json(path, {
-                "first_armed_at": getattr(self, "compact_latch_first_armed_at", None),
-                "due_since": getattr(self, "compact_latch_due_since", None),
-                "next_attempt_at": getattr(self, "compact_latch_next_attempt_at", None),
-                "failure_count": int(getattr(self, "compact_latch_failure_count", 0) or 0),
-            })
-            os.chmod(path, 0o600)
-        except OSError as error:
-            self._debug(f"latch-write-failed error={error}")
-
-    def _load_compact_latch(self) -> None:
-        self.compact_latch_first_armed_at = None
-        self.compact_latch_due_since = None
-        self.compact_latch_next_attempt_at = None
-        self.compact_latch_failure_count = 0
-        path = self._compact_latch_path()
-        if path is None:
-            return
-        try:
-            value = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return
-        if not isinstance(value, dict):
-            return
-        for field in ("first_armed_at", "due_since", "next_attempt_at"):
-            raw = value.get(field)
-            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-                setattr(self, "compact_latch_" + field, float(raw))
-        raw = value.get("failure_count")
-        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw >= 0:
-            self.compact_latch_failure_count = int(raw)
-
-    def _clear_compact_latch(self, reason: str) -> None:
-        if (getattr(self, "compact_latch_first_armed_at", None) is None
-                and getattr(self, "compact_latch_due_since", None) is None
-                and getattr(self, "compact_latch_next_attempt_at", None) is None
-                and not int(getattr(self, "compact_latch_failure_count", 0) or 0)):
-            return
-        self.compact_latch_first_armed_at = None
-        self.compact_latch_due_since = None
-        self.compact_latch_next_attempt_at = None
-        # only a completed / not-needed / disabled / manual pass clears this
-        self.compact_latch_failure_count = 0
-        self._guard_log("compact-latch:cleared", reason=reason)
-        self._save_compact_latch()
-
     def _preservation_path(self) -> pathlib.Path | None:
         """Return a private, session-stable ledger path without exposing the ID."""
         if not self.session_id:
@@ -7123,7 +6910,6 @@ class Supervisor:
             self.arm()
         elif command == "disable":
             self.enabled = False
-            self._clear_compact_latch("disabled")
             self.cancel("session-disabled")
         elif command == "profile":
             profile = message.get("profile")
@@ -7140,8 +6926,6 @@ class Supervisor:
             self._abort_recovery("manual-cancel")
         elif command == "trigger":
             success = self.attempt(manual=True)
-            if success:
-                self._clear_compact_latch("manual")
             self._write_state()
             return {"ok": success, "state": self.state()}
         elif command == "inject":
@@ -7489,6 +7273,14 @@ class Supervisor:
 
     def run(self) -> int:
         """Run the PTY proxy until Claude exits, then restore and clean up."""
+        settings = _compaction_settings_module()
+        if settings is not None and not NATIVE_COMPACTION_FALLBACK:
+            try:
+                settings.startup_compact(self, _offline_compact_module(),
+                                         strategy=OFFLINE_COMPACT_STRATEGY)
+            except Exception as error:  # never block a launch
+                self._guard_log("offline-compact:failed", at="startup",
+                                reason=f"startup:{type(error).__name__}")
         self.launch()
         master_open = True
         try:
@@ -9740,11 +9532,95 @@ def load_records_with_lines(path: Path) -> list[tuple[int, dict]]:
     disk, so the numbering can never drift from what ``readline`` reports.
     """
     rows: list[tuple[int, dict]] = []
+    torn: list[tuple[int, str, ValueError]] = []
     with Path(path).open("r", encoding="utf-8", errors="replace") as handle:
         for number, line in enumerate(handle, start=1):
             if line.strip():
-                rows.append((number, json.loads(line)))
-    return rows
+                try:
+                    rows.append((number, json.loads(line)))
+                except ValueError as error:
+                    torn.append((number, line, error))
+    return bridge_torn_lines(rows, torn) if torn else rows
+
+
+# Claude Code can interleave two appends and leave a line that is not JSON
+# (Fable, 5 Dec 2026: one such line in 16,736 stopped every compaction).
+TORN_LINE_LIMIT = 3
+TORN_CHILD_WINDOW = 20
+_TORN_HEAD = re.compile(r'^\{"parentUuid":"([0-9a-f][0-9a-f-]*)"')
+_TORN_METADATA = re.compile(r'^\{"type":"(?!user"|assistant"|system"|attachment")')
+
+
+def bridge_torn_lines(rows: list[tuple[int, dict]], torn: list) -> list[tuple[int, dict]]:
+    """Mend a few torn lines in memory; the file is never touched.
+
+    A torn chain record becomes a stub carrying the uuid its child names, at
+    the same physical line.  A tool_result whose call was destroyed becomes
+    plain text.  Anything else re-raises the parse error.
+    """
+    if len(torn) > TORN_LINE_LIMIT:
+        raise torn[0][2]
+    known = {record.get("uuid") for _n, record in rows if record.get("uuid")}
+    dangling: dict[str, tuple[int, dict]] = {}
+    for number, record in rows:
+        parent = record.get("parentUuid")
+        if parent and parent not in known:
+            dangling.setdefault(parent, (number, record))
+    stubs: list[tuple[int, dict]] = []
+    for number, line, error in torn:
+        if not line.endswith("\n"):
+            raise error  # still being written
+        head = _TORN_HEAD.match(line)
+        near = sorted(
+            (child_number, missing)
+            for missing, (child_number, _child) in dangling.items()
+            if number < child_number <= number + TORN_CHILD_WINDOW
+        )
+        if head is None:
+            # A metadata head may carry a spliced chain record: skip it only
+            # when no child nearby is left without its parent.
+            if _TORN_METADATA.match(line) and not near:
+                continue
+            raise error
+        if head.group(1) not in known or not near:
+            raise error
+        missing = near[0][1]
+        child = dangling.pop(missing)[1]
+        stub = {
+            "parentUuid": head.group(1), "isSidechain": bool(child.get("isSidechain")),
+            "type": "system", "subtype": "informational", "level": "info", "isMeta": False,
+            "content": f"One record was lost here to a torn write (source line {number}).",
+            "uuid": missing,
+        }
+        for key in ("timestamp", "sessionId", "cwd", "version", "gitBranch", "userType", "entrypoint"):
+            if key in child:
+                stub[key] = child[key]
+        stubs.append((number, stub))
+
+    def blocks(record: dict) -> list:
+        message = record.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        return content if isinstance(content, list) else []
+
+    calls = {
+        block.get("id") for _n, record in rows if record.get("type") == "assistant"
+        for block in blocks(record)
+        if isinstance(block, dict) and block.get("type") == "tool_use"
+    }
+    first = torn[0][0]
+    for number, record in rows:
+        if not first < number <= torn[-1][0] + TORN_CHILD_WINDOW:
+            continue
+        content = blocks(record)
+        for index, block in enumerate(content):
+            if isinstance(block, dict) and block.get("type") == "tool_result" and block.get("tool_use_id") not in calls:
+                body = block.get("content")
+                if not isinstance(body, str):
+                    body = json.dumps(body, ensure_ascii=False)
+                content[index] = {"type": "text", "text": "[Output of a tool call lost to a torn write]\n" + body}
+                record.pop("toolUseResult", None)
+                record.pop("sourceToolAssistantUUID", None)
+    return sorted(rows + stubs, key=lambda pair: pair[0])
 
 
 def load_records(path: Path) -> list[dict]:
@@ -13561,6 +13437,30 @@ def index_fold(
             while start > 0 and closing_id and (records[members[start - 1]].get("message") or {}).get("id") == closing_id:
                 start -= 1
             in_flight_tail = members[start:]
+    # A parallel call can leave its result on a side branch the loader is not
+    # proven to read.  Such a call is dropped from the kept tail (it stays in
+    # the index) so the page never carries a call without its answer.
+    elsewhere = {
+        part.get("tool_use_id") for r in records if r.get("type") == "user"
+        for part in _content_parts(r) if isinstance(part, dict) and part.get("type") == "tool_result"
+    }
+    stranded = (last_uses - last_results) & elsewhere
+
+    def call_ids(q):
+        return {part.get("id") for part in _content_parts(records[q])
+                if isinstance(part, dict) and part.get("type") == "tool_use"}
+
+    bad_messages = {(records[q].get("message") or {}).get("id") for q in in_flight_tail if call_ids(q) & stranded}
+    report["stranded_calls_dropped"] = 0
+    if bad_messages:
+        gone = [q for q in in_flight_tail if (records[q].get("message") or {}).get("id") in bad_messages]
+        gone_ids = set().union(*(call_ids(q) for q in gone))
+        gone += [q for q in in_flight_tail if any(
+            isinstance(part, dict) and part.get("type") == "tool_result" and part.get("tool_use_id") in gone_ids
+            for part in _content_parts(records[q]))]
+        in_flight_tail = [q for q in in_flight_tail if q not in set(gone)]
+        # Siblings of a stranded call leave with it, so count what left.
+        report["stranded_calls_dropped"] = len(gone_ids)
     keep_last_tail = bool(in_flight_tail)
     report["closing_tail_records"] = 0 if last_in_flight else len(in_flight_tail)
 
@@ -20440,66 +20340,27 @@ class BeforeStopFailureRemovesInstalledCopy(AlarmLeakGuard):
         self.assertEqual(events[-1]["veto"], "queued-input")
 
 
-class R0077CompactLatchTests(unittest.TestCase):
-    """R-0077: a due pass waits only while the seat is genuinely busy."""
+class CompactionBusyTests(unittest.TestCase):
+    """What holds a requested pass: genuine work, never a background shell."""
 
     @classmethod
     def setUpClass(cls):
-        cls.warm = load_module(WARM, "claude_warm_latch_tests")
+        cls.warm = load_module(WARM, "claude_warm_busy_tests")
 
     def owner(self, **overrides):
-        base = dict(
-            compact_latch_first_armed_at=None,
-            compact_latch_due_since=None,
-            compacting=False,
-            turn_open=False,
-            status="idle",
-            activity_only_active=False,
-            transcript_path=None,
-        )
+        base = dict(compacting=False, turn_open=False, status="idle",
+                    activity_only_active=False, transcript_path=None)
         base.update(overrides)
         return types.SimpleNamespace(**base)
 
-    def test_steady_work_never_moves_first_armed_at_and_still_becomes_due(self):
-        """Thirteen re-arms 600 s apart: due arrives anyway, first stays put."""
-        warm = self.warm
-        owner = self.owner()
-        window = warm.CACHE_WINDOW_COMPACT_SECONDS
-        first, due, reason = warm.compact_latch_arm(owner, 1000.0)
-        self.assertEqual((first, due, reason), (1000.0, None, "armed"))
-        for step in range(1, 14):
-            at = 1000.0 + step * 600.0
-            got_first, got_due, _ = warm.compact_latch_arm(owner, at)
-            self.assertEqual(got_first, 1000.0, step)
-            if at < 1000.0 + window:
-                self.assertIsNone(got_due, step)
-        # the sixth 600 s re-arm crosses the window: 4600 is where due starts
-        self.assertEqual(owner.compact_latch_due_since, 4600.0)
-        got_first, got_due, reason = warm.compact_latch_arm(owner, 1000.0 + window)
-        self.assertEqual((got_first, got_due, reason), (1000.0, 4600.0, "already-due"))
-
-    def test_due_is_kept_and_never_re_armed_by_later_activity(self):
-        warm = self.warm
-        owner = self.owner(compact_latch_first_armed_at=0.0, compact_latch_due_since=500.0)
-        for at in (600.0, 5000.0, 50000.0):
-            self.assertEqual(warm.compact_latch_arm(owner, at), (0.0, 500.0, "already-due"))
-
-    def test_a_quiet_seat_fires_at_one_window_and_not_before(self):
-        warm = self.warm
-        window = warm.CACHE_WINDOW_COMPACT_SECONDS
-        owner = self.owner()
-        self.assertIsNone(warm.compact_latch_arm(owner, 0.0)[1])
-        self.assertIsNone(warm.compact_latch_arm(owner, window - 1)[1])
-        self.assertEqual(warm.compact_latch_arm(owner, window)[1], window)
-
     def test_busy_waits_background_does_not(self):
         warm = self.warm
-        self.assertEqual(warm.compact_latch_busy(self.owner(turn_open=True)), "turn-open")
-        self.assertEqual(warm.compact_latch_busy(self.owner(status="active")), "session-active")
-        self.assertIsNone(warm.compact_latch_busy(self.owner(status="active", activity_only_active=True)))
-        self.assertEqual(warm.compact_latch_busy(self.owner(compacting=True)), "already-compacting")
+        self.assertEqual(warm.compaction_busy(self.owner(turn_open=True)), "turn-open")
+        self.assertEqual(warm.compaction_busy(self.owner(status="active")), "session-active")
+        self.assertIsNone(warm.compaction_busy(self.owner(status="active", activity_only_active=True)))
+        self.assertEqual(warm.compaction_busy(self.owner(compacting=True)), "already-compacting")
 
-    def test_an_open_tool_use_holds_a_due_pass(self):
+    def test_an_open_tool_use_holds_a_requested_pass(self):
         warm = self.warm
         with tempfile.TemporaryDirectory() as name:
             path = Path(name) / "session.jsonl"
@@ -20507,70 +20368,14 @@ class R0077CompactLatchTests(unittest.TestCase):
                 {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}]}}
             path.write_text(json.dumps(record) + "\n", encoding="utf-8")
             owner = self.owner(transcript_path=str(path))
-            self.assertEqual(warm.compact_latch_busy(owner, time.time()), "tool-use-open")
+            self.assertEqual(warm.compaction_busy(owner, time.time()), "tool-use-open")
 
-    def test_a_restart_keeps_due_and_a_new_session_starts_clean(self):
-        warm = self.warm
-        owner = self.owner(compact_latch_first_armed_at=10.0, compact_latch_due_since=20.0)
-        self.assertEqual(warm.compact_latch_arm(owner, 30.0), (10.0, 20.0, "already-due"))
-        self.assertEqual(warm.compact_latch_arm(self.owner(), 30.0)[:2], (30.0, None))
-
-    def test_arm_fires_at_once_when_due_and_logs_it(self):
-        warm = self.warm
-        events = []
-        fake = types.SimpleNamespace(
-            enabled=True, dirty=True, status="idle", compacting=False,
-            last_normal_stop=100.0, pid=os.getpid(), timer_deadline=None,
-            transcript_quiescence_deadline=None, recovery_pending=False,
-            cache_profile="long", cache_idle_seconds=warm.IDLE_SECONDS["long"],
-            cache_ttl_seconds=warm.TTL_SECONDS["long"],
-            cache_policy={"mode": "fallback"}, current_model=None,
-            channel="claude-fake", timer_generation=0,
-            compact_latch_first_armed_at=time.time() - warm.CACHE_WINDOW_COMPACT_SECONDS - 1,
-            compact_latch_due_since=None,
-            _read_snapshot=lambda: ({}, None),
-            _guard_log=lambda event, **fields: events.append((event, fields)),
-            _debug=lambda message: None,
-            _write_state=lambda: None,
-            _save_compact_latch=lambda: None,
-        )
-        warm.Supervisor.arm(fake)
-        self.assertIsNotNone(fake.compact_latch_due_since)
-        self.assertAlmostEqual(fake.timer_deadline, time.time(), delta=2.0)
-        self.assertIn("compact-latch:due", [name for name, _ in events])
-
-    def test_a_quiet_arm_is_untouched_by_the_latch(self):
-        warm = self.warm
-        fake = types.SimpleNamespace(
-            enabled=True, dirty=True, status="idle", compacting=False,
-            last_normal_stop=time.time() - 60.0, pid=os.getpid(), timer_deadline=None,
-            transcript_quiescence_deadline=None, recovery_pending=False,
-            cache_profile="long", cache_idle_seconds=1200.0,
-            cache_ttl_seconds=3600.0, cache_policy={"mode": "fallback"},
-            current_model=None, channel="claude-fake", timer_generation=0,
-            compact_latch_first_armed_at=None, compact_latch_due_since=None,
-            _read_snapshot=lambda: ({}, None),
-            _guard_log=lambda event, **fields: None,
-            _debug=lambda message: None,
-            _write_state=lambda: None,
-            _save_compact_latch=lambda: None,
-        )
-        warm.Supervisor.arm(fake)
-        self.assertIsNone(fake.compact_latch_due_since)
-        self.assertAlmostEqual(fake.timer_deadline, fake.last_normal_stop + warm.CACHE_WINDOW_COMPACT_SECONDS, delta=0.5)
-
-class R0077AttemptPathTests(AlarmLeakGuard):
-    """Bunta's four must-pass cases, run through the real attempt() path.
-
-    The mechanics fixture stubs the gate and the policy refresh out; these
-    tests bind the real methods back so D1 (policy re-arm), D2 (latch-due in
-    the pass trigger), D3 (deferral) and D4 (retry floor) are exercised where
-    the supervisor actually calls them.
-    """
+class NoCountdownTests(AlarmLeakGuard):
+    """R-0093: compaction follows real idle; nothing counts down while in use."""
 
     @classmethod
     def setUpClass(cls):
-        cls.warm = load_module(WARM, "claude_warm_latch_attempt")
+        cls.warm = load_module(WARM, "claude_warm_no_countdown")
 
     def setUp(self):
         super().setUp()
@@ -20597,11 +20402,7 @@ class R0077AttemptPathTests(AlarmLeakGuard):
         )
         obj._idle_window_open = lambda: warm.Supervisor._idle_window_open(obj)
         obj._injection_idle_boundary = lambda purpose: obj.last_normal_stop or 1.0
-        obj.compact_latch_first_armed_at = None
-        obj.compact_latch_due_since = None
-        obj.compact_latch_next_attempt_at = None
         obj.cache_policy = {"mode": "fallback"}
-        obj._save_compact_latch = lambda: None
         obj.calls = []
         obj.manual_flags = []
         obj.socket_path = str(self.tmp / "ctl.sock")
@@ -20618,220 +20419,65 @@ class R0077AttemptPathTests(AlarmLeakGuard):
         obj._offline_compact_attempt = attempt_pass
         return harness
 
-    def make_due(self, obj, *, idle_age=5.0):
-        """Due, with the last Stop only seconds ago and a warm cache."""
-        warm = self.warm
-        current = time.time()
-        obj.last_normal_stop = current - idle_age
-        obj.compact_latch_first_armed_at = current - warm.CACHE_WINDOW_COMPACT_SECONDS - 60
-        obj.compact_latch_due_since = current - 60
-        obj.timer_deadline = None  # the armed timer has fired
-        obj.timer_kind = "compact"
-
-    def test_1_a_due_pass_starts_seconds_after_a_stop_through_attempt(self):
+    def used_seat(self, *, idle_age):
+        """A seat launched long ago, many turns since, last turn idle_age ago."""
         harness = self.seat()
         obj = harness.obj
-        self.make_due(obj, idle_age=5.0)
-        self.assertEqual(obj.cache_idle_seconds, 60)  # the cache is warm
-        self.assertTrue(
-            obj.attempt(expected_generation=obj.timer_generation,
-                        command="/compact", purpose="compact")
-        )
-        self.assertEqual(obj.calls, [(True, "latch-due")])
-        self.assertIn("policy-refreshed-latch-due", obj.guard.names())
-        self.assertNotIn("policy-refreshed-rearmed", obj.guard.names())
-        self.assertIsNone(obj.compact_latch_due_since)  # landed: latch cleared
-
-    def test_2_repeated_activity_does_not_move_a_due_deadline(self):
-        harness = self.seat()
-        obj = harness.obj
-        self.make_due(obj)
-        obj.timer_deadline = time.time()  # the due timer is armed to fire now
-        deadline = obj.timer_deadline
-        obj.last_rearm_reason = "user-input"
-        obj._defer_for_activity("user-input")
-        self.assertEqual(obj.timer_deadline, deadline)
-
-    def test_3_a_failed_pass_waits_out_its_retry_delay_across_a_stop(self):
-        harness = self.seat(outcome="failed")
-        obj = harness.obj
-        self.make_due(obj)
-        self.assertFalse(
-            obj.attempt(expected_generation=obj.timer_generation,
-                        command="/compact", purpose="compact")
-        )
-        self.assertEqual(obj.offline_compact_retry_count, 1)
-        floor = obj.compact_latch_next_attempt_at
-        self.assertIsNotNone(floor)
-        self.assertGreaterEqual(floor - time.time(), 50.0)
-        # the Stop five seconds later must not arm the pass immediately
+        obj.cache_idle_seconds = 3300
+        obj.last_normal_stop = time.time() - idle_age
         obj.timer_deadline = None
-        obj.timer_kind = None
-        obj.last_normal_stop = time.time()
-        obj.offline_compact_retry_count = 0  # D4a: a new Stop resets the budget
-        self.warm.Supervisor.arm(obj)
-        self.assertGreaterEqual(obj.timer_deadline, floor - 1.0)
-        self.assertGreater(obj.timer_deadline - time.time(), 30.0)
+        obj.timer_kind = "compact"
+        return harness
 
-    def test_4_genuine_busy_holds_a_due_pass_through_attempt(self):
-        with self.subTest(busy="open turn"):
-            harness = self.seat()
-            obj = harness.obj
-            self.make_due(obj)
-            obj.turn_open = True
-            self.assertFalse(
-                obj.attempt(expected_generation=obj.timer_generation,
-                            command="/compact", purpose="compact")
-            )
-            self.assertEqual(obj.calls, [])
-            self.assertEqual(obj.last_gate_rejection_reason, "turn-open")
-        with self.subTest(busy="unanswered tool"):
-            harness = self.seat()
-            obj = harness.obj
-            self.make_due(obj)
-            transcript = self.tmp / "tool" / (SESSION + ".jsonl")
-            transcript.parent.mkdir(parents=True, exist_ok=True)
-            record = {"type": "assistant", "sessionId": SESSION,
-                      "message": {"content": [
-                          {"type": "tool_use", "id": "toolu_open",
-                           "name": "Bash", "input": {}}]}}
-            transcript.write_text(json.dumps(record) + "\n", encoding="utf-8")
-            obj.transcript_path = transcript
-            self.assertFalse(
-                obj.attempt(expected_generation=obj.timer_generation,
-                            command="/compact", purpose="compact")
-            )
-            self.assertEqual(obj.calls, [])
-            self.assertEqual(obj.last_gate_rejection_reason, "tool-use-open")
-        with self.subTest(busy="subagent writing"):
-            harness = self.seat()
-            obj = harness.obj
-            self.make_due(obj)
-            transcript = self.tmp / "side" / (SESSION + ".jsonl")
-            sidechain = transcript.with_suffix("") / "subagents" / "agent-1.jsonl"
-            sidechain.parent.mkdir(parents=True, exist_ok=True)
-            transcript.write_text("", encoding="utf-8")
-            sidechain.write_text("{}\n", encoding="utf-8")
-            os.utime(sidechain, None)
-            obj.transcript_path = transcript
-            self.assertFalse(
-                obj.attempt(expected_generation=obj.timer_generation,
-                            command="/compact", purpose="compact")
-            )
-            self.assertEqual(obj.calls, [])
-            self.assertEqual(obj.last_gate_rejection_reason, "subagent-writing")
+    def test_a_seat_in_use_is_never_compacted_however_long_it_has_run(self):
+        obj = self.used_seat(idle_age=61.0).obj
+        due, reason = obj._offline_compact_trigger()
+        self.assertEqual((due, reason), (False, "cache-warm"))
 
-    def test_5_a_latch_failure_count_survives_stops_and_backs_off_10_then_55(self):
-        """Bunta D4 round 3: three failures with a Stop between them wait 10,
-        55 and 55 minutes; the Stop resets the pass budget, never the latch."""
-        harness = self.seat(outcome="failed")
-        obj = harness.obj
-        self.make_due(obj)
-        waits = []
-        for index in range(3):
-            obj.timer_deadline = None  # the armed timer has fired
-            obj.timer_kind = "compact"
-            obj.offline_retry_timer = False  # a Stop-driven arm, not a retry
-            if index:
-                # the timer armed at the previous floor has now fired
-                obj.compact_latch_next_attempt_at = time.time() - 1.0
-            self.assertFalse(
-                obj.attempt(expected_generation=obj.timer_generation,
-                            command="/compact", purpose="compact")
-            )
-            waits.append(obj.compact_latch_next_attempt_at - time.time())
-            # a Stop between failures: the pass budget resets, the latch does not
-            obj.offline_compact_retry_count = 0
-            obj.offline_stall_due_at = None
-            obj.last_normal_stop = time.time()
-            obj.compact_latch_due_since = time.time() - 60
-        self.assertEqual(obj.compact_latch_failure_count, 3)
-        self.assertAlmostEqual(waits[0], 600.0, delta=5.0)
-        self.assertAlmostEqual(waits[1], 3300.0, delta=5.0)
-        self.assertAlmostEqual(waits[2], 3300.0, delta=5.0)
-
-    def test_6_a_restart_keeps_the_failure_count_and_the_wait(self):
-        """The count and next_attempt_at are persisted when the failure lands."""
-        harness = self.seat(outcome="failed")
-        obj = harness.obj
-        obj._save_compact_latch = lambda: self.warm.Supervisor._save_compact_latch(obj)
-        obj._load_compact_latch = lambda: self.warm.Supervisor._load_compact_latch(obj)
-        self.make_due(obj)
-        obj.offline_retry_timer = False
-        self.assertFalse(
-            obj.attempt(expected_generation=obj.timer_generation,
-                        command="/compact", purpose="compact")
+    def test_every_new_turn_restarts_the_whole_wait(self):
+        warm = self.warm
+        fake = types.SimpleNamespace(
+            enabled=True, dirty=True, status="idle", compacting=False,
+            pid=os.getpid(), transcript_quiescence_deadline=None,
+            recovery_pending=False, cache_profile="long", cache_idle_seconds=3300,
+            cache_ttl_seconds=3600, cache_policy={"mode": "fallback"},
+            current_model=None, channel="claude-fake", timer_generation=0,
+            _read_snapshot=lambda: ({}, None),
+            _guard_log=lambda event, **fields: None,
+            _debug=lambda message: None, _write_state=lambda: None,
         )
-        floor = obj.compact_latch_next_attempt_at
-        self.assertEqual(obj.compact_latch_failure_count, 1)
-        # restart: a fresh object reads the per-session record
-        obj.compact_latch_failure_count = 0
-        obj.compact_latch_next_attempt_at = None
-        obj._load_compact_latch()
-        self.assertEqual(obj.compact_latch_failure_count, 1)
-        self.assertAlmostEqual(obj.compact_latch_next_attempt_at, floor, delta=1.0)
+        real_now, clock = warm.now, [1_000_000.0]
+        warm.now = lambda: clock[0]
+        try:
+            for turn in range(20):            # ten hours of steady work
+                clock[0] += 1800.0
+                fake.last_normal_stop, fake.timer_deadline = clock[0], None
+                warm.Supervisor.arm(fake)
+                self.assertGreater(fake.timer_deadline, clock[0] + 3000, turn)
+        finally:
+            warm.now = real_now
 
-    def test_7_a_completed_pass_resets_the_failure_count(self):
-        harness = self.seat()  # landed
-        obj = harness.obj
-        self.make_due(obj)
-        obj.compact_latch_failure_count = 2
-        obj.offline_retry_timer = False
-        self.assertTrue(
-            obj.attempt(expected_generation=obj.timer_generation,
-                        command="/compact", purpose="compact")
-        )
-        self.assertEqual(obj.compact_latch_failure_count, 0)
-        self.assertIsNone(obj.compact_latch_next_attempt_at)
+    def test_a_countdown_left_on_disk_by_the_old_code_is_never_read(self):
+        for name in ("compact_latch_arm", "compact_latch_note_failure"):
+            self.assertFalse(hasattr(self.warm, name), name)
+        for name in ("_load_compact_latch", "_save_compact_latch"):
+            self.assertFalse(hasattr(self.warm.Supervisor, name), name)
 
-    def test_8_an_early_retry_is_held_until_the_floor(self):
-        """A 60 s retry timer inside the latch floor must not run the pass."""
-        harness = self.seat()
-        obj = harness.obj
-        self.make_due(obj)
-        obj.compact_latch_failure_count = 1
-        obj.compact_latch_next_attempt_at = time.time() + 240.0
-        obj.offline_retry_timer = False
-        self.assertFalse(
-            obj.attempt(expected_generation=obj.timer_generation,
-                        command="/compact", purpose="compact")
-        )
-        self.assertEqual(obj.calls, [])
-        self.assertEqual(obj.last_gate_rejection_reason, "retry-delay")
-        self.assertAlmostEqual(
-            obj.timer_deadline, obj.compact_latch_next_attempt_at, delta=1.0
-        )
-
-    def test_9_a_long_turn_never_raises_the_stalled_alarm(self):
-        """A due pass held by a normal long turn is working, not stalled."""
-        harness = self.seat()
-        obj = harness.obj
-        self.make_due(obj)
-        obj.turn_open = True
-        obj.offline_retry_timer = False
-        obj.offline_stall_due_at = time.time() - self.warm.OFFLINE_STALL_SECONDS - 30
-        self.assertFalse(
-            obj.attempt(expected_generation=obj.timer_generation,
-                        command="/compact", purpose="compact")
-        )
-        self.assertIsNone(obj.offline_stall_due_at)
-        self.warm.Supervisor._check_offline_stall(obj)
-        self.assertEqual(obj.guard.find("offline-compact:stalled"), [])
-
-    # -- Bunta, round 4: a MANUAL run skips the wait, never the busy check ----
+    def test_a_seat_idle_past_the_window_is_due(self):
+        obj = self.used_seat(idle_age=3400.0).obj
+        due, reason = obj._offline_compact_trigger()
+        self.assertEqual((due, reason), (True, "cache-cold"))
 
     def warm_seat(self):
-        """A seat whose cache window has NOT elapsed, with no latch due."""
+        """A seat whose cache window has NOT elapsed."""
         harness = self.seat()
         obj = harness.obj
-        obj.cache_idle_seconds = 3600  # warm: the 10/55 wait is still ahead
+        obj.cache_idle_seconds = 3600  # warm: the idle wait is still ahead
         obj.last_normal_stop = time.time() - 5.0
-        obj.compact_latch_first_armed_at = time.time()
-        obj.compact_latch_due_since = None
         obj.timer_deadline = None
         return harness
 
-    def test_10_manual_runs_on_a_warm_cache_and_the_timer_still_waits(self):
+    def test_manual_runs_on_a_warm_cache_and_the_timer_still_waits(self):
         harness = self.warm_seat()
         obj = harness.obj
         # the timer-driven pass is not due yet: the policy refresh re-arms the
@@ -20850,7 +20496,7 @@ class R0077AttemptPathTests(AlarmLeakGuard):
         self.assertEqual(obj.calls[-1], (True, "manual"))
         self.assertTrue(obj.manual_flags[-1])
 
-    def test_11_the_control_trigger_is_manual_and_the_reason_says_so(self):
+    def test_the_control_trigger_is_manual_and_the_reason_says_so(self):
         harness = self.warm_seat()
         obj = harness.obj
         reply = obj._handle_control(
@@ -20860,7 +20506,7 @@ class R0077AttemptPathTests(AlarmLeakGuard):
         self.assertEqual(obj.calls[-1], (True, "manual"))
         self.assertTrue(obj.manual_flags[-1])
 
-    def test_12_manual_still_refuses_a_genuinely_busy_seat(self):
+    def test_manual_still_refuses_a_genuinely_busy_seat(self):
         """The busy read is real here, not the stubbed pass verdict."""
         with self.subTest(busy="open turn"):
             harness = self.warm_seat()
@@ -20879,7 +20525,7 @@ class R0077AttemptPathTests(AlarmLeakGuard):
             outcome, reason = self.warm.Supervisor._offline_compact_pass(obj, manual=True)
             self.assertEqual((outcome, reason), ("refused", "tool-use-open"))
 
-    def test_13_the_due_rule_takes_manual_but_never_over_a_live_turn(self):
+    def test_the_due_rule_takes_manual_but_never_over_a_live_turn(self):
         due = self.warm.offline_compact_due
         self.assertEqual(
             due(status="idle", idle_age=10, cache_idle_seconds=3300,
@@ -21034,6 +20680,46 @@ class RepairTests(unittest.TestCase):
             source.write_text("".join(healthy()), encoding="utf-8")
             self.assertEqual(oc.repair_orphan_chain_file(source, out), [])
             self.assertFalse(out.exists())
+
+
+class TornLineTests(unittest.TestCase):
+    TORN = '{"parentUuid":"c","isSidechain":false,"promptI{"type":"api-request-route"}\n'
+
+    def load(self, lines):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "t.jsonl"
+            path.write_text("".join(lines), encoding="utf-8")
+            return oc.load_records_with_lines(path)
+
+    def result_line(self):
+        content = [{"type": "tool_result", "tool_use_id": "gone", "content": "disk full"}]
+        return json.dumps({"parentUuid": "lost", "uuid": "e", "type": "user", "message": {"role": "user", "content": content}}) + "\n"
+
+    def test_a_torn_record_is_bridged_at_its_own_line_and_the_chain_holds(self):
+        # a request blob also quotes the lost call; it is not part of the chain
+        blob = json.dumps({"type": "api-request-blob", "message": {"content": [{"type": "tool_use", "id": "gone"}]}}) + "\n"
+        rows = self.load(healthy() + [self.TORN, self.result_line(), blob])
+        self.assertEqual([number for number, _ in rows], [1, 2, 3, 4, 5, 6])
+        self.assertEqual((rows[3][1]["uuid"], rows[3][1]["parentUuid"]), ("lost", "c"))
+        block = rows[4][1]["message"]["content"][0]
+        self.assertEqual(block["type"], "text")
+        self.assertIn("disk full", block["text"])
+
+    def test_a_torn_metadata_line_is_skipped(self):
+        rows = self.load(healthy() + ['{"type":"ai-title","aiT{"type":"mode"}\n'])
+        self.assertEqual([number for number, _ in rows], [1, 2, 3])
+
+    def test_refusals(self):
+        for lines in (
+            healthy() + ["garbage\n"],
+            healthy() + [self.TORN.rstrip("\n")],
+            healthy() + [self.TORN],
+            healthy() + ["{bad\n"] * 4,
+            # a metadata head with a chain record spliced in: its child dangles
+            healthy() + ['{"type":"ai-title","aiT{"parentUuid":"c"}\n', self.result_line()],
+        ):
+            with self.assertRaises(ValueError):
+                self.load(lines)
 
 
 if __name__ == "__main__":
@@ -21778,6 +21464,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import threading
 import time
 import urllib.parse
@@ -21802,6 +21489,87 @@ TEST_FIXTURE_SESSIONS = frozenset({
     "123e4567-e89b-42d3-a456-426614174000",
     "123e4567-e89b-12d3-a456-426614174000",
 })
+
+
+# One line per kind of alarm: icon, title, what it means, what to do.  Each says
+# only what the event proves (Telegram 12615: no misleading alarms).
+MESSAGES = {
+    "offline-compact:over-ceiling": (
+        "\U0001F7E1", "compacting, but still over target",
+        "The compaction is going ahead. Its result is predicted to be bigger than the target.",
+        "Nothing now. If it then fails to install, a second alarm says so."),
+    "offline-compact:overhead-exceeds-ceiling": (
+        "\U0001F7E1", "compacting, but the fixed load alone is over target",
+        "The compaction is going ahead. The system prompt, tools and memory alone exceed the target.",
+        "Nothing now. Only trimming those, or a higher target, changes this."),
+    "offline-compact:failed": (
+        "\U0001F534", "compaction failed",
+        "This attempt did not complete.",
+        "Avoid messaging a large cold seat until it has compacted; ask a coordinator to look."),
+    "compaction-failed": (
+        "\U0001F534", "compaction failed",
+        "This attempt did not complete.",
+        "Ask a coordinator to look."),
+    "decider-compact-backoff": (
+        "\U0001F7E0", "compaction is backing off",
+        "Repeated attempts have not succeeded, so the seat is waiting before the next.",
+        "Ask a coordinator to look."),
+    "offline-compact:stalled": (
+        "\U0001F7E0", "compaction has not run",
+        "Something has kept holding it back.",
+        "Ask a coordinator to look."),
+    "seat-stuck-starting": (
+        "\u23F3", "still waiting for its first turn",
+        "Launched, but no turn since, so it may not take mail. This says nothing about compaction.",
+        "One message wakes it. Check its size first if you are unsure it was compacted."),
+    "channel-attach-failed": (
+        "\U0001F50C", "Telegram channel did not attach",
+        "Messages may not reach this seat.",
+        "Ask a coordinator to reconnect or relaunch it."),
+    "idle-compaction-settings-unreadable": (
+        "\u2699\uFE0F", "compaction settings unreadable",
+        "The seat's settings file could not be read.", "Ask a coordinator to fix the file."),
+    "idle-compaction-settings-missing": (
+        "\u2699\uFE0F", "compaction settings missing",
+        "The settings that switch off native compaction are absent.", "Ask a coordinator to fix the file."),
+    "native-compaction-env-conflict": (
+        "\u2699\uFE0F", "settings switch native compaction back on",
+        "A settings file conflicts with the supervisor.", "Ask a coordinator to fix the file."),
+    "exit-dialog:text-mismatch": (
+        "\U0001F7E0", "exit prompt not recognised",
+        "Nothing was answered and the seat was left running.", "Ask a coordinator to look."),
+}
+
+
+def escape(text: str) -> str:
+    return re.sub(r"([_*\[\]()~`>#+\-=|{}.!\\])", r"\\\1", str(text))
+
+
+def tokens(value) -> str:
+    return f"{round(value / 1000)}k" if isinstance(value, int) and value >= 1000 else str(value)
+
+
+def messages(label: str, event: str, fields: dict, channel: str, session: str) -> tuple[str, str]:
+    """Return the alarm as (MarkdownV2, plain text)."""
+    icon, title, meaning, action = MESSAGES.get(
+        event, ("\U0001F7E0", "needs a look", "An event this alarm has no wording for.", "Ask a coordinator to look."))
+    if fields.get("at") == "startup":
+        title += " (at launch)"
+    sizes = ""
+    if fields.get("total_reload_tokens") and fields.get("ceiling_tokens"):
+        sizes = (f"Predicted reload {tokens(fields['total_reload_tokens'])}, "
+                 f"target {tokens(fields['ceiling_tokens'])}.")
+    detail = " ".join(f"{name}={value}" for name, value in sorted(fields.items()) if value not in (None, ""))
+    raw = f"event={event}\n{detail}\nchannel {channel}\nsession {session}"
+    block = raw.replace("\\", "\\\\").replace("`", "\\`")
+    marked = [f"{icon} *{escape(label)}: {escape(title)}*", escape(meaning)]
+    plain = [f"{icon} {label}: {title}", meaning]
+    if sizes:
+        marked.append(f"\U0001F4CF {escape(sizes)}")
+        plain.append(sizes)
+    marked += [f"\U0001F449 {escape(action)}", f"```\n{block}\n```"]
+    plain += [f"\U0001F449 {action}", raw]
+    return "\n".join(marked), "\n".join(plain)
 
 
 def ledger_path() -> pathlib.Path:
@@ -21843,20 +21611,27 @@ def route() -> tuple[str, str] | None:
     return None
 
 
-def send(target: tuple[str, str], text: str, ledger: pathlib.Path, label: str, event: str) -> None:
+def send(target: tuple[str, str], text: str, ledger: pathlib.Path, label: str, event: str,
+         plain: str | None = None) -> None:
     """Send one alarm and ledger the outcome; never raises."""
     token, chat = target
-    outcome = "delivered"
-    try:
-        payload = urllib.parse.urlencode({"chat_id": chat, "text": text}).encode("utf-8")
+
+    def post(body: dict) -> str:
+        payload = urllib.parse.urlencode(body).encode("utf-8")
         request = urllib.request.Request(
             f"https://api.telegram.org/bot{token}/sendMessage", data=payload, method="POST"
         )
-        with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
-            if response.status != 200 or json.loads(response.read()).get("ok") is not True:
-                outcome = "rejected"
-    except Exception as error:
-        outcome = f"failed:{type(error).__name__}"
+        try:
+            with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+                ok = response.status == 200 and json.loads(response.read()).get("ok") is True
+            return "delivered" if ok else "rejected"
+        except Exception as error:
+            return f"failed:{type(error).__name__}"
+
+    outcome = post({"chat_id": chat, "text": text, "parse_mode": "MarkdownV2"})
+    # A formatting refusal must never swallow an alarm: send it again unformatted.
+    if plain is not None and outcome in ("rejected", "failed:HTTPError"):
+        outcome = post({"chat_id": chat, "text": plain})
     try:
         append(ledger, {"timestamp": time.time(), "seat": label, "event": event, "delivery": outcome})
     except OSError:
@@ -21900,14 +21675,7 @@ def alert(owner: object, event: str, fields: dict) -> None:
     channel = str(getattr(owner, "channel", "") or "unknown")
     channel = channel if len(channel) <= 12 else channel[:8] + "…"
     session = getattr(owner, "session_id", None) or "unknown"
-    detail = " ".join(f"{name}={value}" for name, value in sorted(fields.items()) if value not in (None, ""))
-    text = (
-        f"COMPACTION ALARM: {label}\n"
-        f"event: {event}\n"
-        f"{detail}\n"
-        f"channel {channel}, session {session}\n"
-        f"Nothing was compacted by this attempt."
-    )
+    text, plain = messages(label, event, fields, channel, session)
     ledger = ledger_path()
     append(ledger, {
         "timestamp": stamp,
@@ -21934,7 +21702,7 @@ def alert(owner: object, event: str, fields: dict) -> None:
     if target is None:
         append(ledger, {"timestamp": stamp, "seat": label, "event": event, "delivery": "no-route"})
         return
-    threading.Thread(target=send, args=(target, text, ledger, label, event), daemon=True).start()
+    threading.Thread(target=send, args=(target, text, ledger, label, event, plain), daemon=True).start()
 #+END_SRC
 
 * Compaction child-settings merge and native-env scan
@@ -21965,6 +21733,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import time
 
 # Verified in Claude Code 2.1.332: idleCompaction "Set to false to stop Claude
@@ -22267,7 +22036,6 @@ def offline_compact_due(
     usage_limited: bool,
     current_tokens: int | None = None,
     context_window_tokens: int | None = None,
-    latch_due: bool = False,
     manual: bool = False,
 ) -> tuple[bool, str]:
     """Offline-only pressure at 80% reported capacity, plus cache/quota paths.
@@ -22275,10 +22043,8 @@ def offline_compact_due(
     Missing capacity suppresses only the pressure path. No absolute native or
     offline window is substituted; cache-boundary and quota preservation remain.
 
-    ``latch_due`` (R-0077) reports the supervisor's due latch: a seat that has
-    waited a full window with work arriving between turns is due even while the
-    cache is warm.  It is read AFTER the seat-active check, so a genuinely open
-    turn still refuses.
+    Nothing but real idle, quota, size or a person starts a pass: there is no
+    countdown that runs while the seat is in use (R-0093).
 
     ``manual`` (a person asked for the pass now) skips only the WAIT: the cache
     window and the size trigger are waits, not safety checks, so a manual pass
@@ -22288,8 +22054,6 @@ def offline_compact_due(
     """
     if status == "active":
         return False, "seat-active"
-    if latch_due:
-        return True, "latch-due"
     if usage_limited:
         return True, "usage-limited"
     if manual:
@@ -22804,6 +22568,111 @@ def schedule_offline_refusal_recheck(owner) -> bool:
     )
     owner._write_state()
     return True
+
+def _resume_id(argv):
+    for index, token in enumerate(argv):
+        if token in {"--resume", "-r"} and index + 1 < len(argv):
+            return argv[index + 1]
+        if token.startswith("--resume="):
+            return token.split("=", 1)[1]
+    return None
+
+
+def startup_compact(owner, module, *, strategy) -> str:
+    """Before the first launch, fold a resumed session too large to wake cold.
+
+    A fresh supervisor has seen no turn and knows no size, so nothing else would
+    compact until a message had already paid for the whole cold context
+    (Telegram 12584, 06 Dec 2026).  No model call.  Whatever goes wrong, argv
+    is left alone and the caller launches as before.
+    """
+    import datetime, hashlib, shutil, uuid
+
+    sid = _resume_id(owner.argv)
+    if module is None or not owner.enabled or not sid or not re.fullmatch(r"[A-Za-z0-9-]{8,64}", sid):
+        return "not-applicable"
+    found = [p for p in owner.compact_projects_dir.glob(f"*/{sid}.jsonl") if p.is_file() and not p.is_symlink()]
+    if len(found) != 1:
+        return "no-transcript"
+    source = found[0]
+    records = module.load_records(source)
+    chain = module.parent_chain(records)
+    loaded = set(chain)
+    # Measure what a resume loads.  A folded file still carries the old, large
+    # usage figures, so those cannot say how big it is now.
+    chars = sum(len(json.dumps((r.get("message") or {}).get("content", ""), ensure_ascii=False))
+                for r in records if r.get("uuid") in loaded)
+    if chars / owner.offline_compact_chars_per_token <= owner.offline_compact_ceiling:
+        return "small"
+    stamps = [r.get("timestamp") for r in records
+              if r.get("type") == "assistant" and (r.get("message") or {}).get("usage") and r.get("timestamp")]
+    if stamps:
+        last = datetime.datetime.fromisoformat(stamps[-1].replace("Z", "+00:00")).timestamp()
+        if time.time() - last < owner.cache_idle_seconds:
+            return "warm"
+
+    def failed(reason):
+        owner._guard_offline("failed", at="startup", reason=reason)
+        return "failed"
+
+    # Only the engine the seat chose.  This path folds with "index"; a seat set
+    # to "fold" or "page" is left alone, and a misspelt setting refuses aloud
+    # like every other offline pass.
+    if strategy is None:
+        return failed("unknown-strategy")
+    if strategy != "index":
+        return "not-applicable"
+
+    workdir = owner._compaction_workdir()
+    owner._guard_offline("start", at="startup", source=source.name, workdir=str(workdir))
+    copy, out = workdir / "source.jsonl", workdir / "compacted.jsonl"
+    shutil.copyfile(source, copy)
+    os.chmod(copy, 0o600)
+    result = module.index_fold(
+        copy, out, workdir / "archive",
+        ceiling_tokens=owner.offline_compact_ceiling,
+        chars_per_token=owner.offline_compact_chars_per_token,
+        harness=owner.harness_baseline(), pointer_source=str(source),
+        fixed_overhead_tokens=owner.fixed_overhead_tokens(),
+        pinned_uuids=module.load_pins(sid), facts=module.load_facts(sid),
+    )
+    report = result.report or {}
+    if not result.ok:
+        if result.reason == "no-elision-needed":
+            owner.offline_compact_stage = None
+            return "small"
+        return failed(str(result.reason))
+    if not human_relocation_accepted(report):
+        return failed("human-words-changed")
+    if report.get("identity_preserved") is not True:
+        return failed("identity-not-preserved")
+    if not report.get("ceiling_met"):
+        if report.get("ceiling_reason") not in {"tail-exceeds-ceiling", "overhead-exceeds-ceiling"}:
+            return failed("ceiling-not-met")
+        owner._guard_log("offline-compact:over-ceiling", at="startup", reason=report.get("ceiling_reason"),
+                         total_reload_tokens=report.get("total_reload_tokens"),
+                         ceiling_tokens=owner.offline_compact_ceiling)
+    if hashlib.sha256(source.read_bytes()).digest() != hashlib.sha256(copy.read_bytes()).digest():
+        return failed("source-or-input-changed")
+    new = str(uuid.uuid4())
+    installed = module.install_as_session(out, source.parent, new)
+    try:
+        after = module.load_records(installed)
+        kept = module.parent_chain(after)
+        ids = {r.get("uuid") for r in after if r.get("uuid")}
+        note = report.get("page_note_uuid")
+        if not (kept and note and kept[-1] == note and chain and chain[0] in kept
+                and set(kept[:-1]) <= set(chain)
+                and all(r.get("parentUuid") in (None, "") or r.get("parentUuid") in ids for r in after)):
+            return failed("chain-mismatch")
+        owner.session_override = new
+    finally:
+        # A session nobody will resume is never left beside the real one.
+        if owner.session_override != new:
+            installed.unlink(missing_ok=True)
+    owner._guard_offline("swap", at="startup", from_session=sid[:8], to_session=new)
+    owner.offline_compact_stage = None
+    return "compacted"
 #+END_SRC
 
 * Operator alarm tests
@@ -22823,6 +22692,8 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.parse
+import urllib.error
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[5]
@@ -22936,6 +22807,40 @@ class OperatorAlertTests(unittest.TestCase):
                 self.assertIn("ceiling-not-met", body)
                 self.assertIn("161745", body)
                 self.assertEqual(timeout, 10)
+
+    def test_alarms_are_formatted_and_never_claim_what_did_not_happen(self):
+        self.obj._guard_log("offline-compact:over-ceiling", reason="tail-exceeds-ceiling",
+                            total_reload_tokens=96452, ceiling_tokens=70000)
+        self.wait_delivered()
+        body = urllib.parse.parse_qs(self.requests[0][1])
+        self.assertEqual(body["parse_mode"], ["MarkdownV2"])
+        text = body["text"][0]
+        self.assertIn("compacting, but still over target", text)
+        self.assertIn("Predicted reload 96k, target 70k\\.", text)
+        self.assertNotIn("Nothing was compacted", text)
+
+    def test_every_alarm_event_has_its_own_wording(self):
+        spec = importlib.util.spec_from_file_location(
+            "alert_wording", ROOT / "all/.local/lib/dotcortex/operator_alert.py")
+        alert = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(alert)
+        self.assertEqual(set(warm.OPERATOR_ALERT_EVENTS) - set(alert.MESSAGES), set())
+
+    def test_a_formatting_refusal_still_delivers_the_alarm_unformatted(self):
+        import urllib.request
+        accepting = urllib.request.urlopen
+
+        def refuse_markdown(request, timeout=None):
+            if b"parse_mode" in request.data:
+                self.requests.append((request.full_url, request.data.decode(), timeout))
+                raise urllib.error.HTTPError(request.full_url, 400, "bad markdown", None, None)
+            return accepting(request, timeout)
+
+        urllib.request.urlopen = refuse_markdown
+        self.obj._guard_log("offline-compact:failed", reason="chain-mismatch")
+        self.wait_delivered()
+        self.assertEqual(len(self.requests), 2)
+        self.assertNotIn("parse_mode", self.requests[1][1])
 
     def test_the_fable_night_events_are_all_alarms(self):
         for event in ("offline-compact:failed",
@@ -23234,10 +23139,23 @@ class ResumeDialog(unittest.TestCase):
         self.assertIsNone(warm.match_known_dialog(reworded))
 
 
+class ResumeDialogAtStartup(unittest.TestCase):
+    def test_a_starting_seat_may_answer_the_resume_prompt_and_nothing_else(self):
+        seat = types.SimpleNamespace(status="starting", mailcortex_input_dirty=False)
+        self.assertFalse(warm._dialog_owner_busy(seat, "resume-conversation"))
+        self.assertTrue(warm._dialog_owner_busy(seat, "usage-limit-select-wait"))
+        self.assertTrue(warm._dialog_owner_busy(seat))
+
+    def test_a_typed_draft_still_blocks_the_resume_answer(self):
+        seat = types.SimpleNamespace(status="starting", mailcortex_input_dirty=True)
+        self.assertTrue(warm._dialog_owner_busy(seat, "resume-conversation"))
+
+
 class StartingStall(unittest.TestCase):
     def seat(self):
         seat = types.SimpleNamespace(status="starting", logged=[], notices=[],
-                                     mailcortex_admission_lock=object())
+                                     mailcortex_admission_lock=object(),
+                                     _mailcortex_poll_screen=lambda timeout: False)
         seat._guard_log = lambda event, **fields: seat.logged.append(event)
         seat._notice = seat.notices.append
         return seat
@@ -23262,7 +23180,7 @@ class StartingStall(unittest.TestCase):
 
     def test_a_plain_seat_waiting_for_its_first_turn_never_pages(self):
         seat = self.seat()
-        del seat.mailcortex_admission_lock
+        del seat._mailcortex_poll_screen      # plain claude-warm keeps the PTY lock
         saved = warm.monotonic
         clock = [1000.0]
         warm.monotonic = lambda: clock[0]
