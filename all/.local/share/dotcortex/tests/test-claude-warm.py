@@ -2043,6 +2043,7 @@ class ClaudeWarmTests(unittest.TestCase):
             "session-owner",
             "data-flow-records",
             "derived-from",
+            "data-flow-incomplete",
         ):
             entry = {"type": record_type, "sessionId": "fixture-session"}
             self.assertEqual(
@@ -2055,6 +2056,14 @@ class ClaudeWarmTests(unittest.TestCase):
                 {"type": "system", "subtype": "informational", "isMeta": True}
             ),
             "internal-system",
+        )
+        # Its placeholder message must not read as a new user turn.
+        self.assertEqual(
+            module.transcript_entry_classification(
+                {"type": "data-flow-incomplete", "codes": [9], "message": {
+                    "role": "user", "content": [{"type": "text", "text": "[collapsed 9 turns]"}]}}
+            ),
+            "internal-data-flow-incomplete",
         )
         # A genuinely unrecognised record still fails closed.
         self.assertEqual(
