@@ -2399,12 +2399,17 @@ def dialog_cue_legend(visible):
     return None
 
 
-def _dialog_owner_busy(owner):
+def _dialog_owner_busy(owner, dialog_id=None):
+    allowed = {"active", "idle"}
+    if dialog_id == "resume-conversation":
+        # This prompt only ever appears at launch.  Refusing it there left it to
+        # a person, whose Enter then vetoed startup readiness until a message.
+        allowed.add("starting")
     return bool(getattr(owner, "compacting", False)
                 or getattr(owner, "recovery_pending", False)
                 or getattr(owner, "recovery_awaiting", False)
                 or getattr(owner, "mailcortex_input_dirty", True)
-                or getattr(owner, "status", None) not in {"active", "idle"})
+                or getattr(owner, "status", None) not in allowed)
 
 
 def dismiss_expired_dialog(owner, timer, dialog, read_screen, now, ledger_write):
@@ -2428,11 +2433,11 @@ def dismiss_expired_dialog(owner, timer, dialog, read_screen, now, ledger_write)
             if not all(callable(guard) for guard in (pending, barrier, drain)):
                 timer.clear()
                 return False
-            if _dialog_owner_busy(owner) or pending():
+            if _dialog_owner_busy(owner, dialog.dialog_id) or pending():
                 timer.clear()
                 return False
             with barrier():
-                if drain() or _dialog_owner_busy(owner) or pending():
+                if drain() or _dialog_owner_busy(owner, dialog.dialog_id) or pending():
                     timer.clear()
                     return False
                 visible = read_screen()
@@ -2442,7 +2447,7 @@ def dismiss_expired_dialog(owner, timer, dialog, read_screen, now, ledger_write)
                 fd = owner.master_fd
                 if os.get_blocking(fd):
                     raise ValueError("PTY dismiss requires a nonblocking owner descriptor")
-                if drain() or _dialog_owner_busy(owner) or pending():
+                if drain() or _dialog_owner_busy(owner, dialog.dialog_id) or pending():
                     timer.clear()
                     return False
                 if os.write(fd, dialog.dismiss_key) != len(dialog.dismiss_key):
@@ -21451,6 +21456,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import threading
 import time
 import urllib.parse
@@ -21475,6 +21481,87 @@ TEST_FIXTURE_SESSIONS = frozenset({
     "123e4567-e89b-42d3-a456-426614174000",
     "123e4567-e89b-12d3-a456-426614174000",
 })
+
+
+# One line per kind of alarm: icon, title, what it means, what to do.  Each says
+# only what the event proves (Telegram 12615: no misleading alarms).
+MESSAGES = {
+    "offline-compact:over-ceiling": (
+        "\U0001F7E1", "compacting, but still over target",
+        "The compaction is going ahead. Its result is predicted to be bigger than the target.",
+        "Nothing now. If it then fails to install, a second alarm says so."),
+    "offline-compact:overhead-exceeds-ceiling": (
+        "\U0001F7E1", "compacting, but the fixed load alone is over target",
+        "The compaction is going ahead. The system prompt, tools and memory alone exceed the target.",
+        "Nothing now. Only trimming those, or a higher target, changes this."),
+    "offline-compact:failed": (
+        "\U0001F534", "compaction failed",
+        "This attempt did not complete.",
+        "Avoid messaging a large cold seat until it has compacted; ask a coordinator to look."),
+    "compaction-failed": (
+        "\U0001F534", "compaction failed",
+        "This attempt did not complete.",
+        "Ask a coordinator to look."),
+    "decider-compact-backoff": (
+        "\U0001F7E0", "compaction is backing off",
+        "Repeated attempts have not succeeded, so the seat is waiting before the next.",
+        "Ask a coordinator to look."),
+    "offline-compact:stalled": (
+        "\U0001F7E0", "compaction is due but has not run",
+        "Something has kept holding it back.",
+        "Ask a coordinator to look."),
+    "seat-stuck-starting": (
+        "\u23F3", "still waiting for its first turn",
+        "Launched, but no turn since, so it may not take mail. This says nothing about compaction.",
+        "One message wakes it. Check its size first if you are unsure it was compacted."),
+    "channel-attach-failed": (
+        "\U0001F50C", "Telegram channel did not attach",
+        "Messages may not reach this seat.",
+        "Ask a coordinator to reconnect or relaunch it."),
+    "idle-compaction-settings-unreadable": (
+        "\u2699\uFE0F", "compaction settings unreadable",
+        "The seat's settings file could not be read.", "Ask a coordinator to fix the file."),
+    "idle-compaction-settings-missing": (
+        "\u2699\uFE0F", "compaction settings missing",
+        "The settings that switch off native compaction are absent.", "Ask a coordinator to fix the file."),
+    "native-compaction-env-conflict": (
+        "\u2699\uFE0F", "settings switch native compaction back on",
+        "A settings file conflicts with the supervisor.", "Ask a coordinator to fix the file."),
+    "exit-dialog:text-mismatch": (
+        "\U0001F7E0", "exit prompt not recognised",
+        "Nothing was answered and the seat was left running.", "Ask a coordinator to look."),
+}
+
+
+def escape(text: str) -> str:
+    return re.sub(r"([_*\[\]()~`>#+\-=|{}.!\\])", r"\\\1", str(text))
+
+
+def tokens(value) -> str:
+    return f"{round(value / 1000)}k" if isinstance(value, int) and value >= 1000 else str(value)
+
+
+def messages(label: str, event: str, fields: dict, channel: str, session: str) -> tuple[str, str]:
+    """Return the alarm as (MarkdownV2, plain text)."""
+    icon, title, meaning, action = MESSAGES.get(
+        event, ("\U0001F7E0", "needs a look", "An event this alarm has no wording for.", "Ask a coordinator to look."))
+    if fields.get("at") == "startup":
+        title += " (at launch)"
+    sizes = ""
+    if fields.get("total_reload_tokens") and fields.get("ceiling_tokens"):
+        sizes = (f"Predicted reload {tokens(fields['total_reload_tokens'])}, "
+                 f"target {tokens(fields['ceiling_tokens'])}.")
+    detail = " ".join(f"{name}={value}" for name, value in sorted(fields.items()) if value not in (None, ""))
+    raw = f"event={event}\n{detail}\nchannel {channel}\nsession {session}"
+    block = raw.replace("\\", "\\\\").replace("`", "\\`")
+    marked = [f"{icon} *{escape(label)}: {escape(title)}*", escape(meaning)]
+    plain = [f"{icon} {label}: {title}", meaning]
+    if sizes:
+        marked.append(f"\U0001F4CF {escape(sizes)}")
+        plain.append(sizes)
+    marked += [f"\U0001F449 {escape(action)}", f"```\n{block}\n```"]
+    plain += [f"\U0001F449 {action}", raw]
+    return "\n".join(marked), "\n".join(plain)
 
 
 def ledger_path() -> pathlib.Path:
@@ -21516,20 +21603,27 @@ def route() -> tuple[str, str] | None:
     return None
 
 
-def send(target: tuple[str, str], text: str, ledger: pathlib.Path, label: str, event: str) -> None:
+def send(target: tuple[str, str], text: str, ledger: pathlib.Path, label: str, event: str,
+         plain: str | None = None) -> None:
     """Send one alarm and ledger the outcome; never raises."""
     token, chat = target
-    outcome = "delivered"
-    try:
-        payload = urllib.parse.urlencode({"chat_id": chat, "text": text}).encode("utf-8")
+
+    def post(body: dict) -> str:
+        payload = urllib.parse.urlencode(body).encode("utf-8")
         request = urllib.request.Request(
             f"https://api.telegram.org/bot{token}/sendMessage", data=payload, method="POST"
         )
-        with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
-            if response.status != 200 or json.loads(response.read()).get("ok") is not True:
-                outcome = "rejected"
-    except Exception as error:
-        outcome = f"failed:{type(error).__name__}"
+        try:
+            with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+                ok = response.status == 200 and json.loads(response.read()).get("ok") is True
+            return "delivered" if ok else "rejected"
+        except Exception as error:
+            return f"failed:{type(error).__name__}"
+
+    outcome = post({"chat_id": chat, "text": text, "parse_mode": "MarkdownV2"})
+    # A formatting refusal must never swallow an alarm: send it again unformatted.
+    if plain is not None and outcome in ("rejected", "failed:HTTPError"):
+        outcome = post({"chat_id": chat, "text": plain})
     try:
         append(ledger, {"timestamp": time.time(), "seat": label, "event": event, "delivery": outcome})
     except OSError:
@@ -21573,14 +21667,7 @@ def alert(owner: object, event: str, fields: dict) -> None:
     channel = str(getattr(owner, "channel", "") or "unknown")
     channel = channel if len(channel) <= 12 else channel[:8] + "…"
     session = getattr(owner, "session_id", None) or "unknown"
-    detail = " ".join(f"{name}={value}" for name, value in sorted(fields.items()) if value not in (None, ""))
-    text = (
-        f"COMPACTION ALARM: {label}\n"
-        f"event: {event}\n"
-        f"{detail}\n"
-        f"channel {channel}, session {session}\n"
-        f"Nothing was compacted by this attempt."
-    )
+    text, plain = messages(label, event, fields, channel, session)
     ledger = ledger_path()
     append(ledger, {
         "timestamp": stamp,
@@ -21607,7 +21694,7 @@ def alert(owner: object, event: str, fields: dict) -> None:
     if target is None:
         append(ledger, {"timestamp": stamp, "seat": label, "event": event, "delivery": "no-route"})
         return
-    threading.Thread(target=send, args=(target, text, ledger, label, event), daemon=True).start()
+    threading.Thread(target=send, args=(target, text, ledger, label, event, plain), daemon=True).start()
 #+END_SRC
 
 * Compaction child-settings merge and native-env scan
@@ -22491,6 +22578,8 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.parse
+import urllib.error
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[5]
@@ -22604,6 +22693,40 @@ class OperatorAlertTests(unittest.TestCase):
                 self.assertIn("ceiling-not-met", body)
                 self.assertIn("161745", body)
                 self.assertEqual(timeout, 10)
+
+    def test_alarms_are_formatted_and_never_claim_what_did_not_happen(self):
+        self.obj._guard_log("offline-compact:over-ceiling", reason="tail-exceeds-ceiling",
+                            total_reload_tokens=96452, ceiling_tokens=70000)
+        self.wait_delivered()
+        body = urllib.parse.parse_qs(self.requests[0][1])
+        self.assertEqual(body["parse_mode"], ["MarkdownV2"])
+        text = body["text"][0]
+        self.assertIn("compacting, but still over target", text)
+        self.assertIn("Predicted reload 96k, target 70k\\.", text)
+        self.assertNotIn("Nothing was compacted", text)
+
+    def test_every_alarm_event_has_its_own_wording(self):
+        spec = importlib.util.spec_from_file_location(
+            "alert_wording", ROOT / "all/.local/lib/dotcortex/operator_alert.py")
+        alert = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(alert)
+        self.assertEqual(set(warm.OPERATOR_ALERT_EVENTS) - set(alert.MESSAGES), set())
+
+    def test_a_formatting_refusal_still_delivers_the_alarm_unformatted(self):
+        import urllib.request
+        accepting = urllib.request.urlopen
+
+        def refuse_markdown(request, timeout=None):
+            if b"parse_mode" in request.data:
+                self.requests.append((request.full_url, request.data.decode(), timeout))
+                raise urllib.error.HTTPError(request.full_url, 400, "bad markdown", None, None)
+            return accepting(request, timeout)
+
+        urllib.request.urlopen = refuse_markdown
+        self.obj._guard_log("offline-compact:failed", reason="chain-mismatch")
+        self.wait_delivered()
+        self.assertEqual(len(self.requests), 2)
+        self.assertNotIn("parse_mode", self.requests[1][1])
 
     def test_the_fable_night_events_are_all_alarms(self):
         for event in ("offline-compact:failed",
@@ -22900,6 +23023,18 @@ class ResumeDialog(unittest.TestCase):
         self.assertIsNone(warm.match_known_dialog(moved))
         reworded = RESUME_SCREEN.replace("Resume this conversation?", "Continue this session?")
         self.assertIsNone(warm.match_known_dialog(reworded))
+
+
+class ResumeDialogAtStartup(unittest.TestCase):
+    def test_a_starting_seat_may_answer_the_resume_prompt_and_nothing_else(self):
+        seat = types.SimpleNamespace(status="starting", mailcortex_input_dirty=False)
+        self.assertFalse(warm._dialog_owner_busy(seat, "resume-conversation"))
+        self.assertTrue(warm._dialog_owner_busy(seat, "usage-limit-select-wait"))
+        self.assertTrue(warm._dialog_owner_busy(seat))
+
+    def test_a_typed_draft_still_blocks_the_resume_answer(self):
+        seat = types.SimpleNamespace(status="starting", mailcortex_input_dirty=True)
+        self.assertTrue(warm._dialog_owner_busy(seat, "resume-conversation"))
 
 
 class StartingStall(unittest.TestCase):
