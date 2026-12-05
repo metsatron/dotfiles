@@ -2,6 +2,7 @@
 """Provider-free actual extracted producer/handler + native FS + hook tests.
 No plugin import, bot startup, credentials, real file IDs or network.
 """
+import base64
 import hashlib
 import importlib.util
 import json
@@ -92,6 +93,30 @@ def extract_plugin(source):
     return (PLUGIN_PREFIX+custody+'\nfunction gate(ctx: any): any {'+gate+
             '\nasync function handleInbound('+inbound+'\n'+handlers+'\n'+PLUGIN_SUFFIX)
 
+class ImageSuffixTests(unittest.TestCase):
+    # Pure checks of the custody helper's naming; no plugin fixture needed.
+    @classmethod
+    def setUpClass(cls):
+        spec=importlib.util.spec_from_file_location('image_suffix_custody',ASSETS/'custody.py')
+        cls.c=importlib.util.module_from_spec(spec);spec.loader.exec_module(cls.c)
+    def test_image_suffix_comes_only_from_magic_bytes(self):
+        s=self.c.image_suffix
+        self.assertEqual(s(b'\xff\xd8\xff\xe0'+b'x'*20),'.jpg')
+        self.assertEqual(s(b'\x89PNG\r\n\x1a\n'+b'x'*20),'.png')
+        self.assertEqual(s(b'GIF89a'+b'x'*20),'.gif')
+        self.assertEqual(s(b'GIF87a'+b'x'*20),'.gif')
+        self.assertEqual(s(b'RIFF\x00\x00\x00\x00WEBPVP8 '),'.webp')
+        self.assertEqual(s(b'RIFF\x00\x00\x00\x00WAVEfmt '),'.bin')  # RIFF that is not WebP
+        self.assertEqual(s(b'RIFF\x00\x00\x00\x00WEB'),'.bin')       # short buffer
+        self.assertEqual(s(b'synthetic payload'),'.bin')
+        self.assertEqual(s(b''),'.bin')
+    def test_stored_name_rejects_every_other_spelling(self):
+        ok='attachment-'+'a'*48
+        for good in ('.bin','.jpg','.png','.gif','.webp'):
+            self.assertTrue(self.c.STORED_NAME.fullmatch(ok+good),good)
+        for bad in (ok+'.jpeg',ok+'.JPG',ok+'.png.exe',ok+'.jpg.png','attachment-'+'a'*47+'.jpg',ok+'.jpg\n','x'+ok+'.jpg'):
+            self.assertIsNone(self.c.STORED_NAME.fullmatch(bad),bad)
+
 class CustodyTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -173,6 +198,20 @@ class CustodyTests(unittest.TestCase):
         try:
             r=proof.read(index['nonce']+'.json');fn(r);proof.write(index['nonce']+'.json',r,True)
         finally:proof.close()
+    def test_an_image_round_trips_through_verified_bytes(self):
+        jpeg=b'\xff\xd8\xff\xe0\x00\x10JFIF'+bytes(range(256))
+        self.grant()
+        result=self.call('download',args={'file_id':'SyntheticAttachment_123'},bytes=base64.b64encode(jpeg).decode())
+        self.assertTrue(result['ok'],result)
+        reg=self.c.registry()
+        try:index=reg.read(self.c.key(self.c.owner()))
+        finally:reg.close()
+        proof=self.c.generation(index['state'],index['nonce'])
+        try:record=proof.read(index['nonce']+'.json')
+        finally:proof.close()
+        name=list(record['files'])[-1]
+        self.assertTrue(name.endswith('.jpg'),name)
+        self.assertEqual(self.c.verified_bytes(index,record,'SyntheticAttachment_123'),jpeg)
     def test_native_incoming_download_read_chain(self):
         path,result=self.download()
         self.assertEqual(path.read_bytes(),b'synthetic payload')

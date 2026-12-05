@@ -4395,66 +4395,27 @@ class BeforeStopFailureRemovesInstalledCopy(AlarmLeakGuard):
         self.assertEqual(events[-1]["veto"], "queued-input")
 
 
-class R0077CompactLatchTests(unittest.TestCase):
-    """R-0077: a due pass waits only while the seat is genuinely busy."""
+class CompactionBusyTests(unittest.TestCase):
+    """What holds a requested pass: genuine work, never a background shell."""
 
     @classmethod
     def setUpClass(cls):
-        cls.warm = load_module(WARM, "claude_warm_latch_tests")
+        cls.warm = load_module(WARM, "claude_warm_busy_tests")
 
     def owner(self, **overrides):
-        base = dict(
-            compact_latch_first_armed_at=None,
-            compact_latch_due_since=None,
-            compacting=False,
-            turn_open=False,
-            status="idle",
-            activity_only_active=False,
-            transcript_path=None,
-        )
+        base = dict(compacting=False, turn_open=False, status="idle",
+                    activity_only_active=False, transcript_path=None)
         base.update(overrides)
         return types.SimpleNamespace(**base)
 
-    def test_steady_work_never_moves_first_armed_at_and_still_becomes_due(self):
-        """Thirteen re-arms 600 s apart: due arrives anyway, first stays put."""
-        warm = self.warm
-        owner = self.owner()
-        window = warm.CACHE_WINDOW_COMPACT_SECONDS
-        first, due, reason = warm.compact_latch_arm(owner, 1000.0)
-        self.assertEqual((first, due, reason), (1000.0, None, "armed"))
-        for step in range(1, 14):
-            at = 1000.0 + step * 600.0
-            got_first, got_due, _ = warm.compact_latch_arm(owner, at)
-            self.assertEqual(got_first, 1000.0, step)
-            if at < 1000.0 + window:
-                self.assertIsNone(got_due, step)
-        # the sixth 600 s re-arm crosses the window: 4600 is where due starts
-        self.assertEqual(owner.compact_latch_due_since, 4600.0)
-        got_first, got_due, reason = warm.compact_latch_arm(owner, 1000.0 + window)
-        self.assertEqual((got_first, got_due, reason), (1000.0, 4600.0, "already-due"))
-
-    def test_due_is_kept_and_never_re_armed_by_later_activity(self):
-        warm = self.warm
-        owner = self.owner(compact_latch_first_armed_at=0.0, compact_latch_due_since=500.0)
-        for at in (600.0, 5000.0, 50000.0):
-            self.assertEqual(warm.compact_latch_arm(owner, at), (0.0, 500.0, "already-due"))
-
-    def test_a_quiet_seat_fires_at_one_window_and_not_before(self):
-        warm = self.warm
-        window = warm.CACHE_WINDOW_COMPACT_SECONDS
-        owner = self.owner()
-        self.assertIsNone(warm.compact_latch_arm(owner, 0.0)[1])
-        self.assertIsNone(warm.compact_latch_arm(owner, window - 1)[1])
-        self.assertEqual(warm.compact_latch_arm(owner, window)[1], window)
-
     def test_busy_waits_background_does_not(self):
         warm = self.warm
-        self.assertEqual(warm.compact_latch_busy(self.owner(turn_open=True)), "turn-open")
-        self.assertEqual(warm.compact_latch_busy(self.owner(status="active")), "session-active")
-        self.assertIsNone(warm.compact_latch_busy(self.owner(status="active", activity_only_active=True)))
-        self.assertEqual(warm.compact_latch_busy(self.owner(compacting=True)), "already-compacting")
+        self.assertEqual(warm.compaction_busy(self.owner(turn_open=True)), "turn-open")
+        self.assertEqual(warm.compaction_busy(self.owner(status="active")), "session-active")
+        self.assertIsNone(warm.compaction_busy(self.owner(status="active", activity_only_active=True)))
+        self.assertEqual(warm.compaction_busy(self.owner(compacting=True)), "already-compacting")
 
-    def test_an_open_tool_use_holds_a_due_pass(self):
+    def test_an_open_tool_use_holds_a_requested_pass(self):
         warm = self.warm
         with tempfile.TemporaryDirectory() as name:
             path = Path(name) / "session.jsonl"
@@ -4462,70 +4423,14 @@ class R0077CompactLatchTests(unittest.TestCase):
                 {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}]}}
             path.write_text(json.dumps(record) + "\n", encoding="utf-8")
             owner = self.owner(transcript_path=str(path))
-            self.assertEqual(warm.compact_latch_busy(owner, time.time()), "tool-use-open")
+            self.assertEqual(warm.compaction_busy(owner, time.time()), "tool-use-open")
 
-    def test_a_restart_keeps_due_and_a_new_session_starts_clean(self):
-        warm = self.warm
-        owner = self.owner(compact_latch_first_armed_at=10.0, compact_latch_due_since=20.0)
-        self.assertEqual(warm.compact_latch_arm(owner, 30.0), (10.0, 20.0, "already-due"))
-        self.assertEqual(warm.compact_latch_arm(self.owner(), 30.0)[:2], (30.0, None))
-
-    def test_arm_fires_at_once_when_due_and_logs_it(self):
-        warm = self.warm
-        events = []
-        fake = types.SimpleNamespace(
-            enabled=True, dirty=True, status="idle", compacting=False,
-            last_normal_stop=100.0, pid=os.getpid(), timer_deadline=None,
-            transcript_quiescence_deadline=None, recovery_pending=False,
-            cache_profile="long", cache_idle_seconds=warm.IDLE_SECONDS["long"],
-            cache_ttl_seconds=warm.TTL_SECONDS["long"],
-            cache_policy={"mode": "fallback"}, current_model=None,
-            channel="claude-fake", timer_generation=0,
-            compact_latch_first_armed_at=time.time() - warm.CACHE_WINDOW_COMPACT_SECONDS - 1,
-            compact_latch_due_since=None,
-            _read_snapshot=lambda: ({}, None),
-            _guard_log=lambda event, **fields: events.append((event, fields)),
-            _debug=lambda message: None,
-            _write_state=lambda: None,
-            _save_compact_latch=lambda: None,
-        )
-        warm.Supervisor.arm(fake)
-        self.assertIsNotNone(fake.compact_latch_due_since)
-        self.assertAlmostEqual(fake.timer_deadline, time.time(), delta=2.0)
-        self.assertIn("compact-latch:due", [name for name, _ in events])
-
-    def test_a_quiet_arm_is_untouched_by_the_latch(self):
-        warm = self.warm
-        fake = types.SimpleNamespace(
-            enabled=True, dirty=True, status="idle", compacting=False,
-            last_normal_stop=time.time() - 60.0, pid=os.getpid(), timer_deadline=None,
-            transcript_quiescence_deadline=None, recovery_pending=False,
-            cache_profile="long", cache_idle_seconds=1200.0,
-            cache_ttl_seconds=3600.0, cache_policy={"mode": "fallback"},
-            current_model=None, channel="claude-fake", timer_generation=0,
-            compact_latch_first_armed_at=None, compact_latch_due_since=None,
-            _read_snapshot=lambda: ({}, None),
-            _guard_log=lambda event, **fields: None,
-            _debug=lambda message: None,
-            _write_state=lambda: None,
-            _save_compact_latch=lambda: None,
-        )
-        warm.Supervisor.arm(fake)
-        self.assertIsNone(fake.compact_latch_due_since)
-        self.assertAlmostEqual(fake.timer_deadline, fake.last_normal_stop + warm.CACHE_WINDOW_COMPACT_SECONDS, delta=0.5)
-
-class R0077AttemptPathTests(AlarmLeakGuard):
-    """Bunta's four must-pass cases, run through the real attempt() path.
-
-    The mechanics fixture stubs the gate and the policy refresh out; these
-    tests bind the real methods back so D1 (policy re-arm), D2 (latch-due in
-    the pass trigger), D3 (deferral) and D4 (retry floor) are exercised where
-    the supervisor actually calls them.
-    """
+class NoCountdownTests(AlarmLeakGuard):
+    """R-0093: compaction follows real idle; nothing counts down while in use."""
 
     @classmethod
     def setUpClass(cls):
-        cls.warm = load_module(WARM, "claude_warm_latch_attempt")
+        cls.warm = load_module(WARM, "claude_warm_no_countdown")
 
     def setUp(self):
         super().setUp()
@@ -4552,11 +4457,7 @@ class R0077AttemptPathTests(AlarmLeakGuard):
         )
         obj._idle_window_open = lambda: warm.Supervisor._idle_window_open(obj)
         obj._injection_idle_boundary = lambda purpose: obj.last_normal_stop or 1.0
-        obj.compact_latch_first_armed_at = None
-        obj.compact_latch_due_since = None
-        obj.compact_latch_next_attempt_at = None
         obj.cache_policy = {"mode": "fallback"}
-        obj._save_compact_latch = lambda: None
         obj.calls = []
         obj.manual_flags = []
         obj.socket_path = str(self.tmp / "ctl.sock")
@@ -4573,220 +4474,65 @@ class R0077AttemptPathTests(AlarmLeakGuard):
         obj._offline_compact_attempt = attempt_pass
         return harness
 
-    def make_due(self, obj, *, idle_age=5.0):
-        """Due, with the last Stop only seconds ago and a warm cache."""
-        warm = self.warm
-        current = time.time()
-        obj.last_normal_stop = current - idle_age
-        obj.compact_latch_first_armed_at = current - warm.CACHE_WINDOW_COMPACT_SECONDS - 60
-        obj.compact_latch_due_since = current - 60
-        obj.timer_deadline = None  # the armed timer has fired
-        obj.timer_kind = "compact"
-
-    def test_1_a_due_pass_starts_seconds_after_a_stop_through_attempt(self):
+    def used_seat(self, *, idle_age):
+        """A seat launched long ago, many turns since, last turn idle_age ago."""
         harness = self.seat()
         obj = harness.obj
-        self.make_due(obj, idle_age=5.0)
-        self.assertEqual(obj.cache_idle_seconds, 60)  # the cache is warm
-        self.assertTrue(
-            obj.attempt(expected_generation=obj.timer_generation,
-                        command="/compact", purpose="compact")
-        )
-        self.assertEqual(obj.calls, [(True, "latch-due")])
-        self.assertIn("policy-refreshed-latch-due", obj.guard.names())
-        self.assertNotIn("policy-refreshed-rearmed", obj.guard.names())
-        self.assertIsNone(obj.compact_latch_due_since)  # landed: latch cleared
-
-    def test_2_repeated_activity_does_not_move_a_due_deadline(self):
-        harness = self.seat()
-        obj = harness.obj
-        self.make_due(obj)
-        obj.timer_deadline = time.time()  # the due timer is armed to fire now
-        deadline = obj.timer_deadline
-        obj.last_rearm_reason = "user-input"
-        obj._defer_for_activity("user-input")
-        self.assertEqual(obj.timer_deadline, deadline)
-
-    def test_3_a_failed_pass_waits_out_its_retry_delay_across_a_stop(self):
-        harness = self.seat(outcome="failed")
-        obj = harness.obj
-        self.make_due(obj)
-        self.assertFalse(
-            obj.attempt(expected_generation=obj.timer_generation,
-                        command="/compact", purpose="compact")
-        )
-        self.assertEqual(obj.offline_compact_retry_count, 1)
-        floor = obj.compact_latch_next_attempt_at
-        self.assertIsNotNone(floor)
-        self.assertGreaterEqual(floor - time.time(), 50.0)
-        # the Stop five seconds later must not arm the pass immediately
+        obj.cache_idle_seconds = 3300
+        obj.last_normal_stop = time.time() - idle_age
         obj.timer_deadline = None
-        obj.timer_kind = None
-        obj.last_normal_stop = time.time()
-        obj.offline_compact_retry_count = 0  # D4a: a new Stop resets the budget
-        self.warm.Supervisor.arm(obj)
-        self.assertGreaterEqual(obj.timer_deadline, floor - 1.0)
-        self.assertGreater(obj.timer_deadline - time.time(), 30.0)
+        obj.timer_kind = "compact"
+        return harness
 
-    def test_4_genuine_busy_holds_a_due_pass_through_attempt(self):
-        with self.subTest(busy="open turn"):
-            harness = self.seat()
-            obj = harness.obj
-            self.make_due(obj)
-            obj.turn_open = True
-            self.assertFalse(
-                obj.attempt(expected_generation=obj.timer_generation,
-                            command="/compact", purpose="compact")
-            )
-            self.assertEqual(obj.calls, [])
-            self.assertEqual(obj.last_gate_rejection_reason, "turn-open")
-        with self.subTest(busy="unanswered tool"):
-            harness = self.seat()
-            obj = harness.obj
-            self.make_due(obj)
-            transcript = self.tmp / "tool" / (SESSION + ".jsonl")
-            transcript.parent.mkdir(parents=True, exist_ok=True)
-            record = {"type": "assistant", "sessionId": SESSION,
-                      "message": {"content": [
-                          {"type": "tool_use", "id": "toolu_open",
-                           "name": "Bash", "input": {}}]}}
-            transcript.write_text(json.dumps(record) + "\n", encoding="utf-8")
-            obj.transcript_path = transcript
-            self.assertFalse(
-                obj.attempt(expected_generation=obj.timer_generation,
-                            command="/compact", purpose="compact")
-            )
-            self.assertEqual(obj.calls, [])
-            self.assertEqual(obj.last_gate_rejection_reason, "tool-use-open")
-        with self.subTest(busy="subagent writing"):
-            harness = self.seat()
-            obj = harness.obj
-            self.make_due(obj)
-            transcript = self.tmp / "side" / (SESSION + ".jsonl")
-            sidechain = transcript.with_suffix("") / "subagents" / "agent-1.jsonl"
-            sidechain.parent.mkdir(parents=True, exist_ok=True)
-            transcript.write_text("", encoding="utf-8")
-            sidechain.write_text("{}\n", encoding="utf-8")
-            os.utime(sidechain, None)
-            obj.transcript_path = transcript
-            self.assertFalse(
-                obj.attempt(expected_generation=obj.timer_generation,
-                            command="/compact", purpose="compact")
-            )
-            self.assertEqual(obj.calls, [])
-            self.assertEqual(obj.last_gate_rejection_reason, "subagent-writing")
+    def test_a_seat_in_use_is_never_compacted_however_long_it_has_run(self):
+        obj = self.used_seat(idle_age=61.0).obj
+        due, reason = obj._offline_compact_trigger()
+        self.assertEqual((due, reason), (False, "cache-warm"))
 
-    def test_5_a_latch_failure_count_survives_stops_and_backs_off_10_then_55(self):
-        """Bunta D4 round 3: three failures with a Stop between them wait 10,
-        55 and 55 minutes; the Stop resets the pass budget, never the latch."""
-        harness = self.seat(outcome="failed")
-        obj = harness.obj
-        self.make_due(obj)
-        waits = []
-        for index in range(3):
-            obj.timer_deadline = None  # the armed timer has fired
-            obj.timer_kind = "compact"
-            obj.offline_retry_timer = False  # a Stop-driven arm, not a retry
-            if index:
-                # the timer armed at the previous floor has now fired
-                obj.compact_latch_next_attempt_at = time.time() - 1.0
-            self.assertFalse(
-                obj.attempt(expected_generation=obj.timer_generation,
-                            command="/compact", purpose="compact")
-            )
-            waits.append(obj.compact_latch_next_attempt_at - time.time())
-            # a Stop between failures: the pass budget resets, the latch does not
-            obj.offline_compact_retry_count = 0
-            obj.offline_stall_due_at = None
-            obj.last_normal_stop = time.time()
-            obj.compact_latch_due_since = time.time() - 60
-        self.assertEqual(obj.compact_latch_failure_count, 3)
-        self.assertAlmostEqual(waits[0], 600.0, delta=5.0)
-        self.assertAlmostEqual(waits[1], 3300.0, delta=5.0)
-        self.assertAlmostEqual(waits[2], 3300.0, delta=5.0)
-
-    def test_6_a_restart_keeps_the_failure_count_and_the_wait(self):
-        """The count and next_attempt_at are persisted when the failure lands."""
-        harness = self.seat(outcome="failed")
-        obj = harness.obj
-        obj._save_compact_latch = lambda: self.warm.Supervisor._save_compact_latch(obj)
-        obj._load_compact_latch = lambda: self.warm.Supervisor._load_compact_latch(obj)
-        self.make_due(obj)
-        obj.offline_retry_timer = False
-        self.assertFalse(
-            obj.attempt(expected_generation=obj.timer_generation,
-                        command="/compact", purpose="compact")
+    def test_every_new_turn_restarts_the_whole_wait(self):
+        warm = self.warm
+        fake = types.SimpleNamespace(
+            enabled=True, dirty=True, status="idle", compacting=False,
+            pid=os.getpid(), transcript_quiescence_deadline=None,
+            recovery_pending=False, cache_profile="long", cache_idle_seconds=3300,
+            cache_ttl_seconds=3600, cache_policy={"mode": "fallback"},
+            current_model=None, channel="claude-fake", timer_generation=0,
+            _read_snapshot=lambda: ({}, None),
+            _guard_log=lambda event, **fields: None,
+            _debug=lambda message: None, _write_state=lambda: None,
         )
-        floor = obj.compact_latch_next_attempt_at
-        self.assertEqual(obj.compact_latch_failure_count, 1)
-        # restart: a fresh object reads the per-session record
-        obj.compact_latch_failure_count = 0
-        obj.compact_latch_next_attempt_at = None
-        obj._load_compact_latch()
-        self.assertEqual(obj.compact_latch_failure_count, 1)
-        self.assertAlmostEqual(obj.compact_latch_next_attempt_at, floor, delta=1.0)
+        real_now, clock = warm.now, [1_000_000.0]
+        warm.now = lambda: clock[0]
+        try:
+            for turn in range(20):            # ten hours of steady work
+                clock[0] += 1800.0
+                fake.last_normal_stop, fake.timer_deadline = clock[0], None
+                warm.Supervisor.arm(fake)
+                self.assertGreater(fake.timer_deadline, clock[0] + 3000, turn)
+        finally:
+            warm.now = real_now
 
-    def test_7_a_completed_pass_resets_the_failure_count(self):
-        harness = self.seat()  # landed
-        obj = harness.obj
-        self.make_due(obj)
-        obj.compact_latch_failure_count = 2
-        obj.offline_retry_timer = False
-        self.assertTrue(
-            obj.attempt(expected_generation=obj.timer_generation,
-                        command="/compact", purpose="compact")
-        )
-        self.assertEqual(obj.compact_latch_failure_count, 0)
-        self.assertIsNone(obj.compact_latch_next_attempt_at)
+    def test_a_countdown_left_on_disk_by_the_old_code_is_never_read(self):
+        for name in ("compact_latch_arm", "compact_latch_note_failure"):
+            self.assertFalse(hasattr(self.warm, name), name)
+        for name in ("_load_compact_latch", "_save_compact_latch"):
+            self.assertFalse(hasattr(self.warm.Supervisor, name), name)
 
-    def test_8_an_early_retry_is_held_until_the_floor(self):
-        """A 60 s retry timer inside the latch floor must not run the pass."""
-        harness = self.seat()
-        obj = harness.obj
-        self.make_due(obj)
-        obj.compact_latch_failure_count = 1
-        obj.compact_latch_next_attempt_at = time.time() + 240.0
-        obj.offline_retry_timer = False
-        self.assertFalse(
-            obj.attempt(expected_generation=obj.timer_generation,
-                        command="/compact", purpose="compact")
-        )
-        self.assertEqual(obj.calls, [])
-        self.assertEqual(obj.last_gate_rejection_reason, "retry-delay")
-        self.assertAlmostEqual(
-            obj.timer_deadline, obj.compact_latch_next_attempt_at, delta=1.0
-        )
-
-    def test_9_a_long_turn_never_raises_the_stalled_alarm(self):
-        """A due pass held by a normal long turn is working, not stalled."""
-        harness = self.seat()
-        obj = harness.obj
-        self.make_due(obj)
-        obj.turn_open = True
-        obj.offline_retry_timer = False
-        obj.offline_stall_due_at = time.time() - self.warm.OFFLINE_STALL_SECONDS - 30
-        self.assertFalse(
-            obj.attempt(expected_generation=obj.timer_generation,
-                        command="/compact", purpose="compact")
-        )
-        self.assertIsNone(obj.offline_stall_due_at)
-        self.warm.Supervisor._check_offline_stall(obj)
-        self.assertEqual(obj.guard.find("offline-compact:stalled"), [])
-
-    # -- Bunta, round 4: a MANUAL run skips the wait, never the busy check ----
+    def test_a_seat_idle_past_the_window_is_due(self):
+        obj = self.used_seat(idle_age=3400.0).obj
+        due, reason = obj._offline_compact_trigger()
+        self.assertEqual((due, reason), (True, "cache-cold"))
 
     def warm_seat(self):
-        """A seat whose cache window has NOT elapsed, with no latch due."""
+        """A seat whose cache window has NOT elapsed."""
         harness = self.seat()
         obj = harness.obj
-        obj.cache_idle_seconds = 3600  # warm: the 10/55 wait is still ahead
+        obj.cache_idle_seconds = 3600  # warm: the idle wait is still ahead
         obj.last_normal_stop = time.time() - 5.0
-        obj.compact_latch_first_armed_at = time.time()
-        obj.compact_latch_due_since = None
         obj.timer_deadline = None
         return harness
 
-    def test_10_manual_runs_on_a_warm_cache_and_the_timer_still_waits(self):
+    def test_manual_runs_on_a_warm_cache_and_the_timer_still_waits(self):
         harness = self.warm_seat()
         obj = harness.obj
         # the timer-driven pass is not due yet: the policy refresh re-arms the
@@ -4805,7 +4551,7 @@ class R0077AttemptPathTests(AlarmLeakGuard):
         self.assertEqual(obj.calls[-1], (True, "manual"))
         self.assertTrue(obj.manual_flags[-1])
 
-    def test_11_the_control_trigger_is_manual_and_the_reason_says_so(self):
+    def test_the_control_trigger_is_manual_and_the_reason_says_so(self):
         harness = self.warm_seat()
         obj = harness.obj
         reply = obj._handle_control(
@@ -4815,7 +4561,7 @@ class R0077AttemptPathTests(AlarmLeakGuard):
         self.assertEqual(obj.calls[-1], (True, "manual"))
         self.assertTrue(obj.manual_flags[-1])
 
-    def test_12_manual_still_refuses_a_genuinely_busy_seat(self):
+    def test_manual_still_refuses_a_genuinely_busy_seat(self):
         """The busy read is real here, not the stubbed pass verdict."""
         with self.subTest(busy="open turn"):
             harness = self.warm_seat()
@@ -4834,7 +4580,7 @@ class R0077AttemptPathTests(AlarmLeakGuard):
             outcome, reason = self.warm.Supervisor._offline_compact_pass(obj, manual=True)
             self.assertEqual((outcome, reason), ("refused", "tool-use-open"))
 
-    def test_13_the_due_rule_takes_manual_but_never_over_a_live_turn(self):
+    def test_the_due_rule_takes_manual_but_never_over_a_live_turn(self):
         due = self.warm.offline_compact_due
         self.assertEqual(
             due(status="idle", idle_age=10, cache_idle_seconds=3300,

@@ -21,6 +21,7 @@ import tempfile
 import unittest
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[5]
 MODULE_PATH = ROOT / "all/.local/lib/dotcortex/offline_compact.py"
@@ -346,10 +347,10 @@ class PageCutTests(unittest.TestCase):
         result = self.fold(ceiling_tokens=15000, fill=0.9)
         self.assertTrue(result.report["newest_turn_in_flight"])
 
-    def test_index_fold_an_off_chain_tool_result_splits_the_pair_and_refuses(self):
-        """Bunta's MUST PROVE 3, closed strictly: a tool_result that sits OFF the
-        chain never counts as loaded, so a kept tool_use whose result is off-chain
-        refuses with page-splits-tool-pair instead of assuming the loader fetches it."""
+    def test_index_fold_drops_a_call_whose_result_is_off_chain(self):
+        """MUST PROVE 3 kept: an off-chain tool_result never counts as loaded.  The
+        page therefore leaves its call out (it stays in the index) instead of
+        refusing the whole compaction."""
         rows = [json.loads(line) for line in self.source.read_text().splitlines()]
         # The NEWEST turn stays whole (kept); make ITS tool_result off-chain.
         # rows: 44 human, 45 tool_use (toolu_0011), 46 tool_result, 47 assistant.
@@ -364,8 +365,126 @@ class PageCutTests(unittest.TestCase):
         result_row["parentUuid"] = rows[1]["uuid"]
         self.source.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
         result = self.fold(ceiling_tokens=1500, fill=0.9)
+        self.assertTrue(result.ok, result.reason)
+        self.assertTrue(result.report["tool_pairs_intact"])
+        self.assertEqual(result.report["stranded_calls_dropped"], 1)
+        out = [json.loads(line) for line in (self.dir / "fold.jsonl").read_text().splitlines()]
+        chain, _orphans = oc.main_chain(out)
+        on_chain = set(chain)
+        loaded = json.dumps([r.get("message") for r in out if r.get("uuid") in on_chain])
+        self.assertTrue(on_chain)
+        self.assertNotIn("toolu_0011", loaded)
+        # The rest of the newest turn survives the gap: prompt and final reply.
+        self.assertIn(rows[44]["uuid"], on_chain)
+        self.assertIn(rows[47]["uuid"], on_chain)
+
+    def test_index_fold_still_refuses_a_kept_result_whose_call_is_cut_away(self):
+        """The strict lock stays red where the drop does not reach: two parallel
+        calls, the first answered after the second was issued.  The kept tail
+        starts at the open call and would carry the other call's result alone."""
+        rows = [json.loads(line) for line in self.source.read_text().splitlines()]
+        use, result_row = rows[45], rows[46]
+
+        def call(base, uuid, parent, call_id, message_id):
+            row = json.loads(json.dumps(base))
+            row["uuid"], row["parentUuid"] = uuid, parent
+            row["message"]["id"] = message_id
+            row["message"]["content"][0]["id"] = call_id
+            return row
+
+        first = call(use, "par-a", rows[44]["uuid"], "toolu_par_a", "msg_par_a")
+        second = call(use, "par-b", "par-a", "toolu_par_b", "msg_par_b")
+        answer = json.loads(json.dumps(result_row))
+        answer["uuid"], answer["parentUuid"] = "par-a-result", "par-b"
+        answer["message"]["content"][0]["tool_use_id"] = "toolu_par_a"
+        rows = rows[:45] + [first, second, answer]
+        self.source.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        result = self.fold(ceiling_tokens=15000, fill=0.9)
         self.assertFalse(result.ok)
         self.assertEqual(result.reason, "page-splits-tool-pair")
+
+    startup_strategy = "index"
+
+    def startup(self, **changes):
+        """A fresh supervisor resuming self.source, before it launches anything."""
+        spec = importlib.util.spec_from_file_location(
+            "compaction_settings_startup", Path(oc.__file__).with_name("compaction_settings.py"))
+        settings = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(settings)
+        sid, project = str(uuid.uuid4()), self.dir / "projects" / "seat"
+        project.mkdir(parents=True)
+        session = project / f"{sid}.jsonl"
+        session.write_bytes(self.source.read_bytes())
+        work = self.dir / "work"
+        work.mkdir()
+        events = []
+        owner = SimpleNamespace(
+            argv=["--model", "x", "--resume", sid], enabled=True, session_override=None,
+            offline_compact_stage=None, compact_projects_dir=self.dir / "projects",
+            offline_compact_ceiling=3000, offline_compact_chars_per_token=4.0, cache_idle_seconds=3300,
+            harness_baseline=lambda: {"harness_tokens": 100}, fixed_overhead_tokens=lambda: 200,
+            _compaction_workdir=lambda: work,
+            _guard_offline=lambda stage, **f: events.append((stage, f)),
+            _guard_log=lambda event, **f: events.append((event, f)))
+        for key, value in changes.items():
+            setattr(owner, key, value)
+        before = session.read_bytes()
+        outcome = settings.startup_compact(owner, oc, strategy=self.startup_strategy)
+        self.assertEqual(session.read_bytes(), before)  # the resumed file is never changed
+        return outcome, owner, project, events
+
+    def test_startup_folds_a_large_cold_resume_before_any_turn(self):
+        outcome, owner, project, events = self.startup()
+        self.assertEqual(outcome, "compacted", events)
+        installed = project / f"{owner.session_override}.jsonl"
+        self.assertTrue(installed.is_file())
+        records = oc.load_records(installed)
+        self.assertLess(len(oc.parent_chain(records)), len(oc.parent_chain(oc.load_records(self.source))))
+        self.assertIsNone(owner.offline_compact_stage)  # later passes are not "already-running"
+
+    def test_startup_leaves_a_small_or_warm_resume_alone(self):
+        outcome, owner, project, _events = self.startup(offline_compact_ceiling=10_000_000)
+        self.assertEqual((outcome, owner.session_override), ("small", None))
+        self.assertEqual(len(list(project.glob("*.jsonl"))), 1)
+
+    def test_startup_leaves_a_seat_on_another_strategy_alone(self):
+        for strategy in ("fold", "page"):
+            self.startup_strategy = strategy
+            self.dir = Path(tempfile.mkdtemp(dir=self.dir))
+            outcome, owner, project, events = self.startup()
+            self.assertEqual((outcome, owner.session_override, events), ("not-applicable", None, []), strategy)
+            self.assertEqual(len(list(project.glob("*.jsonl"))), 1)
+
+    def test_startup_refuses_aloud_on_a_misspelt_strategy(self):
+        self.startup_strategy = None
+        outcome, owner, project, events = self.startup()
+        self.assertEqual((outcome, owner.session_override), ("failed", None))
+        self.assertEqual(events[-1], ("failed", {"at": "startup", "reason": "unknown-strategy"}))
+        self.assertEqual(len(list(project.glob("*.jsonl"))), 1)
+
+    def test_startup_failure_is_logged_and_changes_nothing(self):
+        broken = SimpleNamespace(
+            load_records=oc.load_records, parent_chain=oc.parent_chain, load_pins=lambda s: None,
+            load_facts=lambda s: None,
+            index_fold=lambda *a, **k: oc.CompactResult(False, "source-unreadable", {}))
+        sid_events = []
+        spec = importlib.util.spec_from_file_location(
+            "compaction_settings_startup_fail", Path(oc.__file__).with_name("compaction_settings.py"))
+        settings = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(settings)
+        sid, project = str(uuid.uuid4()), self.dir / "p2" / "seat"
+        project.mkdir(parents=True)
+        (project / f"{sid}.jsonl").write_bytes(self.source.read_bytes())
+        owner = SimpleNamespace(
+            argv=["--resume=" + sid], enabled=True, session_override=None, offline_compact_stage=None,
+            compact_projects_dir=self.dir / "p2", offline_compact_ceiling=3000,
+            offline_compact_chars_per_token=4.0, cache_idle_seconds=3300,
+            harness_baseline=dict, fixed_overhead_tokens=lambda: None, _compaction_workdir=lambda: self.dir,
+            _guard_offline=lambda stage, **f: sid_events.append((stage, f)), _guard_log=lambda *a, **f: None)
+        self.assertEqual(settings.startup_compact(owner, broken, strategy="index"), "failed")
+        self.assertIsNone(owner.session_override)
+        self.assertEqual(sid_events[-1], ("failed", {"at": "startup", "reason": "source-unreadable"}))
+        self.assertEqual(len(list(project.glob("*.jsonl"))), 1)
 
     def test_unknown_compaction_strategy_fails_loud_instead_of_falling_back(self):
         """Bunta's MUST FIX 2: a typo must not silently select the newest path."""

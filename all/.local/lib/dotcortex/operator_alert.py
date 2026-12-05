@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import threading
 import time
 import urllib.parse
@@ -28,6 +29,87 @@ TEST_FIXTURE_SESSIONS = frozenset({
     "123e4567-e89b-42d3-a456-426614174000",
     "123e4567-e89b-12d3-a456-426614174000",
 })
+
+
+# One line per kind of alarm: icon, title, what it means, what to do.  Each says
+# only what the event proves (Telegram 12615: no misleading alarms).
+MESSAGES = {
+    "offline-compact:over-ceiling": (
+        "\U0001F7E1", "compacting, but still over target",
+        "The compaction is going ahead. Its result is predicted to be bigger than the target.",
+        "Nothing now. If it then fails to install, a second alarm says so."),
+    "offline-compact:overhead-exceeds-ceiling": (
+        "\U0001F7E1", "compacting, but the fixed load alone is over target",
+        "The compaction is going ahead. The system prompt, tools and memory alone exceed the target.",
+        "Nothing now. Only trimming those, or a higher target, changes this."),
+    "offline-compact:failed": (
+        "\U0001F534", "compaction failed",
+        "This attempt did not complete.",
+        "Avoid messaging a large cold seat until it has compacted; ask a coordinator to look."),
+    "compaction-failed": (
+        "\U0001F534", "compaction failed",
+        "This attempt did not complete.",
+        "Ask a coordinator to look."),
+    "decider-compact-backoff": (
+        "\U0001F7E0", "compaction is backing off",
+        "Repeated attempts have not succeeded, so the seat is waiting before the next.",
+        "Ask a coordinator to look."),
+    "offline-compact:stalled": (
+        "\U0001F7E0", "compaction has not run",
+        "Something has kept holding it back.",
+        "Ask a coordinator to look."),
+    "seat-stuck-starting": (
+        "\u23F3", "still waiting for its first turn",
+        "Launched, but no turn since, so it may not take mail. This says nothing about compaction.",
+        "One message wakes it. Check its size first if you are unsure it was compacted."),
+    "channel-attach-failed": (
+        "\U0001F50C", "Telegram channel did not attach",
+        "Messages may not reach this seat.",
+        "Ask a coordinator to reconnect or relaunch it."),
+    "idle-compaction-settings-unreadable": (
+        "\u2699\uFE0F", "compaction settings unreadable",
+        "The seat's settings file could not be read.", "Ask a coordinator to fix the file."),
+    "idle-compaction-settings-missing": (
+        "\u2699\uFE0F", "compaction settings missing",
+        "The settings that switch off native compaction are absent.", "Ask a coordinator to fix the file."),
+    "native-compaction-env-conflict": (
+        "\u2699\uFE0F", "settings switch native compaction back on",
+        "A settings file conflicts with the supervisor.", "Ask a coordinator to fix the file."),
+    "exit-dialog:text-mismatch": (
+        "\U0001F7E0", "exit prompt not recognised",
+        "Nothing was answered and the seat was left running.", "Ask a coordinator to look."),
+}
+
+
+def escape(text: str) -> str:
+    return re.sub(r"([_*\[\]()~`>#+\-=|{}.!\\])", r"\\\1", str(text))
+
+
+def tokens(value) -> str:
+    return f"{round(value / 1000)}k" if isinstance(value, int) and value >= 1000 else str(value)
+
+
+def messages(label: str, event: str, fields: dict, channel: str, session: str) -> tuple[str, str]:
+    """Return the alarm as (MarkdownV2, plain text)."""
+    icon, title, meaning, action = MESSAGES.get(
+        event, ("\U0001F7E0", "needs a look", "An event this alarm has no wording for.", "Ask a coordinator to look."))
+    if fields.get("at") == "startup":
+        title += " (at launch)"
+    sizes = ""
+    if fields.get("total_reload_tokens") and fields.get("ceiling_tokens"):
+        sizes = (f"Predicted reload {tokens(fields['total_reload_tokens'])}, "
+                 f"target {tokens(fields['ceiling_tokens'])}.")
+    detail = " ".join(f"{name}={value}" for name, value in sorted(fields.items()) if value not in (None, ""))
+    raw = f"event={event}\n{detail}\nchannel {channel}\nsession {session}"
+    block = raw.replace("\\", "\\\\").replace("`", "\\`")
+    marked = [f"{icon} *{escape(label)}: {escape(title)}*", escape(meaning)]
+    plain = [f"{icon} {label}: {title}", meaning]
+    if sizes:
+        marked.append(f"\U0001F4CF {escape(sizes)}")
+        plain.append(sizes)
+    marked += [f"\U0001F449 {escape(action)}", f"```\n{block}\n```"]
+    plain += [f"\U0001F449 {action}", raw]
+    return "\n".join(marked), "\n".join(plain)
 
 
 def ledger_path() -> pathlib.Path:
@@ -69,20 +151,27 @@ def route() -> tuple[str, str] | None:
     return None
 
 
-def send(target: tuple[str, str], text: str, ledger: pathlib.Path, label: str, event: str) -> None:
+def send(target: tuple[str, str], text: str, ledger: pathlib.Path, label: str, event: str,
+         plain: str | None = None) -> None:
     """Send one alarm and ledger the outcome; never raises."""
     token, chat = target
-    outcome = "delivered"
-    try:
-        payload = urllib.parse.urlencode({"chat_id": chat, "text": text}).encode("utf-8")
+
+    def post(body: dict) -> str:
+        payload = urllib.parse.urlencode(body).encode("utf-8")
         request = urllib.request.Request(
             f"https://api.telegram.org/bot{token}/sendMessage", data=payload, method="POST"
         )
-        with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
-            if response.status != 200 or json.loads(response.read()).get("ok") is not True:
-                outcome = "rejected"
-    except Exception as error:
-        outcome = f"failed:{type(error).__name__}"
+        try:
+            with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+                ok = response.status == 200 and json.loads(response.read()).get("ok") is True
+            return "delivered" if ok else "rejected"
+        except Exception as error:
+            return f"failed:{type(error).__name__}"
+
+    outcome = post({"chat_id": chat, "text": text, "parse_mode": "MarkdownV2"})
+    # A formatting refusal must never swallow an alarm: send it again unformatted.
+    if plain is not None and outcome in ("rejected", "failed:HTTPError"):
+        outcome = post({"chat_id": chat, "text": plain})
     try:
         append(ledger, {"timestamp": time.time(), "seat": label, "event": event, "delivery": outcome})
     except OSError:
@@ -126,14 +215,7 @@ def alert(owner: object, event: str, fields: dict) -> None:
     channel = str(getattr(owner, "channel", "") or "unknown")
     channel = channel if len(channel) <= 12 else channel[:8] + "…"
     session = getattr(owner, "session_id", None) or "unknown"
-    detail = " ".join(f"{name}={value}" for name, value in sorted(fields.items()) if value not in (None, ""))
-    text = (
-        f"COMPACTION ALARM: {label}\n"
-        f"event: {event}\n"
-        f"{detail}\n"
-        f"channel {channel}, session {session}\n"
-        f"Nothing was compacted by this attempt."
-    )
+    text, plain = messages(label, event, fields, channel, session)
     ledger = ledger_path()
     append(ledger, {
         "timestamp": stamp,
@@ -160,4 +242,4 @@ def alert(owner: object, event: str, fields: dict) -> None:
     if target is None:
         append(ledger, {"timestamp": stamp, "seat": label, "event": event, "delivery": "no-route"})
         return
-    threading.Thread(target=send, args=(target, text, ledger, label, event), daemon=True).start()
+    threading.Thread(target=send, args=(target, text, ledger, label, event, plain), daemon=True).start()
