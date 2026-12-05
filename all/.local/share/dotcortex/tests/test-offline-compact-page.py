@@ -403,6 +403,8 @@ class PageCutTests(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertEqual(result.reason, "page-splits-tool-pair")
 
+    startup_strategy = "index"
+
     def startup(self, **changes):
         """A fresh supervisor resuming self.source, before it launches anything."""
         spec = importlib.util.spec_from_file_location(
@@ -427,7 +429,7 @@ class PageCutTests(unittest.TestCase):
         for key, value in changes.items():
             setattr(owner, key, value)
         before = session.read_bytes()
-        outcome = settings.startup_compact(owner, oc)
+        outcome = settings.startup_compact(owner, oc, strategy=self.startup_strategy)
         self.assertEqual(session.read_bytes(), before)  # the resumed file is never changed
         return outcome, owner, project, events
 
@@ -443,6 +445,21 @@ class PageCutTests(unittest.TestCase):
     def test_startup_leaves_a_small_or_warm_resume_alone(self):
         outcome, owner, project, _events = self.startup(offline_compact_ceiling=10_000_000)
         self.assertEqual((outcome, owner.session_override), ("small", None))
+        self.assertEqual(len(list(project.glob("*.jsonl"))), 1)
+
+    def test_startup_leaves_a_seat_on_another_strategy_alone(self):
+        for strategy in ("fold", "page"):
+            self.startup_strategy = strategy
+            self.dir = Path(tempfile.mkdtemp(dir=self.dir))
+            outcome, owner, project, events = self.startup()
+            self.assertEqual((outcome, owner.session_override, events), ("not-applicable", None, []), strategy)
+            self.assertEqual(len(list(project.glob("*.jsonl"))), 1)
+
+    def test_startup_refuses_aloud_on_a_misspelt_strategy(self):
+        self.startup_strategy = None
+        outcome, owner, project, events = self.startup()
+        self.assertEqual((outcome, owner.session_override), ("failed", None))
+        self.assertEqual(events[-1], ("failed", {"at": "startup", "reason": "unknown-strategy"}))
         self.assertEqual(len(list(project.glob("*.jsonl"))), 1)
 
     def test_startup_failure_is_logged_and_changes_nothing(self):
@@ -464,7 +481,7 @@ class PageCutTests(unittest.TestCase):
             offline_compact_chars_per_token=4.0, cache_idle_seconds=3300,
             harness_baseline=dict, fixed_overhead_tokens=lambda: None, _compaction_workdir=lambda: self.dir,
             _guard_offline=lambda stage, **f: sid_events.append((stage, f)), _guard_log=lambda *a, **f: None)
-        self.assertEqual(settings.startup_compact(owner, broken), "failed")
+        self.assertEqual(settings.startup_compact(owner, broken, strategy="index"), "failed")
         self.assertIsNone(owner.session_override)
         self.assertEqual(sid_events[-1], ("failed", {"at": "startup", "reason": "source-unreadable"}))
         self.assertEqual(len(list(project.glob("*.jsonl"))), 1)
