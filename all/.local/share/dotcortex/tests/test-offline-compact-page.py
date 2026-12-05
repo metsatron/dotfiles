@@ -346,6 +346,27 @@ class PageCutTests(unittest.TestCase):
         result = self.fold(ceiling_tokens=15000, fill=0.9)
         self.assertTrue(result.report["newest_turn_in_flight"])
 
+    def test_index_fold_an_off_chain_tool_result_splits_the_pair_and_refuses(self):
+        """Bunta's MUST PROVE 3, closed strictly: a tool_result that sits OFF the
+        chain never counts as loaded, so a kept tool_use whose result is off-chain
+        refuses with page-splits-tool-pair instead of assuming the loader fetches it."""
+        rows = [json.loads(line) for line in self.source.read_text().splitlines()]
+        # The NEWEST turn stays whole (kept); make ITS tool_result off-chain.
+        # rows: 44 human, 45 tool_use (toolu_0011), 46 tool_result, 47 assistant.
+        result_row = rows[46]
+        self.assertEqual(result_row["message"]["content"][0]["type"], "tool_result")
+        self.assertEqual(result_row["message"]["content"][0]["tool_use_id"], "toolu_0011")
+        # Take the result OFF the chain without breaking the chain walk: the leaf
+        # (rows[47]) is re-parented directly onto the tool_use (rows[45]), and the
+        # result (rows[46]) hangs off the turn-0 human.  Chain runs ...44,45,47;
+        # toolu_0011's call is on-chain, its answer is off-chain.
+        rows[47]["parentUuid"] = rows[45]["uuid"]
+        result_row["parentUuid"] = rows[1]["uuid"]
+        self.source.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        result = self.fold(ceiling_tokens=1500, fill=0.9)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "page-splits-tool-pair")
+
     def test_unknown_compaction_strategy_fails_loud_instead_of_falling_back(self):
         """Bunta's MUST FIX 2: a typo must not silently select the newest path."""
         import importlib.machinery
