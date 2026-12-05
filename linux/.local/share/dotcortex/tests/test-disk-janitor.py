@@ -98,6 +98,8 @@ class DiskJanitorTests(unittest.TestCase):
                 "DISK_JANITOR_REPOS": str(self.home / "repo"),
                 "DISK_JANITOR_PODMAN_BIN": str(self.bin / "podman"),
                 "DISK_JANITOR_ALLOW_SAME_DEVICE": "1",
+                # never the real mailcortex: tests must not mail the fleet
+                "DISK_JANITOR_MAILCORTEX_BIN": str(self.bin / "no-such-mailcortex"),
             }
         )
         return env
@@ -427,6 +429,62 @@ class DiskJanitorTests(unittest.TestCase):
         self.assertIn(str(old), manifest)
         self.assertIn("0 differences", manifest)
 
+    def test_tmp_holds_marker_keep_list_and_the_bunta_quarantine(self) -> None:
+        marked = self.make_entry(self.tmproot, "marked-dir", 10, 16)
+        (marked / ".janitor-keep").write_text("")
+        self.age_tree(marked, 10)
+        listed = self.tmproot / "listed.tar"
+        listed.write_bytes(b"t" * 32)
+        os.utime(listed, (time.time() - 10 * DAY,) * 2)
+        quarantine = self.make_entry(self.tmproot, "bunta", 30, 16)
+        loose = self.make_entry(self.tmproot, "loose", 10, 16)
+        keep = self.home / ".config/disk-janitor/keep"
+        keep.parent.mkdir(parents=True)
+        keep.write_text("# held by hand\n%s\n" % listed)
+        result = self.run_cleaner("--apply", "--skip", "worktrees", "--skip", "guix-generations")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(marked.exists())
+        self.assertTrue(listed.exists())
+        self.assertTrue(quarantine.exists(), "the Bunta 2.5 quarantine is held by name")
+        self.assertFalse(loose.exists(), "the holds must not stop ordinary sweeping")
+
+    def test_a_worktree_on_the_keep_list_is_kept(self) -> None:
+        repo = self.make_repo()
+        wt = self.add_worktree(repo, "listed-tree")
+        self.age_worktree(repo, wt, 4)
+        keep = self.home / ".config/disk-janitor/keep"
+        keep.parent.mkdir(parents=True)
+        keep.write_text(str(self.home / "worktrees") + "/listed-*\n")
+        result = self.run_cleaner("--apply", "--skip", "tmp-offload", "--skip", "guix-generations")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(wt.exists())
+
+    def test_tmp_durability_names_big_kept_work_and_mails_once(self) -> None:
+        work = self.tmproot / "lane-work"
+        work.mkdir()
+        for i in range(1001):
+            (work / ("f%d" % i)).write_text("x")
+        self.age_tree(work, 3)
+        (work / "fresh").write_text("y")
+        small = self.make_entry(self.tmproot, "small", 3, 16)
+        mail_log = self.root / "mail.log"
+        fake_mc = self.bin / "mailcortex"
+        fake_mc.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + str(mail_log) + "'\ncat >> '" + str(mail_log) + "'\n", encoding="utf-8")
+        fake_mc.chmod(0o755)
+        env = self.env()
+        env["DISK_JANITOR_MAILCORTEX_BIN"] = str(fake_mc)
+        result = subprocess.run([str(CLEANER), "--report"], env=env, text=True, capture_output=True)
+        self.assertIn(str(work), result.stdout)
+        self.assertNotIn(str(small), result.stdout.split("tmp-durability", 1)[-1])
+        self.assertFalse(mail_log.exists(), "report mode sends nothing")
+        result = subprocess.run([str(CLEANER), "--apply", "--skip", "tmp-offload", "--skip", "worktrees",
+                                 "--skip", "guix-generations"], env=env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        sent = mail_log.read_text()
+        self.assertIn("--to hermes@kikin.helm", sent)
+        self.assertIn(str(work), sent)
+        self.assertTrue(work.exists(), "the durability check never moves or removes anything")
+
     def test_tmp_offload_keeps_an_entry_holding_a_socket(self) -> None:
         import socket
         holder = self.make_entry(self.tmproot, "sock-dir", 10, 16)
@@ -483,6 +541,30 @@ class DiskJanitorTests(unittest.TestCase):
         self.assertEqual((dirty_young / "a.txt").read_text(), "changed\n")
         self.assertTrue(marked.exists())
 
+    def test_daily_run_reminds_each_lane_to_land_its_idle_worktrees(self) -> None:
+        repo = self.make_repo()
+        wt = self.add_worktree(repo, "nano-idle")
+        self.git(repo, "branch", "-m", "b/nano-idle", "nano/idle")
+        (wt / "n.txt").write_text("n\n")
+        self.git(wt, "add", "n.txt")
+        self.git(wt, "commit", "-q", "-m", "unlanded")
+        self.age_worktree(repo, wt, 2)
+        mail_log = self.root / "mail.log"
+        fake_mc = self.bin / "mailcortex-fake"
+        fake_mc.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + str(mail_log) + "'\ncat >> '" + str(mail_log) + "'\n", encoding="utf-8")
+        fake_mc.chmod(0o755)
+        env = self.env()
+        env["DISK_JANITOR_MAILCORTEX_BIN"] = str(fake_mc)
+        args = [str(CLEANER), "--apply", "--skip", "tmp-offload", "--skip", "tmp-durability", "--skip", "guix-generations"]
+        subprocess.run(args, env=env, text=True, capture_output=True)
+        self.assertFalse(mail_log.exists(), "only the daily --always run reminds")
+        result = subprocess.run(args + ["--always"], env=env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        sent = mail_log.read_text()
+        self.assertIn("--to nano@kikin.helm", sent)
+        self.assertIn("nano-idle: 1 commit(s) not on master", sent)
+        self.assertTrue(wt.exists(), "a 2-day-idle unlanded tree is reminded, not moved")
+
     def test_a_merged_tree_with_uncommitted_work_is_moved_not_removed(self) -> None:
         repo = self.make_repo()
         wt = self.add_worktree(repo, "merged-dirty")
@@ -537,7 +619,7 @@ class DiskJanitorTests(unittest.TestCase):
             "SHELL=/bin/sh\n"
             "PATH=%s\n"
             "40 4 * * * test-user umask 077; mkdir -p %s && HOME=%s PATH=%s flock -n %s/run.lock %s --apply --always >>%s/cron.log 2>&1\n"
-            "25 * * * * test-user umask 077; mkdir -p %s && HOME=%s PATH=%s flock -n %s/run.lock %s --apply --min-free-gb 15 >>%s/cron.log 2>&1\n"
+            "25 * * * * test-user umask 077; mkdir -p %s && HOME=%s PATH=%s flock -n %s/run.lock %s --apply --min-free-gb 15 --skip guix-generations >>%s/cron.log 2>&1\n"
             % (cron_path, state_dir, self.home, cron_path, state_dir, CLEANER, state_dir,
                state_dir, self.home, cron_path, state_dir, CLEANER, state_dir)
         )
