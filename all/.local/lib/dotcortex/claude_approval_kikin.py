@@ -3021,6 +3021,34 @@ def _morning_queue_path():
     return Path(os.environ.get('SO_APPROVAL_MORNING_QUEUE') or Path.home() / '.local/state/dotcortex/approval-morning-queue.jsonl')
 
 
+def _queue_heal(fd, path):
+    """Set aside a last line that a full disk or a kill cut off. The caller holds
+    the exclusive lock. That append never returned, so nothing acted on it: the
+    bytes are saved beside the queue, then dropped. On 2026-12-05 one such line
+    made the whole queue unreadable for fifteen hours. Damage anywhere else stays
+    fatal, because skipping a row could revive an older revision of an approval."""
+    size = os.fstat(fd).st_size
+    if not size or os.pread(fd, 1, size - 1) == b'\n':
+        return
+    # Even a tail that parses goes: its writer was cut before the newline and
+    # raised, so adopting it could make a failed approval live (Bunta's review).
+    data = os.pread(fd, size, 0)
+    cut = data.rfind(b'\n') + 1
+    aside = path.with_name(f'{path.name}.torn-{secrets.token_hex(6)}')
+    descriptor = os.open(aside, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(descriptor, 'wb') as handle:
+            handle.write(data[cut:])
+            handle.flush()
+            os.fsync(handle.fileno())
+    except OSError:
+        aside.unlink()
+        raise
+    os.ftruncate(fd, cut)
+    os.fsync(fd)
+    _guard_warning('queue-torn-line-set-aside')
+
+
 @contextlib.contextmanager
 def _morning_queue_file():
     path = _morning_queue_path()
@@ -3054,6 +3082,7 @@ def _morning_queue_file():
                 os.close(fd)
                 fd = None
                 continue
+            _queue_heal(fd, path)
             file = os.fdopen(fd, 'a+', encoding='utf-8')
             fd = None
             try:
@@ -3313,11 +3342,29 @@ def _queue_compact(file, threshold=None):
 
 
 def _queue_append(file, item):
+    _queue_append_many(file, item)
+
+
+def _queue_append_many(file, *items):
+    """Records that must land together go in one write: a failure rolls back all
+    of them, so no half of a transaction is left to be read as the whole."""
     file.seek(0, 2)
-    item['revision'] = item.get('revision', 0) + 1
-    file.write(json.dumps(item, ensure_ascii=True, separators=(',', ':')) + '\n')
+    lines = []
+    for item in items:
+        item['revision'] = item.get('revision', 0) + 1
+        lines.append(json.dumps(item, ensure_ascii=True, separators=(',', ':')) + '\n')
+    data = memoryview(''.join(lines).encode('ascii'))
     file.flush()
-    os.fsync(file.fileno())
+    fd = file.fileno()
+    before = os.fstat(fd).st_size
+    try:
+        while data:
+            data = data[os.write(fd, data):]
+        os.fsync(fd)
+    except OSError:
+        # Unbuffered on purpose: nothing can be flushed again after the rollback.
+        os.ftruncate(fd, before)
+        raise
 
 
 def _queue_git(repo, *args):
@@ -3601,7 +3648,7 @@ def _queue_intent(item_id, text):
         for key in ('approved_by','approved_at','approved_request_sha','confirmation','confirmed_at'):
             target.pop(key,None)
         item.update(status='obsolete',intent=intent,merged_into=target['id'],resolution='deduplicated into '+target['id'],resolved_at=_utc())
-        _queue_append(file,target);_queue_append(file,item)
+        _queue_append_many(file,target,item)
         return True
 
 
