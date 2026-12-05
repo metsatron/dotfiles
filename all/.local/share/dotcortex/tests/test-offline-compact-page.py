@@ -21,6 +21,7 @@ import tempfile
 import unittest
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[5]
 MODULE_PATH = ROOT / "all/.local/lib/dotcortex/offline_compact.py"
@@ -401,6 +402,89 @@ class PageCutTests(unittest.TestCase):
         result = self.fold(ceiling_tokens=15000, fill=0.9)
         self.assertFalse(result.ok)
         self.assertEqual(result.reason, "page-splits-tool-pair")
+
+    startup_strategy = "index"
+
+    def startup(self, **changes):
+        """A fresh supervisor resuming self.source, before it launches anything."""
+        spec = importlib.util.spec_from_file_location(
+            "compaction_settings_startup", Path(oc.__file__).with_name("compaction_settings.py"))
+        settings = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(settings)
+        sid, project = str(uuid.uuid4()), self.dir / "projects" / "seat"
+        project.mkdir(parents=True)
+        session = project / f"{sid}.jsonl"
+        session.write_bytes(self.source.read_bytes())
+        work = self.dir / "work"
+        work.mkdir()
+        events = []
+        owner = SimpleNamespace(
+            argv=["--model", "x", "--resume", sid], enabled=True, session_override=None,
+            offline_compact_stage=None, compact_projects_dir=self.dir / "projects",
+            offline_compact_ceiling=3000, offline_compact_chars_per_token=4.0, cache_idle_seconds=3300,
+            harness_baseline=lambda: {"harness_tokens": 100}, fixed_overhead_tokens=lambda: 200,
+            _compaction_workdir=lambda: work,
+            _guard_offline=lambda stage, **f: events.append((stage, f)),
+            _guard_log=lambda event, **f: events.append((event, f)))
+        for key, value in changes.items():
+            setattr(owner, key, value)
+        before = session.read_bytes()
+        outcome = settings.startup_compact(owner, oc, strategy=self.startup_strategy)
+        self.assertEqual(session.read_bytes(), before)  # the resumed file is never changed
+        return outcome, owner, project, events
+
+    def test_startup_folds_a_large_cold_resume_before_any_turn(self):
+        outcome, owner, project, events = self.startup()
+        self.assertEqual(outcome, "compacted", events)
+        installed = project / f"{owner.session_override}.jsonl"
+        self.assertTrue(installed.is_file())
+        records = oc.load_records(installed)
+        self.assertLess(len(oc.parent_chain(records)), len(oc.parent_chain(oc.load_records(self.source))))
+        self.assertIsNone(owner.offline_compact_stage)  # later passes are not "already-running"
+
+    def test_startup_leaves_a_small_or_warm_resume_alone(self):
+        outcome, owner, project, _events = self.startup(offline_compact_ceiling=10_000_000)
+        self.assertEqual((outcome, owner.session_override), ("small", None))
+        self.assertEqual(len(list(project.glob("*.jsonl"))), 1)
+
+    def test_startup_leaves_a_seat_on_another_strategy_alone(self):
+        for strategy in ("fold", "page"):
+            self.startup_strategy = strategy
+            self.dir = Path(tempfile.mkdtemp(dir=self.dir))
+            outcome, owner, project, events = self.startup()
+            self.assertEqual((outcome, owner.session_override, events), ("not-applicable", None, []), strategy)
+            self.assertEqual(len(list(project.glob("*.jsonl"))), 1)
+
+    def test_startup_refuses_aloud_on_a_misspelt_strategy(self):
+        self.startup_strategy = None
+        outcome, owner, project, events = self.startup()
+        self.assertEqual((outcome, owner.session_override), ("failed", None))
+        self.assertEqual(events[-1], ("failed", {"at": "startup", "reason": "unknown-strategy"}))
+        self.assertEqual(len(list(project.glob("*.jsonl"))), 1)
+
+    def test_startup_failure_is_logged_and_changes_nothing(self):
+        broken = SimpleNamespace(
+            load_records=oc.load_records, parent_chain=oc.parent_chain, load_pins=lambda s: None,
+            load_facts=lambda s: None,
+            index_fold=lambda *a, **k: oc.CompactResult(False, "source-unreadable", {}))
+        sid_events = []
+        spec = importlib.util.spec_from_file_location(
+            "compaction_settings_startup_fail", Path(oc.__file__).with_name("compaction_settings.py"))
+        settings = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(settings)
+        sid, project = str(uuid.uuid4()), self.dir / "p2" / "seat"
+        project.mkdir(parents=True)
+        (project / f"{sid}.jsonl").write_bytes(self.source.read_bytes())
+        owner = SimpleNamespace(
+            argv=["--resume=" + sid], enabled=True, session_override=None, offline_compact_stage=None,
+            compact_projects_dir=self.dir / "p2", offline_compact_ceiling=3000,
+            offline_compact_chars_per_token=4.0, cache_idle_seconds=3300,
+            harness_baseline=dict, fixed_overhead_tokens=lambda: None, _compaction_workdir=lambda: self.dir,
+            _guard_offline=lambda stage, **f: sid_events.append((stage, f)), _guard_log=lambda *a, **f: None)
+        self.assertEqual(settings.startup_compact(owner, broken, strategy="index"), "failed")
+        self.assertIsNone(owner.session_override)
+        self.assertEqual(sid_events[-1], ("failed", {"at": "startup", "reason": "source-unreadable"}))
+        self.assertEqual(len(list(project.glob("*.jsonl"))), 1)
 
     def test_unknown_compaction_strategy_fails_loud_instead_of_falling_back(self):
         """Bunta's MUST FIX 2: a typo must not silently select the newest path."""
