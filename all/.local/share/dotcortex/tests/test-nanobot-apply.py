@@ -366,4 +366,38 @@ class ApplyTest(unittest.TestCase):
         self.assertIn("agent/autocompact.py.orig",result.stderr)
         self.assertEqual(self.snapshot(),before)
 
+    def test_banned_medium_preset_is_dropped_and_legit_local_preset_kept(self):
+        config=json.loads(self.config.read_text())
+        config["modelPresets"]["mistral-studio"]=dict(model="mistral-medium-latest",provider="mistral")
+        config["modelPresets"]["neuralwatt-glm"]=dict(model="glm-5.2",provider="neuralwatt")
+        self.config.write_text(json.dumps(config))
+        result=self.run_apply()
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        merged=json.loads(self.config.read_text())
+        self.assertNotIn("mistral-studio",merged["modelPresets"])
+        self.assertEqual(merged["modelPresets"]["neuralwatt-glm"],dict(model="glm-5.2",provider="neuralwatt"))
+        self.assertEqual(merged["agents"]["defaults"]["modelPreset"],"chosen")
+        self.assertIn("mistral-studio",result.stderr)
+        self.assertIn("mistral-medium-3.5",result.stderr)
+
+    def test_devstral_alias_preset_is_dropped(self):
+        config=json.loads(self.config.read_text())
+        config["modelPresets"]["dev"]=dict(model="devstral-latest",provider="mistral")
+        self.config.write_text(json.dumps(config))
+        result=self.run_apply()
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        merged=json.loads(self.config.read_text())
+        self.assertNotIn("dev",merged["modelPresets"])
+        self.assertIn("'dev'",result.stderr)
+
+    def test_refused_default_preset_fails_loud_and_publishes_nothing(self):
+        config=json.loads(self.config.read_text())
+        config["modelPresets"]["mistral-medium"]=dict(model="mistral-medium-latest",provider="mistral")
+        config["agents"]["defaults"]["modelPreset"]="mistral-medium"
+        self.config.write_text(json.dumps(config))
+        before=self.snapshot();result=self.run_apply()
+        self.assertNotEqual(result.returncode,0,result.stdout+result.stderr)
+        self.assertIn("refused",(result.stderr or "").lower())
+        self.assertEqual(self.snapshot(),before)
+
 if __name__ == "__main__":unittest.main()
