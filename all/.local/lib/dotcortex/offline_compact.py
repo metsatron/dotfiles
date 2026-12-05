@@ -4382,10 +4382,12 @@ def index_fold(
             if isinstance(part, dict) and part.get("type") == "tool_result":
                 last_results.add(part.get("tool_use_id"))
     tail_record = records[turns[last]["members"][-1]]
-    last_in_flight = bool(last_uses - last_results) or not (
-        tail_record.get("type") == "assistant" and is_conversation_record(tail_record)
-        or any(records[q].get("type") == "assistant" and is_conversation_record(records[q])
-               for q in turns[last]["members"][-3:]))
+    # In flight = a tool call still waiting for its result, or no assistant
+    # record at all since the prompt.  A turn closed by an ANSWERED tool call
+    # is finished: Telegram and MailCortex seats end every turn on a reply
+    # tool, with no closing text after it (Bunta's review, MUST FIX 1).
+    last_in_flight = bool(last_uses - last_results) or not any(
+        records[q].get("type") == "assistant" for q in turns[last]["members"])
     report["newest_turn_in_flight"] = last_in_flight
     # An in-flight newest turn keeps its conversation plus only its unanswered
     # TAIL: from the first record of the assistant message that holds an
@@ -4410,11 +4412,28 @@ def index_fold(
                 start -= 1
             in_flight_tail = members[start:]
     report["in_flight_tail_records"] = len(in_flight_tail)
+    # A FINISHED turn with no closing text (a reply-tool seat) keeps its
+    # closing answered tool exchange, so the resumed chain ends on the agent's
+    # reply, never on a bare prompt (Bunta's review, MUST FIX 1).
+    if not last_in_flight and not any(
+            records[q].get("type") == "assistant" and is_conversation_record(records[q])
+            for q in turns[last]["members"]):
+        members = turns[last]["members"]
+        k = max((k for k, q in enumerate(members) if records[q].get("type") == "assistant"), default=None)
+        if k is not None:
+            closing_id = (records[members[k]].get("message") or {}).get("id")
+            start = k
+            while start > 0 and closing_id and (records[members[start - 1]].get("message") or {}).get("id") == closing_id:
+                start -= 1
+            in_flight_tail = members[start:]
+    keep_last_tail = bool(in_flight_tail)
+    report["closing_tail_records"] = 0 if last_in_flight else len(in_flight_tail)
+
+    in_flight_keep = set(in_flight_tail) | set(turns[last]["conv"]) if keep_last_tail else set()
 
     def turn_records(i):
-        if i == last and last_in_flight:
-            tail = set(in_flight_tail)
-            return [q for q in turns[i]["members"] if q in tail or q in set(turns[i]["conv"])]
+        if i == last and keep_last_tail:
+            return [q for q in turns[i]["members"] if q in in_flight_keep]
         return turns[i]["conv"]
 
     def cost(turn_indexes) -> float:
@@ -4531,7 +4550,7 @@ def index_fold(
 
     # Re-chain the kept records; one message.id per turn for the agent's text.
     turn_of = {p: i for i in kept_turn_indexes for p in turns[i]["conv"]}
-    whole_last = set(in_flight_tail) if last_in_flight else set()
+    whole_last = set(in_flight_tail) if keep_last_tail else set()
     new_parent, new_message_id = {}, {}
     previous = note_id
     for p in kept:
@@ -4594,7 +4613,7 @@ def index_fold(
     # Small system/attachment records hanging off a kept record load with it
     # (turn durations, hook receipts); no MESSAGE may load beyond the kept set.
     last_turn_deps = {records[q].get("uuid") for q in _context_dependencies(
-        records, positions_by_uuid, tuple(turns[last]["members"]))} if last_in_flight else set()
+        records, positions_by_uuid, tuple(turns[last]["members"]))} if keep_last_tail else set()
     extra_messages = [check[p].get("uuid") for p in out_loaded
                       if check[p].get("uuid") not in expected | last_turn_deps
                       and check[p].get("type") in ("user", "assistant")]

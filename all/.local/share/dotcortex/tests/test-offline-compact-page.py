@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -310,6 +311,61 @@ class PageCutTests(unittest.TestCase):
         self.assertEqual(result.report["human_relocation_missing"], [])
         self.assertEqual(result.report["human_relocation_mismatch"], [])
         self.assertTrue(result.report["identity_preserved"])
+
+    def end_on_answered_reply_tool(self):
+        """Bunta's MUST FIX 1: a Telegram/MailCortex turn ends with an answered reply TOOL call."""
+        rows = [json.loads(line) for line in self.source.read_text().splitlines()]
+        rows = rows[:-1]  # drop the closing assistant text of the newest turn
+        previous = rows[-1]["uuid"]
+        for kind, content in (
+            ("assistant", [{"type": "tool_use", "id": "toolu_reply", "name": "mcp__plugin_telegram_telegram__reply",
+                            "input": {"chat_id": "1", "text": "done"}}]),
+            ("user", [{"type": "tool_result", "tool_use_id": "toolu_reply", "content": "sent (id: 1)"}]),
+        ):
+            uid = str(uuid.uuid4())
+            rows.append({"type": kind, "uuid": uid, "parentUuid": previous, "sessionId": SESSION,
+                         "timestamp": "2026-12-04T01:00:00Z", "message": {"role": kind, "content": content}})
+            previous = uid
+        self.source.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+    def test_index_fold_a_turn_closed_by_an_answered_reply_tool_is_not_in_flight(self):
+        self.end_on_answered_reply_tool()
+        result = self.fold(ceiling_tokens=15000, fill=0.9)
+        self.assertTrue(result.ok, result.reason)
+        self.assertFalse(result.report["newest_turn_in_flight"])
+        # it still ends on the agent's answered reply, never on the bare prompt
+        self.assertEqual(result.report["closing_tail_records"], 2)
+        tail = self.resume_order(self.dir / "fold.jsonl")[-2:]
+        self.assertEqual(tail[0]["message"]["content"][0]["id"], "toolu_reply")
+        self.assertEqual(tail[1]["message"]["content"][0]["tool_use_id"], "toolu_reply")
+
+    def test_index_fold_an_unanswered_tool_call_is_still_in_flight(self):
+        rows = [json.loads(line) for line in self.source.read_text().splitlines()]
+        rows = rows[:-2]  # the newest turn stops at its tool_use: no result yet
+        self.source.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        result = self.fold(ceiling_tokens=15000, fill=0.9)
+        self.assertTrue(result.report["newest_turn_in_flight"])
+
+    def test_unknown_compaction_strategy_fails_loud_instead_of_falling_back(self):
+        """Bunta's MUST FIX 2: a typo must not silently select the newest path."""
+        import importlib.machinery
+        warm_path = MODULE_PATH.parents[2] / "bin" / "claude-warm"
+        old = os.environ.get("CLAUDE_IDLE_COMPACT_STRATEGY")
+        try:
+            for raw, expected in (("indx", None), ("", "index"), ("Fold", "fold"), ("page", "page")):
+                os.environ["CLAUDE_IDLE_COMPACT_STRATEGY"] = raw
+                loader = importlib.machinery.SourceFileLoader("claude_warm_strategy_%s" % (raw or "empty"), str(warm_path))
+                spec = importlib.util.spec_from_loader(loader.name, loader)
+                warm = importlib.util.module_from_spec(spec)
+                loader.exec_module(warm)
+                self.assertEqual(warm.OFFLINE_COMPACT_STRATEGY, expected, raw)
+                if expected is None:
+                    self.assertIn("indx", warm.OFFLINE_COMPACT_STRATEGY_ERROR)
+        finally:
+            if old is None:
+                os.environ.pop("CLAUDE_IDLE_COMPACT_STRATEGY", None)
+            else:
+                os.environ["CLAUDE_IDLE_COMPACT_STRATEGY"] = old
 
     def test_refuses_existing_output_and_symlinked_source(self):
         (self.dir / "out.jsonl").write_text("")
