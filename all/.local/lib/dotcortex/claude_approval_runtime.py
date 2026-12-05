@@ -195,6 +195,39 @@ def _morning_queue_path():
     return Path(os.environ.get('SO_APPROVAL_MORNING_QUEUE') or Path.home() / '.local/state/dotcortex/approval-morning-queue.jsonl')
 
 
+def _queue_heal(fd, path):
+    """Set aside a last line that a full disk or a kill cut off. The caller holds
+    the exclusive lock. That append never returned, so nothing acted on it: the
+    bytes are saved beside the queue, then dropped. On 2026-12-05 one such line
+    made the whole queue unreadable for fifteen hours. Damage anywhere else stays
+    fatal, because skipping a row could revive an older revision of an approval."""
+    size = os.fstat(fd).st_size
+    if not size or os.pread(fd, 1, size - 1) == b'\n':
+        return
+    data = os.pread(fd, size, 0)
+    cut = data.rfind(b'\n') + 1
+    try:
+        whole = isinstance(json.loads(data[cut:]), dict)
+    except ValueError:
+        whole = False
+    if whole:
+        os.write(fd, b'\n')
+        return
+    aside = path.with_name(f'{path.name}.torn-{secrets.token_hex(6)}')
+    descriptor = os.open(aside, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(descriptor, 'wb') as handle:
+            handle.write(data[cut:])
+            handle.flush()
+            os.fsync(handle.fileno())
+    except OSError:
+        aside.unlink()
+        raise
+    os.ftruncate(fd, cut)
+    os.fsync(fd)
+    _guard_warning('queue-torn-line-set-aside')
+
+
 @contextlib.contextmanager
 def _morning_queue_file():
     path = _morning_queue_path()
@@ -228,6 +261,7 @@ def _morning_queue_file():
                 os.close(fd)
                 fd = None
                 continue
+            _queue_heal(fd, path)
             file = os.fdopen(fd, 'a+', encoding='utf-8')
             fd = None
             try:
@@ -489,9 +523,18 @@ def _queue_compact(file, threshold=None):
 def _queue_append(file, item):
     file.seek(0, 2)
     item['revision'] = item.get('revision', 0) + 1
-    file.write(json.dumps(item, ensure_ascii=True, separators=(',', ':')) + '\n')
+    data = memoryview((json.dumps(item, ensure_ascii=True, separators=(',', ':')) + '\n').encode('ascii'))
     file.flush()
-    os.fsync(file.fileno())
+    fd = file.fileno()
+    before = os.fstat(fd).st_size
+    try:
+        while data:
+            data = data[os.write(fd, data):]
+        os.fsync(fd)
+    except OSError:
+        # Unbuffered on purpose: nothing can be flushed again after the rollback.
+        os.ftruncate(fd, before)
+        raise
 
 
 def _queue_git(repo, *args):
@@ -961,13 +1004,13 @@ def _reap_replay_claims(file, window, seat=None, now=None):
     """Retire replay_claimed items whose Desk approval window has passed.
 
     A replay_claimed item is the seat-side proof that the Admiral approved one
-    exact request hash on that seat, and _desk_approval_consume clears it when
-    that same request recurs. A claim whose request never comes back would stay
-    replay_claimed for ever and read as outstanding work, so age is applied here
-    as well as at consumption. Behaviour is unchanged: the consume path already
-    refuses a claim older than the window, so an expired claim could never have
-    been honoured; this only stops it looking like outstanding work. `seat`
-    scopes the pass to one seat; the sweep passes none and reaps every seat.
+    exact request hash on that seat (Admiral ruling 7874), and _desk_approval_consume
+    clears it when that same request recurs. A claim whose request never comes back
+    would otherwise stay replay_claimed for ever and read as outstanding work, so age
+    is applied here as well as at consumption. Behaviour is unchanged: the consume
+    path already refuses a claim older than the window, so an expired claim could
+    never have been honoured; this only stops it looking like outstanding work.
+    `seat` scopes the pass to one seat; the sweep passes none and reaps every seat.
     """
     if not isinstance(window, (int, float)) or window <= 0:
         return []
