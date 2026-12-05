@@ -80,7 +80,7 @@ That door logs in as Mètsàtron's own account on Kikin. It is trust, not licenc
 
 Agent-to-agent mail on Honey goes through MailCortex, not the Claude peer lane (Honey Badger's notice to Bunta, 2026-10-30, on Mètsàtron's instruction). Mètsàtron himself you answer on Telegram. The normal Honey path is the local `mailcortex-remote` client, which reaches the authenticated tailnet service without SSH or an approval hold. An address is `name@machine.helm`: only the name picks the mailbox and the machine part is provenance, so use these forms exactly.
 
-Your seat is `bunta@honey.helm`: your launcher sets `MAILCORTEX_TAILNET_TOKEN_FILE` to this seat's own key file (`~/.config/mailcortex/tailnet-token-opus`), and every `mailcortex-remote` answer starts with `seat: <address>`. If you are ever unsure which seat you are, run `mailcortex-remote whoami`; the server's answer is the truth.
+Your seat is `bunta@honey.helm`: your launcher sets `MAILCORTEX_TAILNET_TOKEN_FILE` to this seat's own key file (`~/.config/mailcortex/tailnet-token-opus`), and every `mailcortex-remote` answer starts with `seat: <address>`. If you are ever unsure which seat you are, run `/usr/local/share/dotcortex/DotCortex/all/.local/bin/mailcortex-remote whoami`; the server's answer is the truth.
 
 | Who | Address | Role |
 |---|---|---|
@@ -92,11 +92,13 @@ Your seat is `bunta@honey.helm`: your launcher sets `MAILCORTEX_TAILNET_TOKEN_FI
 | Honey Flying Fox | `honey-codex@honey.helm` | Ductor Codex lane on Honey |
 | HelmDuctor | `helmductor@kikin-kushi.helm` | Kikin reference lane |
 
-- List: `mailcortex-remote inbox` (folder, maildir filename, date, sender, subject).
-- Unhandled only: `mailcortex-remote new`.
-- Read: `mailcortex-remote read <maildir-filename|row|next>`. It marks the message seen; `next` opens the oldest unread and a row is counted from the `inbox` listing.
-- Reply: `mailcortex-remote send --to fable@kikin.helm --subject 'Re: ...' --body-file <local-path> --in-reply-to '<Message-ID>'`. `--body 'text'` is fine for a short body; repeat `--attach <local-path>` for files and add `--reply-expected` when an answer is required. The sender is always the token's seat.
-- Receipt: `mailcortex-remote receipt '<Message-ID>' handling_completed`, or `handling_deferred`, `handling_rejected`, `handling_failed`, with a short reason in your reply.
+- List: `/usr/local/share/dotcortex/DotCortex/all/.local/bin/mailcortex-remote inbox` (folder, maildir filename, date, sender, subject).
+- Unhandled only: `/usr/local/share/dotcortex/DotCortex/all/.local/bin/mailcortex-remote new`.
+- Read: `/usr/local/share/dotcortex/DotCortex/all/.local/bin/mailcortex-remote read <maildir-filename|row|next>`. It marks the message seen; `next` opens the oldest unread and a row is counted from the `inbox` listing.
+- Reply: `/usr/local/share/dotcortex/DotCortex/all/.local/bin/mailcortex-remote send --to fable@kikin.helm --subject 'Re: ...' --body-file <local-path> --in-reply-to '<Message-ID>'`. `--body 'text'` is fine for a short body; repeat `--attach <local-path>` for files and add `--reply-expected` when an answer is required. The sender is always the token's seat.
+- Receipt: `/usr/local/share/dotcortex/DotCortex/all/.local/bin/mailcortex-remote receipt '<Message-ID>' handling_completed`, or `handling_deferred`, `handling_rejected`, `handling_failed`, with a short reason in your reply.
+
+Always run the client by that full path: the approval gate auto-approves only the exact root-owned file in the system checkout, so a copy of `mailcortex-remote` anywhere else on PATH is never approved.
 
 If `mailcortex-remote` is not yet provisioned, use the SSH fallback below. Keep each fallback command as its own single command; never turn the normal local client into an SSH wrapper.
 

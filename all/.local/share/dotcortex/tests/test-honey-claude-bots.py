@@ -219,7 +219,7 @@ class LauncherTests(AlarmLeakGuard):
             # R-0094: the mail section names this seat's own address and the whoami check.
             self.assertIn(f"Your seat is `{seats[bot]}`", text)
             self.assertIn(f"tailnet-token-{bot}", text)
-            self.assertIn("run `mailcortex-remote whoami`; the server's answer is the truth", text)
+            self.assertIn("run `/usr/local/share/dotcortex/DotCortex/all/.local/bin/mailcortex-remote whoami`; the server's answer is the truth", text)
 
     def test_plain_run_has_no_channel(self):
         box = Home()
