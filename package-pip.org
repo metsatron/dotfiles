@@ -284,7 +284,45 @@ repeatable observed endpoint/model transition; weaker evidence cannot arm it.
 Apply stages the pinned pristine source and complete seam series before any live
 mutation. Existing config selections/private values are preserved, and native
 profiles and state remain Dream/operator-owned; apply does not onboard/refresh.
-Health checks the local managed-byte manifest without downloading or installing.
+Health checks the local managed-byte manifest without downloading or installing,
+and reports a half-applied tree as an incomplete package file set rather than as
+a stale manifest: the stamp records the pinned inventory, so the diagnosis names
+the actual damage.
+
+A pinned runtime whose base is already pristine no longer reinstalls when only
+seam bytes drift: apply adopts the staged series in place, so a managed-file
+change cannot pull the dependency graph with it. =--reinstall= forces the pinned
+uv install for a deliberate refresh, and that install runs without =--upgrade=
+under a whole-package snapshot: if it fails, or does not produce the complete
+pinned file set, the previous package tree and its distribution metadata are
+restored byte-for-byte and the stamp is left untouched. Dependencies are the one
+thing that is not rolled back: uv may already have changed them before it failed,
+and this tool neither records nor restores the dependency graph. The stamp names
+how the tree was produced (=patch-only=, =in-place=, =install= or =verified=), and
+apply refuses to write it while any package file is still missing or drifted.
+
+The managed set is derived from the configured series, not kept by hand: a file
+is managed exactly when some configured patch touches it, so a lane that adds or
+retires a patch changes the managed set by construction and cannot silently
+unmanage another lane's file. Drift on a file no configured patch manages is
+refused with the path named rather than overwritten, because an unexplained
+modification is its owner's decision; the message says so, and says the file may
+also be a leftover of an interrupted run. Only absence is repaired: a missing
+package file, or missing distribution metadata, both of which the pinned release
+restores. A full run refuses, and so does =--reinstall=.
+
+Losing the installed distribution's =RECORD= is not a licence to overwrite. With
+no entries to compare against, the unpacked pinned release becomes the reference:
+a file that disagrees with it, or that the release does not contain at all, is
+named and refused, and the repair proceeds only when everything present matches.
+The installed tree is read again immediately before the installer runs, so a file
+that appears in the window between preflight and uv is refused rather than
+overwritten. =SIGTERM= is turned into an exception for the duration of the live
+changes, because it otherwise ends the interpreter without unwinding the journal,
+and a terminated apply would leave a half-written tree behind. The first signal
+starts the rollback and every later one is ignored while it runs, so a second
+signal cannot interrupt the restore; the run says it is rolling back before it
+starts and claims success only afterwards, and only for what the journal covers.
 
 The existing idle-prompt patch also bounds provider retry waits to 30 seconds
 including the upstream buffer. A longer or non-finite wait returns the original
@@ -2733,12 +2771,13 @@ if __name__ == "__main__":
 set -euo pipefail
 case "${1:-}" in
     -h|--help)
-        echo 'Usage: nanobot-apply [--check|--patch-only]'
+        echo 'Usage: nanobot-apply [--check|--patch-only|--reinstall]'
         echo 'Preflight pinned source and all seams before repair; --check reads local drift only.'
         echo '--patch-only adopts a new staged series over a verified pinned base without uv reinstall.'
+        echo '--reinstall forces the pinned uv reinstall even when the base is already pristine.'
         echo 'NANOBOT_SOURCE_ARCHIVE supplies the pinned source archive for offline apply.'
         exit 0 ;;
-    ''|--check|--patch-only) [ "$#" -le 1 ] || exit 2 ;;
+    ''|--check|--patch-only|--reinstall) [ "$#" -le 1 ] || exit 2 ;;
     *) echo 'nanobot-apply: unknown argument' >&2; exit 2 ;;
 esac
 export PYTHONDONTWRITEBYTECODE=1
@@ -2746,6 +2785,8 @@ export UV_LINK_MODE="${UV_LINK_MODE:-copy}"
 export PATH="$HOME/.local/bin:$PATH"
 python3 - "${1:-}" <<'PY'
 import ast
+import base64
+import csv
 from email.parser import BytesParser
 import hashlib
 import io
@@ -2754,6 +2795,7 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -2777,13 +2819,16 @@ patches = [Path(os.environ.get(key, str(patch_root / name))).expanduser() for ke
     ("NANOBOT_TOOL_PATCH", "nanobot-tool-isolation.patch"),
     ("NANOBOT_IDLE_PROMPT_PATCH", "nanobot-idle-prompt.patch"),
     ("NANOBOT_MISTRAL_PATCH", "nanobot-mistral-compat.patch"),
+    ("NANOBOT_MODEL_PICKER_PATCH", "nanobot-model-picker.patch"),
+    ("NANOBOT_REPLY_SUPPRESSION_PATCH", "nanobot-reply-suppression.patch"),
 )]
 seam = Path(os.environ.get("NANOBOT_SEARCH_ISOLATION", str(patch_root / "nanobot-search-isolation.py"))).expanduser()
 stamp = venv / ".dotcortex-runtime-patches.sha256"
-managed = ("agent/autocompact.py", "channels/telegram/runtime.py", "agent/tools/execution.py",
-           "agent/tools/registry.py", "agent/loop.py", "cli/gateway_runtime.py",
-           "providers/base.py", "providers/factory.py", "providers/openai_compat_provider.py",
-           "agent/tools/search_isolation.py")
+SEAM = "agent/tools/search_isolation.py"
+# Derived from the configured patch series once the inputs are read: a file is
+# managed exactly when some configured patch touches it. A hand-kept tuple in a
+# shared tree is how two lanes silently unmanage each other.
+managed = ()
 
 def fail(message):
     raise ValueError(message)
@@ -2819,7 +2864,15 @@ def runtime():
     python = venv / "bin/python"
     if not python.is_file():
         return None, None
-    code = 'import site,importlib.metadata,json; print(json.dumps([site.getsitepackages()[0],importlib.metadata.version("nanobot-ai")]))'
+    # A missing distribution is a state to repair, not a crash: report the pinned
+    # absence honestly so the reinstall path can run and the stamp stays truthful.
+    code = ('import site,importlib.metadata,json\n'
+            'package = site.getsitepackages()[0]\n'
+            'try:\n'
+            '    version = importlib.metadata.version("nanobot-ai")\n'
+            'except importlib.metadata.PackageNotFoundError:\n'
+            '    version = None\n'
+            'print(json.dumps([package, version]))')
     result = subprocess.run([str(python), "-c", code], capture_output=True, text=True, check=True)
     site, version = json.loads(result.stdout)
     site = Path(site)
@@ -2870,6 +2923,53 @@ def atomic_write(path, data, mode):
         if os.path.exists(temporary):
             os.unlink(temporary)
 
+def installed_files(site):
+    # Every regular file in the package, relative to it. None means the package
+    # root itself is unusable, which is a refusal, not a repair.
+    root = site / "nanobot"
+    if root.is_symlink() or not root.is_dir():
+        return None
+    installed = {}
+    for path in root.rglob("*"):
+        if path.is_symlink():
+            return None
+        if path.is_file():
+            installed[str(path.relative_to(root))] = digest(path.read_bytes())
+    return installed
+
+def base_of(installed, provenance):
+    # The non-managed file set that must be the pinned release (bytecode and
+    # pinned extras excepted).
+    return {rel: value for rel, value in installed.items()
+            if rel not in managed and not is_bytecode(rel, installed)
+            and provenance.get(rel) != value}
+
+def base_files(site, provenance):
+    installed = installed_files(site)
+    return None if installed is None else base_of(installed, provenance)
+
+def base_record(site, provenance):
+    kept = base_files(site, provenance)
+    if kept is None:
+        # Never stamp a null inventory: --check would then have nothing to verify.
+        fail("cannot record the package inventory: the package root is missing or unusable")
+    lines = "".join(rel + "\0" + kept[rel] + "\n" for rel in sorted(kept))
+    return {"files": len(kept), "digest": digest(lines.encode())}
+
+def base_check(site, recorded, provenance):
+    # Offline completeness check: the stamp records the pinned file set, so a
+    # half-applied tree is reported as such instead of as a stale manifest.
+    if (not isinstance(recorded, dict) or not isinstance(recorded.get("files"), int)
+            or not isinstance(recorded.get("digest"), str)):
+        return ["<no usable package inventory recorded>"]
+    kept = base_files(site, provenance)
+    if kept is None:
+        return ["<package root missing, symlinked or unreadable>"]
+    lines = "".join(rel + "\0" + kept[rel] + "\n" for rel in sorted(kept))
+    if recorded.get("files") != len(kept) or recorded.get("digest") != digest(lines.encode()):
+        return ["%d package files installed, %s recorded" % (len(kept), recorded.get("files"))]
+    return []
+
 def valid_manifest(data):
     files = data.get("files")
     if (data.get("format") != "nanobot-seams.v1" or data.get("version") != VERSION
@@ -2879,38 +2979,150 @@ def valid_manifest(data):
         fail("stale or invalid managed manifest")
     return files
 
-def base_pristine(site, manifest, provenance):
-    # Returns the sorted list of unqualified installed paths (empty = clean).
-    # Nonmanaged bytes must match the pinned release; extras are accepted only
-    # as source-backed bytecode or as entries in a pinned provenance manifest.
+def record_manifest(site):
+    # The installed distribution's own RECORD is the authority for what a
+    # complete pinned install contains: the sdist and the wheel built from it
+    # differ for build-generated assets (nanobot/tui/bin/*), so a sdist file
+    # list cannot prove an installed tree is either complete or unmodified.
+    record = site / ("nanobot_ai-" + VERSION + ".dist-info") / "RECORD"
+    if record.is_symlink() or not record.is_file():
+        return None
+    entries = {}
+    for row in csv.reader(io.StringIO(record.read_text(encoding="utf-8"))):
+        if not row or not row[0].startswith("nanobot/") or row[0].endswith(".pyc"):
+            continue
+        entries[row[0][len("nanobot/"):]] = row[1] if len(row) > 1 else ""
+    return entries
+
+def record_hash(value):
+    # RECORD digests are urlsafe base64 of the raw digest, not hex.
+    if not value.startswith("sha256="):
+        return None
+    payload = value[len("sha256="):]
+    try:
+        raw = base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
+    except Exception:
+        return None
+    return raw.hex() if len(raw) == 32 else None
+
+def installed_drift(site, provenance, reference=None):
+    # Classified, because the right answer differs by kind. A file the pinned
+    # release provides but which is absent is an incomplete install the release can
+    # restore. A modification or an extra file that no configured patch accounts
+    # for belongs to its owner: an apply that assumes staleness would overwrite
+    # someone else's work, and that is not this tool's decision to make.
+    drift = {"metadata": [], "missing": [], "modified": [], "unknown": []}
     root = site / "nanobot"
-    if root.is_symlink() or not root.resolve().is_relative_to(site.resolve()):
-        return ["<package root escapes site-packages>"]
-    installed = {}
-    for path in root.rglob("*"):
-        rel = str(path.relative_to(root))
-        if path.is_symlink() or not (path.is_dir() or path.is_file()):
-            return [rel]
-        if path.is_file():
-            installed[rel] = digest(path.read_bytes())
-    failures = []
-    for rel, value in manifest.items():
+    if root.is_symlink():
+        drift["metadata"].append("<package root is a symlink>")
+        return drift
+    if not root.is_dir():
+        # An absent package is the classic repair case, not an ownership question.
+        drift["missing"].append("<package root is absent>")
+        return drift
+    installed = installed_files(site)
+    if installed is None:
+        drift["metadata"].append("<package tree unreadable or escaping site-packages>")
+        return drift
+    kept = base_of(installed, provenance)
+    entries = record_manifest(site)
+    if entries is None:
+        # Metadata absence is itself damage the pinned release restores, so it always
+        # makes this a repair rather than a match.
+        drift["missing"].append("<pinned distribution metadata is absent>")
+        # Without the installed distribution's RECORD the unpacked pinned release is
+        # the only reference in hand. Losing metadata must not become a licence to
+        # overwrite: a tree whose present files cannot all be explained is refused.
+        if reference is None:
+            return drift
+        for rel, value in kept.items():
+            want = reference.get(rel)
+            if want is None:
+                drift["unknown"].append(rel)
+            elif want != value:
+                drift["modified"].append(rel)
+        for rel in reference:
+            if rel in installed or rel in managed:
+                continue
+            drift["missing"].append(rel)
+        drift["missing"] = sorted(drift["missing"])
+        drift["modified"] = sorted(drift["modified"])
+        drift["unknown"] = sorted(drift["unknown"])
+        return drift
+    for rel, value in entries.items():
         if rel in managed:
             continue
-        if installed.get(rel) != value:
-            failures.append(rel)
-    for rel in sorted(set(installed) - set(manifest) - set(managed)):
-        if is_bytecode(rel, installed):
-            continue
-        if provenance.get(rel) == installed[rel]:
-            continue
-        failures.append(rel)
-    return failures
+        want = record_hash(value)
+        if rel not in kept:
+            drift["missing"].append(rel)
+        elif want is not None and kept[rel] != want:
+            drift["modified"].append(rel)
+    drift["missing"] = sorted(drift["missing"])
+    drift["modified"] = sorted(drift["modified"])
+    drift["unknown"] = sorted(set(kept) - set(entries))
+    return drift
+
+def any_drift(drift):
+    return any(drift.values())
+
+def unowned_drift(drift):
+    # Files that exist but are not what the release or a configured patch explains:
+    # refuse, name them, let the owner decide. Absent files are repairable instead.
+    return bool(drift["modified"] or drift["unknown"] or drift["metadata"])
+
+def term_guard():
+    # SIGTERM ends CPython without raising, so the journal would never unwind and a
+    # killed apply would leave a half-written tree. Turn it into an exception for the
+    # duration of the live changes; None means the platform or thread cannot. The first
+    # signal starts the rollback and every later one is ignored, because a second
+    # SIGTERM arriving during the restore must not interrupt it.
+    if not hasattr(signal, "SIGTERM"):
+        return None
+    state = {"terminating": False}
+    def handler(signum, frame):
+        if state["terminating"]:
+            return
+        state["terminating"] = True
+        raise SystemExit(128 + signum)
+    try:
+        previous = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, handler)
+    except (ValueError, OSError):
+        return None
+    return previous
+
+def drift_names(drift):
+    parts = []
+    for key, label in (("metadata", "unusable package metadata"),
+                       ("missing", "missing"),
+                       ("modified", "modified with no configured patch"),
+                       ("unknown", "unknown file")):
+        if drift[key]:
+            parts.append(label + ": " + ", ".join(drift[key][:5]))
+    return "; ".join(parts) or "none"
+
+def series_targets():
+    # A configured patch manages exactly the files it touches, plus the seam file.
+    targets = set()
+    for patch in patches:
+        for line in regular(patch).decode().splitlines():
+            if not line.startswith("+++ "):
+                continue
+            target = line[4:].strip()
+            if target == "/dev/null":
+                fail("patch series deletes a file; the installer cannot represent that")
+            if not target.startswith("b/nanobot/"):
+                fail("patch target outside the package: " + target)
+            targets.add(target[len("b/nanobot/"):])
+    if not targets:
+        fail("configured patch series manages no files")
+    return tuple(sorted(targets)) + (SEAM,)
 
 MODE = sys.argv[1]
 
 try:
     source_hashes = inputs()
+    managed = series_targets()
     provenance_path = None
     provenance_bytes = None
     provenance = {}
@@ -2928,13 +3140,33 @@ try:
         data = read_object(regular(stamp))
         expected_inputs = {str(i): value for i, value in enumerate(source_hashes.values())}
         expected_files = valid_manifest(data)
-        if data.get("inputs") != expected_inputs:
-            fail("stale or invalid managed manifest")
         site, version = runtime()
-        if version != VERSION or not checked_files(site, expected_files):
+        if version != VERSION:
+            fail("pinned runtime version is missing or wrong: " + str(version))
+        if not checked_files(site, expected_files):
             fail("managed runtime byte drift")
+        recorded_base = data.get("base")
+        if (not isinstance(recorded_base, dict) or not isinstance(recorded_base.get("files"), int)
+                or not isinstance(recorded_base.get("digest"), str)):
+            fail("stale or invalid managed manifest: no usable package inventory recorded")
+        incomplete = base_check(site, data.get("base"), provenance)
+        if incomplete:
+            found = installed_drift(site, provenance)
+            fail("runtime package file set is incomplete or drifted: "
+                 + (drift_names(found) if any_drift(found) else ", ".join(incomplete[:5])))
         read_object(regular(config))
-        print("nanobot: pinned runtime and managed bytes OK")
+        if data.get("inputs") != expected_inputs:
+            fail("stale or invalid managed manifest: staged inputs differ from the recorded series")
+        how = data.get("mode")
+        if how not in ("patch-only", "in-place", "install", "verified"):
+            fail("stale or invalid managed manifest: unrecorded apply mode " + str(how))
+        if data.get("series") != {"patches": len(patches), "seam": managed[-1]}:
+            fail("stale or invalid managed manifest: recorded series was not the staged series")
+        if data.get("applied") is not (how != "verified"):
+            fail("stale or invalid managed manifest: applied flag disagrees with apply mode")
+        print("nanobot: pinned runtime and managed bytes OK (mode: " + how + "; "
+              + str(len(patches)) + " patches + seam "
+              + ("applied)" if how != "verified" else "already matched, nothing applied)"))
         sys.exit(0)
 
     if not shutil.which("uv") or not shutil.which("git"):
@@ -3048,8 +3280,6 @@ try:
         if project.get("name") != "nanobot-ai" or project.get("version") != VERSION or not (package / "__init__.py").is_file():
             fail("wrong pristine package identity")
         pristine = {rel: digest((package / rel).read_bytes()) for rel in managed[:-1]}
-        pristine_all = {str(p.relative_to(package)): digest(p.read_bytes())
-                        for p in package.rglob("*") if p.is_file()}
         for index, patch in enumerate(patches):
             payload = regular(patch)
             for line in payload.decode().splitlines():
@@ -3064,18 +3294,34 @@ try:
         for path in package.rglob("*.py"):
             compile(ast.parse(path.read_bytes(), filename=str(path)), str(path), "exec")
         expected = {rel: digest((package / rel).read_bytes()) for rel in managed}
+        # The unpacked pinned release: the reference drift is judged against when the
+        # installed distribution has lost its own RECORD.
+        reference = {str(p.relative_to(package)): digest(p.read_bytes())
+                     for p in package.rglob("*") if p.is_file() and not p.is_symlink()}
         site, version = runtime()
-        matching = version == VERSION and checked_files(site, expected)
+        base_drift = (installed_drift(site, provenance, reference) if site is not None
+                      else {"metadata": [], "missing": ["<no installed site-packages>"],
+                            "modified": [], "unknown": []})
+        # Drift decides whether repair is needed; it is not a side condition of the
+        # managed bytes, or a tree missing files the seams never touch looks matched.
+        matching = version == VERSION and not any_drift(base_drift) and checked_files(site, expected)
         patch_only = MODE == "--patch-only"
+        reinstall_forced = MODE == "--reinstall"
         if patch_only:
             if version != VERSION:
                 fail("patch-only requires the pinned installed version")
             previous = valid_manifest(read_object(regular(stamp)))
-            failures = base_pristine(site, pristine_all, provenance)
-            if failures:
-                fail("installed base drift: " + ", ".join(failures[:5]))
+            if any_drift(base_drift):
+                fail("installed base drift: " + drift_names(base_drift))
             if not checked_files(site, previous):
                 fail("installed managed bytes do not match the previous manifest")
+        # An unexplained modification is its owner's decision, not this tool's: an
+        # apply that assumes staleness is how the operator's own work got reverted.
+        if unowned_drift(base_drift):
+            fail("refusing to overwrite files no configured patch manages: "
+                 + drift_names(base_drift)
+                 + " — a file this tool cannot account for is either the owner's change"
+                   " or a leftover of an interrupted run; it is named here and left alone")
         # Last read-only gate: originals must still match the validated staged inputs.
         if (inputs() != source_hashes or regular(template) != template_bytes
                 or (config.read_bytes() if config.exists() else None) != current_bytes
@@ -3117,6 +3363,23 @@ try:
                     _, path, mode = entry
                     if path.exists():
                         os.chmod(path, mode)
+                elif kind == "package":
+                    _, root, meta, saved_root, saved_meta, backup = entry
+                    if saved_root is None:
+                        if root.exists():
+                            shutil.rmtree(root)
+                    else:
+                        if root.exists():
+                            shutil.rmtree(root)
+                        shutil.copytree(saved_root, root, symlinks=True, dirs_exist_ok=True)
+                    if saved_meta is None:
+                        if meta.exists():
+                            shutil.rmtree(meta)
+                    else:
+                        if meta.exists():
+                            shutil.rmtree(meta)
+                        shutil.copytree(saved_meta, meta, symlinks=True, dirs_exist_ok=True)
+                    shutil.rmtree(backup, ignore_errors=True)
                 else:
                     _, directory = entry
                     try:
@@ -3129,33 +3392,89 @@ try:
             temporary = stage_write(path, data, mode)
             journal.append(("file", path, saved))
             os.replace(temporary, path)
+        def journal_package(site):
+            # A uv reinstall replaces the package outside install_atomic's reach:
+            # snapshot the package and its distribution metadata together, so a
+            # failed or partial install reverts byte-for-byte (metadata included).
+            # Dependencies are NOT rolled back; uv may already have changed them.
+            root = site / "nanobot"
+            meta = site / ("nanobot_ai-" + VERSION + ".dist-info")
+            holder = venv if venv.is_dir() else site
+            backup = Path(tempfile.mkdtemp(prefix=".nano-package-", dir=str(holder)))
+            saved_root = None
+            saved_meta = None
+            if root.is_dir() and not root.is_symlink():
+                shutil.copytree(root, backup / "nanobot", symlinks=True)
+                saved_root = backup / "nanobot"
+            if meta.is_dir() and not meta.is_symlink():
+                shutil.copytree(meta, backup / "dist-info", symlinks=True)
+                saved_meta = backup / "dist-info"
+            journal.append(("package", root, meta, saved_root, saved_meta, backup))
+            return backup
+        def release_packages():
+            for entry in journal:
+                if entry[0] == "package" and entry[5] is not None:
+                    shutil.rmtree(entry[5], ignore_errors=True)
+        guard = term_guard()
         try:
-            if not matching:
+            how = "verified"
+            if not matching or reinstall_forced:
                 if patch_only:
+                    how = "patch-only"
                     # Provenance is revalidated at the mutation boundary, not just preflight.
                     if valid_manifest(read_object(regular(stamp))) != previous:
                         fail("managed manifest changed after preflight")
-                    late = base_pristine(site, pristine_all, provenance)
-                    if late:
-                        fail("installed base drift: " + ", ".join(late[:5]))
+                    late = installed_drift(site, provenance, reference)
+                    if any_drift(late):
+                        fail("installed base drift: " + drift_names(late))
                     if not checked_files(site, previous):
                         fail("installed managed bytes changed after preflight")
-                if not patch_only:
+                installed_base = (site is not None and version == VERSION
+                                  and not any_drift(base_drift))
+                if not patch_only and (reinstall_forced or not installed_base):
+                    how = "install"
                     workspace.mkdir(parents=True, exist_ok=True)
                     if not (venv / "bin/python").is_file():
                         subprocess.run(["uv", "venv", "--python", "3.13", str(venv)], check=True)
-                    subprocess.run(["uv", "pip", "install", "--upgrade", "--reinstall-package", "nanobot-ai",
+                        site, version = runtime()
+                        if site is None:
+                            fail("virtual environment did not report a site-packages directory")
+                    # Re-read the installed tree immediately before the installer runs:
+                    # a change made in the window since preflight is refused here, not
+                    # repaired over or discovered after uv has already replaced the tree.
+                    last = installed_drift(site, provenance, reference)
+                    if unowned_drift(last):
+                        fail("refusing to overwrite files no configured patch manages: "
+                             + drift_names(last)
+                             + " — a file this tool cannot account for is either the owner's"
+                               " change or a leftover of an interrupted run; it is named here"
+                               " and left alone")
+                    journal_package(site)
+                    subprocess.run(["uv", "pip", "install", "--reinstall-package", "nanobot-ai",
                                     "--python", str(venv / "bin/python"), "nanobot-ai==" + VERSION,
                                     "python-telegram-bot[socks,webhooks]>=22.6,<23.0",
                                     "python-socks[asyncio]>=2.8,<3.0"], check=True)
                     site, version = runtime()
                     if version != VERSION or not checked_files(site, pristine):
                         fail("installer did not produce pinned pristine managed bytes")
+                    unqualified = installed_drift(site, provenance, reference)
+                    if any_drift(unqualified):
+                        fail("installer did not produce the complete pinned file set: "
+                             + drift_names(unqualified))
                 for rel in managed:
                     target = site / "nanobot" / rel
                     install_atomic(target, (package / rel).read_bytes(), 0o644)
+                if how == "verified" and not patch_only:
+                    # A full run that found the pinned base pristine adopted the staged
+                    # series in place: named so nobody has to infer it from absence of uv.
+                    how = "in-place"
             if not checked_files(site, expected):
                 fail("installed managed bytes differ from staged series")
+            # Last write-gate before the stamp: a tree that is still incomplete must
+            # never be recorded as good, whatever the run did or skipped.
+            still = installed_drift(site, provenance, reference)
+            if any_drift(still):
+                fail("runtime package file set is incomplete or drifted: " + drift_names(still))
             ensure_dir(config.parent)
             journal_mode(config.parent)
             config.parent.chmod(0o700)
@@ -3165,11 +3484,45 @@ try:
                 journal_mode(config)
                 config.chmod(0o600)
             manifest = dict(format="nanobot-seams.v1", version=VERSION, files=expected,
+                            base=base_record(site, provenance), mode=how,
+                            applied=how != "verified",
+                            series={"patches": len(patches), "seam": managed[-1]},
                             inputs={str(i): value for i, value in enumerate(source_hashes.values())})
             install_atomic(stamp, (json.dumps(manifest, sort_keys=True) + "\n").encode(), 0o600)
-        except Exception:
-            restore()
+            release_packages()
+        except BaseException as exc:
+            terminated = (isinstance(exc, SystemExit) and isinstance(exc.code, int)
+                          and exc.code > 128)
+            if terminated:
+                print("nanobot-apply: terminated by signal " + str(exc.code - 128)
+                      + "; rolling back package files", file=sys.stderr)
+            if guard is not None:
+                # Belt and braces with the handler's own one-shot flag: nothing new
+                # may interrupt the restore once it has begun.
+                try:
+                    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                except (ValueError, OSError):
+                    pass
+            # KeyboardInterrupt, SIGTERM-as-exception and SystemExit must roll back too.
+            try:
+                restore()
+            except Exception as rollback:
+                # Never mask the original failure: report both, then raise the first.
+                print("nanobot-apply: rollback failed: " + type(rollback).__name__
+                      + ": " + str(rollback), file=sys.stderr)
+            else:
+                if terminated:
+                    # Success is claimed only after the journal has actually unwound,
+                    # and only for what the journal covers.
+                    print("nanobot-apply: package files and config rolled back;"
+                          " dependencies are not rolled back", file=sys.stderr)
             raise
+        finally:
+            if guard is not None:
+                try:
+                    signal.signal(signal.SIGTERM, guard)
+                except (ValueError, OSError):
+                    pass
         # Native profiles, memories, sessions and cron are Dream/operator-owned.
         # Do not onboard/refresh or initialize a workspace git store here.
         print("nanobot-apply: pinned runtime and managed seams ready; native state preserved")
@@ -3408,3 +3761,4 @@ class MistralCompatibilityTests(unittest.TestCase):
 if __name__=='__main__':
     unittest.main()
 #+END_SRC
+
