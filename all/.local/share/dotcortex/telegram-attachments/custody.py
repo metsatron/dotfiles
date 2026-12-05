@@ -195,7 +195,7 @@ def verified_bytes(index, r, fid):
     matches = [(name, rec) for name, rec in r['files'].items() if rec['id'] == fid]
     require(bool(matches))
     name, rec = matches[-1]
-    require(re.fullmatch(r'attachment-[a-f0-9]{48}\.bin', name) and 0 <= now-rec['at'] < TTL)
+    require(re.fullmatch(r'attachment-[a-f0-9]{48}\.(?:bin|jpg|png|gif|webp)', name) and 0 <= now-rec['at'] < TTL)
     inbox = Directory(index['state'] + '/inbox')
     try:
         anchor = os.stat(r['anchor'])
@@ -265,7 +265,20 @@ def producer(op, data):
         try:
             anchor_stat = os.stat(r['anchor'])
             require((anchor_stat.st_dev, anchor_stat.st_ino) == (inbox.info.st_dev, inbox.info.st_ino))
-            name = 'attachment-' + secrets.token_hex(24) + '.bin'
+            # Images keep an image extension, chosen only from their own magic bytes,
+            # so the agent's image reader can open them; everything else stays .bin.
+            # 5 Dec 2026: every photo was stored as .bin and no Claude seat could see it.
+            if buf.startswith(b'\xff\xd8\xff'):
+                suffix = '.jpg'
+            elif buf.startswith(b'\x89PNG\r\n\x1a\n'):
+                suffix = '.png'
+            elif buf[:6] in (b'GIF87a', b'GIF89a'):
+                suffix = '.gif'
+            elif buf[:4] == b'RIFF' and buf[8:12] == b'WEBP':
+                suffix = '.webp'
+            else:
+                suffix = '.bin'
+            name = 'attachment-' + secrets.token_hex(24) + suffix
             fd = inbox.regular(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
             with os.fdopen(fd, 'wb') as f:
                 f.write(buf)
