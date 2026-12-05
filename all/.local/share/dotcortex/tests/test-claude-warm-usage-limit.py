@@ -159,7 +159,8 @@ class ResumeDialog(unittest.TestCase):
 class StartingStall(unittest.TestCase):
     def seat(self):
         seat = types.SimpleNamespace(status="starting", logged=[], notices=[],
-                                     mailcortex_admission_lock=object())
+                                     mailcortex_admission_lock=object(),
+                                     _mailcortex_poll_screen=lambda timeout: False)
         seat._guard_log = lambda event, **fields: seat.logged.append(event)
         seat._notice = seat.notices.append
         return seat
@@ -184,7 +185,7 @@ class StartingStall(unittest.TestCase):
 
     def test_a_plain_seat_waiting_for_its_first_turn_never_pages(self):
         seat = self.seat()
-        del seat.mailcortex_admission_lock
+        del seat._mailcortex_poll_screen      # plain claude-warm keeps the PTY lock
         saved = warm.monotonic
         clock = [1000.0]
         warm.monotonic = lambda: clock[0]
