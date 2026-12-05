@@ -1,0 +1,284 @@
+#+TITLE: dbus-janitor source
+#+DESCRIPTION: Reaper for orphaned private session buses
+#+AUTHOR: Mètsàtron
+#+PROPERTY: header-args :mkdirp yes :results silent
+
+* dbus-janitor
+
+Agent seats on Kikin have no shared session bus, so any program that wants D-Bus starts a private one (=dbus-daemon --fork --session=) that never exits.  Each holds one inotify instance; on 6 December 2026 about 780 of them held the host at its limit of 1024, and new file watchers failed.
+
+A bus is removed only when every one of these is true: it is ours, was forked as a session bus, has been reparented to init, is older than the minimum age, has no attached process (the only connection it may have beyond its own socket pair is the one to syslog), no process carries its address in =DBUS_SESSION_BUS_ADDRESS=, and no =~/.dbus/session-bus= record names it.  Anything unreadable means keep.  The default run only reports.
+
+** Janitor
+
+#+BEGIN_SRC python :tangle linux/.local/bin/dbus-janitor :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
+"""Report, and with --apply remove, orphaned private session buses."""
+
+import argparse
+import collections
+import os
+import pathlib
+import re
+import signal
+import subprocess
+import sys
+import time
+
+
+def reasons_to_keep(fact: dict, min_age: float) -> list[str]:
+    """Why this bus must stay; an empty list means it is an orphan."""
+    argv, why = fact["argv"], []
+    if "--session" not in argv or "--fork" not in argv:
+        why.append("not-a-forked-session-bus")
+    if fact["ppid"] != 1:
+        why.append("has-a-parent")
+    if fact["age"] < min_age:
+        why.append("young")
+    if not fact["paths"]:
+        why.append("address-unknown")
+    if fact["attached"]:
+        why.append("process-attached")
+    allowed = 1 if {"--syslog", "--syslog-only"} & set(argv) else 0
+    if fact["unseen_peers"] > allowed:
+        why.append("peer-we-cannot-see")
+    if fact["referrers"]:
+        why.append("address-in-use")
+    if fact["recorded"]:
+        why.append("session-bus-record")
+    return why
+
+
+def read(path: str) -> bytes:
+    try:
+        with open(path, "rb") as handle:
+            return handle.read()
+    except OSError:
+        return b""
+
+
+def socket_table(flag: str) -> list[list[str]]:
+    result = subprocess.run(["ss", flag, "-xpnH"], capture_output=True, text=True, timeout=60)
+    if result.returncode or not result.stdout:
+        raise RuntimeError("cannot read the unix socket table; keeping every bus")
+    return [line.split() for line in result.stdout.splitlines()]
+
+
+def pids_in(fields: list[str]) -> set[int]:
+    return {int(value) for value in re.findall(r"pid=(\d+)", " ".join(fields[8:]))}
+
+
+def address_paths(value: str) -> set[str]:
+    return {m.group(1) for m in re.finditer(r"(?:path|abstract)=([^,;'\"\s]+)", value)}
+
+
+def collect(only: int | None = None) -> list[dict]:
+    uid = os.getuid()
+    procs = []
+    for name in os.listdir("/proc"):
+        if name.isdigit():
+            try:
+                if os.stat(f"/proc/{name}").st_uid == uid:
+                    procs.append(int(name))
+            except OSError:
+                pass
+    argvs = {p: [a.decode(errors="replace") for a in read(f"/proc/{p}/cmdline").split(b"\0") if a]
+             for p in procs}
+    buses = {p for p, a in argvs.items() if a and os.path.basename(a[0]) == "dbus-daemon"}
+    if only is not None:
+        buses &= {only}
+    connected = [f for f in socket_table("-a") if len(f) >= 8 and f[1] == "ESTAB"]
+    owner = {f[5]: pids_in(f) for f in connected}
+    attached, unseen = collections.defaultdict(set), collections.Counter()
+    for f in connected:
+        for bus in pids_in(f) & buses:
+            peers = owner.get(f[7], set())
+            if not peers:
+                unseen[bus] += 1
+            attached[bus] |= peers - {bus}
+    paths = collections.defaultdict(set)
+    for f in socket_table("-l"):
+        for bus in pids_in(f) & buses:
+            paths[bus].add(f[4].lstrip("@"))
+    carried = collections.defaultdict(set)
+    for p in procs:
+        for item in read(f"/proc/{p}/environ").split(b"\0"):
+            if item.startswith(b"DBUS_SESSION_BUS_ADDRESS="):
+                for path in address_paths(item.decode(errors="replace")):
+                    carried[path].add(p)
+    recorded = set()
+    for record in pathlib.Path.home().glob(".dbus/session-bus/*"):
+        recorded |= address_paths(read(str(record)).decode(errors="replace"))
+    boot = next(float(line.split()[1]) for line in read("/proc/stat").decode().splitlines()
+                if line.startswith("btime"))
+    facts = []
+    for bus in sorted(buses):
+        stat = read(f"/proc/{bus}/stat").rsplit(b")", 1)
+        if len(stat) != 2:
+            continue
+        fields = stat[1].split()
+        started = fields[19]
+        facts.append({
+            "pid": bus, "argv": argvs[bus], "ppid": int(fields[1]), "started": started,
+            "age": time.time() - (boot + int(started) / os.sysconf("SC_CLK_TCK")),
+            "paths": paths[bus], "attached": attached[bus], "unseen_peers": unseen[bus],
+            "referrers": set().union(*(carried.get(x, set()) for x in paths[bus])) - {bus},
+            "recorded": bool(paths[bus] & recorded),
+        })
+    return facts
+
+
+def remove(fact: dict, min_age: float) -> bool:
+    """Look again, then ask the same process (by start time) to exit."""
+    again = collect(only=fact["pid"])
+    if not again or again[0]["started"] != fact["started"] or reasons_to_keep(again[0], min_age):
+        return False
+    try:
+        os.kill(fact["pid"], signal.SIGTERM)
+    except OSError:
+        return False
+    return True
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="dbus-janitor", description=__doc__)
+    parser.add_argument("--apply", action="store_true", help="remove orphans (default: report only)")
+    parser.add_argument("--min-age", type=float, default=3600, help="seconds (default 3600)")
+    parser.add_argument("--limit", type=int, default=200, help="most removals in one run")
+    parser.add_argument("--only-pid", type=int, help="consider this one process only")
+    options = parser.parse_args(argv)
+    try:
+        facts = collect(only=options.only_pid)
+        orphans = [f for f in facts if not reasons_to_keep(f, options.min_age)]
+        kept = collections.Counter(w for f in facts for w in reasons_to_keep(f, options.min_age))
+        removed = sum(remove(f, options.min_age) for f in orphans[:options.limit]) if options.apply else 0
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        print(f"dbus-janitor: {error}", file=sys.stderr)
+        return 1
+    print(f"{time.strftime('%F %T')} dbus-janitor: buses={len(facts)} orphans={len(orphans)} "
+          f"removed={removed} mode={'apply' if options.apply else 'report'}")
+    if kept:
+        print("  kept because: " + ", ".join(f"{why}={n}" for why, n in kept.most_common()))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
+#+END_SRC
+
+** Cron installer
+
+An hourly run from the operator's own crontab; no root.
+
+#+BEGIN_SRC bash :tangle linux/.local/bin/dbus-janitor-cron-apply :shebang "#!/usr/bin/env bash" :tangle-mode (identity #o755)
+set -euo pipefail
+TAG="dbus-janitor-cron-apply"
+MARK="# helmcortex-dbus-janitor"
+MODE="install"
+case "${1-}" in
+  "") ;;
+  --check) MODE=check ;;
+  --dry-run) MODE=dry-run ;;
+  -h|--help)
+    echo "Usage: $TAG [--check|--dry-run]  -- hourly dbus-janitor --apply in this user's crontab"
+    exit 0 ;;
+  *) echo "$TAG: unknown argument: $1" >&2; exit 2 ;;
+esac
+LINE="23 * * * * PATH=/usr/local/bin:/usr/bin:/bin $HOME/.local/bin/dbus-janitor --apply >> $HOME/.local/state/dbus-janitor.log 2>&1 $MARK"
+current="$(crontab -l 2>/dev/null || true)"
+wanted="$(printf '%s\n' "$current" | grep -v -F "$MARK" || true; printf '%s\n' "$LINE")"
+wanted="$(printf '%s\n' "$wanted" | sed '/./,$!d')"
+case "$MODE" in
+  dry-run) printf '%s\n' "$LINE" ;;
+  check) printf '%s\n' "$current" | grep -q -F -x "$LINE" && echo "$TAG: installed" || { echo "$TAG: not installed" >&2; exit 1; } ;;
+  install)
+    [ -x "$HOME/.local/bin/dbus-janitor" ] || { echo "$TAG: dbus-janitor is not stowed" >&2; exit 1; }
+    mkdir -p "$HOME/.local/state"
+    printf '%s\n' "$wanted" | crontab -
+    echo "$TAG: installed" ;;
+esac
+#+END_SRC
+
+** Tests
+
+#+BEGIN_SRC python :tangle linux/.local/share/dotcortex/tests/test-dbus-janitor.py :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
+import importlib.machinery
+import importlib.util
+import os
+import pathlib
+import shutil
+import signal
+import socket
+import subprocess
+import time
+import unittest
+
+SCRIPT = pathlib.Path(__file__).resolve().parents[3] / "bin/dbus-janitor"
+loader = importlib.machinery.SourceFileLoader("dbus_janitor", str(SCRIPT))
+janitor = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+loader.exec_module(janitor)
+
+
+def fact(**changes):
+    base = dict(argv=["dbus-daemon", "--syslog", "--fork", "--session"], ppid=1, age=7200,
+                paths={"/tmp/dbus-x"}, attached=set(), unseen_peers=1, referrers=set(), recorded=False)
+    base.update(changes)
+    return base
+
+
+class Rules(unittest.TestCase):
+    def test_a_lonely_forked_bus_is_an_orphan(self):
+        self.assertEqual(janitor.reasons_to_keep(fact(), 3600), [])
+
+    def test_every_sign_of_use_keeps_it(self):
+        for change in (dict(attached={99}), dict(referrers={99}), dict(recorded=True),
+                       dict(unseen_peers=2), dict(ppid=500), dict(age=60), dict(paths=set()),
+                       dict(argv=["dbus-daemon", "--session", "--nofork"]),
+                       dict(argv=["dbus-daemon", "--system", "--fork"]),
+                       dict(argv=["dbus-daemon", "--fork", "--session"], unseen_peers=1)):
+            self.assertTrue(janitor.reasons_to_keep(fact(**change), 3600), change)
+
+
+@unittest.skipUnless(shutil.which("dbus-daemon") and shutil.which("ss"), "needs dbus-daemon and ss")
+class LiveBus(unittest.TestCase):
+    """A bus this test starts itself; nothing else is ever considered."""
+
+    def setUp(self):
+        out = subprocess.run(["dbus-daemon", "--session", "--fork", "--print-address=1", "--print-pid=1"],
+                             capture_output=True, text=True, timeout=30, check=True).stdout.split()
+        self.address, self.pid = out[0], int(out[1])
+        self.addCleanup(self.stop)
+        time.sleep(0.3)
+
+    def stop(self):
+        try:
+            os.kill(self.pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+    def why(self):
+        facts = janitor.collect(only=self.pid)
+        self.assertEqual(len(facts), 1)
+        return janitor.reasons_to_keep(facts[0], 0)
+
+    def test_a_connected_client_keeps_the_bus_and_leaving_frees_it(self):
+        path = next(iter(janitor.address_paths(self.address)))
+        name = "\0" + path if "abstract=" in self.address else path
+        holder = subprocess.Popen(["python3", "-c",
+                                   "import socket,sys,time;s=socket.socket(socket.AF_UNIX);"
+                                   "s.connect(sys.argv[1].replace('@','\\0',1));print(1,flush=True);time.sleep(60)",
+                                   name.replace("\0", "@")], stdout=subprocess.PIPE)
+        try:
+            holder.stdout.readline()
+            time.sleep(0.3)
+            self.assertIn("process-attached", self.why())
+        finally:
+            holder.kill()
+            holder.wait()
+            holder.stdout.close()
+        time.sleep(0.3)
+        self.assertNotIn("process-attached", self.why())
+
+
+if __name__ == "__main__":
+    unittest.main()
+#+END_SRC

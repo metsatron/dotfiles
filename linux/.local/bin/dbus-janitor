@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Report, and with --apply remove, orphaned private session buses."""
+
+import argparse
+import collections
+import os
+import pathlib
+import re
+import signal
+import subprocess
+import sys
+import time
+
+
+def reasons_to_keep(fact: dict, min_age: float) -> list[str]:
+    """Why this bus must stay; an empty list means it is an orphan."""
+    argv, why = fact["argv"], []
+    if "--session" not in argv or "--fork" not in argv:
+        why.append("not-a-forked-session-bus")
+    if fact["ppid"] != 1:
+        why.append("has-a-parent")
+    if fact["age"] < min_age:
+        why.append("young")
+    if not fact["paths"]:
+        why.append("address-unknown")
+    if fact["attached"]:
+        why.append("process-attached")
+    allowed = 1 if {"--syslog", "--syslog-only"} & set(argv) else 0
+    if fact["unseen_peers"] > allowed:
+        why.append("peer-we-cannot-see")
+    if fact["referrers"]:
+        why.append("address-in-use")
+    if fact["recorded"]:
+        why.append("session-bus-record")
+    return why
+
+
+def read(path: str) -> bytes:
+    try:
+        with open(path, "rb") as handle:
+            return handle.read()
+    except OSError:
+        return b""
+
+
+def socket_table(flag: str) -> list[list[str]]:
+    result = subprocess.run(["ss", flag, "-xpnH"], capture_output=True, text=True, timeout=60)
+    if result.returncode or not result.stdout:
+        raise RuntimeError("cannot read the unix socket table; keeping every bus")
+    return [line.split() for line in result.stdout.splitlines()]
+
+
+def pids_in(fields: list[str]) -> set[int]:
+    return {int(value) for value in re.findall(r"pid=(\d+)", " ".join(fields[8:]))}
+
+
+def address_paths(value: str) -> set[str]:
+    return {m.group(1) for m in re.finditer(r"(?:path|abstract)=([^,;'\"\s]+)", value)}
+
+
+def collect(only: int | None = None) -> list[dict]:
+    uid = os.getuid()
+    procs = []
+    for name in os.listdir("/proc"):
+        if name.isdigit():
+            try:
+                if os.stat(f"/proc/{name}").st_uid == uid:
+                    procs.append(int(name))
+            except OSError:
+                pass
+    argvs = {p: [a.decode(errors="replace") for a in read(f"/proc/{p}/cmdline").split(b"\0") if a]
+             for p in procs}
+    buses = {p for p, a in argvs.items() if a and os.path.basename(a[0]) == "dbus-daemon"}
+    if only is not None:
+        buses &= {only}
+    connected = [f for f in socket_table("-a") if len(f) >= 8 and f[1] == "ESTAB"]
+    owner = {f[5]: pids_in(f) for f in connected}
+    attached, unseen = collections.defaultdict(set), collections.Counter()
+    for f in connected:
+        for bus in pids_in(f) & buses:
+            peers = owner.get(f[7], set())
+            if not peers:
+                unseen[bus] += 1
+            attached[bus] |= peers - {bus}
+    paths = collections.defaultdict(set)
+    for f in socket_table("-l"):
+        for bus in pids_in(f) & buses:
+            paths[bus].add(f[4].lstrip("@"))
+    carried = collections.defaultdict(set)
+    for p in procs:
+        for item in read(f"/proc/{p}/environ").split(b"\0"):
+            if item.startswith(b"DBUS_SESSION_BUS_ADDRESS="):
+                for path in address_paths(item.decode(errors="replace")):
+                    carried[path].add(p)
+    recorded = set()
+    for record in pathlib.Path.home().glob(".dbus/session-bus/*"):
+        recorded |= address_paths(read(str(record)).decode(errors="replace"))
+    boot = next(float(line.split()[1]) for line in read("/proc/stat").decode().splitlines()
+                if line.startswith("btime"))
+    facts = []
+    for bus in sorted(buses):
+        stat = read(f"/proc/{bus}/stat").rsplit(b")", 1)
+        if len(stat) != 2:
+            continue
+        fields = stat[1].split()
+        started = fields[19]
+        facts.append({
+            "pid": bus, "argv": argvs[bus], "ppid": int(fields[1]), "started": started,
+            "age": time.time() - (boot + int(started) / os.sysconf("SC_CLK_TCK")),
+            "paths": paths[bus], "attached": attached[bus], "unseen_peers": unseen[bus],
+            "referrers": set().union(*(carried.get(x, set()) for x in paths[bus])) - {bus},
+            "recorded": bool(paths[bus] & recorded),
+        })
+    return facts
+
+
+def remove(fact: dict, min_age: float) -> bool:
+    """Look again, then ask the same process (by start time) to exit."""
+    again = collect(only=fact["pid"])
+    if not again or again[0]["started"] != fact["started"] or reasons_to_keep(again[0], min_age):
+        return False
+    try:
+        os.kill(fact["pid"], signal.SIGTERM)
+    except OSError:
+        return False
+    return True
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="dbus-janitor", description=__doc__)
+    parser.add_argument("--apply", action="store_true", help="remove orphans (default: report only)")
+    parser.add_argument("--min-age", type=float, default=3600, help="seconds (default 3600)")
+    parser.add_argument("--limit", type=int, default=200, help="most removals in one run")
+    parser.add_argument("--only-pid", type=int, help="consider this one process only")
+    options = parser.parse_args(argv)
+    try:
+        facts = collect(only=options.only_pid)
+        orphans = [f for f in facts if not reasons_to_keep(f, options.min_age)]
+        kept = collections.Counter(w for f in facts for w in reasons_to_keep(f, options.min_age))
+        removed = sum(remove(f, options.min_age) for f in orphans[:options.limit]) if options.apply else 0
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        print(f"dbus-janitor: {error}", file=sys.stderr)
+        return 1
+    print(f"{time.strftime('%F %T')} dbus-janitor: buses={len(facts)} orphans={len(orphans)} "
+          f"removed={removed} mode={'apply' if options.apply else 'report'}")
+    if kept:
+        print("  kept because: " + ", ".join(f"{why}={n}" for why, n in kept.most_common()))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
