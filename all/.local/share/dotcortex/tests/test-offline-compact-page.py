@@ -369,8 +369,38 @@ class PageCutTests(unittest.TestCase):
         self.assertEqual(result.report["stranded_calls_dropped"], 1)
         out = [json.loads(line) for line in (self.dir / "fold.jsonl").read_text().splitlines()]
         chain, _orphans = oc.main_chain(out)
-        loaded = json.dumps([out[position].get("message") for position in chain])
+        on_chain = set(chain)
+        loaded = json.dumps([r.get("message") for r in out if r.get("uuid") in on_chain])
+        self.assertTrue(on_chain)
         self.assertNotIn("toolu_0011", loaded)
+        # The rest of the newest turn survives the gap: prompt and final reply.
+        self.assertIn(rows[44]["uuid"], on_chain)
+        self.assertIn(rows[47]["uuid"], on_chain)
+
+    def test_index_fold_still_refuses_a_kept_result_whose_call_is_cut_away(self):
+        """The strict lock stays red where the drop does not reach: two parallel
+        calls, the first answered after the second was issued.  The kept tail
+        starts at the open call and would carry the other call's result alone."""
+        rows = [json.loads(line) for line in self.source.read_text().splitlines()]
+        use, result_row = rows[45], rows[46]
+
+        def call(base, uuid, parent, call_id, message_id):
+            row = json.loads(json.dumps(base))
+            row["uuid"], row["parentUuid"] = uuid, parent
+            row["message"]["id"] = message_id
+            row["message"]["content"][0]["id"] = call_id
+            return row
+
+        first = call(use, "par-a", rows[44]["uuid"], "toolu_par_a", "msg_par_a")
+        second = call(use, "par-b", "par-a", "toolu_par_b", "msg_par_b")
+        answer = json.loads(json.dumps(result_row))
+        answer["uuid"], answer["parentUuid"] = "par-a-result", "par-b"
+        answer["message"]["content"][0]["tool_use_id"] = "toolu_par_a"
+        rows = rows[:45] + [first, second, answer]
+        self.source.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        result = self.fold(ceiling_tokens=15000, fill=0.9)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "page-splits-tool-pair")
 
     def test_unknown_compaction_strategy_fails_loud_instead_of_falling_back(self):
         """Bunta's MUST FIX 2: a typo must not silently select the newest path."""

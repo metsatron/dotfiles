@@ -644,15 +644,17 @@ def bridge_torn_lines(rows: list[tuple[int, dict]], torn: list) -> list[tuple[in
         if not line.endswith("\n"):
             raise error  # still being written
         head = _TORN_HEAD.match(line)
-        if head is None:
-            if _TORN_METADATA.match(line):
-                continue
-            raise error
         near = sorted(
             (child_number, missing)
             for missing, (child_number, _child) in dangling.items()
             if number < child_number <= number + TORN_CHILD_WINDOW
         )
+        if head is None:
+            # A metadata head may carry a spliced chain record: skip it only
+            # when no child nearby is left without its parent.
+            if _TORN_METADATA.match(line) and not near:
+                continue
+            raise error
         if head.group(1) not in known or not near:
             raise error
         missing = near[0][1]
@@ -4522,6 +4524,7 @@ def index_fold(
                 if isinstance(part, dict) and part.get("type") == "tool_use"}
 
     bad_messages = {(records[q].get("message") or {}).get("id") for q in in_flight_tail if call_ids(q) & stranded}
+    report["stranded_calls_dropped"] = 0
     if bad_messages:
         gone = [q for q in in_flight_tail if (records[q].get("message") or {}).get("id") in bad_messages]
         gone_ids = set().union(*(call_ids(q) for q in gone))
@@ -4529,7 +4532,8 @@ def index_fold(
             isinstance(part, dict) and part.get("type") == "tool_result" and part.get("tool_use_id") in gone_ids
             for part in _content_parts(records[q]))]
         in_flight_tail = [q for q in in_flight_tail if q not in set(gone)]
-    report["stranded_calls_dropped"] = len(stranded) if bad_messages else 0
+        # Siblings of a stranded call leave with it, so count what left.
+        report["stranded_calls_dropped"] = len(gone_ids)
     keep_last_tail = bool(in_flight_tail)
     report["closing_tail_records"] = 0 if last_in_flight else len(in_flight_tail)
 
