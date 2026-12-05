@@ -898,6 +898,8 @@ def offline_compact_due(
     usage_limited: bool,
     current_tokens: int | None = None,
     context_window_tokens: int | None = None,
+    latch_due: bool = False,
+    manual: bool = False,
 ) -> tuple[bool, str]:
     """Is the deterministic pass due?  Delegated to compaction_settings.py (D4b
     size trigger included); without the lib the cold-boundary rule alone runs."""
@@ -910,11 +912,17 @@ def offline_compact_due(
             usage_limited=usage_limited,
             current_tokens=current_tokens,
             context_window_tokens=context_window_tokens,
+            latch_due=latch_due,
+            manual=manual,
         )
     if status == "active":
         return False, "seat-active"
+    if latch_due:
+        return True, "latch-due"
     if usage_limited:
         return True, "usage-limited"
+    if manual:
+        return True, "manual"
     if idle_age is None or cache_idle_seconds is None:
         return True, "cache-unmeasured"
     if idle_age < cache_idle_seconds:
@@ -928,6 +936,99 @@ def compact_deadline(anchor: float, cache_idle_seconds: float) -> float:
     seat's last turn ended -- and never later than the measured cache
     boundary."""
     return anchor + min(cache_idle_seconds, CACHE_WINDOW_COMPACT_SECONDS)
+
+
+def compact_latch_arm(owner: object, at: float) -> tuple[float | None, float | None, str]:
+    """R-0077: decide the due latch when a compaction timer is about to arm.
+
+    The deadline alone never helps a seat that receives work more often than
+    every cache window: each Stop re-arms a fresh window and the pass never
+    starts.  first_armed_at is set once per completed pass or launch and
+    activity never moves it; when a full window has elapsed since it, the
+    pass is due and stays due until it runs or is cleared.
+    """
+    first = getattr(owner, "compact_latch_first_armed_at", None)
+    due = getattr(owner, "compact_latch_due_since", None)
+    if due is not None:
+        reason = "already-due"
+    elif first is None:
+        first = at
+        owner.compact_latch_next_attempt_at = None
+        reason = "armed"
+    elif at >= first + CACHE_WINDOW_COMPACT_SECONDS:
+        due = at
+        reason = "became-due"
+    else:
+        reason = "armed"
+    owner.compact_latch_first_armed_at = first
+    owner.compact_latch_due_since = due
+    return first, due, reason
+
+
+def compact_latch_busy(owner: object, at: float | None = None) -> str | None:
+    """R-0077: the reason a due pass must still wait, or None to run now.
+
+    Busy means an open turn, a tool_use with no result, or a recent subagent
+    write.  Background shells and notifications are not busy.
+    """
+    if getattr(owner, "compacting", False):
+        return "already-compacting"
+    if getattr(owner, "turn_open", False):
+        return "turn-open"
+    if getattr(owner, "status", None) == "active" and not getattr(owner, "activity_only_active", False):
+        return "session-active"
+    transcript = getattr(owner, "transcript_path", None)
+    if transcript:
+        path = pathlib.Path(transcript)
+        if transcript_has_open_tool_use(path):
+            return "tool-use-open"
+        sidechain = newest_sidechain_write(path)
+        moment = now() if at is None else at
+        if sidechain is not None and moment - sidechain < TRANSCRIPT_TURN_QUIET_MINUTES * 60:
+            return "subagent-writing"
+    return None
+
+
+def compact_latch_retry_hold(owner: object, at: float) -> float | None:
+    """R-0077/D4 round 3: the retry floor still ahead of ``at``, else None.
+
+    A failure floor is a WAIT, not a stall and not a refusal to be rechecked
+    every minute; the pass runs when the floor has elapsed.
+    """
+    floor = getattr(owner, "compact_latch_next_attempt_at", None)
+    if isinstance(floor, (int, float)) and not isinstance(floor, bool) and at < float(floor):
+        return float(floor)
+    return None
+
+
+def compact_latch_note_failure(
+    owner: object, at: float, delays: tuple[float, ...] | None = None
+) -> float | None:
+    """R-0077/D4 round 3: a failed due pass waits out the LATCH's own backoff.
+
+    due stays set across a failure, so without a floor the next Stop would arm
+    a full pass at once and a busy seat could start one after every turn.  The
+    count is the latch's own: a Stop (which resets the pass retry budget)
+    must not turn every failure into a first failure, or the wait stays at the
+    shortest delay and a busy seat restarts about once a minute -- each restart
+    a full-price reload and each failure a page to the operator.  The count and
+    next_attempt_at are written immediately, so a supervisor restart keeps
+    both.  Only _clear_compact_latch (completed, not-needed, disable, manual)
+    resets the count.
+    """
+    if delays is None:
+        delays = COMPACT_LATCH_RETRY_DELAYS
+    if getattr(owner, "compact_latch_due_since", None) is None:
+        return None
+    count = int(getattr(owner, "compact_latch_failure_count", 0) or 0) + 1
+    owner.compact_latch_failure_count = count
+    index = min(count - 1, len(delays) - 1)
+    next_at = at + float(delays[index])
+    owner.compact_latch_next_attempt_at = next_at
+    save = getattr(owner, "_save_compact_latch", None)
+    if callable(save):
+        save()
+    return next_at
 
 
 def compaction_mode() -> str:
@@ -975,6 +1076,11 @@ COMPACT_RETRY_SECONDS = env_int("CLAUDE_IDLE_COMPACT_RETRY_SECONDS", 5 * 60, 1)
 COMPACT_TIMEOUT_SECONDS = env_int("CLAUDE_IDLE_COMPACT_TIMEOUT_SECONDS", 15 * 60, 1)
 # D4a: a failed pass retries once after 60 s, then once after 600 s.
 OFFLINE_COMPACT_RETRY_DELAYS = (60.0, 600.0)
+# R-0077/D4 round 3: the LATCH keeps its own failure count, so a Stop can never
+# reset the backoff.  A latch-held pass waits at least 10 minutes after the
+# first failure and 55 minutes after every later one; only a completed pass,
+# not-needed, disable or a manual pass clears the count.
+COMPACT_LATCH_RETRY_DELAYS = (10 * 60.0, 55 * 60.0)
 # Round 7: a REFUSED fired trigger (idle or size) is never terminal either --
 # it re-checks every OFFLINE_REFUSAL_RECHECK_SECONDS until it runs or a
 # genuinely new turn starts (prompt-submit).  A seat armed and due but unrun
@@ -3248,6 +3354,12 @@ class Supervisor:
         self.timer_deadline: float | None = None
         self.timer_kind: str | None = None
         self.timer_generation = 0
+        self.compact_latch_first_armed_at: float | None = None
+        self.compact_latch_due_since: float | None = None
+        self.compact_latch_next_attempt_at: float | None = None
+        # R-0077/D4 round 3: the latch's OWN failure count.  A Stop resets the
+        # pass retry budget, never this one.
+        self.compact_latch_failure_count = 0
         self.last_cancellation_reason: str | None = None
         self.last_gate_rejection_reason: str | None = None
         self.last_injection_result: str | None = None
@@ -3488,6 +3600,9 @@ class Supervisor:
             "cache_policy": self.cache_policy,
             "timer_deadline": self.timer_deadline,
             "timer_kind": self.timer_kind,
+            "compact_latch_first_armed_at": getattr(self, "compact_latch_first_armed_at", None),
+            "compact_latch_due_since": getattr(self, "compact_latch_due_since", None),
+            "compact_latch_next_attempt_at": getattr(self, "compact_latch_next_attempt_at", None),
             "timer_generation": self.timer_generation,
             "offline_retry_timer": getattr(self, "offline_retry_timer", False),
             "offline_compact_retry_count": getattr(self, "offline_compact_retry_count", 0),
@@ -3691,7 +3806,21 @@ class Supervisor:
         # R-0070: the deadline is capped at CACHE_WINDOW_COMPACT_SECONDS (about
         # 55 min) after the last turn ended, so the pass always fires inside
         # the prompt-cache window, never later than the measured boundary.
-        self.timer_deadline = compact_deadline(self.last_normal_stop, self.cache_idle_seconds)
+        latch_before = (getattr(self, "compact_latch_first_armed_at", None),
+                        getattr(self, "compact_latch_due_since", None))
+        first, due, latch_reason = compact_latch_arm(self, now())
+        if (first, due) != latch_before:
+            if due is not None:
+                self._guard_log("compact-latch:due", reason=latch_reason, first_armed_at=first)
+            self._save_compact_latch()
+        if getattr(self, "compact_latch_due_since", None) is not None:
+            # R-0077: due stays due -- fire at the first not-busy moment
+            # instead of arming a window that activity would push again.
+            # D4: a failed pass still waits out its retry delay.
+            floor = getattr(self, "compact_latch_next_attempt_at", None) or 0.0
+            self.timer_deadline = max(now(), float(floor))
+        else:
+            self.timer_deadline = compact_deadline(self.last_normal_stop, self.cache_idle_seconds)
         self.timer_kind = "compact"
         self.last_state_transition = "armed"
         self._debug(
@@ -3757,6 +3886,13 @@ class Supervisor:
         size_settings = _compaction_settings_module()
         if snapshot_error is None and size_settings is not None and size_settings.size_due(self):
             return True
+        if getattr(self, "compact_latch_due_since", None) is not None:
+            # R-0077/D1: a due pass must not be pushed back by a freshly
+            # computed window.  The policy is refreshed above; only the re-arm
+            # is skipped, so the pass fires at this attempt.
+            self._guard_log("policy-refreshed-latch-due", **fields)
+            self._write_state()
+            return True
         if refreshed_deadline is not None and refreshed_deadline > now():
             self.timer_generation += 1
             self.timer_deadline = refreshed_deadline
@@ -3812,11 +3948,19 @@ class Supervisor:
             return
         anchor = self._idle_anchor()
         delay = float(COMPACT_RETRY_SECONDS)
+        if getattr(self, "compact_latch_due_since", None) is not None:
+            # R-0077: a due seat no longer waits for a cache window; the retry
+            # cadence is the whole delay, so the next not-busy moment runs.
+            anchor = None
         if anchor is not None:
             # R-0070: same cache-window cap as arm()
             delay = max(delay, compact_deadline(anchor, self.cache_idle_seconds) - now())
         if self.decider_compact_hold_until and self._decider_summary_ready():
             delay = max(delay, self.decider_compact_hold_until - now())
+        if getattr(self, "compact_latch_due_since", None) is not None:
+            floor = getattr(self, "compact_latch_next_attempt_at", None)
+            if floor:
+                delay = max(delay, float(floor) - now())
         self.offline_retry_timer = False  # round 9: a rearm is not a retry
         self.timer_generation += 1
         self.timer_deadline = now() + delay
@@ -3851,6 +3995,10 @@ class Supervisor:
             and self.timer_kind == "compact"
             and self.last_rearm_reason == reason
         ):
+            if getattr(self, "compact_latch_due_since", None) is not None:
+                # R-0077/D3: typing must not push a due pass back; the pass's
+                # own busy check holds it while a turn is genuinely open.
+                return
             anchor = self._idle_anchor()
             if anchor is not None:
                 # R-0070: same cache-window cap as arm()
@@ -5152,16 +5300,25 @@ class Supervisor:
         # Activity after the last Stop only blocks while it is younger than
         # the idle threshold; old activity has had its full idle window.
         window_open = self._idle_window_open()
-        if self.status == "active" and window_open:
+        # R-0077: a due latch is never pushed back by activity -- only genuine
+        # busy (an open turn, an unanswered tool, a writing subagent) waits.
+        latch_due = getattr(self, "compact_latch_due_since", None) is not None
+        if latch_due:
+            busy = compact_latch_busy(self)
+            if busy:
+                return busy
+        elif self.status == "active" and window_open:
             return "session-active"
         if (
-            window_open
+            not latch_due
+            and window_open
             and self.last_lifecycle_activity
             and self.last_lifecycle_activity > idle_boundary
         ):
             return "lifecycle-activity"
         if (
-            window_open
+            not latch_due
+            and window_open
             and self.last_local_input
             and self.last_local_input > idle_boundary
         ):
@@ -5182,7 +5339,8 @@ class Supervisor:
             if self.recovery_pending:
                 return "channel-recovery-pending"
             if (
-                window_open
+                not latch_due
+                and window_open
                 and self.transcript_activity_at
                 and self.transcript_activity_at > self.last_normal_stop
             ):
@@ -5349,7 +5507,7 @@ class Supervisor:
         anchor = self._idle_anchor()
         return None if anchor is None else max(0.0, now() - anchor)
 
-    def _offline_compact_trigger(self) -> tuple[bool, str]:
+    def _offline_compact_trigger(self, manual: bool = False) -> tuple[bool, str]:
         """Ask the cold-boundary rule whether this pass is due, and say why."""
         cache_idle = getattr(self, "cache_idle_seconds", None)
         if cache_idle is None:
@@ -5378,6 +5536,8 @@ class Supervisor:
             usage_limited=usage_limited,
             current_tokens=self.current_tokens,
             context_window_tokens=getattr(self, "current_context_window_tokens", None),
+            latch_due=getattr(self, "compact_latch_due_since", None) is not None,
+            manual=manual,
         )
 
     def _infer_scope(self) -> str:
@@ -5454,19 +5614,19 @@ class Supervisor:
         self.harness_baseline_cache = report
         return report
 
-    def _offline_compact_attempt(self) -> tuple[str, str | None]:
+    def _offline_compact_attempt(self, manual: bool = False) -> tuple[str, str | None]:
         """Round 13 (R-0070, Telegram 11456): an under-ceiling pass leaves no
         run dir behind -- its transcript copy is deleted, so a seat that is
         already small never accumulates copies.  A FAILED pass keeps its run
         dir: the report and archive are the evidence the alarm points at."""
-        outcome, reason = Supervisor._offline_compact_pass(self)
+        outcome, reason = Supervisor._offline_compact_pass(self, manual=manual)
         run_dir = getattr(self, "_run_dir", None)
         self._run_dir = None
         if outcome == "not-needed" and run_dir is not None:
             shutil.rmtree(run_dir, ignore_errors=True)
         return outcome, reason
 
-    def _offline_compact_pass(self) -> tuple[str, str | None]:
+    def _offline_compact_pass(self, manual: bool = False) -> tuple[str, str | None]:
         """Replace one /compact injection with a local pass over a transcript copy.
 
         Returns (outcome, reason) with outcome in {"landed", "refused", "not-due",
@@ -5510,6 +5670,14 @@ class Supervisor:
             return "refused", "already-running"
         if not self.enabled:
             return "refused", "session-disabled"
+        if manual:
+            # A person asked for the pass now: skip the WAIT, never the busy
+            # read.  The latch's busy check is the authoritative one (an open
+            # turn, an unanswered tool_use, a writing subagent), so it runs
+            # here even when no latch is due.
+            busy = compact_latch_busy(self)
+            if busy is not None:
+                return "refused", busy
         # Round 7: idle is the Stop boundary plus the safety checks, NOT
         # background work.  A seat marked active only by non-turn activity
         # (a background task's Notification) is still idle here; a genuinely
@@ -5520,6 +5688,13 @@ class Supervisor:
             return "refused", "session-not-running"
         if self.compacting:
             return "refused", "already-compacting"
+        if getattr(self, "compact_latch_due_since", None) is not None:
+            # R-0077/D2: a due pass waits only for genuine busy -- an open
+            # turn, an unanswered tool_use or a writing subagent -- never for
+            # mere activity between turns.
+            busy = compact_latch_busy(self)
+            if busy is not None:
+                return "refused", busy
         if not self.dirty:
             return "refused", "clean"
         if not self.pid or not child_alive(self.pid):
@@ -5532,7 +5707,7 @@ class Supervisor:
         # the trigger.  R-0032 makes the cold cache boundary the trigger, below.
         if self.current_tokens is not None and self.current_tokens < MIN_TOKENS:
             return "refused", "below-token-threshold"
-        due, trigger = self._offline_compact_trigger()
+        due, trigger = self._offline_compact_trigger(manual=manual)
         self._guard_offline(
             "trigger",
             due=due,
@@ -6167,6 +6342,7 @@ class Supervisor:
         expected_generation: int | None = None,
         command: str = "/compact",
         purpose: str = "compact",
+        manual: bool = False,
     ) -> bool:
         """Run the final gate and inject one validated command through the PTY."""
         if expected_generation is not None and expected_generation != self.timer_generation:
@@ -6197,9 +6373,45 @@ class Supervisor:
                 self._debug(f"retry-refused:{reason} channel={short_id(self.channel)}")
                 self._write_state()
                 return False
-        if (purpose == "compact" and expected_generation is not None
+        if (purpose == "compact" and not manual and expected_generation is not None
                 and not self._refresh_cache_policy_for_action()):
+            # A MANUAL pass does not pass through the policy refresh: the
+            # refresh exists to stop a STALE AUTOMATIC decision from firing
+            # early, and a person asking now has no automatic decision left to
+            # correct.  It would also re-arm the timer and return False, which
+            # is exactly the 10/55 wait a manual run is allowed to skip.
             return False
+        if (purpose == "compact"
+                and getattr(self, "compact_latch_due_since", None) is not None):
+            # R-0077/D2: a due pass waits only for genuine busy -- an open
+            # turn, an unanswered tool_use or a writing subagent -- never for
+            # mere activity between turns.  The deterministic branch below
+            # returns before _gate_reason(), so the latch's busy check belongs
+            # on this funnel.
+            busy = compact_latch_busy(self)
+            floor = None if busy is not None else compact_latch_retry_hold(self, now())
+            if busy is None and floor is not None:
+                busy = "retry-delay"
+            if busy is not None:
+                self.last_gate_rejection_reason = busy
+                self.last_state_transition = f"offline-compact:refused:{busy}"
+                self._guard_log("offline-compact:refused", reason=busy)
+                # D4 round 3: a genuinely busy seat -- or one waiting out its
+                # own failure floor -- is WORKING, not stalled.  Holding it
+                # must never page the operator about a normal long turn.
+                self.offline_stall_due_at = None
+                if busy == "retry-delay" and expected_generation is not None:
+                    # the floor is a timer, not a 60 s re-check loop
+                    self.timer_deadline = float(floor)
+                    self.timer_kind = "compact"
+                    self.offline_retry_timer = False
+                elif expected_generation is not None and busy != "already-compacting":
+                    # a held pass is never terminal: re-check like any refusal
+                    _s = _compaction_settings_module()
+                    if _s is not None:
+                        _s.schedule_offline_refusal_recheck(self)
+                self._write_state()
+                return False
         # Deterministic mode replaces THIS injection, not the trigger: the same
         # Stop-driven funnel calls in, and no /compact ever reaches the PTY.
         # compaction_mode() only ever returns "deterministic" (a configured
@@ -6212,8 +6424,9 @@ class Supervisor:
             size_settings = _compaction_settings_module()
             if size_settings is not None and size_settings.size_due(self):
                 self.offline_size_attempt_epoch = (self.session_id, getattr(self, "completed_turn_epoch", None))
-            outcome, offline_reason = self._offline_compact_attempt()
+            outcome, offline_reason = self._offline_compact_attempt(manual=manual)
             if outcome == "landed":
+                self._clear_compact_latch("completed")
                 return True
             if outcome == "not-due":
                 self.offline_compact_stage = None
@@ -6234,6 +6447,7 @@ class Supervisor:
                 # next check is about 55 min after that turn ends.
                 self.offline_compact_stage = None
                 self.last_gate_rejection_reason = None
+                self._clear_compact_latch("not-needed")
                 self.last_state_transition = "offline-compact:not-needed"
                 self.offline_stall_due_at = None
                 self._write_state()
@@ -6290,6 +6504,7 @@ class Supervisor:
             _s = _compaction_settings_module()
             if _s is not None:
                 _s.schedule_offline_retry(self, OFFLINE_COMPACT_RETRY_DELAYS)
+            compact_latch_note_failure(self, now())
             self._write_state()
             return False
         # Every governor caller, including the idle timer and preservation,
@@ -6485,6 +6700,7 @@ class Supervisor:
             self.session_id = session_id
             if new_session:
                 self._load_preservation()
+                self._load_compact_latch()
                 self._record_last_session("session-bound")
                 self.completed_turn_epoch = 0
                 self.status_snapshot_epoch = None
@@ -6723,6 +6939,67 @@ class Supervisor:
 
 #+BEGIN_SRC python :tangle all/.local/bin/claude-warm :comments no
 # Source continuation; this column-zero comment preserves Python indentation.
+    def _compact_latch_path(self) -> pathlib.Path | None:
+        """Per-session latch record so a supervisor restart keeps the due state."""
+        session_id = getattr(self, "session_id", None)
+        state_root = getattr(self, "state_root", None)
+        if not session_id or state_root is None:
+            return None
+        digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:32]
+        return state_root / "latch" / (digest + ".json")
+
+    def _save_compact_latch(self) -> None:
+        path = self._compact_latch_path()
+        if path is None:
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_json(path, {
+                "first_armed_at": getattr(self, "compact_latch_first_armed_at", None),
+                "due_since": getattr(self, "compact_latch_due_since", None),
+                "next_attempt_at": getattr(self, "compact_latch_next_attempt_at", None),
+                "failure_count": int(getattr(self, "compact_latch_failure_count", 0) or 0),
+            })
+            os.chmod(path, 0o600)
+        except OSError as error:
+            self._debug(f"latch-write-failed error={error}")
+
+    def _load_compact_latch(self) -> None:
+        self.compact_latch_first_armed_at = None
+        self.compact_latch_due_since = None
+        self.compact_latch_next_attempt_at = None
+        self.compact_latch_failure_count = 0
+        path = self._compact_latch_path()
+        if path is None:
+            return
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(value, dict):
+            return
+        for field in ("first_armed_at", "due_since", "next_attempt_at"):
+            raw = value.get(field)
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                setattr(self, "compact_latch_" + field, float(raw))
+        raw = value.get("failure_count")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw >= 0:
+            self.compact_latch_failure_count = int(raw)
+
+    def _clear_compact_latch(self, reason: str) -> None:
+        if (getattr(self, "compact_latch_first_armed_at", None) is None
+                and getattr(self, "compact_latch_due_since", None) is None
+                and getattr(self, "compact_latch_next_attempt_at", None) is None
+                and not int(getattr(self, "compact_latch_failure_count", 0) or 0)):
+            return
+        self.compact_latch_first_armed_at = None
+        self.compact_latch_due_since = None
+        self.compact_latch_next_attempt_at = None
+        # only a completed / not-needed / disabled / manual pass clears this
+        self.compact_latch_failure_count = 0
+        self._guard_log("compact-latch:cleared", reason=reason)
+        self._save_compact_latch()
+
     def _preservation_path(self) -> pathlib.Path | None:
         """Return a private, session-stable ledger path without exposing the ID."""
         if not self.session_id:
@@ -6846,6 +7123,7 @@ class Supervisor:
             self.arm()
         elif command == "disable":
             self.enabled = False
+            self._clear_compact_latch("disabled")
             self.cancel("session-disabled")
         elif command == "profile":
             profile = message.get("profile")
@@ -6861,7 +7139,9 @@ class Supervisor:
         elif command == "cancel":
             self._abort_recovery("manual-cancel")
         elif command == "trigger":
-            success = self.attempt()
+            success = self.attempt(manual=True)
+            if success:
+                self._clear_compact_latch("manual")
             self._write_state()
             return {"ok": success, "state": self.state()}
         elif command == "inject":
@@ -6869,7 +7149,9 @@ class Supervisor:
             if not validate_inject_command(text, self.watched_servers, self.recovery_command):
                 return {"ok": False, "error": "inject-command-refused", "state": self.state()}
             purpose = "compact" if text == "/compact" else "manual"
-            success = self.attempt(command=text, purpose=purpose)
+            success = self.attempt(
+                command=text, purpose=purpose, manual=(purpose == "compact")
+            )
             self._write_state()
             return {"ok": success, "state": self.state()}
         self._write_state()
@@ -19101,7 +19383,7 @@ class CapacityTriggerTests(AlarmLeakGuard):
             owner.usage_limit_until=None
             owner.cache_idle_seconds=3300
             owner.transcript_gate_active=lambda:False
-            owner._offline_compact_trigger=lambda:(True,"size-trigger")
+            owner._offline_compact_trigger=lambda manual=False:(True,"size-trigger")
             owner._offline_idle_age=lambda:10.0
             events=[]
             owner._guard_offline=lambda event,**kw:events.append(event)
@@ -20156,6 +20438,465 @@ class BeforeStopFailureRemovesInstalledCopy(AlarmLeakGuard):
         self.assertTrue(events)
         self.assertIn("veto", events[-1])
         self.assertEqual(events[-1]["veto"], "queued-input")
+
+
+class R0077CompactLatchTests(unittest.TestCase):
+    """R-0077: a due pass waits only while the seat is genuinely busy."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "claude_warm_latch_tests")
+
+    def owner(self, **overrides):
+        base = dict(
+            compact_latch_first_armed_at=None,
+            compact_latch_due_since=None,
+            compacting=False,
+            turn_open=False,
+            status="idle",
+            activity_only_active=False,
+            transcript_path=None,
+        )
+        base.update(overrides)
+        return types.SimpleNamespace(**base)
+
+    def test_steady_work_never_moves_first_armed_at_and_still_becomes_due(self):
+        """Thirteen re-arms 600 s apart: due arrives anyway, first stays put."""
+        warm = self.warm
+        owner = self.owner()
+        window = warm.CACHE_WINDOW_COMPACT_SECONDS
+        first, due, reason = warm.compact_latch_arm(owner, 1000.0)
+        self.assertEqual((first, due, reason), (1000.0, None, "armed"))
+        for step in range(1, 14):
+            at = 1000.0 + step * 600.0
+            got_first, got_due, _ = warm.compact_latch_arm(owner, at)
+            self.assertEqual(got_first, 1000.0, step)
+            if at < 1000.0 + window:
+                self.assertIsNone(got_due, step)
+        # the sixth 600 s re-arm crosses the window: 4600 is where due starts
+        self.assertEqual(owner.compact_latch_due_since, 4600.0)
+        got_first, got_due, reason = warm.compact_latch_arm(owner, 1000.0 + window)
+        self.assertEqual((got_first, got_due, reason), (1000.0, 4600.0, "already-due"))
+
+    def test_due_is_kept_and_never_re_armed_by_later_activity(self):
+        warm = self.warm
+        owner = self.owner(compact_latch_first_armed_at=0.0, compact_latch_due_since=500.0)
+        for at in (600.0, 5000.0, 50000.0):
+            self.assertEqual(warm.compact_latch_arm(owner, at), (0.0, 500.0, "already-due"))
+
+    def test_a_quiet_seat_fires_at_one_window_and_not_before(self):
+        warm = self.warm
+        window = warm.CACHE_WINDOW_COMPACT_SECONDS
+        owner = self.owner()
+        self.assertIsNone(warm.compact_latch_arm(owner, 0.0)[1])
+        self.assertIsNone(warm.compact_latch_arm(owner, window - 1)[1])
+        self.assertEqual(warm.compact_latch_arm(owner, window)[1], window)
+
+    def test_busy_waits_background_does_not(self):
+        warm = self.warm
+        self.assertEqual(warm.compact_latch_busy(self.owner(turn_open=True)), "turn-open")
+        self.assertEqual(warm.compact_latch_busy(self.owner(status="active")), "session-active")
+        self.assertIsNone(warm.compact_latch_busy(self.owner(status="active", activity_only_active=True)))
+        self.assertEqual(warm.compact_latch_busy(self.owner(compacting=True)), "already-compacting")
+
+    def test_an_open_tool_use_holds_a_due_pass(self):
+        warm = self.warm
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name) / "session.jsonl"
+            record = {"type": "assistant", "sessionId": SESSION, "message": {"content": [
+                {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}]}}
+            path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+            owner = self.owner(transcript_path=str(path))
+            self.assertEqual(warm.compact_latch_busy(owner, time.time()), "tool-use-open")
+
+    def test_a_restart_keeps_due_and_a_new_session_starts_clean(self):
+        warm = self.warm
+        owner = self.owner(compact_latch_first_armed_at=10.0, compact_latch_due_since=20.0)
+        self.assertEqual(warm.compact_latch_arm(owner, 30.0), (10.0, 20.0, "already-due"))
+        self.assertEqual(warm.compact_latch_arm(self.owner(), 30.0)[:2], (30.0, None))
+
+    def test_arm_fires_at_once_when_due_and_logs_it(self):
+        warm = self.warm
+        events = []
+        fake = types.SimpleNamespace(
+            enabled=True, dirty=True, status="idle", compacting=False,
+            last_normal_stop=100.0, pid=os.getpid(), timer_deadline=None,
+            transcript_quiescence_deadline=None, recovery_pending=False,
+            cache_profile="long", cache_idle_seconds=warm.IDLE_SECONDS["long"],
+            cache_ttl_seconds=warm.TTL_SECONDS["long"],
+            cache_policy={"mode": "fallback"}, current_model=None,
+            channel="claude-fake", timer_generation=0,
+            compact_latch_first_armed_at=time.time() - warm.CACHE_WINDOW_COMPACT_SECONDS - 1,
+            compact_latch_due_since=None,
+            _read_snapshot=lambda: ({}, None),
+            _guard_log=lambda event, **fields: events.append((event, fields)),
+            _debug=lambda message: None,
+            _write_state=lambda: None,
+            _save_compact_latch=lambda: None,
+        )
+        warm.Supervisor.arm(fake)
+        self.assertIsNotNone(fake.compact_latch_due_since)
+        self.assertAlmostEqual(fake.timer_deadline, time.time(), delta=2.0)
+        self.assertIn("compact-latch:due", [name for name, _ in events])
+
+    def test_a_quiet_arm_is_untouched_by_the_latch(self):
+        warm = self.warm
+        fake = types.SimpleNamespace(
+            enabled=True, dirty=True, status="idle", compacting=False,
+            last_normal_stop=time.time() - 60.0, pid=os.getpid(), timer_deadline=None,
+            transcript_quiescence_deadline=None, recovery_pending=False,
+            cache_profile="long", cache_idle_seconds=1200.0,
+            cache_ttl_seconds=3600.0, cache_policy={"mode": "fallback"},
+            current_model=None, channel="claude-fake", timer_generation=0,
+            compact_latch_first_armed_at=None, compact_latch_due_since=None,
+            _read_snapshot=lambda: ({}, None),
+            _guard_log=lambda event, **fields: None,
+            _debug=lambda message: None,
+            _write_state=lambda: None,
+            _save_compact_latch=lambda: None,
+        )
+        warm.Supervisor.arm(fake)
+        self.assertIsNone(fake.compact_latch_due_since)
+        self.assertAlmostEqual(fake.timer_deadline, fake.last_normal_stop + warm.CACHE_WINDOW_COMPACT_SECONDS, delta=0.5)
+
+class R0077AttemptPathTests(AlarmLeakGuard):
+    """Bunta's four must-pass cases, run through the real attempt() path.
+
+    The mechanics fixture stubs the gate and the policy refresh out; these
+    tests bind the real methods back so D1 (policy re-arm), D2 (latch-due in
+    the pass trigger), D3 (deferral) and D4 (retry floor) are exercised where
+    the supervisor actually calls them.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "claude_warm_latch_attempt")
+
+    def setUp(self):
+        super().setUp()
+        self.directory = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.directory.name)
+        self.harnesses = []
+
+    def tearDown(self):
+        for harness in self.harnesses:
+            harness.close()
+        self.directory.cleanup()
+
+    def seat(self, *, outcome="landed"):
+        warm = self.warm
+        harness = Harness(
+            warm, self.tmp / ("h%d" % len(self.harnesses)), mode="deterministic"
+        )
+        self.harnesses.append(harness)
+        obj = harness.obj
+        # real implementations the fixture fakes; only the run dir and state
+        # writes stay local to the test
+        obj._refresh_cache_policy_for_action = (
+            lambda: warm.Supervisor._refresh_cache_policy_for_action(obj)
+        )
+        obj._idle_window_open = lambda: warm.Supervisor._idle_window_open(obj)
+        obj._injection_idle_boundary = lambda purpose: obj.last_normal_stop or 1.0
+        obj.compact_latch_first_armed_at = None
+        obj.compact_latch_due_since = None
+        obj.compact_latch_next_attempt_at = None
+        obj.cache_policy = {"mode": "fallback"}
+        obj._save_compact_latch = lambda: None
+        obj.calls = []
+        obj.manual_flags = []
+        obj.socket_path = str(self.tmp / "ctl.sock")
+        obj.channel_specs = ()
+        obj.state = lambda: {}  # the control reply's state block is not under test
+
+        def attempt_pass(manual=False):
+            # the trigger is real; the pass itself is replaced by its verdict
+            obj.manual_flags.append(manual)
+            due, reason = obj._offline_compact_trigger(manual=manual)
+            obj.calls.append((due, reason))
+            return (outcome, "test") if due else ("not-due", reason)
+
+        obj._offline_compact_attempt = attempt_pass
+        return harness
+
+    def make_due(self, obj, *, idle_age=5.0):
+        """Due, with the last Stop only seconds ago and a warm cache."""
+        warm = self.warm
+        current = time.time()
+        obj.last_normal_stop = current - idle_age
+        obj.compact_latch_first_armed_at = current - warm.CACHE_WINDOW_COMPACT_SECONDS - 60
+        obj.compact_latch_due_since = current - 60
+        obj.timer_deadline = None  # the armed timer has fired
+        obj.timer_kind = "compact"
+
+    def test_1_a_due_pass_starts_seconds_after_a_stop_through_attempt(self):
+        harness = self.seat()
+        obj = harness.obj
+        self.make_due(obj, idle_age=5.0)
+        self.assertEqual(obj.cache_idle_seconds, 60)  # the cache is warm
+        self.assertTrue(
+            obj.attempt(expected_generation=obj.timer_generation,
+                        command="/compact", purpose="compact")
+        )
+        self.assertEqual(obj.calls, [(True, "latch-due")])
+        self.assertIn("policy-refreshed-latch-due", obj.guard.names())
+        self.assertNotIn("policy-refreshed-rearmed", obj.guard.names())
+        self.assertIsNone(obj.compact_latch_due_since)  # landed: latch cleared
+
+    def test_2_repeated_activity_does_not_move_a_due_deadline(self):
+        harness = self.seat()
+        obj = harness.obj
+        self.make_due(obj)
+        obj.timer_deadline = time.time()  # the due timer is armed to fire now
+        deadline = obj.timer_deadline
+        obj.last_rearm_reason = "user-input"
+        obj._defer_for_activity("user-input")
+        self.assertEqual(obj.timer_deadline, deadline)
+
+    def test_3_a_failed_pass_waits_out_its_retry_delay_across_a_stop(self):
+        harness = self.seat(outcome="failed")
+        obj = harness.obj
+        self.make_due(obj)
+        self.assertFalse(
+            obj.attempt(expected_generation=obj.timer_generation,
+                        command="/compact", purpose="compact")
+        )
+        self.assertEqual(obj.offline_compact_retry_count, 1)
+        floor = obj.compact_latch_next_attempt_at
+        self.assertIsNotNone(floor)
+        self.assertGreaterEqual(floor - time.time(), 50.0)
+        # the Stop five seconds later must not arm the pass immediately
+        obj.timer_deadline = None
+        obj.timer_kind = None
+        obj.last_normal_stop = time.time()
+        obj.offline_compact_retry_count = 0  # D4a: a new Stop resets the budget
+        self.warm.Supervisor.arm(obj)
+        self.assertGreaterEqual(obj.timer_deadline, floor - 1.0)
+        self.assertGreater(obj.timer_deadline - time.time(), 30.0)
+
+    def test_4_genuine_busy_holds_a_due_pass_through_attempt(self):
+        with self.subTest(busy="open turn"):
+            harness = self.seat()
+            obj = harness.obj
+            self.make_due(obj)
+            obj.turn_open = True
+            self.assertFalse(
+                obj.attempt(expected_generation=obj.timer_generation,
+                            command="/compact", purpose="compact")
+            )
+            self.assertEqual(obj.calls, [])
+            self.assertEqual(obj.last_gate_rejection_reason, "turn-open")
+        with self.subTest(busy="unanswered tool"):
+            harness = self.seat()
+            obj = harness.obj
+            self.make_due(obj)
+            transcript = self.tmp / "tool" / (SESSION + ".jsonl")
+            transcript.parent.mkdir(parents=True, exist_ok=True)
+            record = {"type": "assistant", "sessionId": SESSION,
+                      "message": {"content": [
+                          {"type": "tool_use", "id": "toolu_open",
+                           "name": "Bash", "input": {}}]}}
+            transcript.write_text(json.dumps(record) + "\n", encoding="utf-8")
+            obj.transcript_path = transcript
+            self.assertFalse(
+                obj.attempt(expected_generation=obj.timer_generation,
+                            command="/compact", purpose="compact")
+            )
+            self.assertEqual(obj.calls, [])
+            self.assertEqual(obj.last_gate_rejection_reason, "tool-use-open")
+        with self.subTest(busy="subagent writing"):
+            harness = self.seat()
+            obj = harness.obj
+            self.make_due(obj)
+            transcript = self.tmp / "side" / (SESSION + ".jsonl")
+            sidechain = transcript.with_suffix("") / "subagents" / "agent-1.jsonl"
+            sidechain.parent.mkdir(parents=True, exist_ok=True)
+            transcript.write_text("", encoding="utf-8")
+            sidechain.write_text("{}\n", encoding="utf-8")
+            os.utime(sidechain, None)
+            obj.transcript_path = transcript
+            self.assertFalse(
+                obj.attempt(expected_generation=obj.timer_generation,
+                            command="/compact", purpose="compact")
+            )
+            self.assertEqual(obj.calls, [])
+            self.assertEqual(obj.last_gate_rejection_reason, "subagent-writing")
+
+    def test_5_a_latch_failure_count_survives_stops_and_backs_off_10_then_55(self):
+        """Bunta D4 round 3: three failures with a Stop between them wait 10,
+        55 and 55 minutes; the Stop resets the pass budget, never the latch."""
+        harness = self.seat(outcome="failed")
+        obj = harness.obj
+        self.make_due(obj)
+        waits = []
+        for index in range(3):
+            obj.timer_deadline = None  # the armed timer has fired
+            obj.timer_kind = "compact"
+            obj.offline_retry_timer = False  # a Stop-driven arm, not a retry
+            if index:
+                # the timer armed at the previous floor has now fired
+                obj.compact_latch_next_attempt_at = time.time() - 1.0
+            self.assertFalse(
+                obj.attempt(expected_generation=obj.timer_generation,
+                            command="/compact", purpose="compact")
+            )
+            waits.append(obj.compact_latch_next_attempt_at - time.time())
+            # a Stop between failures: the pass budget resets, the latch does not
+            obj.offline_compact_retry_count = 0
+            obj.offline_stall_due_at = None
+            obj.last_normal_stop = time.time()
+            obj.compact_latch_due_since = time.time() - 60
+        self.assertEqual(obj.compact_latch_failure_count, 3)
+        self.assertAlmostEqual(waits[0], 600.0, delta=5.0)
+        self.assertAlmostEqual(waits[1], 3300.0, delta=5.0)
+        self.assertAlmostEqual(waits[2], 3300.0, delta=5.0)
+
+    def test_6_a_restart_keeps_the_failure_count_and_the_wait(self):
+        """The count and next_attempt_at are persisted when the failure lands."""
+        harness = self.seat(outcome="failed")
+        obj = harness.obj
+        obj._save_compact_latch = lambda: self.warm.Supervisor._save_compact_latch(obj)
+        obj._load_compact_latch = lambda: self.warm.Supervisor._load_compact_latch(obj)
+        self.make_due(obj)
+        obj.offline_retry_timer = False
+        self.assertFalse(
+            obj.attempt(expected_generation=obj.timer_generation,
+                        command="/compact", purpose="compact")
+        )
+        floor = obj.compact_latch_next_attempt_at
+        self.assertEqual(obj.compact_latch_failure_count, 1)
+        # restart: a fresh object reads the per-session record
+        obj.compact_latch_failure_count = 0
+        obj.compact_latch_next_attempt_at = None
+        obj._load_compact_latch()
+        self.assertEqual(obj.compact_latch_failure_count, 1)
+        self.assertAlmostEqual(obj.compact_latch_next_attempt_at, floor, delta=1.0)
+
+    def test_7_a_completed_pass_resets_the_failure_count(self):
+        harness = self.seat()  # landed
+        obj = harness.obj
+        self.make_due(obj)
+        obj.compact_latch_failure_count = 2
+        obj.offline_retry_timer = False
+        self.assertTrue(
+            obj.attempt(expected_generation=obj.timer_generation,
+                        command="/compact", purpose="compact")
+        )
+        self.assertEqual(obj.compact_latch_failure_count, 0)
+        self.assertIsNone(obj.compact_latch_next_attempt_at)
+
+    def test_8_an_early_retry_is_held_until_the_floor(self):
+        """A 60 s retry timer inside the latch floor must not run the pass."""
+        harness = self.seat()
+        obj = harness.obj
+        self.make_due(obj)
+        obj.compact_latch_failure_count = 1
+        obj.compact_latch_next_attempt_at = time.time() + 240.0
+        obj.offline_retry_timer = False
+        self.assertFalse(
+            obj.attempt(expected_generation=obj.timer_generation,
+                        command="/compact", purpose="compact")
+        )
+        self.assertEqual(obj.calls, [])
+        self.assertEqual(obj.last_gate_rejection_reason, "retry-delay")
+        self.assertAlmostEqual(
+            obj.timer_deadline, obj.compact_latch_next_attempt_at, delta=1.0
+        )
+
+    def test_9_a_long_turn_never_raises_the_stalled_alarm(self):
+        """A due pass held by a normal long turn is working, not stalled."""
+        harness = self.seat()
+        obj = harness.obj
+        self.make_due(obj)
+        obj.turn_open = True
+        obj.offline_retry_timer = False
+        obj.offline_stall_due_at = time.time() - self.warm.OFFLINE_STALL_SECONDS - 30
+        self.assertFalse(
+            obj.attempt(expected_generation=obj.timer_generation,
+                        command="/compact", purpose="compact")
+        )
+        self.assertIsNone(obj.offline_stall_due_at)
+        self.warm.Supervisor._check_offline_stall(obj)
+        self.assertEqual(obj.guard.find("offline-compact:stalled"), [])
+
+    # -- Bunta, round 4: a MANUAL run skips the wait, never the busy check ----
+
+    def warm_seat(self):
+        """A seat whose cache window has NOT elapsed, with no latch due."""
+        harness = self.seat()
+        obj = harness.obj
+        obj.cache_idle_seconds = 3600  # warm: the 10/55 wait is still ahead
+        obj.last_normal_stop = time.time() - 5.0
+        obj.compact_latch_first_armed_at = time.time()
+        obj.compact_latch_due_since = None
+        obj.timer_deadline = None
+        return harness
+
+    def test_10_manual_runs_on_a_warm_cache_and_the_timer_still_waits(self):
+        harness = self.warm_seat()
+        obj = harness.obj
+        # the timer-driven pass is not due yet: the policy refresh re-arms the
+        # timer and returns before the pass, which is the 10/55 wait itself
+        self.assertFalse(
+            obj.attempt(expected_generation=obj.timer_generation,
+                        command="/compact", purpose="compact")
+        )
+        self.assertEqual(obj.calls, [])
+        self.assertIsNotNone(obj.timer_deadline)
+        # a person asking for it now skips the wait, not the pass
+        self.assertTrue(
+            obj.attempt(expected_generation=obj.timer_generation,
+                        command="/compact", purpose="compact", manual=True)
+        )
+        self.assertEqual(obj.calls[-1], (True, "manual"))
+        self.assertTrue(obj.manual_flags[-1])
+
+    def test_11_the_control_trigger_is_manual_and_the_reason_says_so(self):
+        harness = self.warm_seat()
+        obj = harness.obj
+        reply = obj._handle_control(
+            {"kind": "control", "channel": obj.channel, "command": "trigger"}
+        )
+        self.assertTrue(reply.get("ok"), reply)
+        self.assertEqual(obj.calls[-1], (True, "manual"))
+        self.assertTrue(obj.manual_flags[-1])
+
+    def test_12_manual_still_refuses_a_genuinely_busy_seat(self):
+        """The busy read is real here, not the stubbed pass verdict."""
+        with self.subTest(busy="open turn"):
+            harness = self.warm_seat()
+            obj = harness.obj
+            obj.turn_open = True
+            outcome, reason = self.warm.Supervisor._offline_compact_pass(obj, manual=True)
+            self.assertEqual((outcome, reason), ("refused", "turn-open"))
+        with self.subTest(busy="unanswered tool"):
+            harness = self.warm_seat()
+            obj = harness.obj
+            record = {"type": "assistant", "sessionId": SESSION,
+                      "message": {"content": [
+                          {"type": "tool_use", "id": "toolu_manual",
+                           "name": "Bash", "input": {}}]}}
+            obj.transcript_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+            outcome, reason = self.warm.Supervisor._offline_compact_pass(obj, manual=True)
+            self.assertEqual((outcome, reason), ("refused", "tool-use-open"))
+
+    def test_13_the_due_rule_takes_manual_but_never_over_a_live_turn(self):
+        due = self.warm.offline_compact_due
+        self.assertEqual(
+            due(status="idle", idle_age=10, cache_idle_seconds=3300,
+                usage_limited=False, manual=True),
+            (True, "manual"),
+        )
+        self.assertEqual(
+            due(status="active", idle_age=10, cache_idle_seconds=3300,
+                usage_limited=False, manual=True),
+            (False, "seat-active"),
+        )
+        # without the flag the same inputs still wait for the window
+        self.assertEqual(
+            due(status="idle", idle_age=10, cache_idle_seconds=3300,
+                usage_limited=False),
+            (False, "cache-warm"),
+        )
 
 
 if __name__ == "__main__":
@@ -21526,16 +22267,33 @@ def offline_compact_due(
     usage_limited: bool,
     current_tokens: int | None = None,
     context_window_tokens: int | None = None,
+    latch_due: bool = False,
+    manual: bool = False,
 ) -> tuple[bool, str]:
     """Offline-only pressure at 80% reported capacity, plus cache/quota paths.
 
     Missing capacity suppresses only the pressure path. No absolute native or
     offline window is substituted; cache-boundary and quota preservation remain.
+
+    ``latch_due`` (R-0077) reports the supervisor's due latch: a seat that has
+    waited a full window with work arriving between turns is due even while the
+    cache is warm.  It is read AFTER the seat-active check, so a genuinely open
+    turn still refuses.
+
+    ``manual`` (a person asked for the pass now) skips only the WAIT: the cache
+    window and the size trigger are waits, not safety checks, so a manual pass
+    runs on a warm cache.  The seat-active check above still refuses, and the
+    supervisor's busy read -- an open turn, an unanswered tool, a writing
+    subagent -- runs before this function is reached.
     """
     if status == "active":
         return False, "seat-active"
+    if latch_due:
+        return True, "latch-due"
     if usage_limited:
         return True, "usage-limited"
+    if manual:
+        return True, "manual"
     if idle_age is None or cache_idle_seconds is None:
         return True, "cache-unmeasured"
     if idle_age < cache_idle_seconds:
