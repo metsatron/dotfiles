@@ -765,11 +765,25 @@ set -euo pipefail
 SPEAKER="$1"; PLAYBACK="$2"
 # Validate the identity before accepting any audio.
 command -v pvox-speech-receipt >/dev/null 2>&1 || exit 2
-F="$(mktemp "${TMPDIR:-/tmp}/pvox-reply-XXXXXX.wav")" || exit 1
+# Queued audio outlives the SSH upload and can wait behind on-device renders.
+# Termux scratch is disposable; keep accepted WAVs in private persistent state
+# until the playback child alone removes its own file.
+umask 077
+QUEUE_DIR="$HOME/.local/state/pvox-phone-play/queue"
+[ ! -L "$HOME/.local/state/pvox-phone-play" ] && [ ! -L "$QUEUE_DIR" ] || exit 1
+mkdir -p "$QUEUE_DIR" || exit 1
+chmod 700 "$HOME/.local/state/pvox-phone-play" "$QUEUE_DIR" || exit 1
+F="$(mktemp "$QUEUE_DIR/pvox-reply-XXXXXX.wav")" || exit 1
 if ! cat > "$F" || [ ! -s "$F" ]; then rm -f "$F"; exit 1; fi
 pvox-speech-receipt queued "$SPEAKER" "$PLAYBACK" || { rm -f "$F"; exit 2; }
 nohup bash -c '
   F="$1"; SPEAKER="$2"; PLAYBACK="$3"
+  LOG_DIR="${XDG_CACHE_HOME:-$HOME/.cache}"
+  mkdir -p "$LOG_DIR" 2>/dev/null || true
+  LOG_FILE="$LOG_DIR/pvox-phone-play.log"
+  log_err() {
+    printf "%s speaker=%s playback=%s %s\n" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$SPEAKER" "$PLAYBACK" "$*" >> "$LOG_FILE" 2>/dev/null || true
+  }
   cleanup() {
     pvox-speech-receipt player_exited "$SPEAKER" "$PLAYBACK" >/dev/null 2>&1 || true
     command -v termux-wake-unlock >/dev/null 2>&1 && termux-wake-unlock >/dev/null 2>&1 || true
@@ -780,19 +794,96 @@ nohup bash -c '
   command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock >/dev/null 2>&1 || true
   exec 9>"$HOME/.pvox-reply-play.lock"
   flock -w "${PVOX_REPLY_LOCK_WAIT:-14400}" 9 || exit 0
-  if command -v sox >/dev/null 2>&1 && command -v pvox-pcm-start-gate >/dev/null 2>&1; then
-    export PVOX_SPEAKER_ID="$SPEAKER" PVOX_PLAYBACK_ID="$PLAYBACK"
-    set -o pipefail
-    sox -q "$F" -t raw -r 24000 -e signed-integer -b 16 -c 1 - \
-      | pvox-pcm-start-gate \
-      | sox -q -t raw -r 24000 -e signed-integer -b 16 -c 1 - -d
-  elif command -v sox >/dev/null 2>&1; then
-    pvox-speech-receipt player_started "$SPEAKER" "$PLAYBACK" >/dev/null 2>&1 || true
-    sox -q "$F" -d
-  else
-    exit 9
-  fi
+  play_once() {
+    local err_file rc=0
+    err_file="$(mktemp "${TMPDIR:-/tmp}/pvox-err-XXXXXX.log")" || err_file=""
+    if command -v sox >/dev/null 2>&1 && command -v pvox-pcm-start-gate >/dev/null 2>&1; then
+      export PVOX_SPEAKER_ID="$SPEAKER" PVOX_PLAYBACK_ID="$PLAYBACK"
+      set -o pipefail
+      if [ -n "$err_file" ]; then
+        sox -q "$F" -t raw -r 24000 -e signed-integer -b 16 -c 1 - 2>>"$err_file" \
+          | pvox-pcm-start-gate 2>>"$err_file" \
+          | sox -q -t raw -r 24000 -e signed-integer -b 16 -c 1 - -d 2>>"$err_file" || rc=$?
+      else
+        sox -q "$F" -t raw -r 24000 -e signed-integer -b 16 -c 1 - \
+          | pvox-pcm-start-gate \
+          | sox -q -t raw -r 24000 -e signed-integer -b 16 -c 1 - -d || rc=$?
+      fi
+    elif command -v sox >/dev/null 2>&1; then
+      pvox-speech-receipt player_started "$SPEAKER" "$PLAYBACK" >/dev/null 2>&1 || true
+      if [ -n "$err_file" ]; then
+        sox -q "$F" -d 2>>"$err_file" || rc=$?
+      else
+        sox -q "$F" -d || rc=$?
+      fi
+    else
+      log_err "error: sox not found"
+      [ -n "$err_file" ] && rm -f "$err_file"
+      return 9
+    fi
+    if [ "$rc" -ne 0 ]; then
+      local msg=""
+      [ -n "$err_file" ] && [ -s "$err_file" ] && msg="$(tr "\n" " " < "$err_file")"
+      log_err "rc=$rc ${msg:-no stderr}"
+    fi
+    [ -n "$err_file" ] && rm -f "$err_file"
+    return "$rc"
+  }
+  attempt=0
+  max_retries=2
+  while true; do
+    rc=0
+    play_once || rc=$?
+    [ "$rc" -eq 0 ] && break
+    [ "$rc" -eq 9 ] && exit 9
+    if [ "$attempt" -ge "$max_retries" ]; then
+      log_err "giving up after $((attempt + 1)) attempts (last rc=$rc)"
+      exit "$rc"
+    fi
+    attempt=$((attempt + 1))
+    log_err "retrying attempt=$((attempt + 1))/$((max_retries + 1)) after 1.5s"
+    sleep 1.5
+  done
 ' _ "$F" "$SPEAKER" "$PLAYBACK" </dev/null >/dev/null 2>&1 &
+#+END_SRC
+
+* Phone voice queue scratch-survival regression
+
+#+BEGIN_SRC python :tangle all/.local/share/dotcortex/tests/test-pvox-phone-queue.py :shebang "#!/usr/bin/env python3" :comments no
+import fcntl, os, pathlib, shutil, subprocess, sys, tempfile, time
+script=(pathlib.Path(sys.argv[1]) if len(sys.argv)>1 else pathlib.Path(__file__).resolve().parents[5]/"termux/.local/bin/pvox-phone-play").resolve()
+with tempfile.TemporaryDirectory(prefix='phone-queue-test-') as t:
+ root=pathlib.Path(t); home=root/'home'; tmp=root/'tmp'; bins=root/'bin'
+ for p in [home,tmp,bins]: p.mkdir()
+ helpers={
+ 'pvox-speech-receipt':'printf "%s\\n" "$*" >> "$HOME/receipts"\n',
+ 'sox':'if [ "$2" = "-t" ]; then cat >> "$HOME/played"; else cat "$2"; fi\n',
+ 'pvox-pcm-start-gate':'cat\n',
+ 'termux-wake-lock':'exit 0\n','termux-wake-unlock':'exit 0\n'}
+ for n,s in helpers.items():
+  p=bins/n;p.write_text('#!/bin/sh\n'+s);p.chmod(0o755)
+ env={**os.environ,'HOME':str(home),'TMPDIR':str(tmp),'PATH':str(bins)+':/usr/bin:/bin','PVOX_REPLY_LOCK_WAIT':'10'}
+ lock=open(home/'.pvox-reply-play.lock','w');fcntl.flock(lock,fcntl.LOCK_EX)
+ payload=b'queue-survival-audio-fixture'
+ result=subprocess.run(['bash',str(script),'helmastra','queue-test'],input=payload,env=env,capture_output=True,timeout=5)
+ assert result.returncode==0,result.stderr
+ deadline=time.monotonic()+3
+ while time.monotonic()<deadline and not (home/'receipts').exists():time.sleep(.02)
+ assert 'queued' in (home/'receipts').read_text()
+ files=list(home.rglob('pvox-reply-*.wav'))
+ # Simulate precisely the observed failure: Termux scratch is cleared while a voice waits.
+ for p in tmp.iterdir():
+  if p.is_file():p.unlink()
+ fcntl.flock(lock,fcntl.LOCK_UN);lock.close()
+ deadline=time.monotonic()+7
+ while time.monotonic()<deadline:
+  if (home/'receipts').exists() and 'player_exited' in (home/'receipts').read_text():break
+  time.sleep(.03)
+ assert (home/'played').exists() and (home/'played').read_bytes()==payload,'queued audio was lost after TMPDIR sweep'
+ assert not list(home.rglob('pvox-reply-*.wav')),'completed audio not removed'
+ assert len(files)==1,'queued audio must live outside disposable scratch'
+ assert files[0].parent==home/'.local/state/pvox-phone-play/queue'
+ print('PASS: queued audio survives scratch sweep, plays exact bytes, and is cleaned afterward')
 #+END_SRC
 
 * Android kill-vector check (Q5 requirement)
