@@ -161,6 +161,8 @@ class TornLineTests(unittest.TestCase):
             healthy() + [self.TORN.rstrip("\n")],
             healthy() + [self.TORN],
             healthy() + ["{bad\n"] * 4,
+            # a metadata head with a chain record spliced in: its child dangles
+            healthy() + ['{"type":"ai-title","aiT{"parentUuid":"c"}\n', self.result_line()],
         ):
             with self.assertRaises(ValueError):
                 self.load(lines)
