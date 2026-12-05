@@ -57,6 +57,7 @@ class Home:
                 " 'wake_reply_chat': os.environ.get('MAILCORTEX_WAKE_REPLY_CHAT'),"
                 " 'agent': os.environ.get('CLAUDE_WARM_HERDR_AGENT'),"
                 " 'state': os.environ.get('TELEGRAM_STATE_DIR'), 'path': os.environ['PATH'],"
+                " 'token_file': os.environ.get('MAILCORTEX_TAILNET_TOKEN_FILE'),"
                 " 'guard': {k: v for k, v in os.environ.items() if k.startswith('CLAUDE_WARM_PRESERVATION_')}},"
                 f" open({str(self.record)!r}, 'w'))\n"), shebang="#!/usr/bin/env python3\n")
         for bot in BOTS:
@@ -141,6 +142,8 @@ class LauncherTests(AlarmLeakGuard):
                 self.assertEqual(rec["state"], str(box.home / f".claude/channels/telegram-{bot}"))
                 self.assertEqual(rec["agent"], f"honey-{bot}-bot")
                 self.assertEqual(rec["wake_reply_chat"], "YOUR_TELEGRAM_CHAT_ID")
+                # R-0094: each seat's launcher names its own tailnet key file.
+                self.assertEqual(rec["token_file"], str(box.home / ".config/mailcortex/tailnet-token-" + bot))
                 # All three seats launch through the mail-wake launcher, opted in.
                 self.assertEqual((rec["warm"], rec["wake"]), ("mailcortex-claude-warm", "1"))
                 self.assertIn(str(box.home / ".npm-global/bin"), rec["path"].split(":"))
@@ -206,12 +209,17 @@ class LauncherTests(AlarmLeakGuard):
             box.close()
 
     def test_personas_in_identity_files(self):
+        seats = {"opus": "bunta@honey.helm", "sonnet": "sasuke@kikin-kushi.helm", "haiku": "shoukichi@honey.helm"}
         for bot, name in PERSONAS.items():
             text = (SHARE / f"CLAUDE.{bot}.md").read_text()
             self.assertTrue(text.startswith(f"# CLAUDE.md - {name} (honey-{bot}, @honey_{bot}_bot, {BOTS[bot]})"))
             self.assertIn("## Identity", text)
             self.assertIn("# Honey boundary law", text)
             self.assertIn(name, (BIN / f"honey-{bot}").read_text())
+            # R-0094: the mail section names this seat's own address and the whoami check.
+            self.assertIn(f"Your seat is `{seats[bot]}`", text)
+            self.assertIn(f"tailnet-token-{bot}", text)
+            self.assertIn("run `mailcortex-remote whoami`; the server's answer is the truth", text)
 
     def test_plain_run_has_no_channel(self):
         box = Home()
@@ -219,6 +227,8 @@ class LauncherTests(AlarmLeakGuard):
             result = box.run("haiku")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(box.recorded()["argv"], ["--model", BOTS["haiku"]])
+            self.assertEqual(box.recorded()["token_file"],
+                             str(box.home / ".config/mailcortex/tailnet-token-haiku"))
         finally:
             box.close()
 
@@ -397,9 +407,17 @@ class LaneTests(AlarmLeakGuard):
 
     def test_context_block_is_shared_current_and_public_safe(self):
         texts = {bot: (SHARE / f"CLAUDE.{bot}.md").read_text() for bot in BOTS}
-        blocks = {bot: text.split("# Reach and context", 1)[1] for bot, text in texts.items()}
-        self.assertEqual(len(set(blocks.values())), 1, "the three bots share one context block")
-        block = blocks["opus"]
+        # The reach-and-context block is shared; only the mail section is per-bot
+        # (R-0094: each seat's own address and the whoami check).
+        heads = {bot: text.split("# Reach and context", 1)[1].split("## Mail (MailCortex)", 1)[0]
+                 for bot, text in texts.items()}
+        self.assertEqual(len(set(heads.values())), 1, "the three bots share one context block")
+        tails = {bot: text.split("## Sessions, transcripts and the corpus", 1)[1] for bot, text in texts.items()}
+        self.assertEqual(len(set(tails.values())), 1, "the three bots share one context tail")
+        mails = {bot: text.split("## Mail (MailCortex)", 1)[1].split("## Sessions, transcripts and the corpus", 1)[0]
+                 for bot, text in texts.items()}
+        self.assertEqual(len(set(mails.values())), 3, "each bot's mail section names its own seat")
+        block = texts["opus"].split("# Reach and context", 1)[1]
         for needle in ("ssh kikin", "mailcortex inbox", "mailcortex read", "mailcortex send",
                        "mailcortex receipt", "handling_completed", "--in-reply-to", "[BRIEF]",
                        "Session Corpus Law", "doctrine-reference", "peer-agents", "meta-agents",
