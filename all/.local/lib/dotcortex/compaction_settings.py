@@ -861,7 +861,7 @@ def _resume_id(argv):
     return None
 
 
-def startup_compact(owner, module) -> str:
+def startup_compact(owner, module, *, strategy) -> str:
     """Before the first launch, fold a resumed session too large to wake cold.
 
     A fresh supervisor has seen no turn and knows no size, so nothing else would
@@ -898,6 +898,14 @@ def startup_compact(owner, module) -> str:
         owner._guard_offline("failed", at="startup", reason=reason)
         return "failed"
 
+    # Only the engine the seat chose.  This path folds with "index"; a seat set
+    # to "fold" or "page" is left alone, and a misspelt setting refuses aloud
+    # like every other offline pass.
+    if strategy is None:
+        return failed("unknown-strategy")
+    if strategy != "index":
+        return "not-applicable"
+
     workdir = owner._compaction_workdir()
     owner._guard_offline("start", at="startup", source=source.name, workdir=str(workdir))
     copy, out = workdir / "source.jsonl", workdir / "compacted.jsonl"
@@ -931,16 +939,20 @@ def startup_compact(owner, module) -> str:
         return failed("source-or-input-changed")
     new = str(uuid.uuid4())
     installed = module.install_as_session(out, source.parent, new)
-    after = module.load_records(installed)
-    kept = module.parent_chain(after)
-    ids = {r.get("uuid") for r in after if r.get("uuid")}
-    note = report.get("page_note_uuid")
-    if not (kept and note and kept[-1] == note and chain and chain[0] in kept
-            and set(kept[:-1]) <= set(chain)
-            and all(r.get("parentUuid") in (None, "") or r.get("parentUuid") in ids for r in after)):
-        installed.unlink()
-        return failed("chain-mismatch")
-    owner.session_override = new
+    try:
+        after = module.load_records(installed)
+        kept = module.parent_chain(after)
+        ids = {r.get("uuid") for r in after if r.get("uuid")}
+        note = report.get("page_note_uuid")
+        if not (kept and note and kept[-1] == note and chain and chain[0] in kept
+                and set(kept[:-1]) <= set(chain)
+                and all(r.get("parentUuid") in (None, "") or r.get("parentUuid") in ids for r in after)):
+            return failed("chain-mismatch")
+        owner.session_override = new
+    finally:
+        # A session nobody will resume is never left beside the real one.
+        if owner.session_override != new:
+            installed.unlink(missing_ok=True)
     owner._guard_offline("swap", at="startup", from_session=sid[:8], to_session=new)
     owner.offline_compact_stage = None
     return "compacted"
