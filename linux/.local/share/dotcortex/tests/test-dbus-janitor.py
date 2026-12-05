@@ -18,7 +18,7 @@ loader.exec_module(janitor)
 
 def fact(**changes):
     base = dict(argv=["dbus-daemon", "--syslog", "--fork", "--session"], ppid=1, age=7200,
-                paths={"/tmp/dbus-x"}, attached=set(), unseen_peers=1, referrers=set(), recorded=False)
+                paths={"/tmp/dbus-x"}, attached=set(), unseen_peers=0, referrers=set(), recorded=False)
     base.update(changes)
     return base
 
@@ -29,10 +29,10 @@ class Rules(unittest.TestCase):
 
     def test_every_sign_of_use_keeps_it(self):
         for change in (dict(attached={99}), dict(referrers={99}), dict(recorded=True),
-                       dict(unseen_peers=2), dict(ppid=500), dict(age=60), dict(paths=set()),
+                       dict(unseen_peers=1), dict(ppid=500), dict(age=60), dict(paths=set()),
                        dict(argv=["dbus-daemon", "--session", "--nofork"]),
                        dict(argv=["dbus-daemon", "--system", "--fork"]),
-                       dict(argv=["dbus-daemon", "--fork", "--session"], unseen_peers=1)):
+                       dict(argv=["dbus-daemon", "--syslog-only", "--fork", "--session"], unseen_peers=1)):
             self.assertTrue(janitor.reasons_to_keep(fact(**change), 3600), change)
 
 
