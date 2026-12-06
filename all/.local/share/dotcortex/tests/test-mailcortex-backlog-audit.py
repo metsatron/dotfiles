@@ -157,6 +157,55 @@ class BacklogAudit(unittest.TestCase):
         w.backlog_audit_gate("ecco", self.record, self.mailbox, now=1e9 + 30 + w.BACKLOG_AUDIT_RETRY_SECONDS + 1)
         self.assertEqual(len(self.sent), 2)
 
+    def fail_attempts(self, start):
+        """Run audits to failure (timed out) until attempts are spent; return the time after."""
+        t = start
+        w.backlog_audit_gate("ecco", self.record, self.mailbox, now=t)
+        for _ in range(w.BACKLOG_AUDIT_MAX_ATTEMPTS):
+            t += w.BACKLOG_AUDIT_MAX_SECONDS + 1
+            w.backlog_audit_gate("ecco", self.record, self.mailbox, now=t)   # times out
+            t += w.BACKLOG_AUDIT_RETRY_SECONDS + 1
+            w.backlog_audit_gate("ecco", self.record, self.mailbox, now=t)   # retry or exhaust
+        return t
+
+    def test_retries_stop_after_the_attempt_cap_and_alarm_once(self):
+        # Metsatron, Telegram 15085 (R-0113): stop after 3 tries and alert.
+        old = [self.mail(n) for n in ("a", "b", "c")]
+        alarms = []
+        saved = w.herald_notify
+        w.herald_notify = lambda event: alarms.append(event) or True
+        try:
+            t = self.fail_attempts(1e9)
+            self.assertEqual(len(self.sent), w.BACKLOG_AUDIT_MAX_ATTEMPTS)
+            self.assertEqual(len(alarms), 1)
+            self.assertEqual(alarms[0]["kind"], "mail_backlog_audit_exhausted")
+            later = t + 10 * (w.BACKLOG_AUDIT_MAX_SECONDS + w.BACKLOG_AUDIT_RETRY_SECONDS)
+            audit_mid, audited = w.backlog_audit_gate("ecco", self.record, self.mailbox, now=later)
+            self.assertIsNone(audit_mid)
+            # the held set is the last snapshot: the original mail plus earlier unanswered audit requests
+            self.assertTrue(set(old) <= audited)
+            self.assertEqual(len(self.sent), w.BACKLOG_AUDIT_MAX_ATTEMPTS)  # no fourth audit
+            self.assertEqual(len(alarms), 1)                                # no second alarm
+        finally:
+            w.herald_notify = saved
+
+    def test_an_undelivered_exhaustion_alarm_is_retried(self):
+        for name in ("a", "b", "c"):
+            self.mail(name)
+        calls = []
+        saved = w.herald_notify
+        w.herald_notify = lambda event: calls.append(event) and False
+        try:
+            t = self.fail_attempts(1e9)
+            self.assertEqual(len(calls), 1)
+            self.assertNotIn("alarm_at", w.backlog_audit_load("ecco"))
+            w.herald_notify = lambda event: calls.append(event) or True
+            w.backlog_audit_gate("ecco", self.record, self.mailbox, now=t + 60)
+            self.assertEqual(len(calls), 2)
+            self.assertIn("alarm_at", w.backlog_audit_load("ecco"))
+        finally:
+            w.herald_notify = saved
+
     def test_a_closed_audit_is_never_retried(self):
         old = [self.mail(n) for n in ("a", "b", "c")]
         audit_mid, _ = w.backlog_audit_gate("ecco", self.record, self.mailbox, now=1e9)
