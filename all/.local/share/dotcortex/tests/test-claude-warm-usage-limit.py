@@ -140,6 +140,52 @@ class OfflinePassHold(unittest.TestCase):
         self.assertNotEqual(seat.trigger()[1], "usage-limit-turn-wait")
 
 
+class QuotaResetIntegration(unittest.TestCase):
+    """Drive the real attempt dispatch, with only the downstream fold stubbed."""
+
+    def test_consumed_timer_rearms_hold_then_rechecks_after_reset(self):
+        from unittest.mock import patch
+
+        class RuntimeSeat(Seat):
+            attempt = warm.Supervisor.attempt
+            _rearm_usage_limit_wait = warm.Supervisor._rearm_usage_limit_wait
+            _offline_compact_trigger = warm.Supervisor._offline_compact_trigger
+
+            def _refresh_cache_policy_for_action(self):
+                return True
+
+            def _write_state(self):
+                pass
+
+            def _offline_compact_attempt(self, manual=False):
+                due, reason = self._offline_compact_trigger(manual=manual)
+                return ("not-needed", None) if due else ("not-due", reason)
+
+        seat = RuntimeSeat()
+        seat.usage_limit_until = 2000.0
+        seat.usage_limit_turn_pending = True
+        seat.timer_generation = 7
+        seat.timer_deadline = None  # the event loop consumed its due timer
+        seat.timer_kind = None
+        seat.offline_retry_timer = False
+        seat.offline_stall_due_at = 999.0
+        seat.session_id = "synthetic-quota-reset"
+        with patch.object(warm, "now", return_value=1000.0), \
+                patch.object(warm, "_compaction_settings_module", return_value=None):
+            self.assertFalse(seat.attempt(7))
+        self.assertEqual((seat.timer_deadline, seat.timer_kind, seat.timer_generation),
+                         (2001.0, "compact", 8))
+        self.assertTrue(seat.usage_limit_turn_pending)
+        generation = seat.timer_generation
+        seat.timer_deadline = None
+        seat.timer_kind = None
+        with patch.object(warm, "now", return_value=2001.0), \
+                patch.object(warm, "_compaction_settings_module", return_value=None):
+            self.assertFalse(seat.attempt(generation))
+        self.assertFalse(seat.usage_limit_turn_pending)
+        self.assertEqual(seat.last_state_transition, "offline-compact:not-needed")
+
+
 class TerminalReinstall(unittest.TestCase):
     """A relaunch installs the terminal a second time; it must not raise."""
 
