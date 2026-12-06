@@ -130,6 +130,41 @@ class BacklogAudit(unittest.TestCase):
         self.assertEqual(again, audit_mid)
         self.assertFalse(w.backlog_audit_load("ecco")["done"])
 
+    def test_a_timed_out_audit_is_retried_once_the_retry_window_passes(self):
+        # Ecco, 2026-12-06: a timed-out audit froze 637 mails forever, because the
+        # audited snapshot stayed suppressed and nothing ever re-offered it.
+        old = [self.mail(n) for n in ("a", "b", "c")]
+        w.backlog_audit_gate("ecco", self.record, self.mailbox, now=1e9)
+        done_at = 1e9 + w.BACKLOG_AUDIT_MAX_SECONDS + 1
+        self.assertEqual(w.backlog_audit_gate("ecco", self.record, self.mailbox, now=done_at), (None, set(old)))
+        retry = done_at + w.BACKLOG_AUDIT_RETRY_SECONDS + 1
+        audit_mid, audited = w.backlog_audit_gate("ecco", self.record, self.mailbox, now=retry)
+        self.assertEqual(len(self.sent), 2)  # one fresh audit request: still one wake, not one per mail
+        self.assertEqual(audited, set())
+        state = w.backlog_audit_load("ecco")
+        self.assertFalse(state["done"])
+        self.assertEqual(state["audit_mid"], audit_mid)
+        self.assertEqual(state["attempt"], 2)
+
+    def test_a_lost_audit_wake_is_retried_but_not_before_the_window(self):
+        for name in ("a", "b", "c"):
+            self.mail(name)
+        audit_mid, _ = w.backlog_audit_gate("ecco", self.record, self.mailbox, now=1e9)
+        self.receipts[audit_mid] = {"wake_state": "wake_lost"}
+        w.backlog_audit_gate("ecco", self.record, self.mailbox, now=1e9 + 30)
+        w.backlog_audit_gate("ecco", self.record, self.mailbox, now=1e9 + 60)
+        self.assertEqual(len(self.sent), 1)  # no tight loop of audit requests
+        w.backlog_audit_gate("ecco", self.record, self.mailbox, now=1e9 + 30 + w.BACKLOG_AUDIT_RETRY_SECONDS + 1)
+        self.assertEqual(len(self.sent), 2)
+
+    def test_a_closed_audit_is_never_retried(self):
+        old = [self.mail(n) for n in ("a", "b", "c")]
+        audit_mid, _ = w.backlog_audit_gate("ecco", self.record, self.mailbox, now=1e9)
+        self.receipts[audit_mid] = {"handling_state": "handling_completed"}
+        far = 1e9 + 10 * (w.BACKLOG_AUDIT_MAX_SECONDS + w.BACKLOG_AUDIT_RETRY_SECONDS)
+        self.assertEqual(w.backlog_audit_gate("ecco", self.record, self.mailbox, now=far), (None, set(old)))
+        self.assertEqual(len(self.sent), 1)
+
     def test_wake_lost_outcome_is_not_recorded_as_handling_completed(self):
         for name in ("a", "b", "c"):
             self.mail(name)
