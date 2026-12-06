@@ -58,6 +58,10 @@ class Seat:
 
     trigger = warm.Supervisor._offline_compact_trigger
     hold = warm.Supervisor._hold_for_usage_limit
+    rearm_usage_wait = warm.Supervisor._rearm_usage_limit_wait
+
+    def _guard_offline(self, event, **fields):
+        self.logged.append((event, fields))
 
 
 class UsageLimitEntry(unittest.TestCase):
@@ -96,6 +100,38 @@ class OfflinePassHold(unittest.TestCase):
         due, reason = seat.trigger()
         self.assertTrue(due, reason)
         self.assertFalse(seat.usage_limit_turn_pending)
+
+    def test_explicit_offline_request_is_not_a_native_retry_hold(self):
+        seat = Seat()
+        seat.usage_limit_until = warm.now() + 3600
+        seat.usage_limit_turn_pending = True
+        due, reason = seat.trigger(manual=True)
+        self.assertTrue(due, reason)
+        self.assertTrue(seat.usage_limit_turn_pending)
+
+    def test_usage_wait_retains_a_single_reset_deadline(self):
+        seat = Seat()
+        seat.usage_limit_until = warm.now() + 3600
+        seat.timer_deadline = None
+        seat.timer_generation = 7
+        seat.rearm_usage_wait()
+        self.assertGreater(seat.timer_deadline, seat.usage_limit_until)
+        self.assertEqual(seat.timer_kind, "compact")
+        self.assertFalse(seat.offline_retry_timer)
+        first = (seat.timer_deadline, seat.timer_generation)
+        seat.rearm_usage_wait()
+        self.assertEqual((seat.timer_deadline, seat.timer_generation), first)
+        self.assertEqual(len(seat.logged), 1)
+
+    def test_expired_reset_recheck_is_immediate_but_not_in_the_past(self):
+        seat = Seat()
+        seat.usage_limit_until = warm.now() - 10
+        seat.timer_deadline = None
+        seat.timer_generation = 0
+        before = warm.now()
+        seat.rearm_usage_wait()
+        self.assertGreater(seat.timer_deadline, before)
+        self.assertLess(seat.timer_deadline, before + 3)
 
     def test_a_compact_limit_keeps_its_old_meaning(self):
         seat = Seat()
