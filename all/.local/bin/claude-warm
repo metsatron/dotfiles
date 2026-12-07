@@ -11,6 +11,7 @@ import hashlib
 import fcntl
 import json
 import math
+import secrets
 import os
 import pathlib
 import pty
@@ -53,6 +54,8 @@ CONTROL_COMMANDS = {
     "trigger",
     "inject",
     "preserve",
+    "restart-prepare",
+    "restart-exit",
 }
 
 INJECT_RE = re.compile(r"^/mcp reconnect ([A-Za-z0-9_.:-]{1,128})$")
@@ -2929,6 +2932,7 @@ class Supervisor:
         self.startup_idle_restored = False
         self.main_idle_checkpoint = None
         self.startup_compaction_error = None
+        self.restart_exit_reservation = None
         self.decider_mod_path = pathlib.Path(os.environ.get(
             "CLAUDE_WARM_DECIDER_MOD",
             str(pathlib.Path.home() / ".local/share/dotcortex/claude/mods/decider-summary"),
@@ -3267,6 +3271,7 @@ class Supervisor:
             "main_idle_deadline": self._main_idle_deadline(),
             "main_idle_compaction_pending": self._idle_compaction_pending(),
             "mailcortex_input_dirty": getattr(self, "mailcortex_input_dirty", False),
+            "restart_exit_protocol": "claude.owner.restart.v1",
             # Round 12 (R-0070): when the newest transcript turn record was
             # seen, for the busy backstop.
             "last_transcript_turn_at": getattr(self, "last_transcript_turn_at", None),
@@ -3367,6 +3372,7 @@ class Supervisor:
 
     def _invalidate_main_idle_checkpoint(self) -> None:
         """A real main input cannot retain an earlier completed idle epoch."""
+        self.restart_exit_reservation = None
         if getattr(self, "main_idle_checkpoint", None) is not None:
             self.main_idle_checkpoint = None
             self._record_last_session("main-input")
@@ -6003,7 +6009,7 @@ class Supervisor:
                 break
         return collected
 
-    def _exit_via_pty(self, pid: int) -> dict:
+    def _exit_via_pty(self, pid: int, *, exit_already_sent=False, guarded_restart=False) -> dict:
         """Ask the child to /exit and handle the background-work dialog (round 11).
 
         Measured 30 Nov 2026 on throwaway Claude Code 2.1.332 sessions: /exit
@@ -6026,7 +6032,8 @@ class Supervisor:
         if fd is None or not child_alive(pid):
             return report
         try:
-            write_all(fd, b"/exit\r")
+            if not exit_already_sent:
+                write_all(fd, b"/exit\r")
             report["sent"] = True
         except OSError:
             return report
@@ -6034,7 +6041,15 @@ class Supervisor:
         seen = b""
         handled = False
         while child_alive(pid) and monotonic() < deadline:
-            seen += self._pty_drain(0.1, stop_at=EXIT_DIALOG_MARKER.encode())
+            if guarded_restart and self._child_has_exited():
+                break
+            if guarded_restart and self._restart_human_input_pending():
+                report["refused"] = "human-input"
+                break
+            chunk = self._pty_drain(0.1, stop_at=EXIT_DIALOG_MARKER.encode())
+            if guarded_restart:
+                self._restart_relay_exit_output(chunk)
+            seen += chunk
             if handled or EXIT_DIALOG_MARKER.encode() not in seen.lower():
                 continue
             handled = True
@@ -6043,11 +6058,20 @@ class Supervisor:
             # text is visible (or the grace ends); compared case-insensitively
             text = EXIT_DIALOG_STOP_TASKS_TEXT.encode().lower()
             while child_alive(pid) and monotonic() < deadline:
-                seen += self._pty_drain(0.1, stop_at=text)
+                chunk = self._pty_drain(0.1, stop_at=text)
+                if guarded_restart:
+                    self._restart_relay_exit_output(chunk)
+                    if self._restart_human_input_pending():
+                        report["refused"] = "human-input"
+                        return report
+                seen += chunk
                 if text in seen.lower():
                     report["text_matched"] = True
                     break
             if report["text_matched"]:
+                if guarded_restart and self._restart_human_input_pending():
+                    report["refused"] = "human-input"
+                    return report
                 # option 1, "Exit and stop tasks" -- never option 2
                 report["choice"] = "exit-and-stop-tasks"
                 try:
@@ -6812,6 +6836,123 @@ class Supervisor:
         self._write_state()
         return {"ok": True, "state": self.state()}
 
+    def _restart_human_input_pending(self) -> bool:
+        try:
+            ready, _, _ = select.select([sys.stdin.fileno()], [], [], 0)
+            return bool(ready) or bool(self.input_classifier.buffer) or self.input_classifier.in_bracketed_paste or self.stdin_eof
+        except (OSError, ValueError, AttributeError):
+            return True
+
+    def _restart_relay_exit_output(self, data: bytes) -> None:
+        if not data:
+            return
+        self.screen_classifier.feed(data)
+        self.screen_state = self.screen_classifier._classify(self.screen_classifier._visible_text())
+        try:
+            write_all(sys.stdout.fileno(), data)
+        except OSError:
+            pass
+
+    def _restart_exit_guard(self) -> str | None:
+        self._record_transcript_activity()
+        self._mailcortex_refresh_screen()
+        if (self.status != "idle" or self.turn_open or self.compacting
+                or self.recovery_pending or self.recovery_awaiting
+                or self.lifecycle_health != "wired"):
+            return "main-not-idle"
+        if (not self._pty_still_owned() or self._hold_input_pending()
+                or self.mailcortex_input_dirty or self.transcript_partial
+                or self.transcript_quiescence_deadline is not None
+                or self.transcript_gate_active()):
+            return "input-or-owner-not-quiet"
+        if (self.screen_state != "idle"
+                or self.screen_classifier.prompt_input_state() != "empty"):
+            return "prompt-not-empty-idle"
+        if not self.transcript_path or transcript_has_open_tool_use(self.transcript_path):
+            return "source-not-quiet"
+        return None
+
+    def _restart_source_identity(self):
+        if not self.transcript_path:
+            return None
+        source = self.transcript_path.resolve(strict=True)
+        before = source.stat()
+        data = source.read_bytes()
+        after = source.stat()
+        if ((before.st_ino, before.st_size, before.st_mtime_ns)
+                != (after.st_ino, after.st_size, after.st_mtime_ns)
+                or data and not data.endswith(b"\n")):
+            return None
+        return (str(source), before.st_ino, len(data), hashlib.sha256(data).hexdigest())
+
+    def _request_restart_exit(self, message: dict) -> dict:
+        """Fixed native exit through an owned, two-phase idle capability."""
+        protocol = "claude.owner.restart.v1"
+        expected = {"kind", "channel", "command", "protocol", "expected_session_id",
+                    "expected_supervisor_pid", "expected_epoch"}
+        exiting = message.get("command") == "restart-exit"
+        if exiting:
+            expected.add("token")
+        reply = {"ok": False, "protocol": protocol}
+        if set(message) != expected or message.get("protocol") != protocol:
+            return dict(reply, error="restart-request-invalid")
+        def identity_matches():
+            return (message.get("expected_session_id") == self.session_id
+                    and type(message.get("expected_supervisor_pid")) is int
+                    and message["expected_supervisor_pid"] == os.getpid()
+                    and type(message.get("expected_epoch")) is int
+                    and message["expected_epoch"] == self.completed_turn_epoch)
+        with self.mailcortex_admission_lock:
+            if not identity_matches():
+                return dict(reply, error="restart-owner-mismatch")
+            reservation = self.restart_exit_reservation
+            if exiting and (not isinstance(reservation, dict)
+                    or not isinstance(message.get("token"), str)
+                    or not secrets.compare_digest(message["token"], reservation["token"])
+                    or monotonic() >= reservation["expires"]):
+                return dict(reply, error="restart-token-invalid")
+            try:
+                with self._mailcortex_barrier():
+                    reason = self._restart_exit_guard()
+                    if reason or not identity_matches():
+                        self.restart_exit_reservation = None
+                        return dict(reply, error=reason or "restart-owner-mismatch")
+                    source = self._restart_source_identity()
+                    if source is None:
+                        return dict(reply, error="restart-source-unstable")
+                    if not exiting:
+                        self._capture_main_idle_checkpoint()
+                        if self.dirty and self.main_idle_checkpoint is None:
+                            return dict(reply, error="restart-idle-evidence-missing")
+                        token = uuid.uuid4().hex
+                        self.restart_exit_reservation = dict(token=token, expires=monotonic()+30,
+                            source=source, session=self.session_id, epoch=self.completed_turn_epoch,
+                            anchor=self._idle_anchor())
+                        return dict(reply, ok=True, token=token,
+                                    main_idle_deadline=self._main_idle_deadline())
+                    # An old token never authorizes a newer turn or a changed
+                    # source, even if the prompt looks idle again.
+                    self.restart_exit_reservation = None
+                    if (reservation["source"] != source or reservation["session"] != self.session_id
+                            or reservation["epoch"] != self.completed_turn_epoch
+                            or reservation["anchor"] != self._idle_anchor()):
+                        return dict(reply, error="restart-source-or-epoch-changed")
+                    if self._hold_input_pending() or not identity_matches():
+                        return dict(reply, error="restart-input-or-owner-changed")
+                    write_all(self.master_fd, b"/exit\r")
+                report = self._exit_via_pty(self.pid, exit_already_sent=True, guarded_restart=True)
+                if self._restart_human_input_pending():
+                    self._invalidate_main_idle_checkpoint()
+                    return dict(reply, error="restart-human-input-arrived")
+                if not self._child_has_exited():
+                    return dict(reply, error="restart-native-exit-refused", exit_report=report)
+                self._record_last_session("administrative-restart-exit")
+                return dict(reply, ok=True, exited=True,
+                            main_idle_deadline=self._main_idle_deadline())
+            except (OSError, ValueError, RuntimeError, TypeError, AttributeError):
+                self.restart_exit_reservation = None
+                return dict(reply, error="restart-barrier-or-pty-failed")
+
     def _handle_control(self, message: dict) -> dict:
         """Handle one local control command without exposing prompts or secrets."""
         if message.get("kind") != "control":
@@ -6821,6 +6962,8 @@ class Supervisor:
         command = message.get("command")
         if command not in CONTROL_COMMANDS:
             return {"ok": False, "error": "unknown-control"}
+        if command in {"restart-prepare", "restart-exit"}:
+            return self._request_restart_exit(message)
         if command == "preserve":
             return self._request_preservation(message)
         if command == "state":
@@ -7479,6 +7622,8 @@ def control_main(argv: list[str]) -> int:
         print("       claude-warmctl cancel CHANNEL | trigger CHANNEL")
         print("       claude-warmctl inject CHANNEL /compact|/reload-plugins|/mcp reconnect SERVER")
         print("       claude-warmctl preserve CHANNEL REQUEST RESERVATION SESSION PID EPOCH")
+        print("       claude-warmctl restart-prepare CHANNEL SESSION PID EPOCH")
+        print("       claude-warmctl restart-exit CHANNEL TOKEN SESSION PID EPOCH")
         return 0
     command = argv[0]
     if command == "list":
@@ -7499,6 +7644,21 @@ def control_main(argv: list[str]) -> int:
             print("inject requires a whitelisted command", file=sys.stderr)
             return 2
         fields = {"text": " ".join(argv[2:])}
+    if command in {"restart-prepare", "restart-exit"}:
+        offset = 1 if command == "restart-exit" else 0
+        if len(argv) != 5 + offset:
+            print("restart requires CHANNEL [TOKEN] SESSION PID EPOCH", file=sys.stderr)
+            return 2
+        try:
+            fields = {"protocol": "claude.owner.restart.v1",
+                      "expected_session_id": argv[2+offset],
+                      "expected_supervisor_pid": int(argv[3+offset]),
+                      "expected_epoch": int(argv[4+offset])}
+        except ValueError:
+            print("restart PID and EPOCH must be integers", file=sys.stderr)
+            return 2
+        if offset:
+            fields["token"] = argv[2]
     if command == "preserve":
         if len(argv) != 7:
             print("preserve requires CHANNEL REQUEST RESERVATION SESSION PID EPOCH", file=sys.stderr)
