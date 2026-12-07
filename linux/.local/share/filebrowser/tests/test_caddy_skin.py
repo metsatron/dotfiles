@@ -187,6 +187,7 @@ const mixedRes = embedded.client.onMessage({
       '--gtk-pm-webkit-imageset-src': '-webkit-image-set("https://evil.example/x.png" 1x)',
       '--gtk-pm-var-src': 'var(--other)',
       '--gtk-pm-traversal-src': `url("${CENTRE}/themes/../etc/passwd")`,
+      '--gtk-pm-pct-traversal-src': `url("${CENTRE}/themes/%2e%2e/x")`,
       '--be-overlong': overLen,
       '--be-inject': '#000; background: red',
     },
