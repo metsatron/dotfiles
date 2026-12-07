@@ -51,6 +51,11 @@ class TestFileBrowserCaddySkin(unittest.TestCase):
         )
         # Milkdown payload pin must remain untouched.
         assert "patch_sha=0f1a967082f903b7d539f4a8ae64b943c6649b7608663bb6c8242891832350f2" in builder
+        # Public DotCortex repo hygiene: no hardcoded fleet tailnet hostnames in patch.
+        patch_text = SKIN_PATCH.read_text(encoding="utf-8")
+        assert "sphinx-draco.ts.net" not in patch_text, (
+            "caddy-skin.patch must not hardcode tailnet hostnames; origins come from config only"
+        )
 
     def test_canonical_stylesheet_has_universal_tokens_and_scrollbars(self):
         css = SKIN_CSS.read_text(encoding="utf-8")
@@ -78,7 +83,7 @@ class TestFileBrowserCaddySkin(unittest.TestCase):
         probe = r"""
 const skin = require(process.argv[1]);
 
-const CENTRE = 'https://kikin-kushi.sphinx-draco.ts.net:1996';
+const CENTRE = 'https://centre.example:1996';
 
 // Helper mock DOM + window + localStorage
 function makeEnv({ embedded = true, originsRaw = CENTRE, initialStorage = {} }) {
@@ -170,15 +175,35 @@ const mixedRes = embedded.client.onMessage({
     theme: { id: 'serenity-catppuccin-mocha', family: 'serenityos', scheme: 'dark', gtkPixmap: true },
     tokens: {
       '--be-panel': '#1e1e2e',
-      '--gtk-bg-normal': '#1e1e2e',
+      '--gtk-bg-normal': 'rgba(30, 30, 46, 0.95)',
       '--gtk-pm-button-normal-src': `url("${CENTRE}/themes/serenity-catppuccin-mocha/gtk/button-normal.png")`,
+      '--gtk-pm-button-normal-slice': '4 4 4 4 fill',
+      '--be-font-ui': 'DejaVu Sans, sans-serif',
       '--evil-foo': '#ff00ff',
       'background': '#ff00ff',
       '--gtk-pm-evil-src': 'url("https://evil.example/x.png")',
+      '--gtk-pm-escape-src': '\\75rl("https://evil.example/x.png")',
+      '--gtk-pm-imageset-src': 'image-set("https://evil.example/x.png" 1x)',
+      '--gtk-pm-webkit-imageset-src': '-webkit-image-set("https://evil.example/x.png" 1x)',
+      '--gtk-pm-var-src': 'var(--other)',
       '--gtk-pm-traversal-src': `url("${CENTRE}/themes/../etc/passwd")`,
       '--be-overlong': overLen,
       '--be-inject': '#000; background: red',
     },
+  },
+});
+
+// 3d. Unconfigured origins (empty meta content) -> fail closed, accept nothing and send nothing.
+const unconfigured = makeEnv({ embedded: true, originsRaw: '', initialStorage: { 'caddy-skin:v1': cachedPayload } });
+unconfigured.client.start();
+const unconfiguredMsgRes = unconfigured.client.onMessage({
+  source: unconfigured.parentWin,
+  origin: CENTRE,
+  data: {
+    type: 'caddy-skin',
+    v: 1,
+    theme: { id: 'serenity', family: 'serenityos', scheme: 'light', gtkPixmap: true },
+    tokens: { '--be-panel': '#d4d0c8' },
   },
 });
 
@@ -210,6 +235,10 @@ console.log(JSON.stringify({
   switchBeosRes,
   finalAttrs: embedded.attrs,
   finalProps: embedded.styleProps,
+  unconfiguredOrigins: unconfigured.client.allowedOrigins,
+  unconfiguredSent: unconfigured.sent,
+  unconfiguredMsgRes,
+  unconfiguredAttrs: unconfigured.attrs,
 }));
 """
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
@@ -232,16 +261,28 @@ console.log(JSON.stringify({
         self.assertEqual(out["restoredProps"]["--be-panel"], "#d4d0c8")
         self.assertEqual(len(out["embeddedSent"]), 1)
         self.assertEqual(out["embeddedSent"][0]["msg"], {"type": "caddy-skin-hello", "v": 1})
-        self.assertEqual(out["embeddedSent"][0]["targetOrigin"], "https://kikin-kushi.sphinx-draco.ts.net:1996")
+        self.assertEqual(out["embeddedSent"][0]["targetOrigin"], "https://centre.example:1996")
 
-        # Negative security tests.
+        # Negative security tests (including CSS escape & image-set bypasses).
         self.assertFalse(out["wrongOriginRes"])
         self.assertFalse(out["wrongSourceRes"])
         self.assertTrue(out["mixedRes"])
         self.assertEqual(
             out["afterMixedKeys"],
-            ["--be-panel", "--gtk-bg-normal", "--gtk-pm-button-normal-src"],
+            [
+                "--be-font-ui",
+                "--be-panel",
+                "--gtk-bg-normal",
+                "--gtk-pm-button-normal-slice",
+                "--gtk-pm-button-normal-src",
+            ],
         )
+
+        # Unconfigured origins fail closed.
+        self.assertEqual(out["unconfiguredOrigins"], [])
+        self.assertEqual(out["unconfiguredSent"], [])
+        self.assertFalse(out["unconfiguredMsgRes"])
+        self.assertEqual(out["unconfiguredAttrs"], {})
 
         # Switching to beos-r5 cleans up stale --gtk-pm-* tokens.
         self.assertTrue(out["switchBeosRes"])
