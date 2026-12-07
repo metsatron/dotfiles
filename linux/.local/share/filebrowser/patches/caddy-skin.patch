@@ -1,0 +1,369 @@
+diff --git a/backend/internal/web/static.go b/backend/internal/web/static.go
+index 76a42e6..e879f03 100644
+--- a/backend/internal/web/static.go
++++ b/backend/internal/web/static.go
+@@ -70,6 +70,10 @@ func spaContentSecurityPolicy(nonce string) string {
+ 	return policy
+ }
+ 
++func caddySkinOrigins() string {
++	return strings.TrimSpace(os.Getenv("FILEBROWSER_CADDY_SKIN_ORIGINS"))
++}
++
+ func onlyOfficeScriptSrcOrigins() []string {
+ 	oo := settings.Config.Integrations.OnlyOffice
+ 	candidates := []string{
+@@ -240,6 +244,7 @@ func handleWithStaticData(w http.ResponseWriter, r *http.Request, d *requestCont
+ 		"pwaIcon256":         pwaIcon256,
+ 		"pwaIcon512":         pwaIcon512,
+ 		"manifestURL":        manifestURL,
++		"caddySkinOrigins":   caddySkinOrigins(),
+ 	}
+ 
+ 	data["globalVars"] = map[string]interface{}{
+diff --git a/frontend/public/caddy-skin.js b/frontend/public/caddy-skin.js
+new file mode 100644
+index 0000000..7d1ed6d
+--- /dev/null
++++ b/frontend/public/caddy-skin.js
+@@ -0,0 +1,326 @@
++/* Caddy cross-origin theme delivery listener (caddy-skin v1).
++ *
++ * Only token values cross the origin boundary; the stylesheet lives inside
++ * FileBrowser (/public/static/css/caddy-skin.css). Never uses innerHTML,
++ * never creates a <style> element from message text, never uses '*' as a
++ * postMessage target. Allowed Centre origins come strictly from configuration
++ * (FILEBROWSER_CADDY_SKIN_ORIGINS -> <meta name="caddy-skin-origins">); with
++ * no configured origins, the listener accepts nothing.
++ */
++(function (root) {
++  "use strict";
++
++  var PROTOCOL_VERSION = 1;
++  var STORAGE_KEY = "caddy-skin:v1";
++  var TOKEN_NAME_RE = /^--(gtk|be)-[a-z0-9-]+$/;
++  var MAX_VALUE_LEN = 512;
++  var MAX_TOKENS = 512;
++  var THEME_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
++  var FAMILY_RE = /^[a-zA-Z0-9._-]{1,64}$/;
++  var FORBIDDEN_CHARS_RE = /[\\;{}<>@`\x00-\x1f\x7f]/;
++  var EXACT_URL_RE = /^url\("([^"\\()\s]+)"\)$/;
++  var SAFE_THEME_PATH_RE = /^[A-Za-z0-9._/-]+$/;
++  var HEX_COLOR_RE = /^#[0-9a-fA-F]{3,8}$/;
++  var COLOR_FUNC_RE = /^(?:rgba?|hsla?)\(\s*[0-9.,%\s/+-]+\)$/i;
++  var SCALAR_LIST_RE = /^(?:[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:px|em|rem|%|vh|vw|pt|ch)?|[a-zA-Z][a-zA-Z0-9-]{0,31})(?:\s+(?:[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:px|em|rem|%|vh|vw|pt|ch)?|[a-zA-Z][a-zA-Z0-9-]{0,31}))*$/;
++  var FONT_LIST_RE = /^[a-zA-Z0-9-]+(?:[\s,]+[a-zA-Z0-9-]+)*$/;
++
++  function parseAllowedOrigins(raw) {
++    if (typeof raw !== "string" || !raw.trim()) {
++      return [];
++    }
++    var parts = raw.split(/[\s,]+/);
++    var out = [];
++    var seen = Object.create(null);
++    for (var i = 0; i < parts.length; i++) {
++      var item = parts[i].trim();
++      if (!item || item === "*") continue;
++      try {
++        var u = new URL(item);
++        if (u.protocol !== "https:" && u.protocol !== "http:") continue;
++        var origin = u.origin;
++        if (origin && origin !== "null" && !seen[origin]) {
++          seen[origin] = true;
++          out.push(origin);
++        }
++      } catch (_) {
++        // Ignore malformed origin entries.
++      }
++    }
++    return out;
++  }
++
++  function isAllowedTokenName(name) {
++    return typeof name === "string" && TOKEN_NAME_RE.test(name);
++  }
++
++  function isAllowedTokenValue(value, centreOrigin) {
++    if (typeof value !== "string") return false;
++    var trimmed = value.trim();
++    if (!trimmed || trimmed.length > MAX_VALUE_LEN) return false;
++    if (FORBIDDEN_CHARS_RE.test(trimmed)) return false;
++
++    // (a) Exact url("<centreOrigin>/themes/<safe-path>") form only.
++    var urlMatch = EXACT_URL_RE.exec(trimmed);
++    if (urlMatch) {
++      if (typeof centreOrigin !== "string" || !centreOrigin) return false;
++      var requiredPrefix = centreOrigin + "/themes/";
++      var urlStr = urlMatch[1];
++      if (!urlStr.startsWith(requiredPrefix)) return false;
++      var relPath = urlStr.slice(requiredPrefix.length);
++      if (!relPath || !SAFE_THEME_PATH_RE.test(relPath)) return false;
++      if (relPath.indexOf("..") !== -1 || relPath.indexOf("//") !== -1) return false;
++      return true;
++    }
++
++    // (b) Non-URL values: reject any quote characters, and allow only strict
++    // known token shapes (hex color, rgb/rgba/hsl/hsla, lengths/numbers/keywords,
++    // or unquoted font-family lists). Every other function (image-set,
++    // -webkit-image-set, var, calc, url, etc.) is rejected.
++    if (trimmed.indexOf('"') !== -1 || trimmed.indexOf("'") !== -1) return false;
++    if (HEX_COLOR_RE.test(trimmed)) return true;
++    if (COLOR_FUNC_RE.test(trimmed)) return true;
++    if (trimmed.indexOf("(") !== -1 || trimmed.indexOf(")") !== -1) return false;
++    if (SCALAR_LIST_RE.test(trimmed)) return true;
++    if (FONT_LIST_RE.test(trimmed)) return true;
++    return false;
++  }
++
++  function sanitizeSkinPayload(payload, centreOrigin) {
++    if (!payload || typeof payload !== "object") return null;
++    if (payload.type !== "caddy-skin" || payload.v !== PROTOCOL_VERSION) return null;
++    var theme = payload.theme;
++    if (!theme || typeof theme !== "object") return null;
++
++    var id = typeof theme.id === "string" ? theme.id.trim() : "";
++    if (!THEME_ID_RE.test(id)) return null;
++
++    var family = typeof theme.family === "string" ? theme.family.trim() : "beos";
++    if (!FAMILY_RE.test(family)) family = "beos";
++
++    var scheme = theme.scheme === "dark" ? "dark" : "light";
++    var gtkPixmap = Boolean(theme.gtkPixmap);
++
++    var rawTokens = payload.tokens;
++    if (!rawTokens || typeof rawTokens !== "object" || Array.isArray(rawTokens)) {
++      return null;
++    }
++    var keys = Object.keys(rawTokens);
++    var cleanTokens = Object.create(null);
++    var acceptedCount = 0;
++    for (var i = 0; i < keys.length && acceptedCount < MAX_TOKENS; i++) {
++      var k = keys[i];
++      if (!isAllowedTokenName(k)) continue;
++      var v = rawTokens[k];
++      if (!isAllowedTokenValue(v, centreOrigin)) continue;
++      cleanTokens[k] = v.trim();
++      acceptedCount++;
++    }
++    if (acceptedCount === 0) return null;
++
++    return {
++      v: PROTOCOL_VERSION,
++      origin: centreOrigin,
++      theme: {
++        id: id,
++        family: family,
++        scheme: scheme,
++        gtkPixmap: gtkPixmap,
++      },
++      tokens: cleanTokens,
++    };
++  }
++
++  function activateSkinLink(doc) {
++    if (!doc || typeof doc.getElementById !== "function") return;
++    var link = doc.getElementById("caddy-skin-css");
++    if (!link) return;
++    link.disabled = false;
++    if (link.media !== "all") {
++      link.media = "all";
++    }
++  }
++
++  function applySkin(skin, doc, appliedKeys) {
++    if (!skin || !doc || !doc.documentElement) return false;
++    var el = doc.documentElement;
++    var nextKeys = Object.keys(skin.tokens);
++    var nextSet = Object.create(null);
++    for (var i = 0; i < nextKeys.length; i++) {
++      nextSet[nextKeys[i]] = true;
++    }
++
++    if (appliedKeys) {
++      appliedKeys.forEach(function (prevKey) {
++        if (!nextSet[prevKey]) {
++          el.style.removeProperty(prevKey);
++          appliedKeys.delete(prevKey);
++        }
++      });
++    }
++
++    for (var j = 0; j < nextKeys.length; j++) {
++      var k = nextKeys[j];
++      el.style.setProperty(k, skin.tokens[k]);
++      if (appliedKeys) appliedKeys.add(k);
++    }
++
++    el.setAttribute("data-desktop-theme", skin.theme.id);
++    el.setAttribute("data-desktop-family", skin.theme.family);
++    el.setAttribute("data-gtk-pixmap", skin.theme.gtkPixmap ? "true" : "false");
++    el.setAttribute("data-resolved-color-scheme", skin.theme.scheme);
++
++    activateSkinLink(doc);
++    return true;
++  }
++
++  function createCaddySkinClient(env) {
++    var win = env.window;
++    var doc = env.document;
++    var storage = env.localStorage || null;
++    var allowedOrigins = Array.isArray(env.allowedOrigins)
++      ? env.allowedOrigins.slice()
++      : parseAllowedOrigins(env.originsRaw || "");
++    var allowedSet = Object.create(null);
++    for (var i = 0; i < allowedOrigins.length; i++) {
++      allowedSet[allowedOrigins[i]] = true;
++    }
++
++    var embedded = false;
++    try {
++      embedded = Boolean(win && win.self !== win.top && win.parent);
++    } catch (_) {
++      embedded = true;
++    }
++
++    var appliedKeys = new Set();
++    var lastSkin = null;
++
++    function restoreCached() {
++      if (!embedded || !storage) return false;
++      try {
++        var raw = storage.getItem(STORAGE_KEY);
++        if (!raw) return false;
++        var parsed = JSON.parse(raw);
++        if (!parsed || typeof parsed.origin !== "string" || !allowedSet[parsed.origin]) {
++          return false;
++        }
++        var clean = sanitizeSkinPayload(
++          { type: "caddy-skin", v: parsed.v, theme: parsed.theme, tokens: parsed.tokens },
++          parsed.origin
++        );
++        if (!clean) return false;
++        lastSkin = clean;
++        return applySkin(clean, doc, appliedKeys);
++      } catch (_) {
++        return false;
++      }
++    }
++
++    function persistSkin(skin) {
++      if (!storage) return;
++      try {
++        storage.setItem(STORAGE_KEY, JSON.stringify(skin));
++      } catch (_) {
++        // Ignore quota / privacy mode storage errors.
++      }
++    }
++
++    function onMessage(event) {
++      if (!embedded || !event) return false;
++      if (event.source !== win.parent) return false;
++      if (typeof event.origin !== "string" || !allowedSet[event.origin]) return false;
++      var clean = sanitizeSkinPayload(event.data, event.origin);
++      if (!clean) return false;
++      lastSkin = clean;
++      applySkin(clean, doc, appliedKeys);
++      persistSkin(clean);
++      return true;
++    }
++
++    function sendHello() {
++      if (!embedded || !win || !win.parent || typeof win.parent.postMessage !== "function") {
++        return 0;
++      }
++      var sent = 0;
++      var msg = { type: "caddy-skin-hello", v: PROTOCOL_VERSION };
++      for (var j = 0; j < allowedOrigins.length; j++) {
++        var targetOrigin = allowedOrigins[j];
++        if (!targetOrigin || targetOrigin === "*") continue;
++        try {
++          win.parent.postMessage(msg, targetOrigin);
++          sent++;
++        } catch (_) {
++          // Ignore cross-origin postMessage errors.
++        }
++      }
++      return sent;
++    }
++
++    function start() {
++      if (!embedded) return false;
++      restoreCached();
++      if (typeof win.addEventListener === "function") {
++        win.addEventListener("message", onMessage);
++      }
++      if (doc && typeof doc.addEventListener === "function") {
++        doc.addEventListener("DOMContentLoaded", function () {
++          var link = doc.getElementById("caddy-skin-css");
++          if (link && link.media === "all" && doc.head) {
++            doc.head.appendChild(link);
++          }
++        });
++      }
++      sendHello();
++      return true;
++    }
++
++    return {
++      embedded: embedded,
++      allowedOrigins: allowedOrigins,
++      start: start,
++      onMessage: onMessage,
++      sendHello: sendHello,
++      restoreCached: restoreCached,
++      getLastSkin: function () {
++        return lastSkin;
++      },
++    };
++  }
++
++  var api = {
++    PROTOCOL_VERSION: PROTOCOL_VERSION,
++    STORAGE_KEY: STORAGE_KEY,
++    TOKEN_NAME_RE: TOKEN_NAME_RE,
++    MAX_VALUE_LEN: MAX_VALUE_LEN,
++    parseAllowedOrigins: parseAllowedOrigins,
++    isAllowedTokenName: isAllowedTokenName,
++    isAllowedTokenValue: isAllowedTokenValue,
++    sanitizeSkinPayload: sanitizeSkinPayload,
++    applySkin: applySkin,
++    createCaddySkinClient: createCaddySkinClient,
++  };
++
++  if (typeof module !== "undefined" && module.exports) {
++    module.exports = api;
++  }
++
++  if (typeof window !== "undefined" && typeof document !== "undefined") {
++    var meta = document.querySelector('meta[name="caddy-skin-origins"]');
++    var originsRaw = meta ? meta.getAttribute("content") || "" : "";
++    var storage = null;
++    try {
++      storage = window.localStorage;
++    } catch (_) {
++      storage = null;
++    }
++    var client = createCaddySkinClient({
++      window: window,
++      document: document,
++      localStorage: storage,
++      originsRaw: originsRaw,
++    });
++    client.start();
++    root.__caddySkinClient = client;
++  }
++})(typeof globalThis !== "undefined" ? globalThis : this);
+diff --git a/frontend/public/index.html b/frontend/public/index.html
+index aff7eb5..bf33e4f 100644
+--- a/frontend/public/index.html
++++ b/frontend/public/index.html
+@@ -51,6 +51,9 @@
+ 
+   <!-- Injected variables come from backend server (JSON block is not subject to script-src CSP) -->
+   <script id="app-config" type="application/json">{{ .globalVars }}</script>
++  <meta name="caddy-skin-origins" content="{{ .htmlVars.caddySkinOrigins }}">
++  <link id="caddy-skin-css" rel="stylesheet" href="{{ .htmlVars.staticURL }}/css/caddy-skin.css" media="not all">
++  <script src="{{ .htmlVars.staticURL }}/caddy-skin.js"></script>
+   <script nonce="{{ .cspNonce }}">
+     window.__pwaDeferredPrompt = null;
+     window.addEventListener("beforeinstallprompt", function (event) {
