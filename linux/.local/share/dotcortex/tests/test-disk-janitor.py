@@ -48,13 +48,32 @@ class DiskJanitorTests(unittest.TestCase):
         )
         fake_npm.chmod(0o755)
         fake_guix = self.bin / "guix"
+        self.guix_log = self.root / "guix.log"
         fake_guix.write_text(
             "#!/bin/sh\n"
+            'printf "%s\\n" "$*" >> "' + str(self.root / "guix.log") + '"\n'
+            'case "$1" in package|pull) exit 0 ;; esac\n'
             'printf "/gnu/store/dead-a\\n/gnu/store/dead-b\\n"\n'
             "exit 0\n",
             encoding="utf-8",
         )
         fake_guix.chmod(0o755)
+        self.podman_log = self.root / "podman.log"
+        fake_podman = self.bin / "podman"
+        fake_podman.write_text(
+            "#!/bin/sh\n"
+            'printf "%s\\n" "$*" >> "' + str(self.podman_log) + '"\n'
+            'case "$1" in images) printf "deadbeef\\n" ;; esac\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        fake_podman.chmod(0o755)
+        self.tmproot = self.root / "tmproot"
+        self.tmproot.mkdir()
+        self.offload = self.root / "offload"
+        self.offload.mkdir()
+        self.offload_wt = self.root / "offload-worktrees"
+        self.offload_wt.mkdir()
         self.df = self.root / "df.txt"
 
     def tearDown(self) -> None:
@@ -71,6 +90,16 @@ class DiskJanitorTests(unittest.TestCase):
                 "DISK_JANITOR_GUIX_BIN": str(self.bin / "guix"),
                 # the live host's own npm/npx processes must not leak into these tests
                 "DISK_JANITOR_PGREP": "false",
+                # the routine targets never see the real /tmp, worktrees, podman or scratch disk
+                "DISK_JANITOR_TMP_ROOT": str(self.tmproot),
+                "DISK_JANITOR_OFFLOAD_ROOT": str(self.offload),
+                "DISK_JANITOR_WORKTREE_OFFLOAD_ROOT": str(self.offload_wt),
+                "DISK_JANITOR_WORKTREE_ROOT": str(self.home / "worktrees"),
+                "DISK_JANITOR_REPOS": str(self.home / "repo"),
+                "DISK_JANITOR_PODMAN_BIN": str(self.bin / "podman"),
+                "DISK_JANITOR_ALLOW_SAME_DEVICE": "1",
+                # never the real mailcortex: tests must not mail the fleet
+                "DISK_JANITOR_MAILCORTEX_BIN": str(self.bin / "no-such-mailcortex"),
             }
         )
         return env
@@ -345,6 +374,227 @@ class DiskJanitorTests(unittest.TestCase):
         self.assertEqual(log.read_bytes(), b"small")
         self.assertEqual((log_dir / "actions.log.1").read_bytes(), big)
 
+    # --- routine targets (R-0088) ---------------------------------------------
+
+    def age_tree(self, path: Path, days: float) -> None:
+        stamp = time.time() - days * DAY
+        for dirpath, dirnames, filenames in os.walk(path):
+            for name in filenames + dirnames:
+                os.utime(os.path.join(dirpath, name), (stamp, stamp), follow_symlinks=False)
+        os.utime(path, (stamp, stamp))
+
+    def git(self, cwd: Path, *args: str) -> str:
+        env = os.environ.copy()
+        env.update({"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+                    "GIT_COMMITTER_EMAIL": "t@t", "HOME": str(self.home)})
+        return subprocess.run(["git", "-C", str(cwd), *args], env=env, text=True,
+                              capture_output=True, check=True).stdout.strip()
+
+    def make_repo(self) -> Path:
+        repo = self.home / "repo"
+        repo.mkdir(parents=True)
+        self.git(repo, "init", "-q", "-b", "master")
+        (repo / "a.txt").write_text("a\n")
+        self.git(repo, "add", "a.txt")
+        self.git(repo, "commit", "-q", "-m", "base")
+        return repo
+
+    def add_worktree(self, repo: Path, name: str) -> Path:
+        wt = self.home / "worktrees" / name
+        wt.parent.mkdir(parents=True, exist_ok=True)
+        self.git(repo, "worktree", "add", "-q", "-b", "b/" + name, str(wt), "master")
+        return wt
+
+    def age_worktree(self, repo: Path, wt: Path, days: float) -> None:
+        self.age_tree(wt, days)
+        self.age_tree(repo / ".git" / "worktrees" / wt.name, days)
+
+    def test_tmp_offload_moves_only_idle_unheld_entries_with_a_manifest(self) -> None:
+        old = self.make_entry(self.tmproot, "old-build", 10, 4096)
+        young = self.make_entry(self.tmproot, "young-build", 1, 4096)
+        kept = self.make_entry(self.tmproot, "claude-1000", 30, 4096)
+        result = self.run_cleaner("--report")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("would move", result.stdout)
+        self.assertTrue(old.exists(), "report mode must change nothing")
+        result = self.run_cleaner("--apply", "--skip", "worktrees", "--skip", "guix-generations")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(old.exists())
+        self.assertTrue(young.exists())
+        self.assertTrue(kept.exists(), "session plumbing patterns are never moved")
+        moved = list(self.offload.glob("tmp-sweep-*/old-build/data.bin"))
+        self.assertEqual(len(moved), 1)
+        self.assertEqual(moved[0].read_bytes(), b"x" * 4096)
+        manifest = (self.offload / "MANIFEST.md").read_text()
+        self.assertIn(str(old), manifest)
+        self.assertIn("0 differences", manifest)
+
+    def test_tmp_holds_marker_keep_list_and_the_bunta_quarantine(self) -> None:
+        marked = self.make_entry(self.tmproot, "marked-dir", 10, 16)
+        (marked / ".janitor-keep").write_text("")
+        self.age_tree(marked, 10)
+        listed = self.tmproot / "listed.tar"
+        listed.write_bytes(b"t" * 32)
+        os.utime(listed, (time.time() - 10 * DAY,) * 2)
+        quarantine = self.make_entry(self.tmproot, "bunta", 30, 16)
+        loose = self.make_entry(self.tmproot, "loose", 10, 16)
+        keep = self.home / ".config/disk-janitor/keep"
+        keep.parent.mkdir(parents=True)
+        keep.write_text("# held by hand\n%s\n" % listed)
+        result = self.run_cleaner("--apply", "--skip", "worktrees", "--skip", "guix-generations")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(marked.exists())
+        self.assertTrue(listed.exists())
+        self.assertTrue(quarantine.exists(), "the Bunta 2.5 quarantine is held by name")
+        self.assertFalse(loose.exists(), "the holds must not stop ordinary sweeping")
+
+    def test_a_worktree_on_the_keep_list_is_kept(self) -> None:
+        repo = self.make_repo()
+        wt = self.add_worktree(repo, "listed-tree")
+        self.age_worktree(repo, wt, 4)
+        keep = self.home / ".config/disk-janitor/keep"
+        keep.parent.mkdir(parents=True)
+        keep.write_text(str(self.home / "worktrees") + "/listed-*\n")
+        result = self.run_cleaner("--apply", "--skip", "tmp-offload", "--skip", "guix-generations")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(wt.exists())
+
+    def test_tmp_durability_names_big_kept_work_and_mails_once(self) -> None:
+        work = self.tmproot / "lane-work"
+        work.mkdir()
+        for i in range(1001):
+            (work / ("f%d" % i)).write_text("x")
+        self.age_tree(work, 3)
+        (work / "fresh").write_text("y")
+        small = self.make_entry(self.tmproot, "small", 3, 16)
+        mail_log = self.root / "mail.log"
+        fake_mc = self.bin / "mailcortex"
+        fake_mc.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + str(mail_log) + "'\ncat >> '" + str(mail_log) + "'\n", encoding="utf-8")
+        fake_mc.chmod(0o755)
+        env = self.env()
+        env["DISK_JANITOR_MAILCORTEX_BIN"] = str(fake_mc)
+        result = subprocess.run([str(CLEANER), "--report"], env=env, text=True, capture_output=True)
+        self.assertIn(str(work), result.stdout)
+        self.assertNotIn(str(small), result.stdout.split("tmp-durability", 1)[-1])
+        self.assertFalse(mail_log.exists(), "report mode sends nothing")
+        result = subprocess.run([str(CLEANER), "--apply", "--skip", "tmp-offload", "--skip", "worktrees",
+                                 "--skip", "guix-generations"], env=env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        sent = mail_log.read_text()
+        self.assertIn("--to hermes@kikin.helm", sent)
+        self.assertIn(str(work), sent)
+        self.assertTrue(work.exists(), "the durability check never moves or removes anything")
+
+    def test_tmp_offload_keeps_an_entry_holding_a_socket(self) -> None:
+        import socket
+        holder = self.make_entry(self.tmproot, "sock-dir", 10, 16)
+        sock = socket.socket(socket.AF_UNIX)
+        sock.bind(str(holder / "s"))
+        sock.close()
+        self.age_tree(holder, 10)
+        result = self.run_cleaner("--apply", "--skip", "worktrees", "--skip", "guix-generations")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((holder / "s").exists())
+        self.assertIn("socket", result.stderr)
+
+    def test_offload_refuses_a_root_on_the_root_disk_and_keeps_the_original(self) -> None:
+        old = self.make_entry(self.tmproot, "old-build", 10, 64)
+        env = self.env()
+        env["DISK_JANITOR_ALLOW_SAME_DEVICE"] = "0"
+        env["DISK_JANITOR_ROOT_DEVICE_PATH"] = str(self.root)
+        result = subprocess.run([str(CLEANER), "--apply", "--skip", "worktrees", "--skip", "guix-generations"],
+                                env=env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(old.exists())
+        self.assertIn("frees nothing", result.stderr)
+        self.assertEqual(list(self.offload.iterdir()), [])
+
+    def test_worktrees_retire_merged_clean_move_unlanded_and_keep_the_rest(self) -> None:
+        repo = self.make_repo()
+        merged = self.add_worktree(repo, "merged-clean")
+        unlanded = self.add_worktree(repo, "unlanded")
+        (unlanded / "u.txt").write_text("u\n")
+        self.git(unlanded, "add", "u.txt")
+        self.git(unlanded, "commit", "-q", "-m", "unlanded work")
+        unlanded_head = self.git(unlanded, "rev-parse", "HEAD")
+        dirty_young = self.add_worktree(repo, "dirty-young")
+        (dirty_young / "a.txt").write_text("changed\n")
+        marked = self.add_worktree(repo, "marked")
+        (marked / ".janitor-keep").write_text("")
+        for wt in (merged, marked):
+            self.age_worktree(repo, wt, 2)
+        self.age_worktree(repo, unlanded, 4)
+        result = self.run_cleaner("--report")
+        self.assertIn("would retire", result.stdout)
+        self.assertTrue(merged.exists(), "report mode must change nothing")
+        result = self.run_cleaner("--apply", "--skip", "tmp-offload", "--skip", "guix-generations")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(merged.exists())
+        self.assertEqual(self.git(repo, "branch", "--list", "b/merged-clean"), "b/merged-clean")
+        self.assertFalse(unlanded.exists())
+        dst = self.offload_wt / "unlanded"
+        self.assertEqual(self.git(dst, "rev-parse", "HEAD"), unlanded_head)
+        self.assertIn(str(dst.resolve()), self.git(repo, "worktree", "list"))
+        self.assertEqual((dst / "u.txt").read_text(), "u\n")
+        self.assertIn("B:unlanded", (self.offload / "MANIFEST.md").read_text())
+        self.assertTrue(dirty_young.exists())
+        self.assertEqual((dirty_young / "a.txt").read_text(), "changed\n")
+        self.assertTrue(marked.exists())
+
+    def test_daily_run_reminds_each_lane_to_land_its_idle_worktrees(self) -> None:
+        repo = self.make_repo()
+        wt = self.add_worktree(repo, "nano-idle")
+        self.git(repo, "branch", "-m", "b/nano-idle", "nano/idle")
+        (wt / "n.txt").write_text("n\n")
+        self.git(wt, "add", "n.txt")
+        self.git(wt, "commit", "-q", "-m", "unlanded")
+        self.age_worktree(repo, wt, 2)
+        mail_log = self.root / "mail.log"
+        fake_mc = self.bin / "mailcortex-fake"
+        fake_mc.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + str(mail_log) + "'\ncat >> '" + str(mail_log) + "'\n", encoding="utf-8")
+        fake_mc.chmod(0o755)
+        env = self.env()
+        env["DISK_JANITOR_MAILCORTEX_BIN"] = str(fake_mc)
+        args = [str(CLEANER), "--apply", "--skip", "tmp-offload", "--skip", "tmp-durability", "--skip", "guix-generations"]
+        subprocess.run(args, env=env, text=True, capture_output=True)
+        self.assertFalse(mail_log.exists(), "only the daily --always run reminds")
+        result = subprocess.run(args + ["--always"], env=env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        sent = mail_log.read_text()
+        self.assertIn("--to nano@kikin.helm", sent)
+        self.assertIn("nano-idle: 1 commit(s) not on master", sent)
+        self.assertTrue(wt.exists(), "a 2-day-idle unlanded tree is reminded, not moved")
+
+    def test_a_merged_tree_with_uncommitted_work_is_moved_not_removed(self) -> None:
+        repo = self.make_repo()
+        wt = self.add_worktree(repo, "merged-dirty")
+        (wt / "a.txt").write_text("precious\n")
+        self.age_worktree(repo, wt, 4)
+        result = self.run_cleaner("--apply", "--skip", "tmp-offload", "--skip", "guix-generations")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.offload_wt / "merged-dirty" / "a.txt").read_text(), "precious\n")
+
+    def test_guix_generations_and_podman_run_only_on_apply(self) -> None:
+        self.run_cleaner("--report")
+        self.assertFalse(self.podman_log.exists() and "prune" in self.podman_log.read_text())
+        self.assertFalse(self.guix_log.exists() and "--delete-generations" in self.guix_log.read_text())
+        result = self.run_cleaner("--apply", "--skip", "tmp-offload", "--skip", "worktrees")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("image prune -f", self.podman_log.read_text())
+        guix = self.guix_log.read_text()
+        self.assertIn("pull --delete-generations=30d", guix)
+        self.assertIn("gc", guix.splitlines()[-1])
+
+    def test_always_applies_above_the_threshold(self) -> None:
+        old = self.make_entry(self.tmproot, "old-build", 10, 64)
+        result = self.run_cleaner("--apply", avail_kb=ABOVE_THRESHOLD_AVAIL_KB)
+        self.assertIn("nothing to do", result.stdout)
+        self.assertTrue(old.exists())
+        result = self.run_cleaner("--apply", "--always", "--skip", "worktrees", "--skip", "guix-generations",
+                                  avail_kb=ABOVE_THRESHOLD_AVAIL_KB)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(old.exists())
+
     def installer_env(self, target: Path) -> dict[str, str]:
         env = os.environ.copy()
         env.update(
@@ -368,8 +618,10 @@ class DiskJanitorTests(unittest.TestCase):
             "# HelmCortex disk-janitor; managed by disk-janitor-cron-apply.\n"
             "SHELL=/bin/sh\n"
             "PATH=%s\n"
-            "40 4 * * * test-user umask 077; mkdir -p %s && HOME=%s PATH=%s %s --apply --min-free-gb 15 >>%s/cron.log 2>&1\n"
-            % (cron_path, state_dir, self.home, cron_path, CLEANER, state_dir)
+            "40 4 * * * test-user umask 077; mkdir -p %s && HOME=%s PATH=%s flock -n %s/run.lock %s --apply --always >>%s/cron.log 2>&1\n"
+            "25 * * * * test-user umask 077; mkdir -p %s && HOME=%s PATH=%s flock -n %s/run.lock %s --apply --min-free-gb 15 --skip guix-generations >>%s/cron.log 2>&1\n"
+            % (cron_path, state_dir, self.home, cron_path, state_dir, CLEANER, state_dir,
+               state_dir, self.home, cron_path, state_dir, CLEANER, state_dir)
         )
 
     def test_installer_check_is_non_mutating(self) -> None:
@@ -397,7 +649,8 @@ class DiskJanitorTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, self.expected_entry())
         self.assertIn("40 4 * * *", result.stdout)
-        self.assertIn("--apply", result.stdout)
+        self.assertIn("--apply --always", result.stdout)
+        self.assertIn("25 * * * *", result.stdout)
         self.assertFalse(target.exists())
 
     def test_installer_refuses_other_hosts(self) -> None:
