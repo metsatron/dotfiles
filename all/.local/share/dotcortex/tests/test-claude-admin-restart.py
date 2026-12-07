@@ -28,6 +28,14 @@ def fixture_driver():
    module.time.time=lambda:clock;module.CACHE_WINDOW_COMPACT_SECONDS=3300;module.TRANSCRIPT_QUIESCENCE_SECONDS=0
    real_monotonic=module.monotonic
    module.monotonic=lambda:real_monotonic()+(60 if (root/'expire-reservation').exists() else 0)
+   if mode=='expire-during-exit-guard':
+    original_source_identity=module.Supervisor._restart_source_identity
+    source_calls=[0]
+    def delayed_source_identity(owner):
+     result=original_source_identity(owner);source_calls[0]+=1
+     if source_calls[0]==2:(root/'expire-reservation').touch()
+     return result
+    module.Supervisor._restart_source_identity=delayed_source_identity
    if mode=='old-api':
     original_state=module.Supervisor.state
     def old_state(owner):
@@ -125,6 +133,9 @@ class AdministrativeRestart(unittest.TestCase):
  def test_expired_token_never_writes_exit(self):
   with FakeOwner() as owner:
    prepared=owner.prepare();self.assertTrue(prepared['ok']);(owner.root/'expire-reservation').touch();reply=owner.exit(prepared['token']);self.assertFalse(reply['ok']);self.assertEqual(reply['error'],'restart-token-invalid');self.assertIsNone(owner.process.poll());self.assertFalse((owner.root/'native-input.bin').exists())
+ def test_expiry_crossed_inside_guard_refuses_at_final_write(self):
+  with FakeOwner(mode='expire-during-exit-guard') as owner:
+   prepared=owner.prepare();self.assertTrue(prepared['ok']);reply=owner.exit(prepared['token']);self.assertFalse(reply['ok'],reply);self.assertEqual(reply['error'],'restart-token-invalid');self.assertIsNone(owner.process.poll());self.assertFalse((owner.root/'native-input.bin').exists())
  def test_exit_rechecks_owner_session_and_epoch(self):
   with FakeOwner() as owner:
    prepared=owner.prepare();self.assertTrue(prepared['ok'])
