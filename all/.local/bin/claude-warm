@@ -698,7 +698,7 @@ def compact_deadline(anchor: float, cache_idle_seconds: float) -> float:
     about CACHE_WINDOW_COMPACT_SECONDS (55 min, env-overridable) after the
     seat's last turn ended -- and never later than the measured cache
     boundary."""
-    return anchor + min(cache_idle_seconds, CACHE_WINDOW_COMPACT_SECONDS)
+    return anchor + CACHE_WINDOW_COMPACT_SECONDS
 
 
 def compaction_busy(owner: object, at: float | None = None) -> str | None:
@@ -718,10 +718,6 @@ def compaction_busy(owner: object, at: float | None = None) -> str | None:
         path = pathlib.Path(transcript)
         if transcript_has_open_tool_use(path):
             return "tool-use-open"
-        sidechain = newest_sidechain_write(path)
-        moment = now() if at is None else at
-        if sidechain is not None and moment - sidechain < TRANSCRIPT_TURN_QUIET_MINUTES * 60:
-            return "subagent-writing"
     return None
 
 
@@ -3261,6 +3257,12 @@ class Supervisor:
             "last_rearm_reason": self.last_rearm_reason,
             "idle_anchor": self._idle_anchor(),
             "last_normal_stop": self.last_normal_stop,
+            "turn_open": getattr(self, "turn_open", False),
+            "activity_only_active": getattr(self, "activity_only_active", False),
+            "main_idle_anchor": self._idle_anchor(),
+            "main_idle_deadline": self._main_idle_deadline(),
+            "main_idle_compaction_pending": self._idle_compaction_pending(),
+            "mailcortex_input_dirty": getattr(self, "mailcortex_input_dirty", False),
             # Round 12 (R-0070): when the newest transcript turn record was
             # seen, for the busy backstop.
             "last_transcript_turn_at": getattr(self, "last_transcript_turn_at", None),
@@ -3565,12 +3567,44 @@ class Supervisor:
             for value in (
                 self.last_normal_stop,
                 self.last_local_input,
-                self.last_lifecycle_activity,
                 self.transcript_activity_at,
             )
             if value
         ]
         return max(candidates) if candidates else None
+
+    def _main_idle_deadline(self) -> float | None:
+        """One continuous main-session idle interval, never a periodic job."""
+        anchor = self._idle_anchor()
+        return None if anchor is None else anchor + CACHE_WINDOW_COMPACT_SECONDS
+
+    def _idle_compaction_epoch(self):
+        return (self.session_id, getattr(self, "completed_turn_epoch", None), self._idle_anchor())
+
+    def _idle_compaction_pending(self) -> bool:
+        deadline = self._main_idle_deadline()
+        return bool(self.enabled and self.dirty and deadline is not None and now() >= deadline
+                    and getattr(self, "offline_idle_checked_epoch", None) != self._idle_compaction_epoch())
+
+    def _rearm_main_idle_wait(self) -> None:
+        """Restore a missing check from the same main-session anchor."""
+        if (not self.enabled or not self.dirty or self.compacting
+                or not self._compaction_seat_idle() or self.recovery_pending
+                or self.timer_deadline is not None
+                or self.transcript_quiescence_deadline is not None
+                or getattr(self, "last_cancellation_reason", None) == "manual-cancel"
+                or getattr(self, "offline_idle_checked_epoch", None) == self._idle_compaction_epoch()):
+            return
+        deadline = self._main_idle_deadline()
+        if deadline is None:
+            return
+        self.timer_generation += 1
+        self.timer_deadline = max(now(), deadline)
+        self.timer_kind = "compact"
+        self.offline_retry_timer = False
+        self.last_rearm_reason = "main-idle-deadline"
+        self._guard_log("main-idle-rearmed", deadline=self.timer_deadline)
+        self._write_state()
 
     def _idle_window_open(self) -> bool:
         """True while any activity is younger than the idle threshold."""
@@ -4935,6 +4969,8 @@ class Supervisor:
             return "pty-or-process-gone"
         if not self.session_id or not SESSION_RE.fullmatch(self.session_id):
             return "session-unbound"
+        if purpose == "mailcortex" and self._idle_compaction_pending():
+            return "idle-compaction-due"
         idle_boundary = self._injection_idle_boundary(purpose)
         if not idle_boundary:
             return "no-normal-stop"
@@ -5148,11 +5184,18 @@ class Supervisor:
             except Exception:
                 cache_idle = None
         usage_limited = bool(self.usage_limit_until and now() < self.usage_limit_until)
-        if not manual and usage_limited and getattr(self, "usage_limit_turn_pending", False):
-            # Preserve the native automatic retry unless a person explicitly
-            # requested offline compaction. Manual requests still pass the
-            # busy/input/ownership checks before reaching this decision.
-            return False, "usage-limit-turn-wait"
+        if not usage_limited:
+            self.usage_limit_turn_pending = False
+        if not manual:
+            # Direct operator requirement, 7 Dec: quota/capacity pressure may
+            # never invalidate a warm main session. Only real main idle counts.
+            idle_age = self._offline_idle_age()
+            if idle_age is None:
+                return False, "cache-unmeasured"
+            if idle_age < CACHE_WINDOW_COMPACT_SECONDS:
+                if usage_limited and getattr(self, "usage_limit_turn_pending", False):
+                    return False, "usage-limit-turn-wait"
+                return False, "cache-warm"
         if not usage_limited:
             self.usage_limit_turn_pending = False
         # Round 7: background activity does not make the seat active for the
@@ -5161,7 +5204,7 @@ class Supervisor:
         return offline_compact_due(
             status=status,
             idle_age=self._offline_idle_age(),
-            cache_idle_seconds=cache_idle,
+            cache_idle_seconds=CACHE_WINDOW_COMPACT_SECONDS,
             usage_limited=usage_limited,
             current_tokens=self.current_tokens,
             context_window_tokens=getattr(self, "current_context_window_tokens", None),
@@ -5173,7 +5216,9 @@ class Supervisor:
         until = getattr(self, "usage_limit_until", None)
         if not isinstance(until, (int, float)) or isinstance(until, bool):
             return
-        deadline = max(now() + 1.0, until + 1.0)
+        idle_deadline = self._main_idle_deadline()
+        deadline = max(now() + 1.0, min(until + 1.0, idle_deadline)
+                       if idle_deadline is not None else until + 1.0)
         if self.timer_deadline is not None and self.timer_deadline <= deadline:
             return
         self.offline_retry_timer = False
@@ -5339,8 +5384,13 @@ class Supervisor:
             return "refused", "transcript-uncertain"
         # MIN_TOKENS is a FLOOR -- "do not bother on a tiny session" -- and not
         # the trigger.  R-0032 makes the cold cache boundary the trigger, below.
-        if self.current_tokens is not None and self.current_tokens < MIN_TOKENS:
-            return "refused", "below-token-threshold"
+        if self.current_tokens is not None and self.current_tokens < min(MIN_TOKENS, self.offline_compact_ceiling):
+            # A fresh measured full input already below both bounds is a
+            # successful small-context check, never a permanent admission veto.
+            _, snapshot_error = self._read_snapshot()
+            if (snapshot_error is None and self.current_tokens is not None
+                    and self.current_tokens < min(MIN_TOKENS, self.offline_compact_ceiling)):
+                return "not-needed", "measured-input-below-floor"
         due, trigger = self._offline_compact_trigger(manual=manual)
         self._guard_offline(
             "trigger",
@@ -6040,6 +6090,8 @@ class Supervisor:
                 self._guard_log("offline-compact:not-due", reason=offline_reason)
                 if offline_reason == "usage-limit-turn-wait":
                     self._rearm_usage_limit_wait()
+                elif offline_reason in {"cache-warm", "cache-unmeasured"}:
+                    self._rearm_main_idle_wait()
                 self.offline_stall_due_at = None  # nothing was due: no stall alarm
                 self._write_state()
                 return False
@@ -6052,6 +6104,8 @@ class Supervisor:
                 self.offline_compact_stage = None
                 self.last_gate_rejection_reason = None
                 self.last_state_transition = "offline-compact:not-needed"
+                self.offline_idle_checked_epoch = (self.session_id,
+                    getattr(self, "completed_turn_epoch", None), self._idle_anchor())
                 self.offline_stall_due_at = None
                 self._write_state()
                 return False
@@ -6515,24 +6569,17 @@ class Supervisor:
                 self.activity_only_active = False
                 self.rearm("stop-failure-retry")
         else:
-            # Round 12 (R-0070): active means a turn is genuinely running
-            # now.  Activity with no open turn behind it (a background
-            # task's Notification, a stale herdr/telegram signal) is NOT
-            # busy and must not report the seat active -- Fable reported
-            # active for 13 h on 30 Nov from exactly this.  The activity is
-            # still recorded (last_lifecycle_activity slides the idle
-            # window) and still marked activity-only for compaction.
+            # Notification/PreToolUse/PostToolUse share session-activity.
+            # They prove hook health, not new MAIN-session activity. Detached
+            # shells/agents can emit them forever after the main Stop.
+            # Main prompts, transcript turns, terminal input and Stop already
+            # own the clock. Never slide/cancel that clock on telemetry.
             if getattr(self, "turn_open", False):
                 self.status = "active"
             else:
                 self.activity_only_active = True
-            self.last_lifecycle_activity = current
-            if self.recovery_pending and not self.recovery_expected_stop:
-                self._abort_recovery("session-activity")
-            elif self.recovery_pending and self.recovery_expected_stop:
-                self._guard_log("recovery-command-activity")
-            else:
-                self._defer_for_activity("session-activity")
+            self._guard_log("session-activity-observed", idle_deadline_preserved=True,
+                            main_turn_open=bool(getattr(self, "turn_open", False)))
         self._write_state()
         return {"ok": True}
 
@@ -6691,7 +6738,36 @@ class Supervisor:
         self._write_state()
         return {"ok": True, "state": self.state()}
 
-    def _serve_one(self, connection: socket.socket) -> None:
+    def _drain_compaction_events(self) -> None:
+        """Consume background telemetry, never human stdin, before adoption.
+
+        Real foreground lifecycle changes still alter the epoch and veto the
+        copy. New input commands are refused retryably while a pass is working.
+        """
+        selector = getattr(self, "selector", None)
+        if not isinstance(selector, selectors.BaseSelector):
+            return
+        for _ in range(16):
+            ready = selector.select(0)
+            progressed = False
+            for key, _mask in ready:
+                if key.data == "server" and getattr(self, "socket", None) is not None:
+                    try:
+                        connection, _ = self.socket.accept()
+                    except BlockingIOError:
+                        continue
+                    self._serve_one(connection, during_compaction=True)
+                    progressed = True
+                elif key.data == "master" and self.master_fd is not None:
+                    self._read_master()
+                    progressed = True
+                elif key.data == "inotify":
+                    self._handle_inotify()
+                    progressed = True
+            if not progressed:
+                return
+
+    def _serve_one(self, connection: socket.socket, during_compaction: bool = False) -> None:
         """Read and answer one hook/control request from the local socket."""
         try:
             connection.settimeout(1.0)
@@ -6703,6 +6779,12 @@ class Supervisor:
                 response = {"ok": False, "error": "invalid-json"}
             elif message.get("kind") == "event":
                 response = self._handle_event(message)
+            elif during_compaction and message.get("command") != "state":
+                response = {"ok": False, "error": "compaction-in-progress"}
+                if message.get("command") in {"mailcortex-admit", "mailcortex-status"}:
+                    response.update(protocol=message.get("protocol"),
+                                    request_id=message.get("request_id"),
+                                    owner=message.get("owner"), status="busy")
             else:
                 response = self._handle_control(message)
             connection.sendall((json.dumps(response, separators=(",", ":")) + "\n").encode())
@@ -7101,8 +7183,9 @@ class Supervisor:
                     self._release_after_failed_compaction("timeout")
                     self.rearm("compaction-timeout")
                     self._write_state()
+                self._rearm_main_idle_wait()
                 size_settings = _compaction_settings_module()
-                if size_settings is not None:
+                if size_settings is not None and self._idle_compaction_pending():
                     size_settings.schedule_size_compaction(self)
                 if self.timer_deadline is not None and now() >= self.timer_deadline:
                     generation = self.timer_generation

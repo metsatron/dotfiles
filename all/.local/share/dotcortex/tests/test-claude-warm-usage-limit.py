@@ -45,17 +45,29 @@ class Seat:
         self.usage_limit_turn_pending = False
         self.status = "idle"
         self.current_tokens = None
+        self.idle_anchor = warm.now() - 4000
+        self.enabled = self.dirty = True
+        self.compacting = self.recovery_pending = False
+        self.transcript_quiescence_deadline = None
+        self.session_id = "synthetic"
+        self.completed_turn_epoch = 0
         self.logged = []
 
     def _compaction_seat_idle(self):
         return True
 
     def _offline_idle_age(self):
-        return 4000.0  # past the cold boundary: due unless something holds it
+        return max(0.0, warm.now() - self.idle_anchor)
 
     def _guard_log(self, event, **fields):
         self.logged.append((event, fields))
 
+    def _idle_anchor(self):
+        return self.idle_anchor
+
+    _main_idle_deadline = warm.Supervisor._main_idle_deadline
+    _idle_compaction_epoch = warm.Supervisor._idle_compaction_epoch
+    _rearm_main_idle_wait = warm.Supervisor._rearm_main_idle_wait
     trigger = warm.Supervisor._offline_compact_trigger
     hold = warm.Supervisor._hold_for_usage_limit
     rearm_usage_wait = warm.Supervisor._rearm_usage_limit_wait
@@ -84,8 +96,9 @@ class OfflinePassHold(unittest.TestCase):
         due, reason = Seat().trigger()
         self.assertTrue(due, reason)
 
-    def test_a_live_turn_limit_holds_the_pass_until_the_reset(self):
+    def test_a_live_turn_limit_holds_only_while_the_main_cache_is_warm(self):
         seat = Seat()
+        seat.idle_anchor = warm.now() - 50
         seat.hold(LIMIT_RECORD["message"]["content"][0]["text"], turn=True)
         self.assertTrue(seat.usage_limit_turn_pending)
         self.assertEqual(seat.logged[-1][1]["source"], "turn")
@@ -109,13 +122,15 @@ class OfflinePassHold(unittest.TestCase):
         self.assertTrue(due, reason)
         self.assertTrue(seat.usage_limit_turn_pending)
 
-    def test_usage_wait_retains_a_single_reset_deadline(self):
+    def test_usage_wait_retains_the_earlier_main_idle_deadline(self):
         seat = Seat()
+        seat.idle_anchor = warm.now()
         seat.usage_limit_until = warm.now() + 3600
         seat.timer_deadline = None
         seat.timer_generation = 7
         seat.rearm_usage_wait()
-        self.assertGreater(seat.timer_deadline, seat.usage_limit_until)
+        self.assertEqual(seat.timer_deadline, seat.idle_anchor + warm.CACHE_WINDOW_COMPACT_SECONDS)
+        self.assertLess(seat.timer_deadline, seat.usage_limit_until)
         self.assertEqual(seat.timer_kind, "compact")
         self.assertFalse(seat.offline_retry_timer)
         first = (seat.timer_deadline, seat.timer_generation)
@@ -132,6 +147,20 @@ class OfflinePassHold(unittest.TestCase):
         seat.rearm_usage_wait()
         self.assertGreater(seat.timer_deadline, before)
         self.assertLess(seat.timer_deadline, before + 3)
+
+    def test_quota_pending_cannot_hold_a_main_session_idle_over_fifty_five_minutes(self):
+        seat = Seat()
+        seat.usage_limit_until = warm.now() + 3600
+        seat.usage_limit_turn_pending = True
+        self.assertTrue(seat.trigger()[0])
+
+    def test_capacity_and_quota_never_shortcut_a_warm_main_session(self):
+        seat = Seat()
+        seat.idle_anchor = warm.now() - 10
+        seat.current_tokens = 900000
+        seat.current_context_window_tokens = 1000000
+        seat.usage_limit_until = warm.now() + 3600
+        self.assertEqual(seat.trigger(), (False, "cache-warm"))
 
     def test_a_compact_limit_keeps_its_old_meaning(self):
         seat = Seat()
@@ -162,6 +191,7 @@ class QuotaResetIntegration(unittest.TestCase):
                 return ("not-needed", None) if due else ("not-due", reason)
 
         seat = RuntimeSeat()
+        seat.idle_anchor = 950.0
         seat.usage_limit_until = 2000.0
         seat.usage_limit_turn_pending = True
         seat.timer_generation = 7
@@ -183,6 +213,13 @@ class QuotaResetIntegration(unittest.TestCase):
                 patch.object(warm, "_compaction_settings_module", return_value=None):
             self.assertFalse(seat.attempt(generation))
         self.assertFalse(seat.usage_limit_turn_pending)
+        self.assertEqual(seat.last_state_transition, "offline-compact:not-due:cache-warm")
+        self.assertEqual(seat.timer_deadline, 4250.0)
+        generation = seat.timer_generation
+        seat.timer_deadline = seat.timer_kind = None
+        with patch.object(warm, "now", return_value=4250.0), \
+                patch.object(warm, "_compaction_settings_module", return_value=None):
+            self.assertFalse(seat.attempt(generation))
         self.assertEqual(seat.last_state_transition, "offline-compact:not-needed")
 
 

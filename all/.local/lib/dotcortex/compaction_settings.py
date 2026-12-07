@@ -448,13 +448,40 @@ def owner_input_quiet(owner):
     not veto.
     """
     try:
+        drain = getattr(owner, "_drain_compaction_events", None)
+        if callable(drain):
+            drain()
+        gate = getattr(owner, "transcript_gate_active", None)
+        uncertain = gate() if callable(gate) else getattr(owner, "transcript_gate_blocked", False)
+        if uncertain or getattr(owner, "transcript_partial", b""):
+            _input_veto(owner, "transcript-uncertain-or-partial")
+            return False
         classifier = getattr(owner, "screen_classifier", None)
         if not seat_idle_for_compaction(owner):
             _input_veto(owner, "status-not-idle")
             return False
         if getattr(owner, "mailcortex_input_dirty", False):
-            _input_veto(owner, "queued-input")
-            return False
+            # A failed wake latch must not outlive a later completed main
+            # turn with an owned empty prompt. The unknown delivery receipt
+            # remains unknown: this never resends or consumes that message.
+            delivery = getattr(owner, "mailcortex_delivery", None) or {}
+            epoch = delivery.get("epoch")
+            completed = getattr(owner, "completed_turn_epoch", None)
+            last_input = getattr(owner, "last_local_input", None)
+            stop = getattr(owner, "last_normal_stop", None)
+            settled = (delivery.get("status") == "unknown" and type(epoch) is int
+                       and type(completed) is int and completed > epoch
+                       and stop is not None and (last_input is None or last_input <= stop)
+                       and not getattr(owner, "turn_open", False)
+                       and getattr(owner, "transcript_quiescence_deadline", None) is None
+                       and classifier is not None and classifier.prompt_input_state() == "empty"
+                       and owner._pty_still_owned())
+            if settled:
+                owner.mailcortex_input_dirty = False
+                owner._guard_log("input-latch-reconciled", reason="later-completed-empty-main-turn")
+            else:
+                _input_veto(owner, "queued-input")
+                return False
         if classifier is None:
             _input_veto(owner, "no-classifier")
             return False
@@ -513,6 +540,15 @@ def source_still_current_reason(owner, source, digest, epoch):
     """
     import hashlib
     try:
+        drain = getattr(owner, "_drain_compaction_events", None)
+        if callable(drain):
+            drain()
+        gate = getattr(owner, "transcript_gate_active", None)
+        uncertain = gate() if callable(gate) else getattr(owner, "transcript_gate_blocked", False)
+        if uncertain:
+            return "transcript-uncertain"
+        if getattr(owner, "transcript_partial", b""):
+            return "transcript-partial"
         if not isinstance(epoch, tuple) or len(epoch) != 4:
             return "epoch-unavailable"
         try:
@@ -563,6 +599,13 @@ def source_adoption_permitted(owner, epoch):
     a quiet PTY.  A seat in a live turn still abandons.
     """
     try:
+        drain = getattr(owner, "_drain_compaction_events", None)
+        if callable(drain):
+            drain()
+        gate = getattr(owner, "transcript_gate_active", None)
+        uncertain = gate() if callable(gate) else getattr(owner, "transcript_gate_blocked", False)
+        if uncertain or getattr(owner, "transcript_partial", b""):
+            return False
         if epoch != (owner.session_id, owner.pid, owner.timer_generation, owner._idle_anchor()):
             return False
         if not seat_idle_for_compaction(owner) or getattr(owner, "mailcortex_input_dirty", False):

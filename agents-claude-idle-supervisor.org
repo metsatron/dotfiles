@@ -946,7 +946,7 @@ def compact_deadline(anchor: float, cache_idle_seconds: float) -> float:
     about CACHE_WINDOW_COMPACT_SECONDS (55 min, env-overridable) after the
     seat's last turn ended -- and never later than the measured cache
     boundary."""
-    return anchor + min(cache_idle_seconds, CACHE_WINDOW_COMPACT_SECONDS)
+    return anchor + CACHE_WINDOW_COMPACT_SECONDS
 
 
 def compaction_busy(owner: object, at: float | None = None) -> str | None:
@@ -966,10 +966,6 @@ def compaction_busy(owner: object, at: float | None = None) -> str | None:
         path = pathlib.Path(transcript)
         if transcript_has_open_tool_use(path):
             return "tool-use-open"
-        sidechain = newest_sidechain_write(path)
-        moment = now() if at is None else at
-        if sidechain is not None and moment - sidechain < TRANSCRIPT_TURN_QUIET_MINUTES * 60:
-            return "subagent-writing"
     return None
 
 
@@ -3520,6 +3516,12 @@ class Supervisor:
             "last_rearm_reason": self.last_rearm_reason,
             "idle_anchor": self._idle_anchor(),
             "last_normal_stop": self.last_normal_stop,
+            "turn_open": getattr(self, "turn_open", False),
+            "activity_only_active": getattr(self, "activity_only_active", False),
+            "main_idle_anchor": self._idle_anchor(),
+            "main_idle_deadline": self._main_idle_deadline(),
+            "main_idle_compaction_pending": self._idle_compaction_pending(),
+            "mailcortex_input_dirty": getattr(self, "mailcortex_input_dirty", False),
             # Round 12 (R-0070): when the newest transcript turn record was
             # seen, for the busy backstop.
             "last_transcript_turn_at": getattr(self, "last_transcript_turn_at", None),
@@ -3824,12 +3826,44 @@ class Supervisor:
             for value in (
                 self.last_normal_stop,
                 self.last_local_input,
-                self.last_lifecycle_activity,
                 self.transcript_activity_at,
             )
             if value
         ]
         return max(candidates) if candidates else None
+
+    def _main_idle_deadline(self) -> float | None:
+        """One continuous main-session idle interval, never a periodic job."""
+        anchor = self._idle_anchor()
+        return None if anchor is None else anchor + CACHE_WINDOW_COMPACT_SECONDS
+
+    def _idle_compaction_epoch(self):
+        return (self.session_id, getattr(self, "completed_turn_epoch", None), self._idle_anchor())
+
+    def _idle_compaction_pending(self) -> bool:
+        deadline = self._main_idle_deadline()
+        return bool(self.enabled and self.dirty and deadline is not None and now() >= deadline
+                    and getattr(self, "offline_idle_checked_epoch", None) != self._idle_compaction_epoch())
+
+    def _rearm_main_idle_wait(self) -> None:
+        """Restore a missing check from the same main-session anchor."""
+        if (not self.enabled or not self.dirty or self.compacting
+                or not self._compaction_seat_idle() or self.recovery_pending
+                or self.timer_deadline is not None
+                or self.transcript_quiescence_deadline is not None
+                or getattr(self, "last_cancellation_reason", None) == "manual-cancel"
+                or getattr(self, "offline_idle_checked_epoch", None) == self._idle_compaction_epoch()):
+            return
+        deadline = self._main_idle_deadline()
+        if deadline is None:
+            return
+        self.timer_generation += 1
+        self.timer_deadline = max(now(), deadline)
+        self.timer_kind = "compact"
+        self.offline_retry_timer = False
+        self.last_rearm_reason = "main-idle-deadline"
+        self._guard_log("main-idle-rearmed", deadline=self.timer_deadline)
+        self._write_state()
 
     def _idle_window_open(self) -> bool:
         """True while any activity is younger than the idle threshold."""
@@ -5197,6 +5231,8 @@ class Supervisor:
             return "pty-or-process-gone"
         if not self.session_id or not SESSION_RE.fullmatch(self.session_id):
             return "session-unbound"
+        if purpose == "mailcortex" and self._idle_compaction_pending():
+            return "idle-compaction-due"
         idle_boundary = self._injection_idle_boundary(purpose)
         if not idle_boundary:
             return "no-normal-stop"
@@ -5413,11 +5449,18 @@ class Supervisor:
             except Exception:
                 cache_idle = None
         usage_limited = bool(self.usage_limit_until and now() < self.usage_limit_until)
-        if not manual and usage_limited and getattr(self, "usage_limit_turn_pending", False):
-            # Preserve the native automatic retry unless a person explicitly
-            # requested offline compaction. Manual requests still pass the
-            # busy/input/ownership checks before reaching this decision.
-            return False, "usage-limit-turn-wait"
+        if not usage_limited:
+            self.usage_limit_turn_pending = False
+        if not manual:
+            # Direct operator requirement, 7 Dec: quota/capacity pressure may
+            # never invalidate a warm main session. Only real main idle counts.
+            idle_age = self._offline_idle_age()
+            if idle_age is None:
+                return False, "cache-unmeasured"
+            if idle_age < CACHE_WINDOW_COMPACT_SECONDS:
+                if usage_limited and getattr(self, "usage_limit_turn_pending", False):
+                    return False, "usage-limit-turn-wait"
+                return False, "cache-warm"
         if not usage_limited:
             self.usage_limit_turn_pending = False
         # Round 7: background activity does not make the seat active for the
@@ -5426,7 +5469,7 @@ class Supervisor:
         return offline_compact_due(
             status=status,
             idle_age=self._offline_idle_age(),
-            cache_idle_seconds=cache_idle,
+            cache_idle_seconds=CACHE_WINDOW_COMPACT_SECONDS,
             usage_limited=usage_limited,
             current_tokens=self.current_tokens,
             context_window_tokens=getattr(self, "current_context_window_tokens", None),
@@ -5438,7 +5481,9 @@ class Supervisor:
         until = getattr(self, "usage_limit_until", None)
         if not isinstance(until, (int, float)) or isinstance(until, bool):
             return
-        deadline = max(now() + 1.0, until + 1.0)
+        idle_deadline = self._main_idle_deadline()
+        deadline = max(now() + 1.0, min(until + 1.0, idle_deadline)
+                       if idle_deadline is not None else until + 1.0)
         if self.timer_deadline is not None and self.timer_deadline <= deadline:
             return
         self.offline_retry_timer = False
@@ -5604,8 +5649,13 @@ class Supervisor:
             return "refused", "transcript-uncertain"
         # MIN_TOKENS is a FLOOR -- "do not bother on a tiny session" -- and not
         # the trigger.  R-0032 makes the cold cache boundary the trigger, below.
-        if self.current_tokens is not None and self.current_tokens < MIN_TOKENS:
-            return "refused", "below-token-threshold"
+        if self.current_tokens is not None and self.current_tokens < min(MIN_TOKENS, self.offline_compact_ceiling):
+            # A fresh measured full input already below both bounds is a
+            # successful small-context check, never a permanent admission veto.
+            _, snapshot_error = self._read_snapshot()
+            if (snapshot_error is None and self.current_tokens is not None
+                    and self.current_tokens < min(MIN_TOKENS, self.offline_compact_ceiling)):
+                return "not-needed", "measured-input-below-floor"
         due, trigger = self._offline_compact_trigger(manual=manual)
         self._guard_offline(
             "trigger",
@@ -6305,6 +6355,8 @@ class Supervisor:
                 self._guard_log("offline-compact:not-due", reason=offline_reason)
                 if offline_reason == "usage-limit-turn-wait":
                     self._rearm_usage_limit_wait()
+                elif offline_reason in {"cache-warm", "cache-unmeasured"}:
+                    self._rearm_main_idle_wait()
                 self.offline_stall_due_at = None  # nothing was due: no stall alarm
                 self._write_state()
                 return False
@@ -6317,6 +6369,8 @@ class Supervisor:
                 self.offline_compact_stage = None
                 self.last_gate_rejection_reason = None
                 self.last_state_transition = "offline-compact:not-needed"
+                self.offline_idle_checked_epoch = (self.session_id,
+                    getattr(self, "completed_turn_epoch", None), self._idle_anchor())
                 self.offline_stall_due_at = None
                 self._write_state()
                 return False
@@ -6780,24 +6834,17 @@ class Supervisor:
                 self.activity_only_active = False
                 self.rearm("stop-failure-retry")
         else:
-            # Round 12 (R-0070): active means a turn is genuinely running
-            # now.  Activity with no open turn behind it (a background
-            # task's Notification, a stale herdr/telegram signal) is NOT
-            # busy and must not report the seat active -- Fable reported
-            # active for 13 h on 30 Nov from exactly this.  The activity is
-            # still recorded (last_lifecycle_activity slides the idle
-            # window) and still marked activity-only for compaction.
+            # Notification/PreToolUse/PostToolUse share session-activity.
+            # They prove hook health, not new MAIN-session activity. Detached
+            # shells/agents can emit them forever after the main Stop.
+            # Main prompts, transcript turns, terminal input and Stop already
+            # own the clock. Never slide/cancel that clock on telemetry.
             if getattr(self, "turn_open", False):
                 self.status = "active"
             else:
                 self.activity_only_active = True
-            self.last_lifecycle_activity = current
-            if self.recovery_pending and not self.recovery_expected_stop:
-                self._abort_recovery("session-activity")
-            elif self.recovery_pending and self.recovery_expected_stop:
-                self._guard_log("recovery-command-activity")
-            else:
-                self._defer_for_activity("session-activity")
+            self._guard_log("session-activity-observed", idle_deadline_preserved=True,
+                            main_turn_open=bool(getattr(self, "turn_open", False)))
         self._write_state()
         return {"ok": True}
 
@@ -6959,7 +7006,36 @@ class Supervisor:
         self._write_state()
         return {"ok": True, "state": self.state()}
 
-    def _serve_one(self, connection: socket.socket) -> None:
+    def _drain_compaction_events(self) -> None:
+        """Consume background telemetry, never human stdin, before adoption.
+
+        Real foreground lifecycle changes still alter the epoch and veto the
+        copy. New input commands are refused retryably while a pass is working.
+        """
+        selector = getattr(self, "selector", None)
+        if not isinstance(selector, selectors.BaseSelector):
+            return
+        for _ in range(16):
+            ready = selector.select(0)
+            progressed = False
+            for key, _mask in ready:
+                if key.data == "server" and getattr(self, "socket", None) is not None:
+                    try:
+                        connection, _ = self.socket.accept()
+                    except BlockingIOError:
+                        continue
+                    self._serve_one(connection, during_compaction=True)
+                    progressed = True
+                elif key.data == "master" and self.master_fd is not None:
+                    self._read_master()
+                    progressed = True
+                elif key.data == "inotify":
+                    self._handle_inotify()
+                    progressed = True
+            if not progressed:
+                return
+
+    def _serve_one(self, connection: socket.socket, during_compaction: bool = False) -> None:
         """Read and answer one hook/control request from the local socket."""
         try:
             connection.settimeout(1.0)
@@ -6971,6 +7047,12 @@ class Supervisor:
                 response = {"ok": False, "error": "invalid-json"}
             elif message.get("kind") == "event":
                 response = self._handle_event(message)
+            elif during_compaction and message.get("command") != "state":
+                response = {"ok": False, "error": "compaction-in-progress"}
+                if message.get("command") in {"mailcortex-admit", "mailcortex-status"}:
+                    response.update(protocol=message.get("protocol"),
+                                    request_id=message.get("request_id"),
+                                    owner=message.get("owner"), status="busy")
             else:
                 response = self._handle_control(message)
             connection.sendall((json.dumps(response, separators=(",", ":")) + "\n").encode())
@@ -7369,8 +7451,9 @@ class Supervisor:
                     self._release_after_failed_compaction("timeout")
                     self.rearm("compaction-timeout")
                     self._write_state()
+                self._rearm_main_idle_wait()
                 size_settings = _compaction_settings_module()
-                if size_settings is not None:
+                if size_settings is not None and self._idle_compaction_pending():
                     size_settings.schedule_size_compaction(self)
                 if self.timer_deadline is not None and now() >= self.timer_deadline:
                     generation = self.timer_generation
@@ -16094,6 +16177,8 @@ class Harness:
     """A Supervisor built without __init__, with every side effect faked."""
 
     def __init__(self, warm, tmp: Path, *, mode: str, usage_limit_until=None, tokens=300_000):
+        # Accelerate mechanics only. NoCountdownTests restores production3300s.
+        warm.CACHE_WINDOW_COMPACT_SECONDS = 60
         self.tmp = tmp
         self.projects = tmp / "projects"
         self.project = self.projects / "-home-agent-work"
@@ -16114,7 +16199,7 @@ class Harness:
         obj.current_model = "claude-test"
         obj.post_compact_baseline_tokens = 0
         obj.post_compact_baseline_at = None
-        obj.last_normal_stop = time.time() - 100
+        obj.last_normal_stop = time.time() - 4000  # main-idle mechanics fixture
         obj.last_lifecycle_activity = None
         obj.last_local_input = None
         obj.transcript_activity_at = None
@@ -17576,7 +17661,7 @@ class OfflineCompactModeTests(AlarmLeakGuard):
         harness = self.harness(mode="deterministic", tokens=900_000)
         obj = harness.obj
         obj.cache_idle_seconds = 3300  # 55 minutes of cache left
-        obj.last_normal_stop = time.time() - 120  # two minutes idle: WARM
+        obj.last_normal_stop = time.time() - 10  # inside the disposable60s main-idle window
 
         self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
 
@@ -17623,7 +17708,7 @@ class OfflineCompactModeTests(AlarmLeakGuard):
         self.assertEqual(trigger["trigger"], "cache-cold")
         self.assertEqual(len(harness.installed_sessions()), 1)
 
-    def test_usage_limited_runs_the_pass_even_on_a_warm_cache(self):
+    def test_quota_cannot_invalidate_a_warm_main_cache(self):
         harness = self.harness(
             mode="deterministic", tokens=300_000, usage_limit_until=time.time() + 600
         )
@@ -17631,14 +17716,14 @@ class OfflineCompactModeTests(AlarmLeakGuard):
         obj.cache_idle_seconds = 3300
         obj.last_normal_stop = time.time() - 30  # WARM: the paid path is blocked
 
-        self.assertTrue(obj.attempt(command="/compact", purpose="compact"))
+        self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
 
         trigger = obj.guard.find("offline-compact:trigger")[-1]
-        self.assertEqual(trigger["trigger"], "usage-limited")
-        self.assertTrue(trigger["due"])
-        self.assertEqual(len(harness.installed_sessions()), 1)
+        self.assertEqual(trigger["trigger"], "cache-warm")
+        self.assertFalse(trigger["due"])
+        self.assertEqual(harness.installed_sessions(), [])
 
-    def test_tiny_session_under_the_floor_never_runs_the_pass(self):
+    def test_verified_small_input_satisfies_idle_check_without_rewriting(self):
         harness = self.harness(
             mode="deterministic", tokens=1_000, usage_limit_until=time.time() + 600
         )
@@ -17650,10 +17735,10 @@ class OfflineCompactModeTests(AlarmLeakGuard):
 
         self.assertEqual(harness.installed_sessions(), [])
         self.assertEqual(read_written(harness.read_fd), b"")
-        refused = obj.guard.find("offline-compact:refused")
-        self.assertTrue(refused, obj.guard.events)
-        self.assertEqual(refused[-1]["reason"], "below-token-threshold")
-        # the floor is a floor: the trigger was never consulted
+        self.assertEqual(obj.guard.find("offline-compact:refused"), [])
+        self.assertEqual(obj.last_state_transition, "offline-compact:not-needed")
+        self.assertFalse(obj._idle_compaction_pending())
+        # Fresh measured small input is successful, so no periodic retry/fence.
         self.assertEqual(obj.guard.find("offline-compact:trigger"), [])
 
     # -- Capacity trigger: actual window required; legacy absolute knobs ignored ---------
@@ -17754,9 +17839,8 @@ class OfflineCompactModeTests(AlarmLeakGuard):
             if saved is not None:
                 os.environ["CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS"] = saved
 
-    def test_size_trigger_runs_the_pass_at_the_next_idle_stop_on_a_warm_cache(self):
-        """D4b end-to-end: warm cache + 900k tokens + trigger 500k -> the
-        deterministic pass is due with reason size-trigger and lands."""
+    def test_capacity_pressure_cannot_shorten_the_main_idle_wait(self):
+        """7 Dec directive: pressure is never permission to discard warm cache."""
         saved = os.environ.get("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS")
         os.environ["CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS"] = "500000"
         try:
@@ -17764,12 +17848,12 @@ class OfflineCompactModeTests(AlarmLeakGuard):
             obj = harness.obj
             obj.current_context_window_tokens = 625_000
             obj.cache_idle_seconds = 3300  # warm
-            obj.last_normal_stop = time.time() - 120
-            self.assertTrue(obj.attempt(command="/compact", purpose="compact"))
+            obj.last_normal_stop = time.time() - 10
+            self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
             trigger = obj.guard.find("offline-compact:trigger")[-1]
-            self.assertTrue(trigger["due"])
-            self.assertEqual(trigger["trigger"], "size-trigger")
-            self.assertEqual(len(harness.installed_sessions()), 1)
+            self.assertFalse(trigger["due"])
+            self.assertEqual(trigger["trigger"], "cache-warm")
+            self.assertEqual(harness.installed_sessions(), [])
             self.assertEqual(read_written(harness.read_fd), b"")
         finally:
             os.environ.pop("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS", None)
@@ -17783,7 +17867,7 @@ class OfflineCompactModeTests(AlarmLeakGuard):
             harness = self.harness(mode="deterministic", tokens=900_000)
             obj = harness.obj
             obj.cache_idle_seconds = 3300
-            obj.last_normal_stop = time.time() - 120
+            obj.last_normal_stop = time.time() - 10
             self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
             trigger = obj.guard.find("offline-compact:trigger")[-1]
             self.assertFalse(trigger["due"])
@@ -19301,6 +19385,7 @@ class CapacityTriggerTests(AlarmLeakGuard):
             owner.usage_limit_until=None
             owner.cache_idle_seconds=3300
             owner.transcript_gate_active=lambda:False
+            owner.offline_compact_ceiling=70000
             owner._offline_compact_trigger=lambda manual=False:(True,"size-trigger")
             owner._offline_idle_age=lambda:10.0
             events=[]
@@ -19435,14 +19520,13 @@ class Round7IdleNeverSilentlySkippedTests(AlarmLeakGuard):
         self.assertEqual(len(harness.installed_sessions()), 1)
         self.assertEqual(read_written(harness.read_fd), b"")
 
-    def test_size_trigger_at_eighty_percent_refused_once_then_runs_on_recheck(self):
-        # The 80% size trigger gets the same rule: refused once (pending
-        # input), then it runs on the re-check.
+    def test_due_main_idle_still_refuses_pending_input_then_rechecks(self):
+        # Pressure never overrides input safety after the main idle wait.
         harness = self.harness(mode="deterministic", tokens=170_000)
         obj = harness.obj
         obj.current_context_window_tokens = 200_000  # 80% = 160_000
         obj.cache_idle_seconds = 3300  # warm cache: only the size trigger is due
-        obj.last_normal_stop = time.time() - 30
+        obj.last_normal_stop = time.time() - 100
         obj.mailcortex_input_dirty = True  # queued input refuses the pass
         self.assertFalse(obj.attempt(obj.timer_generation))
         refused = obj.guard.find("offline-compact:refused")
@@ -19457,7 +19541,7 @@ class Round7IdleNeverSilentlySkippedTests(AlarmLeakGuard):
         self.assertTrue(obj.attempt(obj.timer_generation))
         trigger = obj.guard.find("offline-compact:trigger")[-1]
         self.assertTrue(trigger["due"])
-        self.assertEqual(trigger["trigger"], "size-trigger")
+        self.assertEqual(trigger["trigger"], "cache-cold")
         self.assertEqual(len(harness.installed_sessions()), 1)
         self.assertEqual(read_written(harness.read_fd), b"")
 
@@ -20388,6 +20472,16 @@ class CompactionBusyTests(unittest.TestCase):
             owner = self.owner(transcript_path=str(path))
             self.assertEqual(warm.compaction_busy(owner, time.time()), "tool-use-open")
 
+    def test_detached_sidechain_does_not_make_a_completed_main_turn_busy(self):
+        warm = self.warm
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name) / "session.jsonl"
+            path.write_text(json.dumps({"type": "assistant", "message": {"content": []}}) + "\n")
+            with mock.patch.object(warm, "newest_sidechain_write", return_value=time.time()):
+                self.assertIsNone(warm.compaction_busy(self.owner(transcript_path=str(path))))
+                self.assertEqual(warm.compaction_busy(self.owner(transcript_path=str(path), turn_open=True)),
+                                 "turn-open")
+
 class NoCountdownTests(AlarmLeakGuard):
     """R-0093: compaction follows real idle; nothing counts down while in use."""
 
@@ -20413,6 +20507,7 @@ class NoCountdownTests(AlarmLeakGuard):
         )
         self.harnesses.append(harness)
         obj = harness.obj
+        warm.CACHE_WINDOW_COMPACT_SECONDS = 3300  # actual continuous-main-idle rule
         # real implementations the fixture fakes; only the run dir and state
         # writes stay local to the test
         obj._refresh_cache_policy_for_action = (
@@ -20485,6 +20580,102 @@ class NoCountdownTests(AlarmLeakGuard):
         obj = self.used_seat(idle_age=3400.0).obj
         due, reason = obj._offline_compact_trigger()
         self.assertEqual((due, reason), (True, "cache-cold"))
+
+    def test_background_notifications_preserve_the_main_stop_deadline(self):
+        warm = self.warm
+        obj = self.used_seat(idle_age=0).obj
+        obj.last_normal_stop = obj.last_lifecycle_activity = 1000.0
+        obj.last_rearm_reason = None
+        obj.decider_compact_hold_until = None
+        obj._note_lifecycle_event = lambda: None
+        obj._close_development_channel_acceptance = lambda reason: None
+        obj.rearm = lambda reason: warm.Supervisor.rearm(obj, reason)
+        clock = [1000.0]
+        with mock.patch.object(warm, "now", side_effect=lambda: clock[0]), \
+                mock.patch.object(warm, "measured_cache_window",
+                                  return_value=(3300, 3600, {"mode": "test"})):
+            warm.Supervisor.arm(obj)
+            for moment in (4000.0, 4200.0, 4299.0):
+                clock[0] = moment
+                result = obj._handle_event({"kind": "event", "channel": obj.channel,
+                                           "event": "session-activity", "session_id": SESSION})
+                self.assertTrue(result["ok"])
+                self.assertEqual(obj.timer_deadline, 4300.0)
+                self.assertEqual(obj._idle_anchor(), 1000.0)
+                self.assertFalse(obj.turn_open)
+            clock[0] = 4300.0
+            generation = obj.timer_generation
+            obj.timer_deadline = obj.timer_kind = None
+            self.assertTrue(obj.attempt(generation))
+            self.assertEqual(obj.calls, [(True, "cache-cold")])
+
+    def test_new_transcript_uncertainty_after_drain_vetoes_every_adoption_gate(self):
+        obj = self.seat().obj
+        settings = self.warm._compaction_settings_module()
+        epoch = (obj.session_id, obj.pid, obj.timer_generation, obj._idle_anchor())
+        digest = hashlib.sha256(obj.transcript_path.read_bytes()).digest()
+        obj.transcript_gate_active = lambda: obj.transcript_gate_blocked
+        for blocked, partial in ((True, b""), (False, b"{")):
+            with self.subTest(blocked=blocked, partial=partial):
+                def drain():
+                    obj.transcript_gate_blocked = blocked
+                    obj.transcript_partial = partial
+                obj._drain_compaction_events = drain
+                self.assertFalse(settings.owner_input_quiet(obj))
+                self.assertNotEqual(settings.source_still_current_reason(
+                    obj, obj.transcript_path, digest, epoch), "current")
+                self.assertFalse(settings.source_adoption_permitted(obj, epoch))
+        obj._drain_compaction_events = lambda: None
+        obj.transcript_gate_blocked = False
+        obj.transcript_partial = b""
+        self.assertTrue(settings.owner_input_quiet(obj))
+        self.assertEqual(settings.source_still_current_reason(
+            obj, obj.transcript_path, digest, epoch), "current")
+        self.assertTrue(settings.source_adoption_permitted(obj, epoch))
+
+    def test_verified_small_epoch_does_not_create_a_periodic_compaction(self):
+        warm = self.warm
+        obj = self.seat(outcome="not-needed").obj
+        obj.last_normal_stop = obj.last_lifecycle_activity = 1000.0
+        with mock.patch.object(warm, "now", return_value=4300.0):
+            obj.timer_deadline = obj.timer_kind = None
+            self.assertFalse(obj.attempt(obj.timer_generation))
+            self.assertFalse(obj._idle_compaction_pending())
+            obj._rearm_main_idle_wait()
+            self.assertIsNone(obj.timer_deadline)
+        with mock.patch.object(warm, "now", return_value=7600.0):
+            obj._rearm_main_idle_wait()
+            self.assertIsNone(obj.timer_deadline)
+            self.assertEqual(len(obj.calls), 1)
+
+    def test_uncertain_wake_latch_reconciles_only_after_a_later_empty_completed_turn(self):
+        obj = self.seat().obj
+        settings = self.warm._compaction_settings_module()
+        obj.mailcortex_input_dirty = True
+        obj.mailcortex_delivery = {"status": "unknown", "epoch": 1}
+        obj.completed_turn_epoch = 2
+        self.assertTrue(settings.owner_input_quiet(obj))
+        self.assertFalse(obj.mailcortex_input_dirty)
+        self.assertEqual(obj.mailcortex_delivery["status"], "unknown")
+        for draft, input_at, epoch in (("nonempty", None, 2), ("empty", obj.last_normal_stop + 1, 2),
+                                       ("empty", None, 1)):
+            with self.subTest(draft=draft, input_at=input_at, epoch=epoch):
+                obj.mailcortex_input_dirty = True
+                obj.screen_classifier = types.SimpleNamespace(prompt_input_state=lambda: draft)
+                obj.last_local_input, obj.completed_turn_epoch = input_at, epoch
+                self.assertFalse(settings.owner_input_quiet(obj))
+                self.assertTrue(obj.mailcortex_input_dirty)
+
+    def test_cache_policy_cannot_postpone_the_fifty_five_minute_due_rule(self):
+        warm = self.warm
+        obj = self.used_seat(idle_age=0).obj
+        obj.last_normal_stop = obj.last_lifecycle_activity = 1000.0
+        with mock.patch.object(warm, "now", return_value=4300.0), \
+                mock.patch.object(warm, "measured_cache_window",
+                                  return_value=(10000, 11000, {"mode": "test"})):
+            obj.cache_idle_seconds = 10000
+            self.assertTrue(obj.attempt(obj.timer_generation))
+            self.assertEqual(obj.calls, [(True, "cache-cold")])
 
     def warm_seat(self):
         """A seat whose cache window has NOT elapsed."""
@@ -22183,13 +22374,40 @@ def owner_input_quiet(owner):
     not veto.
     """
     try:
+        drain = getattr(owner, "_drain_compaction_events", None)
+        if callable(drain):
+            drain()
+        gate = getattr(owner, "transcript_gate_active", None)
+        uncertain = gate() if callable(gate) else getattr(owner, "transcript_gate_blocked", False)
+        if uncertain or getattr(owner, "transcript_partial", b""):
+            _input_veto(owner, "transcript-uncertain-or-partial")
+            return False
         classifier = getattr(owner, "screen_classifier", None)
         if not seat_idle_for_compaction(owner):
             _input_veto(owner, "status-not-idle")
             return False
         if getattr(owner, "mailcortex_input_dirty", False):
-            _input_veto(owner, "queued-input")
-            return False
+            # A failed wake latch must not outlive a later completed main
+            # turn with an owned empty prompt. The unknown delivery receipt
+            # remains unknown: this never resends or consumes that message.
+            delivery = getattr(owner, "mailcortex_delivery", None) or {}
+            epoch = delivery.get("epoch")
+            completed = getattr(owner, "completed_turn_epoch", None)
+            last_input = getattr(owner, "last_local_input", None)
+            stop = getattr(owner, "last_normal_stop", None)
+            settled = (delivery.get("status") == "unknown" and type(epoch) is int
+                       and type(completed) is int and completed > epoch
+                       and stop is not None and (last_input is None or last_input <= stop)
+                       and not getattr(owner, "turn_open", False)
+                       and getattr(owner, "transcript_quiescence_deadline", None) is None
+                       and classifier is not None and classifier.prompt_input_state() == "empty"
+                       and owner._pty_still_owned())
+            if settled:
+                owner.mailcortex_input_dirty = False
+                owner._guard_log("input-latch-reconciled", reason="later-completed-empty-main-turn")
+            else:
+                _input_veto(owner, "queued-input")
+                return False
         if classifier is None:
             _input_veto(owner, "no-classifier")
             return False
@@ -22248,6 +22466,15 @@ def source_still_current_reason(owner, source, digest, epoch):
     """
     import hashlib
     try:
+        drain = getattr(owner, "_drain_compaction_events", None)
+        if callable(drain):
+            drain()
+        gate = getattr(owner, "transcript_gate_active", None)
+        uncertain = gate() if callable(gate) else getattr(owner, "transcript_gate_blocked", False)
+        if uncertain:
+            return "transcript-uncertain"
+        if getattr(owner, "transcript_partial", b""):
+            return "transcript-partial"
         if not isinstance(epoch, tuple) or len(epoch) != 4:
             return "epoch-unavailable"
         try:
@@ -22298,6 +22525,13 @@ def source_adoption_permitted(owner, epoch):
     a quiet PTY.  A seat in a live turn still abandons.
     """
     try:
+        drain = getattr(owner, "_drain_compaction_events", None)
+        if callable(drain):
+            drain()
+        gate = getattr(owner, "transcript_gate_active", None)
+        uncertain = gate() if callable(gate) else getattr(owner, "transcript_gate_blocked", False)
+        if uncertain or getattr(owner, "transcript_partial", b""):
+            return False
         if epoch != (owner.session_id, owner.pid, owner.timer_generation, owner._idle_anchor()):
             return False
         if not seat_idle_for_compaction(owner) or getattr(owner, "mailcortex_input_dirty", False):
@@ -23046,17 +23280,29 @@ class Seat:
         self.usage_limit_turn_pending = False
         self.status = "idle"
         self.current_tokens = None
+        self.idle_anchor = warm.now() - 4000
+        self.enabled = self.dirty = True
+        self.compacting = self.recovery_pending = False
+        self.transcript_quiescence_deadline = None
+        self.session_id = "synthetic"
+        self.completed_turn_epoch = 0
         self.logged = []
 
     def _compaction_seat_idle(self):
         return True
 
     def _offline_idle_age(self):
-        return 4000.0  # past the cold boundary: due unless something holds it
+        return max(0.0, warm.now() - self.idle_anchor)
 
     def _guard_log(self, event, **fields):
         self.logged.append((event, fields))
 
+    def _idle_anchor(self):
+        return self.idle_anchor
+
+    _main_idle_deadline = warm.Supervisor._main_idle_deadline
+    _idle_compaction_epoch = warm.Supervisor._idle_compaction_epoch
+    _rearm_main_idle_wait = warm.Supervisor._rearm_main_idle_wait
     trigger = warm.Supervisor._offline_compact_trigger
     hold = warm.Supervisor._hold_for_usage_limit
     rearm_usage_wait = warm.Supervisor._rearm_usage_limit_wait
@@ -23085,8 +23331,9 @@ class OfflinePassHold(unittest.TestCase):
         due, reason = Seat().trigger()
         self.assertTrue(due, reason)
 
-    def test_a_live_turn_limit_holds_the_pass_until_the_reset(self):
+    def test_a_live_turn_limit_holds_only_while_the_main_cache_is_warm(self):
         seat = Seat()
+        seat.idle_anchor = warm.now() - 50
         seat.hold(LIMIT_RECORD["message"]["content"][0]["text"], turn=True)
         self.assertTrue(seat.usage_limit_turn_pending)
         self.assertEqual(seat.logged[-1][1]["source"], "turn")
@@ -23110,13 +23357,15 @@ class OfflinePassHold(unittest.TestCase):
         self.assertTrue(due, reason)
         self.assertTrue(seat.usage_limit_turn_pending)
 
-    def test_usage_wait_retains_a_single_reset_deadline(self):
+    def test_usage_wait_retains_the_earlier_main_idle_deadline(self):
         seat = Seat()
+        seat.idle_anchor = warm.now()
         seat.usage_limit_until = warm.now() + 3600
         seat.timer_deadline = None
         seat.timer_generation = 7
         seat.rearm_usage_wait()
-        self.assertGreater(seat.timer_deadline, seat.usage_limit_until)
+        self.assertEqual(seat.timer_deadline, seat.idle_anchor + warm.CACHE_WINDOW_COMPACT_SECONDS)
+        self.assertLess(seat.timer_deadline, seat.usage_limit_until)
         self.assertEqual(seat.timer_kind, "compact")
         self.assertFalse(seat.offline_retry_timer)
         first = (seat.timer_deadline, seat.timer_generation)
@@ -23133,6 +23382,20 @@ class OfflinePassHold(unittest.TestCase):
         seat.rearm_usage_wait()
         self.assertGreater(seat.timer_deadline, before)
         self.assertLess(seat.timer_deadline, before + 3)
+
+    def test_quota_pending_cannot_hold_a_main_session_idle_over_fifty_five_minutes(self):
+        seat = Seat()
+        seat.usage_limit_until = warm.now() + 3600
+        seat.usage_limit_turn_pending = True
+        self.assertTrue(seat.trigger()[0])
+
+    def test_capacity_and_quota_never_shortcut_a_warm_main_session(self):
+        seat = Seat()
+        seat.idle_anchor = warm.now() - 10
+        seat.current_tokens = 900000
+        seat.current_context_window_tokens = 1000000
+        seat.usage_limit_until = warm.now() + 3600
+        self.assertEqual(seat.trigger(), (False, "cache-warm"))
 
     def test_a_compact_limit_keeps_its_old_meaning(self):
         seat = Seat()
@@ -23163,6 +23426,7 @@ class QuotaResetIntegration(unittest.TestCase):
                 return ("not-needed", None) if due else ("not-due", reason)
 
         seat = RuntimeSeat()
+        seat.idle_anchor = 950.0
         seat.usage_limit_until = 2000.0
         seat.usage_limit_turn_pending = True
         seat.timer_generation = 7
@@ -23184,6 +23448,13 @@ class QuotaResetIntegration(unittest.TestCase):
                 patch.object(warm, "_compaction_settings_module", return_value=None):
             self.assertFalse(seat.attempt(generation))
         self.assertFalse(seat.usage_limit_turn_pending)
+        self.assertEqual(seat.last_state_transition, "offline-compact:not-due:cache-warm")
+        self.assertEqual(seat.timer_deadline, 4250.0)
+        generation = seat.timer_generation
+        seat.timer_deadline = seat.timer_kind = None
+        with patch.object(warm, "now", return_value=4250.0), \
+                patch.object(warm, "_compaction_settings_module", return_value=None):
+            self.assertFalse(seat.attempt(generation))
         self.assertEqual(seat.last_state_transition, "offline-compact:not-needed")
 
 
@@ -23304,3 +23575,131 @@ class StartingStall(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 #+END_SRC
+
+* Continuous main-session idle acceptance
+
+This disposable fixture runs the real PTY supervisor and deterministic index engine.
+It has no provider credentials and refuses network access. It never names or mutates
+an existing seat. The short mode exercises the loop; =--long= verifies a genuine
+3300-second main idle interval while detached shell/sidechain work and notifications
+continue. Short-mode success is not acceptance of55-minute wall-clock timing.
+
+#+begin_src python :tangle all/.local/share/dotcortex/tests/claude-main-idle-canary.py :mkdirp yes :comments no :tangle-mode (identity #o755)
+#!/usr/bin/env python3
+"""Provider-free disposable idle acceptance:60s smoke or --long for3300s. Never attaches to a live seat."""
+import os,sys,json,time,pathlib,subprocess,uuid,hashlib,socket,select,signal,runpy
+os.umask(0o077)
+ROOT=pathlib.Path(__file__).resolve()
+def dump(p,v):p.write_text(json.dumps(v,indent=2)+'\n');p.chmod(0o600)
+def digest(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+def controls(path,msg):
+ s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM);s.settimeout(3);s.connect(str(path));s.sendall(json.dumps(msg).encode()+b'\n');data=b''
+ while b'\n' not in data:
+  v=s.recv(65536)
+  if not v:break
+  data+=v
+ s.close();return json.loads(data)
+def fake():
+ import tty
+ tty.setraw(0)
+ root=pathlib.Path(os.environ['CANARY_ROOT']);sid=sys.argv[sys.argv.index('--resume')+1];project=root/'home/projects/synthetic';path=project/(sid+'.jsonl');first=not (root/'launched.jsonl').exists()
+ if first:path.write_bytes((root/'seed.jsonl').read_bytes());path.chmod(0o600)
+ rows=[json.loads(v) for v in path.read_text().splitlines()];ids={r['uuid'] for r in rows if r.get('uuid')};tip=next(r['uuid'] for r in reversed(rows) if r.get('uuid'));chain=[];by={r['uuid']:r for r in rows if r.get('uuid')};cursor=tip
+ while cursor:
+  if cursor in chain or cursor not in by:raise RuntimeError('invalid fixture parent chain')
+  chain.append(cursor);cursor=by[cursor].get('parentUuid')
+ with (root/'launched.jsonl').open('a') as f:f.write(json.dumps({'at':time.time(),'pid':os.getpid(),'sid':sid,'sha256':digest(path),'bytes':path.stat().st_size,'chain':len(chain),'parent_valid':True})+'\n')
+ if not first:dump(root/'derived-loaded.json',{'at':time.time(),'sid':sid,'sha256':digest(path),'chain':len(chain),'bytes':path.stat().st_size})
+ sock=pathlib.Path(os.environ['CLAUDE_IDLE_CONTROL_SOCKET']);channel=os.environ['CLAUDE_IDLE_CHANNEL']
+ def event(name,**kw):
+  try:return controls(sock,dict(kind='event',channel=channel,event=name,session_id=sid,transcript_path=str(path),**kw))
+  except (OSError,TimeoutError):
+   # Real hook timeout is a harmless no-op; never kill the synthetic CLI.
+   return {'ok':False,'hook_timeout':True}
+ children=[]
+ if first:
+  side=path.with_suffix('')/'subagents';side.mkdir(parents=True,exist_ok=True)
+  tasks=root/'home/.claude/tasks';tasks.mkdir(parents=True,exist_ok=True)
+  code="import json,time,sys,uuid;from pathlib import Path;p=Path(sys.argv[1]);deadline=time.monotonic()+3900\nwhile time.monotonic()<deadline:\n with p.open('a') as f:f.write(json.dumps({'type':'assistant','isSidechain':True,'uuid':str(uuid.uuid4()),'message':{'role':'assistant','content':[{'type':'text','text':'synthetic background progress'}]}})+'\\n')\n time.sleep(3)"
+  children.append(subprocess.Popen([sys.executable,'-c',code,str(side/'agent-canary.jsonl')],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL))
+  children.append(subprocess.Popen(['/bin/sh','-c','while :; do printf "background task progress\\n" >> "$1"; sleep 3; done','canary',str(tasks/'canary.output')],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL))
+  dump(root/'background-children.json',{'pids':[c.pid for c in children],'sidechain':str(side/'agent-canary.jsonl'),'task_output':str(tasks/'canary.output')})
+ # Paint an actual recognized empty prompt, then bind and complete the main turn.
+ os.write(1,'\x1b[2K  ❯\n'.encode());time.sleep(.15);event('session-start')
+ runtime=pathlib.Path(os.environ['CLAUDE_IDLE_RUNTIME_DIR']);dump(runtime/'status.json',{'channel':channel,'session_id':sid,'current_input_context_tokens':50000 if first else 3000,'context_window_tokens':1000000,'model':'synthetic','update_timestamp':time.time()})
+ event('stop',stop_hook_active=False);dump(root/('main-stop.json' if first else 'derived-stop.json'),{'at':time.time(),'sid':sid})
+ os.write(1,'\x1b[2K  ❯\n'.encode())
+ next_notice=time.monotonic()+5;buf=b''
+ while True:
+  ready,_,_=select.select([0],[],[],.25)
+  if ready:
+   data=os.read(0,65536)
+   if not data:return
+   buf+=data
+   if b'/exit\r' in buf:
+    os.write(1,b'Background work is running\n1. Exit and stop tasks  2. Move to background and exit  3. Stay\n');buf=b''
+   elif b'1\r' in buf:
+    for c in children:c.terminate()
+    for c in children:c.wait(timeout=3)
+    return
+  if first and time.monotonic()>=next_notice:
+   event('session-activity');next_notice=time.monotonic()+5
+   side=project/sid/'subagents';side.mkdir(parents=True,exist_ok=True);(side/'detached.jsonl').write_text(json.dumps({'type':'assistant','isSidechain':True,'message':{'content':[{'type':'text','text':'detached background progress'}]}})+'\n')
+   with (root/'background-events.jsonl').open('a') as f:f.write(json.dumps({'at':time.time(),'sid':sid})+'\n')
+def driver():
+ # Process-wide audit wall: no TCP/DNS; AF_UNIX limited to disposable tree.
+ root=pathlib.Path(os.environ['CANARY_ROOT']).resolve()
+ def audit(event,args):
+  if event in ('socket.getaddrinfo','socket.gethostbyname','socket.gethostbyaddr'):raise RuntimeError('canary DNS forbidden')
+  if event=='socket.connect':
+   addr=args[1]
+   if not isinstance(addr,str) or not pathlib.Path(addr).is_relative_to(root):
+    with (root/'blocked-network.jsonl').open('a') as f:f.write(json.dumps({'event':event,'blocked':True})+'\n')
+    raise RuntimeError('canary network forbidden')
+ sys.addaudithook(audit)
+ source=sys.argv[2];sid=sys.argv[3];sys.argv=[source,'--resume',sid];runpy.run_path(source,run_name='__main__')
+def main():
+ import argparse
+ ap=argparse.ArgumentParser();ap.add_argument('--source',default=str(pathlib.Path(__file__).resolve().parents[5]));ap.add_argument('--long',action='store_true');ap.add_argument('--output');args=ap.parse_args();cap=3300 if args.long else 60
+ root=pathlib.Path(args.output or ('/tmp/ci55-'+uuid.uuid4().hex[:8]));root.mkdir(mode=0o700)
+ if not root.resolve().is_relative_to('/tmp'):raise RuntimeError('Output must be /tmp')
+ for p in ['home','r','state','home/projects','home/projects/synthetic','home/.config','home/.local','home/.claude']:(root/p).mkdir(mode=0o700,parents=True,exist_ok=True)
+ source=pathlib.Path(args.source).resolve();warm=source/'all/.local/bin/claude-warm';hashes={str(p.relative_to(source)):digest(p) for p in [warm,source/'all/.local/lib/dotcortex/compaction_settings.py',source/'all/.local/lib/dotcortex/offline_compact.py']};sid=str(uuid.uuid4());parent=None;rows=[]
+ import datetime
+ for n in range(60):
+  for role in ['user','assistant']:
+   uid=str(uuid.uuid4());rows.append({'type':role,'uuid':uid,'parentUuid':parent,'sessionId':sid,'isSidechain':False,'timestamp':datetime.datetime.now(datetime.timezone.utc).isoformat(),'message':{'id':'m'+uid,'role':role,'content':[{'type':'text','text':(('synthetic instruction ' if role=='user' else 'synthetic observation ')+str(n)+' '+('x'*4000 if n<50 else 'tail'))}]}});parent=uid
+ (root/'seed.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in rows));fakepath=root/'fake-cli';fakepath.write_text('#!/bin/sh\nexec /usr/bin/python3 '+str(ROOT)+' --fake "$@"\n');fakepath.chmod(0o700)
+ env={'PATH':'/usr/bin:/bin','HOME':str(root/'home'),'XDG_RUNTIME_DIR':str(root/'r'),'XDG_STATE_HOME':str(root/'state'),'XDG_CONFIG_HOME':str(root/'home/.config'),'LANG':'C.UTF-8','TERM':'xterm-256color','CANARY_ROOT':str(root),'CLAUDE_WARM_TEST':'1','CLAUDE_IDLE_REAL_EXECUTABLE':str(fakepath),'CLAUDE_WARM_DECIDER_MOD':str(root/'missing-mod'),'CLAUDE_PROJECTS_DIR':str(root/'home/projects'),'CLAUDE_IDLE_COMPACT_STATE_DIR':str(root/'compaction'),'CLAUDE_IDLE_COMPACT_DECIDER':'off','CLAUDE_IDLE_COMPACT_MODE':'deterministic','CLAUDE_IDLE_COMPACT_STRATEGY':'index','CLAUDE_IDLE_COMPACT_HARNESS_TOKENS':'1000','CLAUDE_IDLE_COMPACT_FIXED_OVERHEAD_TOKENS':'1000','CLAUDE_IDLE_COMPACT_CEILING_TOKENS':'5000','CLAUDE_IDLE_COMPACT_MIN_TOKENS':'1000','CLAUDE_IDLE_COMPACT_SECONDS':'10000','CLAUDE_WARM_CACHE_WINDOW_COMPACT_SECONDS':str(cap),'CLAUDE_IDLE_CACHE_PROFILE':'long','CLAUDE_IDLE_COMPACT_TRANSCRIPT_QUIESCENCE_SECONDS':'0.2','CLAUDE_IDLE_LIFECYCLE_WAIT_SECONDS':'30','FLEET_CACHE_POLICY_PATH':str(root/'missing-policy')}
+ dump(root/'manifest.json',{'root':str(root),'source':str(source),'source_hashes_before':hashes,'cap':cap,'sid':sid,'runner_sha256':digest(ROOT),'started':time.time(),'credentials':'fresh environment allowlist; no inherited provider/auth tokens','source_pin':'active checkout snapshot; hash after must match for acceptance'})
+ log=(root/'supervisor-output.log').open('wb');proc=subprocess.Popen(['/usr/bin/python3',str(ROOT),'--driver',str(warm),sid],stdin=subprocess.PIPE,stdout=log,stderr=subprocess.STDOUT,env=env,cwd=root,start_new_session=True)
+ result={'root':str(root),'status':'RUNNING','pid':proc.pid};dump(root/'status.json',result);print(json.dumps(result),flush=True)
+ deadline=time.monotonic()+cap+75;observations=[]
+ try:
+  while time.monotonic()<deadline:
+   if proc.poll() is not None:break
+   states=list((root/'r/claude-idle-compaction').glob('*/state.json'))
+   if states:
+    try:
+     state=json.loads(states[0].read_text());observations.append({k:state.get(k) for k in ['session_id','last_normal_stop','timer_deadline','timer_kind','offline_compact_stage','status','last_state_transition']})
+    except (OSError,ValueError):pass
+   if (root/'derived-loaded.json').exists():time.sleep(1);break
+   time.sleep(1)
+  hashes_after={p:digest(source/p) for p in hashes};loaded=json.loads((root/'derived-loaded.json').read_text()) if (root/'derived-loaded.json').exists() else None
+  notices=(root/'background-events.jsonl').read_text().splitlines() if (root/'background-events.jsonl').exists() else []
+  guard=list((root/'state/claude-idle-compaction').glob('*.channel-guard.log'));events=[json.loads(v) for v in guard[0].read_text().splitlines()] if guard else []
+  result.update(status='PASS' if loaded and loaded['sid']!=sid and hashes==hashes_after else 'HOLD',source_hashes_after=hashes_after,source_stable=hashes==hashes_after,derived=loaded,background_event_count=len(notices),observations=observations,guard_events=events,exit_before_cleanup=proc.poll(),finished=time.time(),limitations=['Real supervisor loop/PTY and deterministic index engine; synthetic child validates chain and bytes, not native Claude loader/signature acceptance','No actual provider or managed seat; 60s smoke does not prove3300s wall-clock timing','No input admission race injected in this runner; separate fake-admission probe covers source gap'])
+ finally:
+  # Only process group created by this disposable runner; never a native seat.
+  if proc.poll() is None:os.killpg(proc.pid,signal.SIGTERM)
+  try:proc.wait(timeout=5)
+  except subprocess.TimeoutExpired:os.killpg(proc.pid,signal.SIGKILL);proc.wait(timeout=5)
+  log.close()
+  dump(root/'status.json',result)
+ print(json.dumps({k:v for k,v in result.items() if k not in ['observations','guard_events']}),flush=True)
+if __name__=='__main__':
+ if len(sys.argv)>1 and sys.argv[1]=='--fake':fake()
+ elif len(sys.argv)>1 and sys.argv[1]=='--driver':driver()
+ else:main()
+
+#+end_src
