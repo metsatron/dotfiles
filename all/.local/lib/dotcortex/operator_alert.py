@@ -91,6 +91,11 @@ def tokens(value) -> str:
 
 def messages(label: str, event: str, fields: dict, channel: str, session: str) -> tuple[str, str]:
     """Return the alarm as (MarkdownV2, plain text)."""
+    if event == "offline-compact:verified-success":
+        # A user-facing status, not a debug alarm. Never include arbitrary
+        # fields, paths, transcript material or internal session identifiers.
+        plain = f"🟢 {label}: offline compaction complete. The compacted session has resumed."
+        return escape(plain), plain
     icon, title, meaning, action = MESSAGES.get(
         event, ("\U0001F7E0", "needs a look", "An event this alarm has no wording for.", "Ask a coordinator to look."))
     if fields.get("at") == "startup":
@@ -199,6 +204,9 @@ def alert(owner: object, event: str, fields: dict) -> None:
     label = os.environ.get("CLAUDE_WARM_HERDR_AGENT", "") or "unnamed seat"
     reason = str(fields.get("reason", "") or "")
     key = f"{event}|{reason}"
+    if event == "offline-compact:verified-success":
+        # Distinct derived sessions may succeed in the same Stop epoch.
+        key = f"{event}|{getattr(owner, 'session_id', '')}"
     epoch = getattr(owner, "completed_turn_epoch", 0)
     sent = getattr(owner, "operator_alert_sent", None)
     if not isinstance(sent, dict):
