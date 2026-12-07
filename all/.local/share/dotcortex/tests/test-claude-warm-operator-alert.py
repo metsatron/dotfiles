@@ -109,6 +109,71 @@ class OperatorAlertTests(unittest.TestCase):
             threading.Event().wait(0.05)
         self.fail("delivery outcome never ledgered")
 
+    def success_fixture(self):
+        source = Path(self.tmp.name) / "private-derived.jsonl"
+        source.write_text('{}\n')
+        self.obj.transcript_path = source
+        self.obj.pid = 123
+        self.obj._pty_still_owned = lambda: True
+        self.obj.offline_success_pending = {
+            "session": self.obj.session_id, "source": str(source.resolve()), "pid": 123,
+        }
+        return {"kind": "event", "channel": self.obj.channel, "event": "session-start",
+                "session_id": self.obj.session_id, "transcript_path": str(source)}
+
+    def test_verified_session_start_sends_one_success_without_private_details(self):
+        message = self.success_fixture()
+        # Exercise the accepted SessionStart branch, not just a sender helper.
+        self.obj._note_lifecycle_event = lambda: None
+        self.obj._set_transcript = lambda path: None
+        self.obj.hold_timer = self.obj.dialog_timer = None
+        self.obj.screen_classifier = warm.ClaudeScreenClassifier()
+        self.obj.startup_idle_restored = False
+        self.obj._register_herdr = lambda: None
+        self.obj._write_state = lambda: None
+        self.assertEqual(self.obj._handle_event(message), {"ok": True})
+        self.wait_delivered()
+        self.obj._handle_event(message)
+        self.assertEqual(len(self.requests), 1)
+        text = urllib.parse.parse_qs(self.requests[0][1])["text"][0]
+        self.assertIn("Fable", text)
+        self.assertIn("offline compaction complete", text)
+        self.assertNotIn(str(self.obj.transcript_path), text)
+        self.assertNotIn(self.obj.session_id, text)
+        self.assertIsNone(self.obj.offline_success_pending)
+
+    def test_success_requires_matching_derived_adoption_not_spawn_or_failed_launch(self):
+        message = self.success_fixture()
+        self.assertEqual(self.requests, [])  # pending spawn alone is silent
+        for change in ({"event": "stop"}, {"session_id": "wrong"},
+                       {"transcript_path": "/nonexistent/private-history"}):
+            self.obj._confirm_offline_success(dict(message, **change))
+        self.obj.pid = 124
+        self.obj._confirm_offline_success(message)
+        self.obj.pid = 123
+        self.obj._pty_still_owned = lambda: False
+        self.obj._confirm_offline_success(message)
+        self.obj._pty_still_owned = lambda: True
+        self.obj.offline_success_pending = None  # failed/abandoned relaunch
+        self.obj._confirm_offline_success(message)
+        self.assertEqual(self.requests, [])
+        self.assertFalse(self.ledger.exists())
+
+    def test_distinct_successes_in_same_epoch_each_notify_and_fields_stay_private(self):
+        for session in ("11111111-2222-4333-8444-555555555555",
+                        "22222222-3333-4444-8555-666666666666"):
+            self.obj.session_id = session
+            self.sent.clear()
+            self.obj._guard_log("offline-compact:verified-success",
+                                private_path="/private/transcript", body="PRIVATE BODY")
+            self.wait_delivered()
+            self.obj._guard_log("offline-compact:verified-success")
+        self.assertEqual(len(self.requests), 2)
+        for _, body, _ in self.requests:
+            text = urllib.parse.parse_qs(body)["text"][0]
+            self.assertNotIn("/private/transcript", text)
+            self.assertNotIn("PRIVATE BODY", text)
+
     def test_each_failure_event_alarms_with_seat_reason_and_numbers(self):
         for event in sorted(warm.OPERATOR_ALERT_EVENTS):
             with self.subTest(event=event):

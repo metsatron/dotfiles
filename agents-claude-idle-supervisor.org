@@ -1168,6 +1168,7 @@ def now() -> float:
 # Mètsàtron's order of 28 Nov 2026: a compaction that did not happen alarms the
 # operator.  The sender lives in lib/dotcortex/operator_alert.py, because this
 # source block sits at the size where org-babel's block regexp overflows.
+OPERATOR_STATUS_EVENTS = frozenset({"offline-compact:verified-success"})
 OPERATOR_ALERT_EVENTS = frozenset({
     "offline-compact:failed", "compaction-failed", "seat-stuck-starting",
     "decider-compact-backoff", "channel-attach-failed",
@@ -3192,6 +3193,7 @@ class Supervisor:
         self.main_idle_checkpoint = None
         self.startup_compaction_error = None
         self.restart_exit_reservation = None
+        self.offline_success_pending = None
         self.decider_mod_path = pathlib.Path(os.environ.get(
             "CLAUDE_WARM_DECIDER_MOD",
             str(pathlib.Path.home() / ".local/share/dotcortex/claude/mods/decider-summary"),
@@ -3570,7 +3572,7 @@ class Supervisor:
 
     def _guard_log(self, event: str, **fields: object) -> None:
         """Append one safe, durable channel-guard observation."""
-        if event in OPERATOR_ALERT_EVENTS:
+        if event in OPERATOR_ALERT_EVENTS or event in OPERATOR_STATUS_EVENTS:
             # Before the watched-server early return: an alarm reaches the
             # operator whether or not this seat carries a channel.
             operator_alert(self, event, fields)
@@ -6215,6 +6217,11 @@ class Supervisor:
                 )
                 return "failed", "relaunch-failed"
             return "failed", "relaunch-failed"
+        # Spawning is not adoption. Only this derived child's matching
+        # SessionStart may confirm success; this record never survives restart.
+        self.offline_success_pending = {
+            "session": new_session, "source": str(installed.resolve()), "pid": self.pid,
+        }
         self._guard_offline(
             "relaunched",
             # round 11: which /exit dialog choice the relaunch used (never
@@ -6228,6 +6235,24 @@ class Supervisor:
         )
         self.offline_stall_due_at = None
         return "landed", None
+
+    def _confirm_offline_success(self, message: dict) -> None:
+        pending = getattr(self, "offline_success_pending", None)
+        if not pending or message.get("event") != "session-start":
+            return
+        try:
+            if (message.get("session_id") != pending["session"]
+                    or self.session_id != pending["session"]
+                    or self.pid != pending["pid"] or not self._pty_still_owned()
+                    or not self.transcript_path
+                    or str(self.transcript_path.resolve(strict=True)) != pending["source"]
+                    or str(pathlib.Path(message.get("transcript_path", "")).resolve(strict=True)) != pending["source"]):
+                return
+        except (OSError, ValueError, TypeError):
+            return
+        # Consume before logging/sending. A duplicate hook cannot page twice.
+        self.offline_success_pending = None
+        self._guard_log("offline-compact:verified-success")
 
     def _detach_master_fd(self) -> None:
         """Drop the old PTY master from the selector and close it."""
@@ -6800,6 +6825,7 @@ class Supervisor:
                 if self.startup_idle_restored else now())
             self._register_herdr()
             self._guard_log("session-bound")
+            self._confirm_offline_success(message)
             self._write_state()
             return {"ok": True}
         if self.session_id != session_id:
@@ -22057,6 +22083,11 @@ def tokens(value) -> str:
 
 def messages(label: str, event: str, fields: dict, channel: str, session: str) -> tuple[str, str]:
     """Return the alarm as (MarkdownV2, plain text)."""
+    if event == "offline-compact:verified-success":
+        # A user-facing status, not a debug alarm. Never include arbitrary
+        # fields, paths, transcript material or internal session identifiers.
+        plain = f"🟢 {label}: offline compaction complete. The compacted session has resumed."
+        return escape(plain), plain
     icon, title, meaning, action = MESSAGES.get(
         event, ("\U0001F7E0", "needs a look", "An event this alarm has no wording for.", "Ask a coordinator to look."))
     if fields.get("at") == "startup":
@@ -22165,6 +22196,9 @@ def alert(owner: object, event: str, fields: dict) -> None:
     label = os.environ.get("CLAUDE_WARM_HERDR_AGENT", "") or "unnamed seat"
     reason = str(fields.get("reason", "") or "")
     key = f"{event}|{reason}"
+    if event == "offline-compact:verified-success":
+        # Distinct derived sessions may succeed in the same Stop epoch.
+        key = f"{event}|{getattr(owner, 'session_id', '')}"
     epoch = getattr(owner, "completed_turn_epoch", 0)
     sent = getattr(owner, "operator_alert_sent", None)
     if not isinstance(sent, dict):
@@ -23347,6 +23381,71 @@ class OperatorAlertTests(unittest.TestCase):
                 return
             threading.Event().wait(0.05)
         self.fail("delivery outcome never ledgered")
+
+    def success_fixture(self):
+        source = Path(self.tmp.name) / "private-derived.jsonl"
+        source.write_text('{}\n')
+        self.obj.transcript_path = source
+        self.obj.pid = 123
+        self.obj._pty_still_owned = lambda: True
+        self.obj.offline_success_pending = {
+            "session": self.obj.session_id, "source": str(source.resolve()), "pid": 123,
+        }
+        return {"kind": "event", "channel": self.obj.channel, "event": "session-start",
+                "session_id": self.obj.session_id, "transcript_path": str(source)}
+
+    def test_verified_session_start_sends_one_success_without_private_details(self):
+        message = self.success_fixture()
+        # Exercise the accepted SessionStart branch, not just a sender helper.
+        self.obj._note_lifecycle_event = lambda: None
+        self.obj._set_transcript = lambda path: None
+        self.obj.hold_timer = self.obj.dialog_timer = None
+        self.obj.screen_classifier = warm.ClaudeScreenClassifier()
+        self.obj.startup_idle_restored = False
+        self.obj._register_herdr = lambda: None
+        self.obj._write_state = lambda: None
+        self.assertEqual(self.obj._handle_event(message), {"ok": True})
+        self.wait_delivered()
+        self.obj._handle_event(message)
+        self.assertEqual(len(self.requests), 1)
+        text = urllib.parse.parse_qs(self.requests[0][1])["text"][0]
+        self.assertIn("Fable", text)
+        self.assertIn("offline compaction complete", text)
+        self.assertNotIn(str(self.obj.transcript_path), text)
+        self.assertNotIn(self.obj.session_id, text)
+        self.assertIsNone(self.obj.offline_success_pending)
+
+    def test_success_requires_matching_derived_adoption_not_spawn_or_failed_launch(self):
+        message = self.success_fixture()
+        self.assertEqual(self.requests, [])  # pending spawn alone is silent
+        for change in ({"event": "stop"}, {"session_id": "wrong"},
+                       {"transcript_path": "/nonexistent/private-history"}):
+            self.obj._confirm_offline_success(dict(message, **change))
+        self.obj.pid = 124
+        self.obj._confirm_offline_success(message)
+        self.obj.pid = 123
+        self.obj._pty_still_owned = lambda: False
+        self.obj._confirm_offline_success(message)
+        self.obj._pty_still_owned = lambda: True
+        self.obj.offline_success_pending = None  # failed/abandoned relaunch
+        self.obj._confirm_offline_success(message)
+        self.assertEqual(self.requests, [])
+        self.assertFalse(self.ledger.exists())
+
+    def test_distinct_successes_in_same_epoch_each_notify_and_fields_stay_private(self):
+        for session in ("11111111-2222-4333-8444-555555555555",
+                        "22222222-3333-4444-8555-666666666666"):
+            self.obj.session_id = session
+            self.sent.clear()
+            self.obj._guard_log("offline-compact:verified-success",
+                                private_path="/private/transcript", body="PRIVATE BODY")
+            self.wait_delivered()
+            self.obj._guard_log("offline-compact:verified-success")
+        self.assertEqual(len(self.requests), 2)
+        for _, body, _ in self.requests:
+            text = urllib.parse.parse_qs(body)["text"][0]
+            self.assertNotIn("/private/transcript", text)
+            self.assertNotIn("PRIVATE BODY", text)
 
     def test_each_failure_event_alarms_with_seat_reason_and_numbers(self):
         for event in sorted(warm.OPERATOR_ALERT_EVENTS):

@@ -920,6 +920,7 @@ def now() -> float:
 # Mètsàtron's order of 28 Nov 2026: a compaction that did not happen alarms the
 # operator.  The sender lives in lib/dotcortex/operator_alert.py, because this
 # source block sits at the size where org-babel's block regexp overflows.
+OPERATOR_STATUS_EVENTS = frozenset({"offline-compact:verified-success"})
 OPERATOR_ALERT_EVENTS = frozenset({
     "offline-compact:failed", "compaction-failed", "seat-stuck-starting",
     "decider-compact-backoff", "channel-attach-failed",
@@ -2933,6 +2934,7 @@ class Supervisor:
         self.main_idle_checkpoint = None
         self.startup_compaction_error = None
         self.restart_exit_reservation = None
+        self.offline_success_pending = None
         self.decider_mod_path = pathlib.Path(os.environ.get(
             "CLAUDE_WARM_DECIDER_MOD",
             str(pathlib.Path.home() / ".local/share/dotcortex/claude/mods/decider-summary"),
@@ -3311,7 +3313,7 @@ class Supervisor:
 
     def _guard_log(self, event: str, **fields: object) -> None:
         """Append one safe, durable channel-guard observation."""
-        if event in OPERATOR_ALERT_EVENTS:
+        if event in OPERATOR_ALERT_EVENTS or event in OPERATOR_STATUS_EVENTS:
             # Before the watched-server early return: an alarm reaches the
             # operator whether or not this seat carries a channel.
             operator_alert(self, event, fields)
@@ -5950,6 +5952,11 @@ class Supervisor:
                 )
                 return "failed", "relaunch-failed"
             return "failed", "relaunch-failed"
+        # Spawning is not adoption. Only this derived child's matching
+        # SessionStart may confirm success; this record never survives restart.
+        self.offline_success_pending = {
+            "session": new_session, "source": str(installed.resolve()), "pid": self.pid,
+        }
         self._guard_offline(
             "relaunched",
             # round 11: which /exit dialog choice the relaunch used (never
@@ -5963,6 +5970,24 @@ class Supervisor:
         )
         self.offline_stall_due_at = None
         return "landed", None
+
+    def _confirm_offline_success(self, message: dict) -> None:
+        pending = getattr(self, "offline_success_pending", None)
+        if not pending or message.get("event") != "session-start":
+            return
+        try:
+            if (message.get("session_id") != pending["session"]
+                    or self.session_id != pending["session"]
+                    or self.pid != pending["pid"] or not self._pty_still_owned()
+                    or not self.transcript_path
+                    or str(self.transcript_path.resolve(strict=True)) != pending["source"]
+                    or str(pathlib.Path(message.get("transcript_path", "")).resolve(strict=True)) != pending["source"]):
+                return
+        except (OSError, ValueError, TypeError):
+            return
+        # Consume before logging/sending. A duplicate hook cannot page twice.
+        self.offline_success_pending = None
+        self._guard_log("offline-compact:verified-success")
 
     def _detach_master_fd(self) -> None:
         """Drop the old PTY master from the selector and close it."""
@@ -6535,6 +6560,7 @@ class Supervisor:
                 if self.startup_idle_restored else now())
             self._register_herdr()
             self._guard_log("session-bound")
+            self._confirm_offline_success(message)
             self._write_state()
             return {"ok": True}
         if self.session_id != session_id:
