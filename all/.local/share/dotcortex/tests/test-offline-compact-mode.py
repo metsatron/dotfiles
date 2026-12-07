@@ -131,6 +131,8 @@ class Harness:
     """A Supervisor built without __init__, with every side effect faked."""
 
     def __init__(self, warm, tmp: Path, *, mode: str, usage_limit_until=None, tokens=300_000):
+        # Accelerate mechanics only. NoCountdownTests restores production3300s.
+        warm.CACHE_WINDOW_COMPACT_SECONDS = 60
         self.tmp = tmp
         self.projects = tmp / "projects"
         self.project = self.projects / "-home-agent-work"
@@ -151,7 +153,7 @@ class Harness:
         obj.current_model = "claude-test"
         obj.post_compact_baseline_tokens = 0
         obj.post_compact_baseline_at = None
-        obj.last_normal_stop = time.time() - 100
+        obj.last_normal_stop = time.time() - 4000  # main-idle mechanics fixture
         obj.last_lifecycle_activity = None
         obj.last_local_input = None
         obj.transcript_activity_at = None
@@ -1613,7 +1615,7 @@ class OfflineCompactModeTests(AlarmLeakGuard):
         harness = self.harness(mode="deterministic", tokens=900_000)
         obj = harness.obj
         obj.cache_idle_seconds = 3300  # 55 minutes of cache left
-        obj.last_normal_stop = time.time() - 120  # two minutes idle: WARM
+        obj.last_normal_stop = time.time() - 10  # inside the disposable60s main-idle window
 
         self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
 
@@ -1660,7 +1662,7 @@ class OfflineCompactModeTests(AlarmLeakGuard):
         self.assertEqual(trigger["trigger"], "cache-cold")
         self.assertEqual(len(harness.installed_sessions()), 1)
 
-    def test_usage_limited_runs_the_pass_even_on_a_warm_cache(self):
+    def test_quota_cannot_invalidate_a_warm_main_cache(self):
         harness = self.harness(
             mode="deterministic", tokens=300_000, usage_limit_until=time.time() + 600
         )
@@ -1668,14 +1670,14 @@ class OfflineCompactModeTests(AlarmLeakGuard):
         obj.cache_idle_seconds = 3300
         obj.last_normal_stop = time.time() - 30  # WARM: the paid path is blocked
 
-        self.assertTrue(obj.attempt(command="/compact", purpose="compact"))
+        self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
 
         trigger = obj.guard.find("offline-compact:trigger")[-1]
-        self.assertEqual(trigger["trigger"], "usage-limited")
-        self.assertTrue(trigger["due"])
-        self.assertEqual(len(harness.installed_sessions()), 1)
+        self.assertEqual(trigger["trigger"], "cache-warm")
+        self.assertFalse(trigger["due"])
+        self.assertEqual(harness.installed_sessions(), [])
 
-    def test_tiny_session_under_the_floor_never_runs_the_pass(self):
+    def test_verified_small_input_satisfies_idle_check_without_rewriting(self):
         harness = self.harness(
             mode="deterministic", tokens=1_000, usage_limit_until=time.time() + 600
         )
@@ -1687,10 +1689,10 @@ class OfflineCompactModeTests(AlarmLeakGuard):
 
         self.assertEqual(harness.installed_sessions(), [])
         self.assertEqual(read_written(harness.read_fd), b"")
-        refused = obj.guard.find("offline-compact:refused")
-        self.assertTrue(refused, obj.guard.events)
-        self.assertEqual(refused[-1]["reason"], "below-token-threshold")
-        # the floor is a floor: the trigger was never consulted
+        self.assertEqual(obj.guard.find("offline-compact:refused"), [])
+        self.assertEqual(obj.last_state_transition, "offline-compact:not-needed")
+        self.assertFalse(obj._idle_compaction_pending())
+        # Fresh measured small input is successful, so no periodic retry/fence.
         self.assertEqual(obj.guard.find("offline-compact:trigger"), [])
 
     # -- Capacity trigger: actual window required; legacy absolute knobs ignored ---------
@@ -1791,9 +1793,8 @@ class OfflineCompactModeTests(AlarmLeakGuard):
             if saved is not None:
                 os.environ["CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS"] = saved
 
-    def test_size_trigger_runs_the_pass_at_the_next_idle_stop_on_a_warm_cache(self):
-        """D4b end-to-end: warm cache + 900k tokens + trigger 500k -> the
-        deterministic pass is due with reason size-trigger and lands."""
+    def test_capacity_pressure_cannot_shorten_the_main_idle_wait(self):
+        """7 Dec directive: pressure is never permission to discard warm cache."""
         saved = os.environ.get("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS")
         os.environ["CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS"] = "500000"
         try:
@@ -1801,12 +1802,12 @@ class OfflineCompactModeTests(AlarmLeakGuard):
             obj = harness.obj
             obj.current_context_window_tokens = 625_000
             obj.cache_idle_seconds = 3300  # warm
-            obj.last_normal_stop = time.time() - 120
-            self.assertTrue(obj.attempt(command="/compact", purpose="compact"))
+            obj.last_normal_stop = time.time() - 10
+            self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
             trigger = obj.guard.find("offline-compact:trigger")[-1]
-            self.assertTrue(trigger["due"])
-            self.assertEqual(trigger["trigger"], "size-trigger")
-            self.assertEqual(len(harness.installed_sessions()), 1)
+            self.assertFalse(trigger["due"])
+            self.assertEqual(trigger["trigger"], "cache-warm")
+            self.assertEqual(harness.installed_sessions(), [])
             self.assertEqual(read_written(harness.read_fd), b"")
         finally:
             os.environ.pop("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS", None)
@@ -1820,7 +1821,7 @@ class OfflineCompactModeTests(AlarmLeakGuard):
             harness = self.harness(mode="deterministic", tokens=900_000)
             obj = harness.obj
             obj.cache_idle_seconds = 3300
-            obj.last_normal_stop = time.time() - 120
+            obj.last_normal_stop = time.time() - 10
             self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
             trigger = obj.guard.find("offline-compact:trigger")[-1]
             self.assertFalse(trigger["due"])
@@ -3338,6 +3339,7 @@ class CapacityTriggerTests(AlarmLeakGuard):
             owner.usage_limit_until=None
             owner.cache_idle_seconds=3300
             owner.transcript_gate_active=lambda:False
+            owner.offline_compact_ceiling=70000
             owner._offline_compact_trigger=lambda manual=False:(True,"size-trigger")
             owner._offline_idle_age=lambda:10.0
             events=[]
@@ -3472,14 +3474,13 @@ class Round7IdleNeverSilentlySkippedTests(AlarmLeakGuard):
         self.assertEqual(len(harness.installed_sessions()), 1)
         self.assertEqual(read_written(harness.read_fd), b"")
 
-    def test_size_trigger_at_eighty_percent_refused_once_then_runs_on_recheck(self):
-        # The 80% size trigger gets the same rule: refused once (pending
-        # input), then it runs on the re-check.
+    def test_due_main_idle_still_refuses_pending_input_then_rechecks(self):
+        # Pressure never overrides input safety after the main idle wait.
         harness = self.harness(mode="deterministic", tokens=170_000)
         obj = harness.obj
         obj.current_context_window_tokens = 200_000  # 80% = 160_000
         obj.cache_idle_seconds = 3300  # warm cache: only the size trigger is due
-        obj.last_normal_stop = time.time() - 30
+        obj.last_normal_stop = time.time() - 100
         obj.mailcortex_input_dirty = True  # queued input refuses the pass
         self.assertFalse(obj.attempt(obj.timer_generation))
         refused = obj.guard.find("offline-compact:refused")
@@ -3494,7 +3495,7 @@ class Round7IdleNeverSilentlySkippedTests(AlarmLeakGuard):
         self.assertTrue(obj.attempt(obj.timer_generation))
         trigger = obj.guard.find("offline-compact:trigger")[-1]
         self.assertTrue(trigger["due"])
-        self.assertEqual(trigger["trigger"], "size-trigger")
+        self.assertEqual(trigger["trigger"], "cache-cold")
         self.assertEqual(len(harness.installed_sessions()), 1)
         self.assertEqual(read_written(harness.read_fd), b"")
 
@@ -4425,6 +4426,16 @@ class CompactionBusyTests(unittest.TestCase):
             owner = self.owner(transcript_path=str(path))
             self.assertEqual(warm.compaction_busy(owner, time.time()), "tool-use-open")
 
+    def test_detached_sidechain_does_not_make_a_completed_main_turn_busy(self):
+        warm = self.warm
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name) / "session.jsonl"
+            path.write_text(json.dumps({"type": "assistant", "message": {"content": []}}) + "\n")
+            with mock.patch.object(warm, "newest_sidechain_write", return_value=time.time()):
+                self.assertIsNone(warm.compaction_busy(self.owner(transcript_path=str(path))))
+                self.assertEqual(warm.compaction_busy(self.owner(transcript_path=str(path), turn_open=True)),
+                                 "turn-open")
+
 class NoCountdownTests(AlarmLeakGuard):
     """R-0093: compaction follows real idle; nothing counts down while in use."""
 
@@ -4450,6 +4461,7 @@ class NoCountdownTests(AlarmLeakGuard):
         )
         self.harnesses.append(harness)
         obj = harness.obj
+        warm.CACHE_WINDOW_COMPACT_SECONDS = 3300  # actual continuous-main-idle rule
         # real implementations the fixture fakes; only the run dir and state
         # writes stay local to the test
         obj._refresh_cache_policy_for_action = (
@@ -4522,6 +4534,102 @@ class NoCountdownTests(AlarmLeakGuard):
         obj = self.used_seat(idle_age=3400.0).obj
         due, reason = obj._offline_compact_trigger()
         self.assertEqual((due, reason), (True, "cache-cold"))
+
+    def test_background_notifications_preserve_the_main_stop_deadline(self):
+        warm = self.warm
+        obj = self.used_seat(idle_age=0).obj
+        obj.last_normal_stop = obj.last_lifecycle_activity = 1000.0
+        obj.last_rearm_reason = None
+        obj.decider_compact_hold_until = None
+        obj._note_lifecycle_event = lambda: None
+        obj._close_development_channel_acceptance = lambda reason: None
+        obj.rearm = lambda reason: warm.Supervisor.rearm(obj, reason)
+        clock = [1000.0]
+        with mock.patch.object(warm, "now", side_effect=lambda: clock[0]), \
+                mock.patch.object(warm, "measured_cache_window",
+                                  return_value=(3300, 3600, {"mode": "test"})):
+            warm.Supervisor.arm(obj)
+            for moment in (4000.0, 4200.0, 4299.0):
+                clock[0] = moment
+                result = obj._handle_event({"kind": "event", "channel": obj.channel,
+                                           "event": "session-activity", "session_id": SESSION})
+                self.assertTrue(result["ok"])
+                self.assertEqual(obj.timer_deadline, 4300.0)
+                self.assertEqual(obj._idle_anchor(), 1000.0)
+                self.assertFalse(obj.turn_open)
+            clock[0] = 4300.0
+            generation = obj.timer_generation
+            obj.timer_deadline = obj.timer_kind = None
+            self.assertTrue(obj.attempt(generation))
+            self.assertEqual(obj.calls, [(True, "cache-cold")])
+
+    def test_new_transcript_uncertainty_after_drain_vetoes_every_adoption_gate(self):
+        obj = self.seat().obj
+        settings = self.warm._compaction_settings_module()
+        epoch = (obj.session_id, obj.pid, obj.timer_generation, obj._idle_anchor())
+        digest = hashlib.sha256(obj.transcript_path.read_bytes()).digest()
+        obj.transcript_gate_active = lambda: obj.transcript_gate_blocked
+        for blocked, partial in ((True, b""), (False, b"{")):
+            with self.subTest(blocked=blocked, partial=partial):
+                def drain():
+                    obj.transcript_gate_blocked = blocked
+                    obj.transcript_partial = partial
+                obj._drain_compaction_events = drain
+                self.assertFalse(settings.owner_input_quiet(obj))
+                self.assertNotEqual(settings.source_still_current_reason(
+                    obj, obj.transcript_path, digest, epoch), "current")
+                self.assertFalse(settings.source_adoption_permitted(obj, epoch))
+        obj._drain_compaction_events = lambda: None
+        obj.transcript_gate_blocked = False
+        obj.transcript_partial = b""
+        self.assertTrue(settings.owner_input_quiet(obj))
+        self.assertEqual(settings.source_still_current_reason(
+            obj, obj.transcript_path, digest, epoch), "current")
+        self.assertTrue(settings.source_adoption_permitted(obj, epoch))
+
+    def test_verified_small_epoch_does_not_create_a_periodic_compaction(self):
+        warm = self.warm
+        obj = self.seat(outcome="not-needed").obj
+        obj.last_normal_stop = obj.last_lifecycle_activity = 1000.0
+        with mock.patch.object(warm, "now", return_value=4300.0):
+            obj.timer_deadline = obj.timer_kind = None
+            self.assertFalse(obj.attempt(obj.timer_generation))
+            self.assertFalse(obj._idle_compaction_pending())
+            obj._rearm_main_idle_wait()
+            self.assertIsNone(obj.timer_deadline)
+        with mock.patch.object(warm, "now", return_value=7600.0):
+            obj._rearm_main_idle_wait()
+            self.assertIsNone(obj.timer_deadline)
+            self.assertEqual(len(obj.calls), 1)
+
+    def test_uncertain_wake_latch_reconciles_only_after_a_later_empty_completed_turn(self):
+        obj = self.seat().obj
+        settings = self.warm._compaction_settings_module()
+        obj.mailcortex_input_dirty = True
+        obj.mailcortex_delivery = {"status": "unknown", "epoch": 1}
+        obj.completed_turn_epoch = 2
+        self.assertTrue(settings.owner_input_quiet(obj))
+        self.assertFalse(obj.mailcortex_input_dirty)
+        self.assertEqual(obj.mailcortex_delivery["status"], "unknown")
+        for draft, input_at, epoch in (("nonempty", None, 2), ("empty", obj.last_normal_stop + 1, 2),
+                                       ("empty", None, 1)):
+            with self.subTest(draft=draft, input_at=input_at, epoch=epoch):
+                obj.mailcortex_input_dirty = True
+                obj.screen_classifier = types.SimpleNamespace(prompt_input_state=lambda: draft)
+                obj.last_local_input, obj.completed_turn_epoch = input_at, epoch
+                self.assertFalse(settings.owner_input_quiet(obj))
+                self.assertTrue(obj.mailcortex_input_dirty)
+
+    def test_cache_policy_cannot_postpone_the_fifty_five_minute_due_rule(self):
+        warm = self.warm
+        obj = self.used_seat(idle_age=0).obj
+        obj.last_normal_stop = obj.last_lifecycle_activity = 1000.0
+        with mock.patch.object(warm, "now", return_value=4300.0), \
+                mock.patch.object(warm, "measured_cache_window",
+                                  return_value=(10000, 11000, {"mode": "test"})):
+            obj.cache_idle_seconds = 10000
+            self.assertTrue(obj.attempt(obj.timer_generation))
+            self.assertEqual(obj.calls, [(True, "cache-cold")])
 
     def warm_seat(self):
         """A seat whose cache window has NOT elapsed."""
