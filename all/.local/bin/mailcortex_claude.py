@@ -786,6 +786,8 @@ def admission_refusal_reason(owner):
     guessing (2026-11-13). admission_busy is defined by this function, so the log
     and the gate cannot disagree.
     """
+    if getattr(owner, "startup_compaction_error", None):
+        return "startup-preparation-blocked"
     if owner.status != "idle":
         return f"status-{owner.status}"
     if owner.screen_state != "idle":
@@ -1068,8 +1070,10 @@ def launch(argv):
                 return
             self._record_transcript_activity()
             self._mailcortex_classify_screen()
-            if (not self.mailcortex_startup_pending or self.completed_turn_epoch != 0
-                    or self.last_normal_stop is not None or self.last_local_input is not None
+            restored = getattr(self, "startup_idle_restored", False)
+            if (not self.mailcortex_startup_pending
+                    or (not restored and (self.completed_turn_epoch != 0 or self.last_normal_stop is not None))
+                    or self.last_local_input is not None
                     or self.lifecycle_health != "wired" or self.screen_state != "idle"
                     or self.mailcortex_input_dirty or self.compacting
                     or self.recovery_pending or self.recovery_awaiting
@@ -1077,8 +1081,10 @@ def launch(argv):
                     or self.transcript_quiescence_deadline is not None or pending_terminal(self)):
                 return
             self.mailcortex_startup_pending = False
-            self.mailcortex_startup_idle_at = warm.now()
+            self.mailcortex_startup_idle_at = None if restored else warm.now()
             self.status = "idle"
+            if restored:
+                self._rearm_main_idle_wait()
             self.last_state_transition = "mailcortex-startup-idle"
             self._guard_log("mailcortex-startup-idle")
             self._write_state()
