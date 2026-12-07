@@ -101,6 +101,21 @@ honey_claude_launch() {
     export MAILCORTEX_TAILNET_TOKEN_FILE="$HOME/.config/mailcortex/tailnet-token-$bot"
 
     if [[ "$telegram" -eq 1 ]]; then
+        # R-0115/R-0117: each bot's approvals carry its own seat. The three bots
+        # share one Unix account, and the shared settings file named Bunta's
+        # manifest for all of them, so every Sasuke and Shoukichi request joined
+        # Bunta's queue and the Desk delivered nine of them to Bunta (7 Dec 19:29).
+        # The launcher names this bot's own manifest, as it names its own tailnet
+        # key, and refuses to start a seat that has none: an unattributed
+        # approval must never fall back to another seat.
+        local persona
+        case "$bot" in opus) persona=bunta ;; sonnet) persona=sasuke ;; haiku) persona=shoukichi ;;
+            *) printf '%s\n' "$name: refused: no approval seat for bot '$bot'" >&2; return 1 ;; esac
+        export SO_APPROVAL_KIKIN_MANIFEST="$HOME/.config/dotcortex/claude-approval-$persona.honey.local.json"
+        [[ -f "$SO_APPROVAL_KIKIN_MANIFEST" && ! -L "$SO_APPROVAL_KIKIN_MANIFEST" ]] || {
+            printf '%s\n' "$name: refused: $SO_APPROVAL_KIKIN_MANIFEST (this bot's own approval manifest) is missing" >&2
+            return 1
+        }
         honey_telegram_preflight "$name" "$state_dir" || return 1
         honey_claude_idle_hooks_preflight "$name" \
             "${CLAUDE_SETTINGS_FILE:-${LIB_DIR:+$LIB_DIR/../claude-settings.json}}" || return 1

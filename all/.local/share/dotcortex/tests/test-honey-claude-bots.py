@@ -21,10 +21,11 @@ BIN = SHARE / "bin"
 OPENRC = SHARE / "openrc"
 BOTS = {"opus": "claude-opus-4-8[1m]", "sonnet": "claude-sonnet-5-5[1m]", "haiku": "claude-haiku-5-5"}
 PERSONAS = {"opus": "Bunta", "sonnet": "Sasuke", "haiku": "Shoukichi"}
+PERSONA = {bot: name.lower() for bot, name in PERSONAS.items()}
 
 
 class Home:
-    def __init__(self, plugin_enabled=True, boundary=True, account=True, idle_hooks=True):
+    def __init__(self, plugin_enabled=True, boundary=True, account=True, idle_hooks=True, manifests=True):
         self.plugin_enabled = plugin_enabled
         self.idle_hooks = idle_hooks
         self.tmp = tempfile.TemporaryDirectory()
@@ -58,6 +59,7 @@ class Home:
                 " 'agent': os.environ.get('CLAUDE_WARM_HERDR_AGENT'),"
                 " 'state': os.environ.get('TELEGRAM_STATE_DIR'), 'path': os.environ['PATH'],"
                 " 'token_file': os.environ.get('MAILCORTEX_TAILNET_TOKEN_FILE'),"
+                " 'manifest': os.environ.get('SO_APPROVAL_KIKIN_MANIFEST'),"
                 " 'guard': {k: v for k, v in os.environ.items() if k.startswith('CLAUDE_WARM_PRESERVATION_')}},"
                 f" open({str(self.record)!r}, 'w'))\n"), shebang="#!/usr/bin/env python3\n")
         for bot in BOTS:
@@ -68,6 +70,11 @@ class Home:
             work.mkdir(parents=True)
             if boundary:
                 (work / "CLAUDE.md").write_text((SHARE / f"CLAUDE.{bot}.md").read_text())
+        if manifests:
+            config = self.home / ".config/dotcortex"
+            config.mkdir(parents=True)
+            for persona in PERSONA.values():
+                (config / f"claude-approval-{persona}.honey.local.json").write_text("{}\n")
 
     @staticmethod
     def script(path, body, shebang="#!/bin/sh\n"):
@@ -143,7 +150,10 @@ class LauncherTests(AlarmLeakGuard):
                 self.assertEqual(rec["agent"], f"honey-{bot}-bot")
                 self.assertEqual(rec["wake_reply_chat"], "YOUR_TELEGRAM_CHAT_ID")
                 # R-0094: each seat's launcher names its own tailnet key file.
-                self.assertEqual(rec["token_file"], str(box.home / ".config/mailcortex/tailnet-token-" + bot))
+                self.assertEqual(rec["token_file"], str(box.home / (".config/mailcortex/tailnet-token-" + bot)))
+                # R-0115/R-0117: and its own approval manifest, so its approvals carry its own seat.
+                self.assertEqual(rec["manifest"], str(box.home / ".config/dotcortex"
+                                                      / f"claude-approval-{PERSONA[bot]}.honey.local.json"))
                 # All three seats launch through the mail-wake launcher, opted in.
                 self.assertEqual((rec["warm"], rec["wake"]), ("mailcortex-claude-warm", "1"))
                 self.assertIn(str(box.home / ".npm-global/bin"), rec["path"].split(":"))
@@ -283,6 +293,27 @@ class LauncherTests(AlarmLeakGuard):
             self.assertFalse(box.record.exists())
         finally:
             box.close()
+
+    def test_refuses_without_its_own_approval_manifest(self):
+        # 7 Dec 2026: the shared settings named Bunta's manifest for all three bots, and the
+        # Desk delivered Sasuke's and Shoukichi's approvals to Bunta. A bot with no manifest
+        # of its own must not start, never fall back to another seat's.
+        for bot, persona in PERSONA.items():
+            box = Home()
+            try:
+                (box.home / f".config/dotcortex/claude-approval-{persona}.honey.local.json").unlink()
+                result = box.run(bot, "--telegram")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"claude-approval-{persona}.honey.local.json", result.stderr)
+                self.assertFalse(box.record.exists())
+            finally:
+                box.close()
+
+    def test_shared_settings_name_no_approval_manifest(self):
+        settings = json.loads((SHARE / "claude-settings.json").read_text())
+        commands = [hook["command"] for group in settings["hooks"]["PermissionRequest"] for hook in group["hooks"]]
+        self.assertEqual(commands, ["claude-hook-permission-request-kikin"])
+        self.assertNotIn("SO_APPROVAL_KIKIN_MANIFEST", (SHARE / "claude-settings.json").read_text())
 
     def test_refuses_without_enabled_plugin(self):
         box = Home(plugin_enabled=False)
