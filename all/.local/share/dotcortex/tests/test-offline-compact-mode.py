@@ -210,6 +210,7 @@ class Harness:
         obj.offline_compact_stage = None
         obj.session_override = None
         obj.state_root = self.state_dir  # D3a: a --settings FILE is verified, never copied here
+        obj.herdr = types.SimpleNamespace(agent=None)  # real Stop now checkpoints private idle evidence
         obj.rearm_count = 0
         obj.offline_compact_retry_count = 0  # D4a
         # Round 7 fixture fields, mirroring Supervisor.__init__.

@@ -904,18 +904,22 @@ def _resume_id(argv):
     return None
 
 
-def startup_compact(owner, module, *, strategy) -> str:
+def startup_compact(owner, module, *, strategy, idle_seconds=3300) -> str:
     """Before the first launch, fold a resumed session too large to wake cold.
 
     A fresh supervisor has seen no turn and knows no size, so nothing else would
     compact until a message had already paid for the whole cold context
-    (Telegram 12584, 06 Dec 2026).  No model call.  Whatever goes wrong, argv
-    is left alone and the caller launches as before.
+    (Telegram 12584, 06 Dec 2026). No model call. A failed or unmeasured
+    preparation is a launch refusal, never permission to ingest cold history.
     """
     import datetime, hashlib, shutil, uuid
 
     sid = _resume_id(owner.argv)
-    if module is None or not owner.enabled or not sid or not re.fullmatch(r"[A-Za-z0-9-]{8,64}", sid):
+    if not sid:
+        return "not-applicable"
+    if not re.fullmatch(r"[A-Za-z0-9-]{8,64}", sid) or module is None:
+        return "preparation-unavailable"
+    if not owner.enabled:
         return "not-applicable"
     found = [p for p in owner.compact_projects_dir.glob(f"*/{sid}.jsonl") if p.is_file() and not p.is_symlink()]
     if len(found) != 1:
@@ -930,12 +934,14 @@ def startup_compact(owner, module, *, strategy) -> str:
                 for r in records if r.get("uuid") in loaded)
     if chars / owner.offline_compact_chars_per_token <= owner.offline_compact_ceiling:
         return "small"
-    stamps = [r.get("timestamp") for r in records
-              if r.get("type") == "assistant" and (r.get("message") or {}).get("usage") and r.get("timestamp")]
-    if stamps:
-        last = datetime.datetime.fromisoformat(stamps[-1].replace("Z", "+00:00")).timestamp()
-        if time.time() - last < owner.cache_idle_seconds:
-            return "warm"
+    load_boundary = getattr(owner, "_load_main_idle_checkpoint", None)
+    boundary = load_boundary(source, sid) if callable(load_boundary) else None
+    if boundary is None:
+        owner._guard_offline("failed", at="startup", reason="main-idle-continuity-unverified")
+        return "failed"
+    owner.startup_idle_boundary = boundary
+    if time.time() < boundary["anchor"] + idle_seconds:
+        return "warm"
 
     def failed(reason):
         owner._guard_offline("failed", at="startup", reason=reason)
@@ -947,7 +953,7 @@ def startup_compact(owner, module, *, strategy) -> str:
     if strategy is None:
         return failed("unknown-strategy")
     if strategy != "index":
-        return "not-applicable"
+        return failed("startup-strategy-unavailable")
 
     workdir = owner._compaction_workdir()
     owner._guard_offline("start", at="startup", source=source.name, workdir=str(workdir))
@@ -996,6 +1002,8 @@ def startup_compact(owner, module, *, strategy) -> str:
         # A session nobody will resume is never left beside the real one.
         if owner.session_override != new:
             installed.unlink(missing_ok=True)
+    owner.startup_idle_boundary = None
+    owner.main_idle_checkpoint = None
     owner._guard_offline("swap", at="startup", from_session=sid[:8], to_session=new)
     owner.offline_compact_stage = None
     return "compacted"

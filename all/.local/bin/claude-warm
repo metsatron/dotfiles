@@ -696,8 +696,8 @@ def offline_compact_due(
 def compact_deadline(anchor: float, cache_idle_seconds: float) -> float:
     """R-0070: the idle compaction fires inside the prompt-cache window --
     about CACHE_WINDOW_COMPACT_SECONDS (55 min, env-overridable) after the
-    seat's last turn ended -- and never later than the measured cache
-    boundary."""
+    seat's last main turn ended. The continuous-main-idle interval is
+    independent of the measured cache profile."""
     return anchor + CACHE_WINDOW_COMPACT_SECONDS
 
 
@@ -2925,6 +2925,10 @@ class Supervisor:
 
     def __init__(self, argv: list[str], executable: str):
         self.argv = argv
+        self.startup_idle_boundary = None
+        self.startup_idle_restored = False
+        self.main_idle_checkpoint = None
+        self.startup_compaction_error = None
         self.decider_mod_path = pathlib.Path(os.environ.get(
             "CLAUDE_WARM_DECIDER_MOD",
             str(pathlib.Path.home() / ".local/share/dotcortex/claude/mods/decider-summary"),
@@ -3357,6 +3361,115 @@ class Supervisor:
         except OSError as error:
             self._debug(f"state-write-failed channel={short_id(self.channel)} error={error}")
 
+    def _main_idle_checkpoint_path(self, sid: str) -> pathlib.Path:
+        digest = hashlib.sha256(sid.encode("utf-8")).hexdigest()[:32]
+        return self.state_root / f"main-idle.{digest}.last-session.json"
+
+    def _invalidate_main_idle_checkpoint(self) -> None:
+        """A real main input cannot retain an earlier completed idle epoch."""
+        if getattr(self, "main_idle_checkpoint", None) is not None:
+            self.main_idle_checkpoint = None
+            self._record_last_session("main-input")
+
+    def _capture_main_idle_checkpoint(self) -> None:
+        """Persist only an owner-validated completed main epoch, never telemetry."""
+        if (not self.session_id or not self.transcript_path or not self.last_normal_stop
+                or self.turn_open or self.status != "idle" or not self.dirty
+                or self.transcript_activity_at is not None
+                or getattr(self, "mailcortex_input_dirty", False)
+                or (self.last_local_input is not None and self.last_local_input > self.last_normal_stop)
+                or self.transcript_partial or self.transcript_gate_active()):
+            return
+        try:
+            source = self.transcript_path.resolve(strict=True)
+            if source.stem != self.session_id or transcript_has_open_tool_use(source):
+                return
+            before = source.stat()
+            data = source.read_bytes()
+            after = source.stat()
+            if ((before.st_ino, before.st_size, before.st_mtime_ns)
+                    != (after.st_ino, after.st_size, after.st_mtime_ns)
+                    or data and not data.endswith(b"\n")):
+                return
+            self.main_idle_checkpoint = {
+                "schema": "claude.main-idle.v1", "session_id": self.session_id,
+                "source": str(source), "source_bytes": len(data),
+                "source_sha256": hashlib.sha256(data).hexdigest(),
+                "anchor": self._idle_anchor(), "epoch": self.completed_turn_epoch,
+            }
+            self._record_last_session("main-idle")
+        except (OSError, ValueError):
+            self._guard_log("main-idle-checkpoint-failed")
+
+    def _load_main_idle_checkpoint(self, source: pathlib.Path, sid: str):
+        """Recover exact source-bound idle evidence after its old owner exits."""
+        try:
+            path = self._main_idle_checkpoint_path(sid)
+            info = path.lstat()
+            if (path.is_symlink() or info.st_uid != os.getuid()
+                    or info.st_mode & 0o077):
+                return None
+            payload = json.loads(path.read_text())
+            checkpoint = payload.get("main_idle")
+            if not isinstance(checkpoint, dict) or checkpoint.get("schema") != "claude.main-idle.v1":
+                return None
+            if payload.get("session_id") != sid or checkpoint.get("session_id") != sid:
+                return None
+            prior = payload.get("supervisor_pid")
+            if type(prior) is not int or prior <= 0:
+                return None
+            try:
+                os.kill(prior, 0)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                return None
+            else:
+                return None
+            source = source.resolve(strict=True)
+            if (checkpoint.get("source") != str(source) or source.stem != sid
+                    or transcript_has_open_tool_use(source)):
+                return None
+            anchor, epoch, size = (checkpoint.get(k) for k in ("anchor", "epoch", "source_bytes"))
+            if (type(anchor) not in (int, float) or not math.isfinite(anchor)
+                    or not 0 < anchor <= now() or type(epoch) is not int or epoch < 1
+                    or type(size) is not int or size < 0):
+                return None
+            data = source.read_bytes()
+            if (len(data) < size or hashlib.sha256(data[:size]).hexdigest()
+                    != checkpoint.get("source_sha256") or data and not data.endswith(b"\n")):
+                return None
+            # Final main assistant flushes can follow Stop. They retain an
+            # embedded timestamp at/before that Stop; new user/assistant turns
+            # and unknown records always invalidate the previous epoch.
+            for raw in data[size:].splitlines():
+                row = json.loads(raw)
+                classification = transcript_entry_classification(row)
+                if classification.startswith("internal-"):
+                    continue
+                stamp = transcript_entry_timestamp(row)
+                if (classification != "assistant-output" or stamp is None
+                        or not math.isfinite(stamp) or stamp > anchor):
+                    return None
+            self.main_idle_checkpoint = checkpoint
+            return dict(checkpoint)
+        except (OSError, ValueError, TypeError, AttributeError):
+            return None
+
+    def _restore_startup_main_idle(self) -> None:
+        boundary = getattr(self, "startup_idle_boundary", None)
+        if not isinstance(boundary, dict):
+            return
+        self.startup_idle_boundary = None
+        if (boundary.get("session_id") != self.session_id or not self.transcript_path
+                or boundary.get("source") != str(self.transcript_path.resolve())):
+            return
+        self.last_normal_stop = boundary["anchor"]
+        self.completed_turn_epoch = boundary["epoch"]
+        self.dirty = True
+        self.startup_idle_restored = True
+        self._guard_log("main-idle-restored", deadline=self._main_idle_deadline())
+
     def _record_last_session(self, event: str) -> None:
         """Remember the latest session id outside the runtime dir, so a bot that has
         exited can still be resumed by name (nurse-joy) after this dir is removed.
@@ -3373,8 +3486,10 @@ class Supervisor:
             "argv": list(self.argv),
             "event": event,
             "recorded_at": time.time(),
+            "main_idle": getattr(self, "main_idle_checkpoint", None),
         }
-        targets = [self.state_root / f"{self.channel}.last-session.json"]
+        targets = [self.state_root / f"{self.channel}.last-session.json",
+                   self._main_idle_checkpoint_path(self.session_id)]
         if self.herdr.agent:
             targets.append(self.state_root / f"last-session.{self.herdr.agent.replace(' ', '-')}.json")
         for target in targets:
@@ -3703,6 +3818,7 @@ class Supervisor:
             return
         self.transcript_quiescence_deadline = None
         self.transcript_quiescence_at = now()
+        self._capture_main_idle_checkpoint()
         self.last_state_transition = "transcript-quiescent"
         self._guard_log(
             "transcript-quiescent",
@@ -3763,6 +3879,8 @@ class Supervisor:
     ) -> None:
         """Persist a prompt-free transcript classification and gate uncertainty."""
         self.last_transcript_classification = classification
+        if classification == "user-turn":
+            self._invalidate_main_idle_checkpoint()
         fields: dict[str, object] = {
             "classification": classification,
             "action": "gate-blocked" if gate_blocked else "no-cancellation",
@@ -6366,6 +6484,8 @@ class Supervisor:
                 self.transcript_gate_blocked_at = None
                 self.last_transcript_classification = None
             self._set_transcript(message.get("transcript_path"))
+            if first_session:
+                self._restore_startup_main_idle()
             if new_session:
                 self._load_latest_compaction_baseline(require_recent=False)
             self.status = "starting"
@@ -6387,7 +6507,8 @@ class Supervisor:
             # does not repaint the prompt, so the model must be kept too. A
             # wiped model reads `unknown' and refuses every mail wake until
             # the next human turn.
-            self.last_lifecycle_activity = now()
+            self.last_lifecycle_activity = (self.last_normal_stop
+                if self.startup_idle_restored else now())
             self._register_herdr()
             self._guard_log("session-bound")
             self._write_state()
@@ -6467,6 +6588,7 @@ class Supervisor:
             self.transcript_gate_blocked_at = None
             self.last_transcript_classification = None
             self._reset_transcript_cursor()
+            self._capture_main_idle_checkpoint()
             self.cancel("new-normal-turn")
             self._begin_transcript_quiescence()
             return {"ok": True}
@@ -6484,6 +6606,7 @@ class Supervisor:
             # turn (so it blocks compaction) and it cancels any pending
             # refusal re-check of the previous fired timer.
             self.turn_open = True
+            self._invalidate_main_idle_checkpoint()
             self.activity_only_active = False
             self.offline_refusal_recheck_count = 0
             self.offline_refusal_reasons = []
@@ -6837,6 +6960,7 @@ class Supervisor:
             )
         if not human:
             return
+        self._invalidate_main_idle_checkpoint()
         self.mailcortex_input_dirty = True
         if self.hold_timer is not None:
             self.hold_timer.clear()
@@ -7106,13 +7230,20 @@ class Supervisor:
     def run(self) -> int:
         """Run the PTY proxy until Claude exits, then restore and clean up."""
         settings = _compaction_settings_module()
-        if settings is not None and not NATIVE_COMPACTION_FALLBACK:
+        if not NATIVE_COMPACTION_FALLBACK:
             try:
-                settings.startup_compact(self, _offline_compact_module(),
-                                         strategy=OFFLINE_COMPACT_STRATEGY)
-            except Exception as error:  # never block a launch
-                self._guard_log("offline-compact:failed", at="startup",
-                                reason=f"startup:{type(error).__name__}")
+                outcome = (settings.startup_compact(self, _offline_compact_module(),
+                           strategy=OFFLINE_COMPACT_STRATEGY,
+                           idle_seconds=CACHE_WINDOW_COMPACT_SECONDS)
+                           if settings is not None else "preparation-unavailable")
+            except Exception as error:
+                outcome = f"startup:{type(error).__name__}"
+            if outcome not in {"small", "warm", "compacted", "not-applicable"}:
+                self.startup_compaction_error = outcome
+                self._guard_log("offline-compact:startup-blocked", reason=outcome)
+                self._write_state()
+                self.cleanup()
+                return 75
         self.launch()
         master_open = True
         try:

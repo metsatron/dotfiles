@@ -944,8 +944,8 @@ def offline_compact_due(
 def compact_deadline(anchor: float, cache_idle_seconds: float) -> float:
     """R-0070: the idle compaction fires inside the prompt-cache window --
     about CACHE_WINDOW_COMPACT_SECONDS (55 min, env-overridable) after the
-    seat's last turn ended -- and never later than the measured cache
-    boundary."""
+    seat's last main turn ended. The continuous-main-idle interval is
+    independent of the measured cache profile."""
     return anchor + CACHE_WINDOW_COMPACT_SECONDS
 
 
@@ -3184,6 +3184,10 @@ class Supervisor:
 
     def __init__(self, argv: list[str], executable: str):
         self.argv = argv
+        self.startup_idle_boundary = None
+        self.startup_idle_restored = False
+        self.main_idle_checkpoint = None
+        self.startup_compaction_error = None
         self.decider_mod_path = pathlib.Path(os.environ.get(
             "CLAUDE_WARM_DECIDER_MOD",
             str(pathlib.Path.home() / ".local/share/dotcortex/claude/mods/decider-summary"),
@@ -3616,6 +3620,115 @@ class Supervisor:
         except OSError as error:
             self._debug(f"state-write-failed channel={short_id(self.channel)} error={error}")
 
+    def _main_idle_checkpoint_path(self, sid: str) -> pathlib.Path:
+        digest = hashlib.sha256(sid.encode("utf-8")).hexdigest()[:32]
+        return self.state_root / f"main-idle.{digest}.last-session.json"
+
+    def _invalidate_main_idle_checkpoint(self) -> None:
+        """A real main input cannot retain an earlier completed idle epoch."""
+        if getattr(self, "main_idle_checkpoint", None) is not None:
+            self.main_idle_checkpoint = None
+            self._record_last_session("main-input")
+
+    def _capture_main_idle_checkpoint(self) -> None:
+        """Persist only an owner-validated completed main epoch, never telemetry."""
+        if (not self.session_id or not self.transcript_path or not self.last_normal_stop
+                or self.turn_open or self.status != "idle" or not self.dirty
+                or self.transcript_activity_at is not None
+                or getattr(self, "mailcortex_input_dirty", False)
+                or (self.last_local_input is not None and self.last_local_input > self.last_normal_stop)
+                or self.transcript_partial or self.transcript_gate_active()):
+            return
+        try:
+            source = self.transcript_path.resolve(strict=True)
+            if source.stem != self.session_id or transcript_has_open_tool_use(source):
+                return
+            before = source.stat()
+            data = source.read_bytes()
+            after = source.stat()
+            if ((before.st_ino, before.st_size, before.st_mtime_ns)
+                    != (after.st_ino, after.st_size, after.st_mtime_ns)
+                    or data and not data.endswith(b"\n")):
+                return
+            self.main_idle_checkpoint = {
+                "schema": "claude.main-idle.v1", "session_id": self.session_id,
+                "source": str(source), "source_bytes": len(data),
+                "source_sha256": hashlib.sha256(data).hexdigest(),
+                "anchor": self._idle_anchor(), "epoch": self.completed_turn_epoch,
+            }
+            self._record_last_session("main-idle")
+        except (OSError, ValueError):
+            self._guard_log("main-idle-checkpoint-failed")
+
+    def _load_main_idle_checkpoint(self, source: pathlib.Path, sid: str):
+        """Recover exact source-bound idle evidence after its old owner exits."""
+        try:
+            path = self._main_idle_checkpoint_path(sid)
+            info = path.lstat()
+            if (path.is_symlink() or info.st_uid != os.getuid()
+                    or info.st_mode & 0o077):
+                return None
+            payload = json.loads(path.read_text())
+            checkpoint = payload.get("main_idle")
+            if not isinstance(checkpoint, dict) or checkpoint.get("schema") != "claude.main-idle.v1":
+                return None
+            if payload.get("session_id") != sid or checkpoint.get("session_id") != sid:
+                return None
+            prior = payload.get("supervisor_pid")
+            if type(prior) is not int or prior <= 0:
+                return None
+            try:
+                os.kill(prior, 0)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                return None
+            else:
+                return None
+            source = source.resolve(strict=True)
+            if (checkpoint.get("source") != str(source) or source.stem != sid
+                    or transcript_has_open_tool_use(source)):
+                return None
+            anchor, epoch, size = (checkpoint.get(k) for k in ("anchor", "epoch", "source_bytes"))
+            if (type(anchor) not in (int, float) or not math.isfinite(anchor)
+                    or not 0 < anchor <= now() or type(epoch) is not int or epoch < 1
+                    or type(size) is not int or size < 0):
+                return None
+            data = source.read_bytes()
+            if (len(data) < size or hashlib.sha256(data[:size]).hexdigest()
+                    != checkpoint.get("source_sha256") or data and not data.endswith(b"\n")):
+                return None
+            # Final main assistant flushes can follow Stop. They retain an
+            # embedded timestamp at/before that Stop; new user/assistant turns
+            # and unknown records always invalidate the previous epoch.
+            for raw in data[size:].splitlines():
+                row = json.loads(raw)
+                classification = transcript_entry_classification(row)
+                if classification.startswith("internal-"):
+                    continue
+                stamp = transcript_entry_timestamp(row)
+                if (classification != "assistant-output" or stamp is None
+                        or not math.isfinite(stamp) or stamp > anchor):
+                    return None
+            self.main_idle_checkpoint = checkpoint
+            return dict(checkpoint)
+        except (OSError, ValueError, TypeError, AttributeError):
+            return None
+
+    def _restore_startup_main_idle(self) -> None:
+        boundary = getattr(self, "startup_idle_boundary", None)
+        if not isinstance(boundary, dict):
+            return
+        self.startup_idle_boundary = None
+        if (boundary.get("session_id") != self.session_id or not self.transcript_path
+                or boundary.get("source") != str(self.transcript_path.resolve())):
+            return
+        self.last_normal_stop = boundary["anchor"]
+        self.completed_turn_epoch = boundary["epoch"]
+        self.dirty = True
+        self.startup_idle_restored = True
+        self._guard_log("main-idle-restored", deadline=self._main_idle_deadline())
+
     def _record_last_session(self, event: str) -> None:
         """Remember the latest session id outside the runtime dir, so a bot that has
         exited can still be resumed by name (nurse-joy) after this dir is removed.
@@ -3632,8 +3745,10 @@ class Supervisor:
             "argv": list(self.argv),
             "event": event,
             "recorded_at": time.time(),
+            "main_idle": getattr(self, "main_idle_checkpoint", None),
         }
-        targets = [self.state_root / f"{self.channel}.last-session.json"]
+        targets = [self.state_root / f"{self.channel}.last-session.json",
+                   self._main_idle_checkpoint_path(self.session_id)]
         if self.herdr.agent:
             targets.append(self.state_root / f"last-session.{self.herdr.agent.replace(' ', '-')}.json")
         for target in targets:
@@ -3962,6 +4077,7 @@ class Supervisor:
             return
         self.transcript_quiescence_deadline = None
         self.transcript_quiescence_at = now()
+        self._capture_main_idle_checkpoint()
         self.last_state_transition = "transcript-quiescent"
         self._guard_log(
             "transcript-quiescent",
@@ -4022,6 +4138,8 @@ class Supervisor:
     ) -> None:
         """Persist a prompt-free transcript classification and gate uncertainty."""
         self.last_transcript_classification = classification
+        if classification == "user-turn":
+            self._invalidate_main_idle_checkpoint()
         fields: dict[str, object] = {
             "classification": classification,
             "action": "gate-blocked" if gate_blocked else "no-cancellation",
@@ -6631,6 +6749,8 @@ class Supervisor:
                 self.transcript_gate_blocked_at = None
                 self.last_transcript_classification = None
             self._set_transcript(message.get("transcript_path"))
+            if first_session:
+                self._restore_startup_main_idle()
             if new_session:
                 self._load_latest_compaction_baseline(require_recent=False)
             self.status = "starting"
@@ -6652,7 +6772,8 @@ class Supervisor:
             # does not repaint the prompt, so the model must be kept too. A
             # wiped model reads `unknown' and refuses every mail wake until
             # the next human turn.
-            self.last_lifecycle_activity = now()
+            self.last_lifecycle_activity = (self.last_normal_stop
+                if self.startup_idle_restored else now())
             self._register_herdr()
             self._guard_log("session-bound")
             self._write_state()
@@ -6732,6 +6853,7 @@ class Supervisor:
             self.transcript_gate_blocked_at = None
             self.last_transcript_classification = None
             self._reset_transcript_cursor()
+            self._capture_main_idle_checkpoint()
             self.cancel("new-normal-turn")
             self._begin_transcript_quiescence()
             return {"ok": True}
@@ -6749,6 +6871,7 @@ class Supervisor:
             # turn (so it blocks compaction) and it cancels any pending
             # refusal re-check of the previous fired timer.
             self.turn_open = True
+            self._invalidate_main_idle_checkpoint()
             self.activity_only_active = False
             self.offline_refusal_recheck_count = 0
             self.offline_refusal_reasons = []
@@ -7105,6 +7228,7 @@ class Supervisor:
             )
         if not human:
             return
+        self._invalidate_main_idle_checkpoint()
         self.mailcortex_input_dirty = True
         if self.hold_timer is not None:
             self.hold_timer.clear()
@@ -7374,13 +7498,20 @@ class Supervisor:
     def run(self) -> int:
         """Run the PTY proxy until Claude exits, then restore and clean up."""
         settings = _compaction_settings_module()
-        if settings is not None and not NATIVE_COMPACTION_FALLBACK:
+        if not NATIVE_COMPACTION_FALLBACK:
             try:
-                settings.startup_compact(self, _offline_compact_module(),
-                                         strategy=OFFLINE_COMPACT_STRATEGY)
-            except Exception as error:  # never block a launch
-                self._guard_log("offline-compact:failed", at="startup",
-                                reason=f"startup:{type(error).__name__}")
+                outcome = (settings.startup_compact(self, _offline_compact_module(),
+                           strategy=OFFLINE_COMPACT_STRATEGY,
+                           idle_seconds=CACHE_WINDOW_COMPACT_SECONDS)
+                           if settings is not None else "preparation-unavailable")
+            except Exception as error:
+                outcome = f"startup:{type(error).__name__}"
+            if outcome not in {"small", "warm", "compacted", "not-applicable"}:
+                self.startup_compaction_error = outcome
+                self._guard_log("offline-compact:startup-blocked", reason=outcome)
+                self._write_state()
+                self.cleanup()
+                return 75
         self.launch()
         master_open = True
         try:
@@ -16256,6 +16387,7 @@ class Harness:
         obj.offline_compact_stage = None
         obj.session_override = None
         obj.state_root = self.state_dir  # D3a: a --settings FILE is verified, never copied here
+        obj.herdr = types.SimpleNamespace(agent=None)  # real Stop now checkpoints private idle evidence
         obj.rearm_count = 0
         obj.offline_compact_retry_count = 0  # D4a
         # Round 7 fixture fields, mirroring Supervisor.__init__.
@@ -22830,18 +22962,22 @@ def _resume_id(argv):
     return None
 
 
-def startup_compact(owner, module, *, strategy) -> str:
+def startup_compact(owner, module, *, strategy, idle_seconds=3300) -> str:
     """Before the first launch, fold a resumed session too large to wake cold.
 
     A fresh supervisor has seen no turn and knows no size, so nothing else would
     compact until a message had already paid for the whole cold context
-    (Telegram 12584, 06 Dec 2026).  No model call.  Whatever goes wrong, argv
-    is left alone and the caller launches as before.
+    (Telegram 12584, 06 Dec 2026). No model call. A failed or unmeasured
+    preparation is a launch refusal, never permission to ingest cold history.
     """
     import datetime, hashlib, shutil, uuid
 
     sid = _resume_id(owner.argv)
-    if module is None or not owner.enabled or not sid or not re.fullmatch(r"[A-Za-z0-9-]{8,64}", sid):
+    if not sid:
+        return "not-applicable"
+    if not re.fullmatch(r"[A-Za-z0-9-]{8,64}", sid) or module is None:
+        return "preparation-unavailable"
+    if not owner.enabled:
         return "not-applicable"
     found = [p for p in owner.compact_projects_dir.glob(f"*/{sid}.jsonl") if p.is_file() and not p.is_symlink()]
     if len(found) != 1:
@@ -22856,12 +22992,14 @@ def startup_compact(owner, module, *, strategy) -> str:
                 for r in records if r.get("uuid") in loaded)
     if chars / owner.offline_compact_chars_per_token <= owner.offline_compact_ceiling:
         return "small"
-    stamps = [r.get("timestamp") for r in records
-              if r.get("type") == "assistant" and (r.get("message") or {}).get("usage") and r.get("timestamp")]
-    if stamps:
-        last = datetime.datetime.fromisoformat(stamps[-1].replace("Z", "+00:00")).timestamp()
-        if time.time() - last < owner.cache_idle_seconds:
-            return "warm"
+    load_boundary = getattr(owner, "_load_main_idle_checkpoint", None)
+    boundary = load_boundary(source, sid) if callable(load_boundary) else None
+    if boundary is None:
+        owner._guard_offline("failed", at="startup", reason="main-idle-continuity-unverified")
+        return "failed"
+    owner.startup_idle_boundary = boundary
+    if time.time() < boundary["anchor"] + idle_seconds:
+        return "warm"
 
     def failed(reason):
         owner._guard_offline("failed", at="startup", reason=reason)
@@ -22873,7 +23011,7 @@ def startup_compact(owner, module, *, strategy) -> str:
     if strategy is None:
         return failed("unknown-strategy")
     if strategy != "index":
-        return "not-applicable"
+        return failed("startup-strategy-unavailable")
 
     workdir = owner._compaction_workdir()
     owner._guard_offline("start", at="startup", source=source.name, workdir=str(workdir))
@@ -22922,6 +23060,8 @@ def startup_compact(owner, module, *, strategy) -> str:
         # A session nobody will resume is never left beside the real one.
         if owner.session_override != new:
             installed.unlink(missing_ok=True)
+    owner.startup_idle_boundary = None
+    owner.main_idle_checkpoint = None
     owner._guard_offline("swap", at="startup", from_session=sid[:8], to_session=new)
     owner.offline_compact_stage = None
     return "compacted"
@@ -23669,7 +23809,7 @@ def main():
  for n in range(60):
   for role in ['user','assistant']:
    uid=str(uuid.uuid4());rows.append({'type':role,'uuid':uid,'parentUuid':parent,'sessionId':sid,'isSidechain':False,'timestamp':datetime.datetime.now(datetime.timezone.utc).isoformat(),'message':{'id':'m'+uid,'role':role,'content':[{'type':'text','text':(('synthetic instruction ' if role=='user' else 'synthetic observation ')+str(n)+' '+('x'*4000 if n<50 else 'tail'))}]}});parent=uid
- (root/'seed.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in rows));fakepath=root/'fake-cli';fakepath.write_text('#!/bin/sh\nexec /usr/bin/python3 '+str(ROOT)+' --fake "$@"\n');fakepath.chmod(0o700)
+ (root/'seed.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in rows));(root/'home/projects/synthetic'/(sid+'.jsonl')).write_text(''.join(json.dumps(r)+'\n' for r in rows[:2]));fakepath=root/'fake-cli';fakepath.write_text('#!/bin/sh\nexec /usr/bin/python3 '+str(ROOT)+' --fake "$@"\n');fakepath.chmod(0o700)
  env={'PATH':'/usr/bin:/bin','HOME':str(root/'home'),'XDG_RUNTIME_DIR':str(root/'r'),'XDG_STATE_HOME':str(root/'state'),'XDG_CONFIG_HOME':str(root/'home/.config'),'LANG':'C.UTF-8','TERM':'xterm-256color','CANARY_ROOT':str(root),'CLAUDE_WARM_TEST':'1','CLAUDE_IDLE_REAL_EXECUTABLE':str(fakepath),'CLAUDE_WARM_DECIDER_MOD':str(root/'missing-mod'),'CLAUDE_PROJECTS_DIR':str(root/'home/projects'),'CLAUDE_IDLE_COMPACT_STATE_DIR':str(root/'compaction'),'CLAUDE_IDLE_COMPACT_DECIDER':'off','CLAUDE_IDLE_COMPACT_MODE':'deterministic','CLAUDE_IDLE_COMPACT_STRATEGY':'index','CLAUDE_IDLE_COMPACT_HARNESS_TOKENS':'1000','CLAUDE_IDLE_COMPACT_FIXED_OVERHEAD_TOKENS':'1000','CLAUDE_IDLE_COMPACT_CEILING_TOKENS':'5000','CLAUDE_IDLE_COMPACT_MIN_TOKENS':'1000','CLAUDE_IDLE_COMPACT_SECONDS':'10000','CLAUDE_WARM_CACHE_WINDOW_COMPACT_SECONDS':str(cap),'CLAUDE_IDLE_CACHE_PROFILE':'long','CLAUDE_IDLE_COMPACT_TRANSCRIPT_QUIESCENCE_SECONDS':'0.2','CLAUDE_IDLE_LIFECYCLE_WAIT_SECONDS':'30','FLEET_CACHE_POLICY_PATH':str(root/'missing-policy')}
  dump(root/'manifest.json',{'root':str(root),'source':str(source),'source_hashes_before':hashes,'cap':cap,'sid':sid,'runner_sha256':digest(ROOT),'started':time.time(),'credentials':'fresh environment allowlist; no inherited provider/auth tokens','source_pin':'active checkout snapshot; hash after must match for acceptance'})
  log=(root/'supervisor-output.log').open('wb');proc=subprocess.Popen(['/usr/bin/python3',str(ROOT),'--driver',str(warm),sid],stdin=subprocess.PIPE,stdout=log,stderr=subprocess.STDOUT,env=env,cwd=root,start_new_session=True)
@@ -23703,3 +23843,105 @@ if __name__=='__main__':
  else:main()
 
 #+end_src
+
+* Same-session main-idle restart regression
+
+#+BEGIN_SRC python :tangle all/.local/share/dotcortex/tests/test-claude-main-idle-restart.py :comments no :shebang "#!/usr/bin/env python3"
+"""Disposable constructor/Stop/checkpoint/restart tests. No native/provider calls."""
+import ast, contextlib, hashlib, importlib.machinery, importlib.util, json, os
+from pathlib import Path
+import subprocess, sys, tempfile, types, unittest, uuid
+from unittest import mock
+ROOT=Path(__file__).resolve().parents[5]
+WARM=ROOT/'all/.local/bin/claude-warm'
+SETTINGS=ROOT/'all/.local/lib/dotcortex/compaction_settings.py'
+MAIL=ROOT/'all/.local/bin/mailcortex_claude.py'
+SID='123e4567-e89b-42d3-a456-426614174000'
+def load(path,name):
+ loader=importlib.machinery.SourceFileLoader(name,str(path));spec=importlib.util.spec_from_loader(name,loader);m=importlib.util.module_from_spec(spec);sys.modules[name]=m;loader.exec_module(m);return m
+
+def seed_previous_owner(warm_path,source,sid):
+ w=load(Path(warm_path),'previous_owner');w.now=lambda:1000.
+ o=w.Supervisor(['--resume',sid],'/bin/false')
+ try:
+  o._handle_event({'kind':'event','channel':o.channel,'event':'session-start','session_id':sid,'transcript_path':source})
+  o._handle_event({'kind':'event','channel':o.channel,'event':'stop','session_id':sid,'transcript_path':source,'stop_hook_active':False})
+ finally:o.cleanup()
+
+class RestartIdle(unittest.TestCase):
+ def setUp(self):
+  self.tmp=tempfile.TemporaryDirectory(prefix='idle-restart-');self.addCleanup(self.tmp.cleanup);self.root=Path(self.tmp.name);(self.root/'run').mkdir();self.project=self.root/'projects/sample';self.project.mkdir(parents=True)
+  self.source=self.project/(SID+'.jsonl');self.rows=[{'type':'user','uuid':'u1','parentUuid':None,'sessionId':SID,'timestamp':'1970-01-01T00:15:00Z','message':{'role':'user','content':[{'type':'text','text':'synthetic request'}]}},{'type':'assistant','uuid':'a1','parentUuid':'u1','sessionId':SID,'timestamp':'1970-01-01T00:15:50Z','message':{'role':'assistant','stop_reason':'end_turn','usage':{'input_tokens':12000},'content':[{'type':'text','text':'x'*40000}]}}]
+  self.write_rows()
+  self.env={'HOME':str(self.root/'home'),'XDG_RUNTIME_DIR':str(self.root/'run'),'XDG_STATE_HOME':str(self.root/'state'),'XDG_CONFIG_HOME':str(self.root/'config'),'CLAUDE_PROJECTS_DIR':str(self.root/'projects'),'CLAUDE_IDLE_COMPACT_CEILING_TOKENS':'5000','CLAUDE_IDLE_COMPACT_HARNESS_TOKENS':'1000','CLAUDE_IDLE_COMPACT_FIXED_OVERHEAD_TOKENS':'1000','CLAUDE_WARM_TEST':'1','HERDR_ENV':'0'}
+  self.patch=mock.patch.dict(os.environ,self.env);self.patch.start();self.addCleanup(self.patch.stop)
+  # The old constructor and real owner Stop run in a separate process. Its
+  # actual PID has exited before the replacement validates the checkpoint.
+  code="import runpy; m=runpy.run_path(%r); m['seed_previous_owner'](%r,%r,%r)"%(str(Path(__file__).resolve()),str(WARM),str(self.source),SID)
+  subprocess.run([sys.executable,'-c',code],env={**os.environ,**self.env},check=True,timeout=15,capture_output=True)
+  self.w=load(WARM,'restart_warm_'+uuid.uuid4().hex);self.w.CACHE_WINDOW_COMPACT_SECONDS=3300;self.clock=2000.;self.w.now=lambda:self.clock
+  self.settings=load(SETTINGS,'restart_settings_'+uuid.uuid4().hex);self.addCleanup(mock.patch.stopall)
+  mock.patch.object(self.settings.time,'time',side_effect=lambda:self.clock).start()
+  self.mail=load(MAIL,'restart_mail_'+uuid.uuid4().hex)
+  self.owner=self.w.Supervisor(['--resume',SID],'/bin/false');self.addCleanup(self.owner.cleanup)
+  self.engine=types.SimpleNamespace(load_records=lambda p:[json.loads(v) for v in p.read_text().splitlines()],parent_chain=lambda rows:[r['uuid'] for r in rows if r.get('uuid')],load_pins=lambda s:[],load_facts=lambda s:[],index_fold=mock.Mock(return_value=types.SimpleNamespace(ok=False,reason='synthetic-refusal',report={})))
+ def write_rows(self):self.source.write_text(''.join(json.dumps(r)+'\n' for r in self.rows))
+ def prepare(self):return self.settings.startup_compact(self.owner,self.engine,strategy='index')
+ def bind_and_ready(self):
+  o=self.owner;o._handle_event({'kind':'event','channel':o.channel,'event':'session-start','session_id':SID,'transcript_path':str(self.source)})
+  o.mailcortex_startup_pending=True;o.mailcortex_startup_idle_at=None;o.screen_state='idle';o.screen_classifier.feed('❯ \r\n'.encode());o._pty_still_owned=lambda:True;o.pid=os.getpid();o._read_snapshot=lambda:({},None)
+  tree=ast.parse(MAIL.read_text());ns={'warm':self.w,'gate_blocked':self.mail.gate_blocked,'pending_terminal':lambda owner:False}
+  for name in ('_mailcortex_classify_screen','_mailcortex_finish_startup'):
+   fn=next(n for n in ast.walk(tree) if isinstance(n,ast.FunctionDef) and n.name==name);exec(compile(ast.Module(body=[fn],type_ignores=[]),str(MAIL),'exec'),ns);setattr(o,name,types.MethodType(ns[name],o))
+  o._mailcortex_finish_startup();return o
+ def checkpoint(self):return self.owner._main_idle_checkpoint_path(SID)
+ def change_checkpoint(self,change):
+  p=self.checkpoint();d=json.loads(p.read_text());change(d);p.write_text(json.dumps(d));p.chmod(0o600)
+ def test_same_session_restart_retains_original_future_deadline(self):
+  self.assertEqual(self.prepare(),'warm');o=self.bind_and_ready();self.assertTrue(o.dirty);self.assertEqual(o.last_normal_stop,1000.);self.assertEqual(o.completed_turn_epoch,1);self.assertEqual(o.timer_deadline,4300.);self.assertEqual(o.status,'idle');self.assertIsNone(self.mail.admission_refusal_reason(o));self.engine.index_fold.assert_not_called()
+  self.clock=4300.;self.assertTrue(o._idle_compaction_pending());self.assertEqual(self.mail.admission_refusal_reason(o),'idle-compaction-due');self.assertEqual(o.timer_deadline,4300.)
+ def test_background_completion_metadata_cannot_slide_restored_deadline(self):
+  self.rows.append({'type':'system','subtype':'stop_hook_summary','sessionId':SID,'timestamp':'1970-01-01T00:30:00Z','hookEventName':'SubagentStop'});self.write_rows();self.assertEqual(self.prepare(),'warm');self.assertEqual(self.bind_and_ready().timer_deadline,4300.)
+ def test_new_main_record_invalidates_previous_idle_epoch(self):
+  self.rows.append({'type':'user','uuid':'u2','parentUuid':'a1','sessionId':SID,'timestamp':'1970-01-01T00:30:00Z','message':{'role':'user','content':'new real turn'}});self.write_rows();self.assertEqual(self.prepare(),'failed')
+ def test_real_human_draft_invalidates_previous_checkpoint(self):
+  self.assertEqual(self.prepare(),'warm');o=self.bind_and_ready();o._record_input_observations(o.input_classifier.feed(b'new human draft'));self.assertIsNone(json.loads(self.checkpoint().read_text())['main_idle'])
+ def test_plain_terminal_exit_cannot_masquerade_as_administrative_intent(self):
+  self.assertEqual(self.prepare(),'warm');o=self.bind_and_ready();o._record_input_observations(o.input_classifier.feed(b'/exit\r'));self.assertIsNone(json.loads(self.checkpoint().read_text())['main_idle'])
+ def test_real_prompt_submission_invalidates_previous_checkpoint(self):
+  self.assertEqual(self.prepare(),'warm');o=self.bind_and_ready();o._handle_event({'kind':'event','channel':o.channel,'event':'user-prompt-submit','session_id':SID});self.assertIsNone(json.loads(self.checkpoint().read_text())['main_idle'])
+ def test_warm_large_without_main_checkpoint_is_blocked(self):
+  self.checkpoint().unlink();self.assertEqual(self.prepare(),'failed');self.engine.index_fold.assert_not_called()
+ def test_other_session_checkpoint_is_not_inherited(self):
+  self.change_checkpoint(lambda d:d['main_idle'].update(session_id=str(uuid.uuid4())));self.assertEqual(self.prepare(),'failed')
+ def test_changed_source_prefix_is_not_trusted(self):
+  self.rows[0]['message']['content'][0]['text']='changed';self.write_rows();self.assertEqual(self.prepare(),'failed')
+ def test_nonfinite_and_future_anchors_refuse(self):
+  p=self.checkpoint();original=p.read_bytes()
+  for value in (float('nan'),float('inf'),3000.,True):
+   with self.subTest(value=value):
+    p.write_bytes(original);self.change_checkpoint(lambda d:d['main_idle'].update(anchor=value));self.assertEqual(self.prepare(),'failed')
+ def test_live_previous_owner_cannot_be_reused(self):
+  self.change_checkpoint(lambda d:d.update(supervisor_pid=os.getpid()));self.assertEqual(self.prepare(),'failed')
+ def test_nonprivate_checkpoint_refuses(self):
+  self.checkpoint().chmod(0o644);self.assertEqual(self.prepare(),'failed')
+ def test_small_history_remains_usable_without_checkpoint(self):
+  self.checkpoint().unlink();self.rows[1]['message']['content'][0]['text']='small';self.write_rows();self.assertEqual(self.prepare(),'small');self.assertIsNone(self.owner.startup_idle_boundary)
+ def test_cold_failure_never_launches_or_admits(self):
+  self.clock=5000.;self.owner._compaction_workdir=lambda:self.root/'work';(self.root/'work').mkdir();self.assertEqual(self.prepare(),'failed');self.owner.launch=mock.Mock(side_effect=AssertionError("native launch attempted"))
+  with mock.patch.object(self.w,'_compaction_settings_module',return_value=self.settings),mock.patch.object(self.w,'_offline_compact_module',return_value=self.engine):self.assertEqual(self.owner.run(),75)
+  self.owner.launch.assert_not_called();self.owner.status='idle';self.assertEqual(self.mail.admission_refusal_reason(self.owner),'startup-preparation-blocked')
+ def test_preparation_exception_never_launches(self):
+  self.owner.launch=mock.Mock(side_effect=AssertionError("native launch attempted"));bad=types.SimpleNamespace(startup_compact=mock.Mock(side_effect=ValueError('synthetic')))
+  with mock.patch.object(self.w,'_compaction_settings_module',return_value=bad):self.assertEqual(self.owner.run(),75)
+  self.owner.launch.assert_not_called()
+ def test_missing_preparation_capability_never_launches_resume(self):
+  self.owner.launch=mock.Mock(side_effect=AssertionError("native launch attempted"))
+  with mock.patch.object(self.w,'_compaction_settings_module',return_value=None):self.assertEqual(self.owner.run(),75)
+  self.owner.launch.assert_not_called()
+ def test_missing_engine_refuses_resume(self):self.assertEqual(self.settings.startup_compact(self.owner,None,strategy='index'),'preparation-unavailable')
+ def test_unsupported_startup_strategy_does_not_force_another_engine(self):
+  self.clock=5000.;self.assertEqual(self.settings.startup_compact(self.owner,self.engine,strategy='page'),'failed');self.engine.index_fold.assert_not_called()
+if __name__=='__main__':unittest.main(verbosity=2)
+
+#+END_SRC
