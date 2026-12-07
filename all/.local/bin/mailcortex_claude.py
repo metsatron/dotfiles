@@ -519,11 +519,93 @@ def wake_failure(owner, ack, stage, reason):
     owner.mailcortex_input_dirty = True
     owner.mailcortex_delivery = dict(request_id=ack["request_id"], status="unknown",
                                     epoch=(getattr(owner, "mailcortex_delivery", None) or {}).get("epoch"),
-                                    stage=stage, reason=reason)
+                                    stage=stage, reason=reason,
+                                    submit_attempted=(getattr(owner, "mailcortex_delivery", None) or {}).get("submit_attempted", True))
     owner.last_state_transition = "mailcortex-submit-failed"
     owner._guard_log("mailcortex-submit-failed", **owner.mailcortex_delivery)
     owner._write_state()
     return dict(ack, status="unknown", reason=reason)
+
+
+# Only synchronous recovery is supported here. These private fields are not a
+# durable batch journal: a crash or lost reply still means delivery_unknown.
+_WAKE_CLOCK_FIELDS = ("status", "turn_open", "activity_only_active", "timer_deadline",
+                      "timer_kind", "last_lifecycle_activity")
+_WAKE_PROVENANCE_FIELDS = ("completed_turn_epoch", "last_normal_stop", "last_local_input",
+                          "last_local_input_classification", "transcript_activity_at",
+                          "last_transcript_turn_at", "dirty", "mailcortex_input_dirty")
+
+
+def wake_preclaim(owner):
+    """Capture only an owner-validated, quiet source before claiming a wake."""
+    identity = getattr(owner, "_restart_source_identity", None)
+    if not callable(identity):
+        return None
+    source = identity()
+    if source is None:
+        return None
+    child = (owner.pid, process_start_time(owner.pid))
+    return {"source": source, "child": child,
+            "clock": {key: getattr(owner, key) for key in _WAKE_CLOCK_FIELDS},
+            "provenance": {key: getattr(owner, key) for key in _WAKE_PROVENANCE_FIELDS}}
+
+
+def wake_rollback(owner, request, ack, warm, prior, claimed_generation, claimed_activity):
+    """Cancel one exact unsubmitted draft, or leave the attempt unknown.
+
+    No prefix matching, stdin exemption, forced signals or orphan recovery.
+    The caller holds the input lock throughout cancellation and acknowledgement.
+    """
+    if prior is None or owner.mailcortex_delivery.get("submit_attempted") is not False:
+        return None
+
+    def unchanged():
+        return (not wake_submit_unsafe(owner, request["owner"])
+                and owner._pty_still_owned()
+                and owner.turn_open and not owner.activity_only_active
+                and owner.timer_generation == claimed_generation
+                and owner.timer_deadline is None and owner.timer_kind is None
+                and owner.last_lifecycle_activity == claimed_activity
+                and all(getattr(owner, key) == value for key, value in prior["provenance"].items())
+                and (owner.pid, process_start_time(owner.pid)) == prior["child"]
+                and owner._restart_source_identity() == prior["source"])
+
+    # Process queued telemetry with the existing bounded owner drain. Real
+    # lifecycle/main changes alter provenance and veto restoration; human stdin
+    # is never consumed or forwarded by this drain.
+    owner._drain_compaction_events()
+    with owner._mailcortex_barrier():
+        owner._mailcortex_refresh_screen()
+        owner._record_transcript_activity()
+        if not unchanged() or not wake_prompt_matches(owner.screen_classifier, request["text"]) or pending_terminal(owner):
+            return None
+        # Re-read after source hashing. A full attributed match is mandatory.
+        owner._mailcortex_refresh_screen()
+        if not unchanged() or not wake_prompt_matches(owner.screen_classifier, request["text"]) or pending_terminal(owner):
+            return None
+        warm.write_all(owner.master_fd, b"\x03")
+    if not wake_wait_screen(owner, None):
+        return None
+    owner._drain_compaction_events()
+    with owner._mailcortex_barrier():
+        owner._mailcortex_refresh_screen()
+        owner._record_transcript_activity()
+        if not unchanged() or not wake_prompt_matches(owner.screen_classifier, None) or pending_terminal(owner):
+            return None
+        owner._mailcortex_refresh_screen()
+        if not unchanged() or not wake_prompt_matches(owner.screen_classifier, None) or pending_terminal(owner):
+            return None
+        for key, value in prior["clock"].items():
+            setattr(owner, key, value)
+        # Preserve the original absolute deadline, even when already overdue.
+        # Never reuse the preclaim generation or turn this into now + 3300.
+        owner.timer_generation += 1
+        owner.mailcortex_delivery = dict(request_id=ack["request_id"], status="busy",
+            epoch=owner.completed_turn_epoch, stage="rolled-back", submit_attempted=False)
+        owner.last_state_transition = "mailcortex-pre-submit-rollback"
+    owner._guard_log("mailcortex-pre-submit-rollback", **owner.mailcortex_delivery)
+    owner._write_state()
+    return dict(ack, status="busy", reason="unsubmitted-wake-rolled-back")
 
 
 def owner_control(owner, request, warm):
@@ -558,7 +640,20 @@ def owner_control(owner, request, warm):
         if operation == "mailcortex-status":
             return dict(ack, status="idle")
         claimed = False
+        prior = None
+        claimed_generation = None
+        claimed_activity = None
         stage = "text"
+        def failed(reason):
+            if claimed and not owner.mailcortex_delivery.get("submit_attempted", True):
+                try:
+                    rollback = wake_rollback(owner, request, ack, warm, prior,
+                                             claimed_generation, claimed_activity)
+                    if rollback is not None:
+                        return rollback
+                except (OSError, ValueError, AttributeError, RuntimeError, TypeError):
+                    pass
+            return wake_failure(owner, ack, stage, reason)
         try:
             # A mutex alone cannot stop the child producing a permission screen.
             # Obtain a kernel-acknowledged pause of the child's process tree first.
@@ -570,6 +665,12 @@ def owner_control(owner, request, warm):
                     return dict(ack, status="unavailable")
                 if admission_busy(owner) or pending_terminal(owner):
                     return dict(ack, status="busy")
+                # Source capture may fail conservatively without changing ordinary
+                # admission. Missing proof disables rollback, never relaxes it.
+                try:
+                    prior = wake_preclaim(owner)
+                except (OSError, ValueError, AttributeError, RuntimeError, TypeError):
+                    prior = None
                 # Claim in memory. No state-file I/O or callbacks between the last
                 # screen/input re-read and the write. The paused child cannot redraw;
                 # human bytes remain in the parent terminal until the lease ends.
@@ -587,34 +688,46 @@ def owner_control(owner, request, warm):
                 owner.timer_kind = None
                 owner.timer_generation += 1
                 owner.last_lifecycle_activity = warm.now()
+                claimed_generation = owner.timer_generation
+                claimed_activity = owner.last_lifecycle_activity
                 owner.last_state_transition = "mailcortex-admitted"
                 claimed = True
                 owner.mailcortex_delivery = dict(request_id=ack["request_id"], status="pending", stage=stage,
-                                                 epoch=owner.completed_turn_epoch)
+                                                 epoch=owner.completed_turn_epoch, submit_attempted=False)
                 warm.write_all(owner.master_fd, request["text"].encode("ascii"))
             # The guardian resumes the child; the owner lock remains held.
             stage = "render"
             if not wake_wait_screen(owner, request["text"]):
-                return wake_failure(owner, ack, stage, "draft-not-observed")
+                return failed("draft-not-observed")
             stage = "submit"
+            submit_refusal = None
             with owner._mailcortex_barrier():
                 owner._mailcortex_refresh_screen()
                 owner._record_transcript_activity()
                 if wake_submit_unsafe(owner, request["owner"]):
-                    return wake_failure(owner, ack, stage, "submit-guard-changed")
-                # Final read under the acknowledged pause, then no callbacks
-                # or state-file I/O before the standalone submit keystroke.
-                owner._mailcortex_refresh_screen()
-                if (not wake_prompt_matches(owner.screen_classifier, request["text"])
-                        or wake_submit_unsafe(owner, request["owner"])):
-                    return wake_failure(owner, ack, stage, "draft-or-input-changed")
-                warm.write_all(owner.master_fd, b"\r")
+                    submit_refusal = "submit-guard-changed"
+                else:
+                    # Final read under the acknowledged pause, then no callbacks
+                    # or state-file I/O before the standalone submit keystroke.
+                    owner._mailcortex_refresh_screen()
+                    if (not wake_prompt_matches(owner.screen_classifier, request["text"])
+                            or wake_submit_unsafe(owner, request["owner"])):
+                        submit_refusal = "draft-or-input-changed"
+                    else:
+                        # An exception can follow successful delivery of Enter.
+                        # Record intent BEFORE the syscall; never enable replay.
+                        owner.mailcortex_delivery["submit_attempted"] = True
+                        warm.write_all(owner.master_fd, b"\r")
+            # Cancellation obtains its own acknowledged barrier only after
+            # the submit guardian has released; never nest two child pauses.
+            if submit_refusal is not None:
+                return failed(submit_refusal)
             stage = "observe"
             if not wake_wait_screen(owner, None):
-                return wake_failure(owner, ack, stage, "submission-not-observed")
+                return failed("submission-not-observed")
         except (OSError, ValueError, AttributeError, RuntimeError, TypeError):
             if claimed:
-                return wake_failure(owner, ack, stage, "pty-or-barrier-failed")
+                return failed("pty-or-barrier-failed")
             return dict(ack, status="unavailable")
         owner.mailcortex_delivery = dict(request_id=ack["request_id"], status="accepted", stage=stage)
         owner._guard_log("mailcortex-admitted")
