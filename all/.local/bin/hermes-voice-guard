@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Hermes post_llm_call voice guard (source-owned copy).
+
+Executes the portable adapter at ``$HERMES_HOME/agent-hooks/hermes_voice.py``
+with the interpreter that is actually running (no 3.13 placeholder), so the
+native gateway bootstrap (CPython 3.14) and a 3.13 shell both work.
+
+The adapter honours the same sentinels:
+
+  ~/.hermes/hermes-voice.off      -> no voice at all
+  ~/.hermes/hermes-voice.speaker  -> Lane B (S24 phone speaker); required
+
+This guard expires ``hermes-voice.off`` after MAX_MUTE_HOURS and logs every
+decision to ``audio_cache/hermes-voice/voice-guard.log``.  A stale mute is how
+the voice lane went silent from 2026-11-19 to 2026-11-22.
+
+Expiry is ownership-gated, exactly as in the adapter: ``os.lstat`` on the mute,
+zero-byte regular file only, same effective uid, older than MAX_MUTE_HOURS, and
+the ``.expired-*`` archive target must not already exist.  A symlink (including
+a dangling one), a non-empty file or a foreign-owned file is honoured and is
+never renamed.
+
+Remove this file from the hook chain to restore the previous behaviour exactly.
+"""
+from __future__ import annotations
+
+import os
+import stat
+import sys
+import time
+from pathlib import Path
+
+HERMES = Path(
+    os.environ.get("HERMES_HOME") or os.environ.get("HERMES_DIR") or (Path.home() / ".hermes")
+).expanduser()
+OFF = HERMES / "hermes-voice.off"
+REAL = Path(os.environ.get("HERMES_VOICE_REAL") or (HERMES / "agent-hooks" / "hermes_voice.py"))
+LOG = HERMES / "audio_cache" / "hermes-voice" / "voice-guard.log"
+MAX_MUTE_HOURS = float(os.environ.get("HERMES_VOICE_MAX_MUTE_HOURS", "6"))
+
+
+def log(msg: str) -> None:
+    try:
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        with LOG.open("a") as fh:
+            fh.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {msg}\n")
+    except OSError:
+        pass
+
+
+def mute_expirable(off: Path, max_hours: float | None = None, euid: int | None = None) -> tuple[bool, str]:
+    """Decide whether OFF is an owned, stale, empty regular-file mute."""
+    limit = MAX_MUTE_HOURS if max_hours is None else max_hours
+    owner = os.geteuid() if euid is None else euid
+    try:
+        info = os.lstat(off)
+    except OSError:
+        return False, "absent"
+    if stat.S_ISLNK(info.st_mode):
+        return False, "symlink"
+    if not stat.S_ISREG(info.st_mode):
+        return False, "not-regular-file"
+    if info.st_uid != owner:
+        return False, "foreign-owner"
+    if info.st_size != 0:
+        return False, "non-empty"
+    age_h = (time.time() - info.st_mtime) / 3600.0
+    reason = f"age={age_h:.1f}h"
+    if age_h < limit:
+        return False, reason
+    return True, reason
+
+
+def expire_stale_mute() -> None:
+    expirable, reason = mute_expirable(OFF)
+    if not expirable:
+        log(f"GUARD mute honoured reason={reason}")
+        return
+    stamp = time.strftime("%Y%m%dT%H%M%S", time.localtime(os.lstat(OFF).st_mtime))
+    target = OFF.with_name(f"{OFF.name}.expired-{stamp}")
+    if os.path.lexists(target):
+        log(f"GUARD expire-skip archive-collision target={target.name}; mute honoured")
+        return
+    try:
+        os.replace(OFF, target)
+    except OSError as exc:
+        log(f"GUARD expire-failed {exc}")
+        return
+    log(f"GUARD expired hermes-voice.off after {reason} (>{MAX_MUTE_HOURS:g}h) -> {target.name}")
+
+
+def main() -> int:
+    if os.path.lexists(OFF):
+        expire_stale_mute()
+    if not REAL.is_file():
+        log(f"GUARD missing real hook at {REAL}")
+        print(f"hermes-voice-guard: adapter missing at {REAL}", file=sys.stderr)
+        return 1
+    try:
+        os.execv(sys.executable, [sys.executable, str(REAL)])
+    except OSError as exc:
+        log(f"GUARD exec-failed {exc}")
+        print(f"hermes-voice-guard: exec failed: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
