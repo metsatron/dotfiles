@@ -29,7 +29,7 @@ import uuid
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
-from email.utils import format_datetime
+from email.utils import format_datetime, parseaddr
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -2692,7 +2692,62 @@ def stale_lane_event(seat: str, record: dict, stale: list[tuple[float, str]], re
     }
 
 
-def closure_report(seat: str, record: dict, now: float) -> dict:
+def mail_headers(path: Path) -> dict:
+    """The header facts reply matching needs, from one delivered mail."""
+    message = BytesParser(policy=policy.default).parsebytes(path.read_bytes(), headersonly=True)
+    return {"from": parseaddr(str(message.get("From", "")))[1].strip().lower(),
+            "refs": set(re.findall(r"<[^<>\s]+>",
+                                   f"{message.get('In-Reply-To', '')} {message.get('References', '')}")),
+            "subject": " ".join(str(message.get("Subject", "")).split())}
+
+
+def bare_subject(subject: str) -> str:
+    return re.sub(r"^(?:re:\s*)+", "", subject, flags=re.IGNORECASE).strip().lower()
+
+
+def delivered_mail(address: str, cache: dict) -> list:
+    """(mtime, headers) for every mail delivered to one address, read once per pass."""
+    if address not in cache:
+        found = cache[address] = []
+        try:
+            mailbox = MAILCORTEX.require_maildir(address)
+            paths = [path for sub in ("new", "cur") for path in (mailbox / sub).iterdir()]
+        except Exception:
+            # An asker with no readable mailbox cannot show an answer; the mail stays counted.
+            return found
+        for path in paths:
+            if path.name.startswith(".") or path.is_symlink() or not path.is_file():
+                continue
+            try:
+                found.append((path.stat().st_mtime, mail_headers(path)))
+            except Exception:
+                continue
+    return cache[address]
+
+
+def answered_by_mail(seat: str, path: Path, mid: str, mtime: float, cache: dict) -> bool:
+    """True when the seat answered with an ordinary mail, which leaves no mark on the receipt.
+
+    Either the seat's mail back to the asker names this Message-ID, or it is a later "Re:" of
+    the same subject. A later mail about something else proves nothing.
+    """
+    try:
+        asked = mail_headers(path)
+    except Exception:
+        return False
+    wanted = bare_subject(asked["subject"])
+    for when, reply in delivered_mail(asked["from"], cache):
+        if reply["from"].split("@")[0].split("+")[-1] != seat.lower():
+            continue
+        if mid in reply["refs"]:
+            return True
+        if (wanted and when >= mtime and reply["subject"].lower().startswith("re:")
+                and bare_subject(reply["subject"]) == wanted):
+            return True
+    return False
+
+
+def closure_report(seat: str, record: dict, now: float, cache: dict | None = None) -> dict:
     """Mail older than CLOSURE_AFTER_SECONDS with no terminal handling receipt.
 
     Counts `new/` and `cur/`: a receipt moves mail to `cur/`, so a message a seat read and
@@ -2703,6 +2758,7 @@ def closure_report(seat: str, record: dict, now: float) -> dict:
     report = {"unclosed": 0, "expired_with_reply": 0, "expired_without_reply": 0,
               "legacy_expired": 0, "handled": 0, "completed_without_reply": 0,
               "completed_reply_expected_missing": 0, "oldest": 0.0, "oldest_reply": 0.0, "ids": []}
+    cache = {} if cache is None else cache
     mailbox = MAILCORTEX.mail_root() / record["mailbox"]
     for sub in ("new", "cur"):
         try:
@@ -2751,11 +2807,13 @@ def closure_report(seat: str, record: dict, now: float) -> dict:
                                 and str((receipt or {}).get("reply_body") or "").strip() != "")
                     if answered:
                         report["handled"] += 1
-                    elif reply_expected(path):
+                    elif not reply_expected(path):
+                        report["completed_without_reply"] += 1
+                    elif answered_by_mail(seat, path, mid, mtime, cache):
+                        report["handled"] += 1
+                    else:
                         report["completed_reply_expected_missing"] += 1
                         report["oldest_reply"] = max(report["oldest_reply"], now - mtime)
-                    else:
-                        report["completed_without_reply"] += 1
                 continue
             report["unclosed"] += 1
             report["oldest"] = max(report["oldest"], now - mtime)
@@ -2807,24 +2865,30 @@ def closure_event(seat: str, record: dict, report: dict, revision: int, now: flo
     }
 
 
-def reply_expected_event(seat: str, record: dict, report: dict, revision: int, now: float) -> dict:
-    """Incident for completed mail explicitly marked as requiring an answer.
+def reply_digest_event(missing: dict, record: dict, revision: int, now: float) -> dict:
+    """One incident for every seat's completed mail that asked for an answer and shows none.
 
-    The flag is set by whoever posts the message, so inside the trusted local lane it is an
-    assertion about the work. A writer outside that boundary could raise alarms on demand;
-    the lane's delivery rules, not this check, bound who may write into a mailbox.
+    `missing` maps seat -> (count, oldest age in seconds). The flag is set by whoever posts the
+    message, so inside the trusted local lane it is an assertion about the work. A writer outside
+    that boundary could raise alarms on demand; the lane's delivery rules, not this check, bound
+    who may write into a mailbox.
     """
     observed = datetime.fromtimestamp(now, timezone.utc).isoformat()
-    oldest_hours = int(report["oldest_reply"] // 3600)
-    condition = hashlib.sha256(json.dumps([seat, reply_alarmable(report)]).encode()).hexdigest()
-    incident = "mail-reply-" + hashlib.sha256(seat.encode()).hexdigest()[:32]
+    total = sum(count for count, _ in missing.values())
+    oldest_hours = int(max(age for _, age in missing.values()) // 3600)
+    ranked = sorted(missing.items(), key=lambda item: (-item[1][0], item[0]))
+    named = ", ".join(f"{seat} {count}" for seat, (count, _) in ranked[:5])
+    if len(ranked) > 5:
+        named += f", {len(ranked) - 5} more seats"
+    condition = hashlib.sha256(json.dumps(sorted((seat, count) for seat, (count, _) in missing.items())).encode()).hexdigest()
+    incident = "mail-reply-" + hashlib.sha256(("fleet:" + record["host"]).encode()).hexdigest()[:32]
     return {"schema": "timeark.fleet-incident.v1", "event_id": f"{incident}-{revision}-{condition[:16]}",
         "kind": "mail_reply_expected_missing", "occurred_at": observed, "observed_at": observed,
-        "identity": {"host": record["host"], "owner": "metsatron", "agent": seat, "account": "mailcortex",
-                     "provider": record["harness"], "endpoint": "mailcortex:" + record["mailbox"],
+        "identity": {"host": record["host"], "owner": "metsatron", "agent": "fleet", "account": "mailcortex",
+                     "provider": "mailcortex", "endpoint": "mailcortex:fleet",
                      "model": "not-applicable", "auth_scope": "seat"}, "incident_id": incident,
         "state_revision": revision, "evidence": {"basis": "mailbox_receipts", "source_ref": "mailcortex:seat-watcher", "sha256": condition},
-        "summary": (f"{report['completed_reply_expected_missing']} mail(s) marked reply-expected were closed without a delivered reply; oldest {oldest_hours}h; transport {record['transport']}")[:180],
+        "summary": (f"{total} mail(s) marked reply-expected closed with no reply found: {named}; oldest {oldest_hours}h")[:180],
         "severity": "warning"}
 
 
@@ -3175,6 +3239,7 @@ def check_stale_lanes(registry: dict, now: float, notify=herald_notify) -> list[
         return []
     alerted = []
     seats = {}
+    missing, host_record, mail_cache = {}, None, {}
     for seat, record in registry["seats"].items():
         if record.get("parked"):
             continue
@@ -3201,7 +3266,7 @@ def check_stale_lanes(registry: dict, now: float, notify=herald_notify) -> list[
         # Closure is a separate question from delivery: this mail reached the seat and was
         # never handled. It gets its own episode state so a closure alert cannot be suppressed
         # by a lane-stale alert that was sent a minute earlier.
-        closure = closure_report(seat, record, now)
+        closure = closure_report(seat, record, now, mail_cache)
         entry["legacy"] = closure.pop("legacy_expired", 0)
         pending = closure_alarmable(closure)
         if not pending: entry.pop("closure", None)
@@ -3216,19 +3281,9 @@ def check_stale_lanes(registry: dict, now: float, notify=herald_notify) -> list[
                 else:
                     entry["closure"] = dict(prior_closure, revision=revision)
                     print(f"watcher: seat={seat}: closure alert not delivered; will retry", file=sys.stderr)
-        reply_pending = reply_alarmable(closure)
-        if not reply_pending: entry.pop("reply", None)
-        if reply_pending:
-            prior_reply = entry.get("reply") if isinstance(entry.get("reply"), dict) else {}
-            due = (prior_reply.get("count") != reply_pending or now - float(prior_reply.get("alerted_at", 0) or 0) >= STALE_REALERT_SECONDS)
-            if due:
-                revision = int(prior_reply.get("revision", 0) or 0) + 1
-                if notify(reply_expected_event(seat, record, closure, revision, now)):
-                    entry["reply"] = {"count": reply_pending, "revision": revision, "alerted_at": now}
-                    if seat not in alerted: alerted.append(seat)
-                else:
-                    entry["reply"] = dict(prior_reply, revision=revision)
-                    print(f"watcher: seat={seat}: reply-expectation alert not delivered; will retry", file=sys.stderr)
+        entry.pop("reply", None)
+        if reply_alarmable(closure):
+            missing[seat], host_record = (reply_alarmable(closure), closure["oldest_reply"]), record
         seats[seat] = entry
     legacy_total = sum(int(entry.get("legacy", 0) or 0) for entry in seats.values())
     if legacy_total and state.get("legacy_reported") != legacy_total:
@@ -3236,7 +3291,18 @@ def check_stale_lanes(registry: dict, now: float, notify=herald_notify) -> list[
               "closure alarms (the 2026-12-02 settlement batch); reported once, not per seat",
               file=sys.stderr)
         state["legacy_reported"] = legacy_total
-    state = {"checked_at": now, "seats": seats, "legacy_reported": state.get("legacy_reported")}
+    # One summary for all seats, at most once a day: a count that creeps up by one is not news.
+    digest = state.get("reply_digest") if isinstance(state.get("reply_digest"), dict) else {}
+    if missing and now - float(digest.get("alerted_at", 0) or 0) >= STALE_REALERT_SECONDS:
+        revision = int(digest.get("revision", 0) or 0) + 1
+        if notify(reply_digest_event(missing, host_record, revision, now)):
+            digest = {"revision": revision, "alerted_at": now}
+            alerted.extend(seat for seat in missing if seat not in alerted)
+        else:
+            digest = dict(digest, revision=revision)
+            print("watcher: reply-expectation summary not delivered; will retry", file=sys.stderr)
+    state = {"checked_at": now, "seats": seats, "legacy_reported": state.get("legacy_reported"),
+             "reply_digest": digest}
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + ".tmp")
