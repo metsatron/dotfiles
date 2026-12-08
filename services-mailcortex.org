@@ -1252,6 +1252,104 @@ def recipient_has_transport(address: str) -> bool:
     return address.rsplit("@", 1)[0] in registered_seats()
 
 
+AUTHORITY_RULING_RE = re.compile(r"\bR-\d{4}\b")
+AUTHORITY_CLAIM_RE = re.compile(
+    r"(?i)\b(?:operator\s+ruling|operator_requirement|sovereign\s+ruling|"
+    r"operator\s+(?:approved|ordered|instructed|mandated|requested))\b"
+)
+AUTHORITY_QUOTE_RE = re.compile(r"(?im)^\s*OPERATOR-QUOTE\s*:\s*(.+?)\s*$")
+AUTHORITY_REF_RE = re.compile(
+    r"(?im)^\s*(?:AUTHORITY-REF|OPERATOR-SOURCE|SIGN-OFF-REF)\s*:\s*(.+?)\s*$"
+)
+AUTHORITY_BUILD_RE = re.compile(
+    r"(?i)\b(?:unit:|what to build|build queued|ready to land|landing request|please land)\b"
+)
+AUTHORITY_PLACEHOLDER_QUOTES = {"", "none", "n/a", "na", "tbd", "null", "-", "—"}
+
+
+def _norm_authority_ws(text: str) -> str:
+    return re.sub(r"\s+", " ", text.strip().strip('"\'“”‘’')).strip().lower()
+
+
+def _load_operator_rulings() -> dict[str, dict] | None:
+    env_path = os.environ.get("MAILCORTEX_RULINGS_PATH", "").strip()
+    candidates = [Path(env_path)] if env_path else [
+        Path.home() / "HelmCortex" / "ROOTS" / "JSON" / "operator-rulings.json",
+        Path.home() / "mnt" / "x230" / "HelmCortex" / "ROOTS" / "JSON" / "operator-rulings.json",
+    ]
+    for path in candidates:
+        if path.is_file():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                return {
+                    str(item["id"]): item
+                    for item in data.get("rulings", [])
+                    if isinstance(item, dict) and item.get("id")
+                }
+            except Exception:
+                return None
+    return None
+
+
+def _enforce_authority_provenance(subject: str, body: str) -> None:
+    """Reject outbound mail that cites an operator ruling or claims operator
+    authority without a verbatim OPERATOR-QUOTE and a checkable source pointer.
+    """
+    if os.environ.get("MAILCORTEX_AUTHORITY_GATE", "on").strip().lower() == "off":
+        return
+    text = f"{subject}\n{body}"
+    ruling_ids = sorted(set(AUTHORITY_RULING_RE.findall(text)))
+    quote_match = AUTHORITY_QUOTE_RE.search(text)
+    ref_match = AUTHORITY_REF_RE.search(text)
+    requires_proof = bool(ruling_ids) or bool(AUTHORITY_CLAIM_RE.search(text)) or bool(quote_match)
+    if not requires_proof:
+        return
+
+    quote = quote_match.group(1).strip() if quote_match else ""
+    ref = ref_match.group(1).strip() if ref_match else ""
+    errors: list[str] = []
+
+    if quote.lower() in AUTHORITY_PLACEHOLDER_QUOTES:
+        errors.append(
+            "AUTH-001: missing verbatim OPERATOR-QUOTE (never 'none' or empty)"
+        )
+    if re.search(r"summary of his words,\s*not verbatim", text, re.I) and (
+        "what it means for the code" in text.lower()
+        or "operator ruling" in text.lower()
+        or bool(AUTHORITY_BUILD_RE.search(text))
+    ):
+        errors.append(
+            "AUTH-002: non-verbatim paraphrase promoted into build/ruling requirement"
+        )
+    if not ruling_ids and not ref:
+        errors.append(
+            "AUTH-004: missing checkable pointer (cite R-XXXX or add AUTHORITY-REF: <path>)"
+        )
+
+    if ruling_ids and quote.lower() not in AUTHORITY_PLACEHOLDER_QUOTES:
+        rulings = _load_operator_rulings()
+        if rulings is not None:
+            matched_quote = False
+            for rid in ruling_ids:
+                entry = rulings.get(rid)
+                if entry is None:
+                    errors.append(f"AUTH-005: cited ruling {rid} not found in operator-rulings.json")
+                    continue
+                rec_q = _norm_authority_ws(str(entry.get("quote", "")))
+                sup_q = _norm_authority_ws(quote)
+                if sup_q and rec_q and (sup_q in rec_q or rec_q in sup_q):
+                    matched_quote = True
+            if any(rid in rulings for rid in ruling_ids) and not matched_quote:
+                errors.append(
+                    f"AUTH-006: OPERATOR-QUOTE does not match verbatim quote for {', '.join(ruling_ids)}"
+                )
+
+    if errors:
+        raise MailCortexError(
+            "authority provenance gate rejected send: " + "; ".join(errors)
+        )
+
+
 def deliver(args: argparse.Namespace) -> int:
     target = require_maildir(args.to)
     if (not args.recipient_local_only and not recipient_has_transport(args.to)):
@@ -1275,6 +1373,8 @@ def deliver(args: argparse.Namespace) -> int:
         body = args.body
     else:
         body = Path(args.body_file).read_text(encoding="utf-8")
+
+    _enforce_authority_provenance(args.subject, body)
 
     message = EmailMessage(policy=policy.SMTP)
     message["Date"] = format_datetime(datetime.now().astimezone())
