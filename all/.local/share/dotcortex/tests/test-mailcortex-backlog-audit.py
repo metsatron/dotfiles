@@ -186,8 +186,28 @@ class BacklogAudit(unittest.TestCase):
             self.assertTrue(set(old) <= audited)
             self.assertEqual(len(self.sent), w.BACKLOG_AUDIT_MAX_ATTEMPTS)  # no fourth audit
             self.assertEqual(len(alarms), 1)                                # no second alarm
+            # the alarm tells its reader how to end the hold (Bunta, review of 5ce06dec6)
+            self.assertIn("backlog-audit/ecco.json", alarms[0]["summary"])
+            # the documented reset: move the state file aside, and the next scan sends one fresh audit
+            w.backlog_audit_path("ecco").rename(w.backlog_audit_path("ecco").with_suffix(".json.reset"))
+            audit_mid, _ = w.backlog_audit_gate("ecco", self.record, self.mailbox, now=later + 1)
+            self.assertIsNotNone(audit_mid)
+            self.assertEqual(len(self.sent), w.BACKLOG_AUDIT_MAX_ATTEMPTS + 1)
         finally:
             w.herald_notify = saved
+
+    def test_the_reset_clause_survives_the_summary_cap_for_a_long_seat_name(self):
+        seat = "s" * 60
+        state = {"attempt": 3, "outcome": "wake_lost", "snapshot": ["m"] * 9999, "audit_mid": "x"}
+        events = []
+        saved = w.herald_notify
+        w.herald_notify = lambda event: events.append(event) or True
+        try:
+            w.backlog_audit_alarm(seat, self.record, state, now=1e9)
+        finally:
+            w.herald_notify = saved
+        self.assertLessEqual(len(events[0]["summary"]), 180)
+        self.assertIn(f"backlog-audit/{seat}.json", events[0]["summary"])
 
     def test_an_undelivered_exhaustion_alarm_is_retried(self):
         for name in ("a", "b", "c"):
