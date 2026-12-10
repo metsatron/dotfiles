@@ -2160,9 +2160,21 @@ def requeue_with_attempts(seat: str, mid: str, reason: str, old: dict | None, no
 # itself: mail that arrived after the snapshot wakes normally, and the audited mail is not
 # re-offered one by one.  A stalled audit ends after BACKLOG_AUDIT_MAX_SECONDS and normal
 # wakes resume.  claude-ssh seats keep their own batch path and are not gated here.
+# An audit that failed (timed out, or its wake was lost) did not account for the backlog,
+# so its snapshot is held only for BACKLOG_AUDIT_RETRY_SECONDS; then the gate re-evaluates
+# and, if the backlog is still there, sends ONE fresh audit request.  Without this a failed
+# audit froze the snapshot forever (Ecco, 2026-12-06: 637 mails never offered again).
 BACKLOG_AUDIT_COUNT = int(os.environ.get("MAILCORTEX_BACKLOG_AUDIT_COUNT", "20"))
 BACKLOG_AUDIT_AGE_SECONDS = float(os.environ.get("MAILCORTEX_BACKLOG_AUDIT_AGE_SECONDS", str(48 * 3600)))
 BACKLOG_AUDIT_MAX_SECONDS = float(os.environ.get("MAILCORTEX_BACKLOG_AUDIT_MAX_SECONDS", str(24 * 3600)))
+BACKLOG_AUDIT_RETRY_SECONDS = float(os.environ.get("MAILCORTEX_BACKLOG_AUDIT_RETRY_SECONDS", str(3600)))
+BACKLOG_AUDIT_FAILED_OUTCOMES = ("timed_out", "wake_lost")
+# Metsatron, Telegram 15085 (R-0113): retry after 1 h, stop after 3 attempts and alert.
+# Once exhausted the snapshot stays held and nothing clears it on its own.  Reset, after the
+# seat is fixed and only by Metsatron or whoever he asks: on the watcher's host, move aside
+# $MAILCORTEX_RUNTIME/backlog-audit/<seat>.json (default ~/.local/state/mailcortex); the next
+# scan re-evaluates and, if the backlog is still there, sends one fresh audit request.
+BACKLOG_AUDIT_MAX_ATTEMPTS = int(os.environ.get("MAILCORTEX_BACKLOG_AUDIT_MAX_ATTEMPTS", "3"))
 BACKLOG_AUDIT_SUBJECT = "[backlog-audit] Audit your whole mailbox in one pass"
 
 
@@ -2227,10 +2239,46 @@ def backlog_audit_request_body(seat: str, count: int, oldest_hours: float) -> st
         "mail newer than this audit then wakes you normally.\n")
 
 
+def backlog_audit_alarm(seat: str, record: dict, state: dict, now: float) -> bool:
+    """One timeark.fleet-incident.v1 when a seat's backlog audits are exhausted."""
+    observed = datetime.fromtimestamp(now, timezone.utc).isoformat()
+    incident = "mail-backlog-" + hashlib.sha256(seat.encode()).hexdigest()[:32]
+    condition = hashlib.sha256(json.dumps([seat, state.get("audit_mid")]).encode()).hexdigest()
+    event = {
+        "schema": "timeark.fleet-incident.v1",
+        "event_id": f"{incident}-{condition[:16]}",
+        "kind": "mail_backlog_audit_exhausted",
+        "occurred_at": observed,
+        "observed_at": observed,
+        "identity": {"host": record.get("host", "unknown"), "owner": "metsatron", "agent": seat,
+                     "account": "mailcortex", "provider": record.get("harness", "unknown"),
+                     "endpoint": "mailcortex:" + str(record.get("mailbox", "")),
+                     "model": "not-applicable", "auth_scope": "seat"},
+        "incident_id": incident,
+        "state_revision": 1,
+        "evidence": {"basis": "backlog_audit_state",
+                     "source_ref": f"mailcortex:backlog-audit:{seat}", "sha256": condition},
+        # The reset clause comes first so the 180-character cap can never cut it off.
+        "summary": ("Backlog audits exhausted; after fixing the seat move aside "
+                    f"mailcortex state backlog-audit/{seat}.json to resume. "
+                    f"{int(state.get('attempt', 1))} failed (last {state.get('outcome')}), "
+                    f"{len(state.get('snapshot', []))} mails held")[:180],
+        "severity": "warning",
+    }
+    try:
+        accepted = bool(herald_notify(event))
+    except Exception:  # an alarm must never stop the wake loop
+        accepted = False
+    print(f"mailcortex-seat-watcher: backlog audit attempts exhausted for {seat}; alarm "
+          f"{'raised' if accepted else 'NOT delivered, will retry'}", file=sys.stderr)
+    return accepted
+
+
 def backlog_audit_gate(seat: str, record: dict, mailbox: Path, now: float):
     """(audit_mid, audited) for this scan.  audit_mid set: wake only that mail.
     audited: mids the finished audit covered, never re-offered one by one."""
     state = backlog_audit_load(seat)
+    attempt = 1
     if state and not state.get("done"):
         mid = state.get("audit_mid")
         terminal = bool(mid and backlog_terminal(seat, mid))
@@ -2247,6 +2295,20 @@ def backlog_audit_gate(seat: str, record: dict, mailbox: Path, now: float):
             print(f"mailcortex-seat-watcher: backlog audit {state['outcome']} for {seat}", file=sys.stderr)
         else:
             return mid, set()
+    if (state and state.get("done") and state.get("outcome") in BACKLOG_AUDIT_FAILED_OUTCOMES
+            and now - float(state.get("done_at", now)) > BACKLOG_AUDIT_RETRY_SECONDS):
+        if int(state.get("attempt", 1)) >= BACKLOG_AUDIT_MAX_ATTEMPTS:
+            # Out of attempts: keep holding the snapshot and alarm ONCE.  The guard is
+            # written only after the Herald accepts, so a failed notification is retried.
+            if not isinstance(state.get("alarm_at"), (int, float)) and backlog_audit_alarm(seat, record, state, now):
+                state["alarm_at"] = now
+                backlog_audit_save(seat, state)
+        else:
+            attempt = int(state.get("attempt", 1)) + 1
+            backlog_audit_save(seat, None)
+            print(f"mailcortex-seat-watcher: backlog audit {state['outcome']} for {seat}; "
+                  f"re-evaluating for attempt {attempt}", file=sys.stderr)
+            state = None
     if state and state.get("done"):
         live = {mid for mid, _ in backlog_candidates(seat, mailbox)}
         remaining = [mid for mid in state["snapshot"] if mid in live]
@@ -2275,7 +2337,7 @@ def backlog_audit_gate(seat: str, record: dict, mailbox: Path, now: float):
         raise WatcherError("backlog audit request delivery is ambiguous")
     audit_mid = message_id(created[0])
     backlog_audit_save(seat, {"audit_mid": audit_mid, "started_at": now, "done": False,
-                              "snapshot": [mid for mid, _ in candidates]})
+                              "attempt": attempt, "snapshot": [mid for mid, _ in candidates]})
     print(f"mailcortex-seat-watcher: backlog audit opened for {seat} over {len(candidates)} mails", file=sys.stderr)
     return audit_mid, set()
 
