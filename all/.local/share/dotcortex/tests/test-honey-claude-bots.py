@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import urllib.request
 from pathlib import Path
@@ -364,7 +365,8 @@ class ServiceTests(AlarmLeakGuard):
         text = (OPENRC / "honey-bot").read_text()
         self.assertIn('resume="${resume:-}"', text)
         self.assertIn('[ -n "${resume}" ] && bot_args="${bot_args} --resume ${resume}"', text)
-        self.assertIn("'exec ${bot_launcher} ${bot_args}'", text)
+        # not exec'd by the pane: the pane records the exit status. The launcher still execs the supervisor under its own pid.
+        self.assertIn("'${bot_launcher} ${bot_args}; rc=\\$?;", text)
         self.assertIn("resume must be a session id (UUID)", text)
         result = subprocess.run(["sh", "-n", str(OPENRC / "honey-bot")], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -634,6 +636,257 @@ class SparseTests(AlarmLeakGuard):
                 self.assertIn(pat, out.stdout)
             self.assertFalse(dest.exists())
             self.assertEqual(os.listdir(tmp), [])
+
+
+FAKE_SUPERVISOR = '''#!/usr/bin/env python3
+import json, os, signal, subprocess, sys, time
+home = os.environ["HOME"]
+mode = open(os.path.join(home, "fake-mode")).read().strip()
+json.dump({"argv": sys.argv[1:], "xdg": os.environ.get("XDG_RUNTIME_DIR")}, open(os.path.join(home, "fake-record.json"), "w"))
+print("fake supervisor started", flush=True)
+if mode == "die":
+    print("fake supervisor: boom", file=sys.stderr, flush=True)
+    sys.exit(3)
+if mode == "slowdie":
+    time.sleep(2)
+    sys.exit(4)
+fake = os.path.join(home, "fake-bin")
+subprocess.Popen([os.path.join(fake, "claude")], start_new_session=True, pass_fds=(9,))
+subprocess.Popen([os.path.join(fake, "bun"), "server.ts"], start_new_session=True)
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))   # leaves its children behind, like a supervisor that was KILLed
+signal.signal(signal.SIGHUP, lambda *_: sys.exit(0))
+while True:
+    time.sleep(0.2)
+'''
+
+STUBBORN = '''#!/usr/bin/env python3
+import signal, time
+for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+    signal.signal(number, signal.SIG_IGN)
+time.sleep(120)
+'''
+
+HARNESS = r'''
+set -u
+ebegin() { printf 'BEGIN %s\n' "$*"; }
+eend() { rc=$1; shift; [ "$rc" -eq 0 ] || printf 'FAILED %s\n' "$*"; return "$rc"; }
+einfo() { printf 'INFO %s\n' "$*"; }
+ewarn() { printf 'WARN %s\n' "$*"; }
+eerror() { printf 'ERROR %s\n' "$*"; }
+checkpath() { :; }
+su() { shift 2; shift; sh -c "$1"; }
+getent() { printf 'x:x:0:0:x:%s:/bin/sh\n' "$HOME"; }
+# Never run a lifecycle function against the live tmux server.
+[ "$(command -v tmux)" = "$HOME/fake-bin/tmux" ] || { echo "ABORT: tmux shim not in use"; exit 99; }
+. "$SERVICE_SCRIPT"
+# Refuse any script that would act on the real runtime, log or config paths (the live bots are the same account).
+for path in "$xdg" "$bot_pidfile" "$bot_log"; do
+    case "$path" in "$TEST_ROOT"/*) ;; *) echo "ABORT: $path is outside the test folder"; exit 99 ;; esac
+done
+"$@"
+'''
+
+SESSION = "11111111-2222-3333-4444-555555555555"
+
+
+@unittest.skipUnless(shutil.which("tmux") and shutil.which("flock"), "needs tmux and flock")
+class ServiceLifecycleTests(AlarmLeakGuard):
+    """start() and stop() run for real, on a private tmux socket, with a stand-in supervisor and stand-in transcript."""
+
+    def setUp(self):
+        super().setUp()
+        self.box = Home()
+        self.addCleanup(self.box.tmp.cleanup)
+        home = self.box.home
+        self.fake = home / "fake-bin"
+        self.fake.mkdir()
+        self.run_root = Path(self.box.tmp.name) / "runroot"
+        self.xdg = self.run_root / "honey-haiku"
+        self.xdg.mkdir(parents=True)
+        self.logs = Path(self.box.tmp.name) / "log"
+        self.logs.mkdir()
+        self.confd = Path(self.box.tmp.name) / "conf.d"
+        self.confd.mkdir()
+        self.state = home / ".claude/channels/telegram-haiku"
+        self.sock = Path(self.box.tmp.name) / "t.sock"
+        real_tmux = shutil.which("tmux")
+        Home.script(self.fake / "tmux", f'unset TMUX\nexec {real_tmux} -f /dev/null -S {self.sock} "$@"\n')
+        for name, body in (("mailcortex-claude-warm", FAKE_SUPERVISOR), ("claude", STUBBORN), ("bun", STUBBORN)):
+            path = self.fake / name
+            path.write_text(body)
+            path.chmod(0o755)
+        self.mode("ok")
+        self.addCleanup(self.reap)
+
+    def mode(self, value):
+        (self.box.home / "fake-mode").write_text(value)
+
+    def seat_processes(self, state=None):
+        needle = f"TELEGRAM_STATE_DIR={state or self.state}".encode()
+        found = []
+        for proc in Path("/proc").iterdir():
+            if not proc.name.isdigit():
+                continue
+            try:
+                if needle in (proc / "environ").read_bytes().split(b"\0") and (proc / "stat").read_text().rsplit(")", 1)[1].split()[0] != "Z":
+                    found.append(int(proc.name))
+            except OSError:
+                continue
+        return found
+
+    def reap(self):
+        for pid in self.seat_processes() + self.seat_processes(str(self.state) + "-other"):
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
+
+    def service(self, function, **conf):
+        env = {"HOME": str(self.box.home), "PATH": f"{self.fake}:{self.box.bin}:/usr/bin:/bin",
+               "RC_SVCNAME": "honey-haiku", "SERVICE_SCRIPT": str(OPENRC / "honey-bot"),
+               "bot_user": subprocess.check_output(["id", "-un"], text=True).strip(),
+               "TEST_ROOT": self.box.tmp.name, "honey_claude_checkout": str(ROOT), "honey_run_root": str(self.run_root), "HONEY_RUN_ROOT": str(self.run_root),
+               "honey_log_dir": str(self.logs), "honey_confd": str(self.confd),
+               "honey_up_wait": "8", "honey_up_hold": "3", "honey_stop_wait": "3"}
+        env.update(conf)
+        return subprocess.run(["sh", "-c", HARNESS, "harness", function], env=env, capture_output=True, text=True, timeout=90)
+
+    def log(self):
+        path = self.logs / "honey-haiku.log"
+        return path.read_text(errors="replace") if path.exists() else ""
+
+    def record(self):
+        return json.loads((self.box.home / "fake-record.json").read_text())
+
+    def transcript(self):
+        slug = re.sub(r"[^A-Za-z0-9]", "-", str(self.box.home / "honey-work/haiku"))
+        folder = self.box.home / ".claude/projects" / slug
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / f"{SESSION}.jsonl").write_text('{"stand-in": true}\n')
+
+    def test_start_reports_ok_only_for_a_seat_that_is_up_and_logs_from_the_first_byte(self):
+        result = self.service("start")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.service("status").returncode, 0)
+        self.assertIn("fake supervisor started", self.log())
+
+    def test_a_supervisor_that_dies_at_once_fails_the_start_and_leaves_its_words_in_the_log(self):
+        self.mode("die")
+        result = self.service("start")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("did not stay up", result.stdout)
+        self.assertIn("boom", self.log())
+        self.assertIn("launcher exited 3", self.log())
+
+    def test_a_supervisor_that_dies_seconds_later_fails_the_start_too(self):
+        self.mode("slowdie")
+        result = self.service("start")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("launcher exited 4", self.log())
+
+    def test_a_launcher_refusal_is_in_the_log(self):
+        (self.box.home / ".config/dotcortex/claude-approval-shoukichi.honey.local.json").unlink()
+        result = self.service("start")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("approval manifest) is missing", self.log())
+
+    def test_stop_ends_the_whole_seat_and_the_next_start_is_not_refused(self):
+        self.assertEqual(self.service("start").returncode, 0)
+        time.sleep(0.5)
+        self.assertGreaterEqual(len(self.seat_processes()), 3)
+        result = self.service("stop")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.seat_processes(), [])
+        again = self.service("start")
+        self.assertEqual(again.returncode, 0, again.stdout + self.log())
+
+    def test_stop_leaves_another_seat_alone(self):
+        other = subprocess.Popen([str(self.fake / "claude")], env={"PATH": "/usr/bin:/bin", "TELEGRAM_STATE_DIR": str(self.state) + "-other"})
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        self.assertEqual(self.service("start").returncode, 0)
+        self.assertEqual(self.service("stop").returncode, 0)
+        self.assertIsNone(other.poll())
+
+    def test_start_refuses_while_a_seat_process_is_still_running(self):
+        self.assertEqual(self.service("start").returncode, 0)
+        result = self.service("start")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("still running", result.stdout)
+        self.assertEqual(self.service("status").returncode, 0)
+
+    def test_resume_from_conf_reaches_the_supervisor(self):
+        self.transcript()
+        result = self.service("start", resume=SESSION)
+        self.assertEqual(result.returncode, 0, result.stdout + self.log())
+        argv = self.record()["argv"]
+        self.assertEqual(argv[argv.index("--resume") + 1], SESSION)
+        self.assertIn("every start", result.stdout)
+
+    def test_resume_once_is_used_exactly_once(self):
+        self.transcript()
+        once = self.confd / "honey-haiku.resume-once"
+        once.write_text(SESSION + "\n")
+        self.assertEqual(self.service("start").returncode, 0)
+        self.assertIn("--resume", self.record()["argv"])
+        self.assertFalse(once.exists())
+        self.assertEqual(self.service("stop").returncode, 0)
+        self.assertEqual(self.service("start").returncode, 0)
+        self.assertNotIn("--resume", self.record()["argv"])
+
+    def test_resume_of_a_session_with_no_transcript_is_refused_before_anything_starts(self):
+        result = self.service("start", resume=SESSION)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no transcript", result.stdout)
+        self.assertEqual(self.seat_processes(), [])
+
+    def test_a_malformed_resume_once_is_refused(self):
+        (self.confd / "honey-haiku.resume-once").write_text("latest\n")
+        result = self.service("start")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("session id", result.stdout)
+        self.assertEqual(self.seat_processes(), [])
+
+    def test_the_pane_does_not_outlive_the_launcher(self):
+        # nurse-joy types /exit, then asks whether the session still exists: a pane that lingers would answer yes and vanish.
+        self.assertNotIn("sleep", (OPENRC / "honey-bot").read_text().split("tmux new-session", 1)[1].split("pipe-pane -o", 1)[0])
+
+    def test_stop_never_kills_by_group_or_server(self):
+        text = (OPENRC / "honey-bot").read_text()
+        for banned in ("kill-server", "cgroup", "pkill", "killall"):
+            self.assertNotIn(banned, "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#")))
+
+
+class RuntimeDirectoryTests(AlarmLeakGuard):
+    def setUp(self):
+        super().setUp()
+        self.box = Home()
+        self.addCleanup(self.box.tmp.cleanup)
+        self.run_root = Path(self.box.tmp.name) / "runroot"
+        (self.run_root / "honey-haiku").mkdir(parents=True)
+        (self.run_root / "honey-opus").mkdir()
+
+    def launch(self, xdg):
+        result = self.box.run("haiku", "--telegram", extra_env={"HONEY_RUN_ROOT": str(self.run_root), "XDG_RUNTIME_DIR": xdg})
+        return result
+
+    def test_a_missing_runtime_directory_falls_back_to_the_seats_own(self):
+        result = self.launch("/nonexistent/run/user/2002")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.run_root / "honey-haiku/honey-haiku.pid").exists())
+
+    def test_another_seats_runtime_directory_is_not_used(self):
+        result = self.launch(str(self.run_root / "honey-opus"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.run_root / "honey-haiku/honey-haiku.pid").exists())
+        self.assertFalse((self.run_root / "honey-opus/honey-haiku.pid").exists())
+
+    def test_no_usable_runtime_directory_says_so_and_never_blames_another_session(self):
+        (self.run_root / "honey-haiku").rmdir()
+        result = self.launch("/proc/nowhere")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("runtime directory", result.stderr)
+        self.assertNotIn("another session owns", result.stderr)
 
 
 if __name__ == "__main__":
