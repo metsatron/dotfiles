@@ -1665,6 +1665,7 @@ def command_run_managed(attempt_id: str, argv: list[str]) -> int:
     native = pathlib.Path(argv[0]).name == "vibe-peer"
     environment = os.environ.copy()
     environment.pop("AGENT_PEER_COORDINATOR_TRUST_FILE", None)
+    environment.pop("AGENT_PEER_HANDBACK_MAIL_ROUTES", None)
     environment.pop("AGENT_PEER_NATIVE_RECEIPT", None)
     if native:
         environment["AGENT_PEER_NATIVE_RECEIPT"] = str(directory / "native-receipt.json")
@@ -1866,8 +1867,125 @@ def command_checkpoint(attempt_id: str, commit: str | None, blocked: str | None)
     return 0
 
 
+def load_handback_mail() -> tuple[pathlib.Path, object]:
+    binary = pathlib.Path(__file__).resolve().with_name("mailcortex")
+    loader = importlib.machinery.SourceFileLoader("agent_peer_handback_mail", str(binary))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return binary, module
+
+
+def handback_mail_policy(path: str) -> dict:
+    policy = json.loads(coordinator_private_bytes(pathlib.Path(path)))
+    if (not isinstance(policy, dict) or set(policy) != {"schema", "routes"}
+            or policy["schema"] != "dotcortex.peer-handback-mail.v1"
+            or not isinstance(policy["routes"], dict)):
+        raise PeerError("invalid protected handback mail policy")
+    return policy["routes"]
+
+
+def handback_mail_route(mail, routes: dict, destination: str) -> dict:
+    route = routes.get(destination)
+    if (not isinstance(route, dict) or set(route) != {"sender", "recipient", "seat"}
+            or any(not isinstance(value, str) for value in route.values())):
+        raise PeerError("no approved MailCortex route for this notice")
+    validate_component(route["seat"], "MailCortex seat")
+    if route["recipient"].split("@", 1)[0] != route["seat"]:
+        raise PeerError("MailCortex route does not address its registered seat")
+    registry = load_json(mail.seat_registry_path())
+    if (not isinstance(registry, dict) or registry.get("schema") != "mailcortex.seats.v1"
+            or not isinstance(registry.get("seats"), dict)):
+        raise PeerError("MailCortex seat registry is invalid")
+    seat = registry["seats"].get(route["seat"])
+    ordinary = {"herdr", "hermes", "nanobot", "opencode", "ductor", "deepseek",
+                "claude-local", "claude-ssh", "gemma-pi", "codex-telegram"}
+    if (not isinstance(seat, dict) or seat.get("parked") or seat.get("host") != registry.get("host")
+            or seat.get("transport") not in ordinary):
+        raise PeerError("registered seat has no approved ordinary-mail wake adapter")
+    mailbox = mail.require_maildir(route["recipient"])
+    mail.validate_address(route["sender"])
+    if mailbox != mail.mail_root() / str(seat.get("mailbox")):
+        raise PeerError("MailCortex route differs from the registered mailbox")
+    return route
+
+
+def wake_managed_mail(attempt_id: str, lane: str, policy: str) -> str:
+    with contextlib.closing(ledger_lock()):
+        row = read_attempt(attempt_id)
+        notice = row["notices"].get(lane)
+        if not notice or notice["state"] != "stored":
+            return "waiting_for_store"
+        mail_state = notice.setdefault("mail_wake", {"state": "pending"})
+        if mail_state["state"] in {"intent", "uncertain"}:
+            # MailCortex creates the Message-ID on send. An interrupted invocation
+            # cannot be safely repeated without that authoritative correlation.
+            return "uncertain"
+        try:
+            binary, mail = load_handback_mail()
+        except OSError:
+            return "adapter_unavailable"
+        if mail_state["state"] == "stored":
+            try:
+                observed = mail.load_receipt(mail_state["seat"], mail_state["message_id"])
+            except (OSError, ValueError, mail.MailCortexError):
+                return "receipt_unavailable"
+            if observed:
+                mail_state["receipt"] = {
+                    key: observed[key] for key in (
+                        "wake_state", "handling_state", "transport_ack", "native_accepted",
+                    ) if key in observed
+                }
+                atomic_json(managed_path(attempt_id), row)
+            return "stored"
+        try:
+            routes = handback_mail_policy(policy)
+            route = handback_mail_route(mail, routes, notice["destination"])
+        except (PeerError, OSError, ValueError, mail.MailCortexError):
+            mail_state["blocked"] = "approved MailCortex route unavailable"
+            atomic_json(managed_path(attempt_id), row)
+            return "pending"
+        token = str(uuid.uuid4())
+        message_id = notice["id"]
+        obligation = row["review"]["id"]
+        mail_state.update(state="intent", token=token, seat=route["seat"], attempted_at=utc_now())
+        mail_state.pop("blocked", None)
+        atomic_json(managed_path(attempt_id), row)
+
+    argv = [
+        str(binary), "send", "--from", route["sender"], "--to", route["recipient"],
+        "--subject", f"Peer handback notice {message_id}", "--print-id",
+        "--body", f"Attempt {attempt_id} has an observation awaiting independent review. "
+                  f"Obligation {obligation}. Use agent-peer managed-show {attempt_id}.",
+    ]
+    outcome = {"state": "uncertain"}
+    try:
+        result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True,
+                                text=True, timeout=20, check=False)
+        fields = result.stdout.strip().split("\t")
+        if result.returncode == 0 and len(fields) == 2 and mail.MESSAGE_ID_RE.fullmatch(fields[1]):
+            outcome = {"state": "stored", "message_id": fields[1], "acknowledged_at": utc_now()}
+    except (FileNotFoundError, PermissionError):
+        outcome = {"state": "pending", "blocked": "MailCortex could not start"}
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+
+    with contextlib.closing(ledger_lock()):
+        row = read_attempt(attempt_id)
+        notice = row["notices"].get(lane)
+        if not notice or notice["id"] != message_id:
+            # A newer observation has its own notice. Preserve the receipt on
+            # the historical one if the send was already in flight.
+            notice = row.get("orphan_observation", {}).get("notices", {}).get(lane)
+        if notice and notice["id"] == message_id and notice["mail_wake"]["token"] == token:
+            notice["mail_wake"].update(outcome)
+            atomic_json(managed_path(attempt_id), row)
+    return outcome["state"]
+
+
 def command_managed_sweep() -> int:
     local = read_registry()["local_host_id"]
+    mail_policy = os.environ.get("AGENT_PEER_HANDBACK_MAIL_ROUTES")
     report = []
     for row in attempts():
         if parse_peer_id(row["worker"])[0] != local:
@@ -1916,8 +2034,14 @@ def command_managed_sweep() -> int:
             phase = row["phase"]
         finally:
             lock.close()
-        report.append({"attempt_id": attempt_id, "state": phase,
-                       "notices": {lane: deliver_managed_notice(attempt_id, lane) for lane in lanes}})
+        notice_states = {lane: deliver_managed_notice(attempt_id, lane) for lane in lanes}
+        item = {"attempt_id": attempt_id, "state": phase, "notices": notice_states}
+        if mail_policy:
+            item["mail_wake"] = {
+                lane: wake_managed_mail(attempt_id, lane, mail_policy)
+                for lane, state in notice_states.items() if state == "stored"
+            }
+        report.append(item)
     emit(report)
     return 0
 

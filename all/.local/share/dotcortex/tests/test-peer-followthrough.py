@@ -1,5 +1,7 @@
 """Exercise the actual managed dispatcher, child supervisor, inbox and review CLI."""
 
+from email import policy
+from email.parser import BytesParser
 import json
 import os
 from pathlib import Path
@@ -13,6 +15,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[5]
 PEER = ROOT / "all/.local/bin/agent-peer"
+MAIL = PEER.with_name("mailcortex")
 HOST = "fixture"
 WORKER = "fixture/codex/worker"
 COORDINATOR = "fixture/codex/coordinator"
@@ -293,6 +296,89 @@ class ManagedHandback(unittest.TestCase):
         self.assertEqual(recovered["notices"]["primary"]["state"], "stored")
         self.assertEqual(recovered["notices"]["fallback"]["state"], "stored")
         self.assertEqual(len(self.call("inbox")["records"]), 2)
+
+    def prepare_mail(self, transport="herdr"):
+        policy_path = self.root / "mail-policy.json"
+        mail_root = self.root / "mail"
+        mail_runtime = self.root / "mail-runtime"
+        seat_registry = self.root / "mail-registry.json"
+        seat_registry.write_text(json.dumps({"schema": "mailcortex.seats.v1", "host": HOST, "seats": {
+            "coordinator": {"host": HOST, "transport": transport, "mailbox": "consorts/coordinator"}
+        }}))
+        seat_registry.chmod(0o600)
+        policy_path.write_text(json.dumps({"schema": "dotcortex.peer-handback-mail.v1",
+            "routes": {COORDINATOR: {"sender": "fixture@fixture.helm",
+                                     "recipient": "coordinator@fixture.helm",
+                                     "seat": "coordinator"}}}))
+        policy_path.chmod(0o600)
+        self.env.update(AGENT_PEER_HANDBACK_MAIL_ROUTES=str(policy_path), MAILCORTEX_ROOT=str(mail_root),
+                        MAILCORTEX_RUNTIME=str(mail_runtime), MAILCORTEX_SEAT_REGISTRY=str(seat_registry))
+        subprocess.run([sys.executable, str(MAIL), "provision", "coordinator@fixture.helm"],
+                       env=self.env, check=True, capture_output=True, timeout=12)
+        return mail_root / "consorts/coordinator/new"
+
+    def test_real_maildir_notice_is_not_wake_and_uncertain_send_is_fenced(self):
+        mailbox = self.prepare_mail()
+        self.start()
+        self.terminal()
+        commands = [[sys.executable, str(PEER), "managed-sweep"]] * 2
+        sweeps = [subprocess.Popen(argv, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True) for argv in commands]
+        for sweep in sweeps:
+            stdout, stderr = sweep.communicate(timeout=15)
+            self.assertEqual(sweep.returncode, 0, stdout + stderr)
+        files = list(mailbox.iterdir())
+        self.assertEqual(len(files), 1)
+        message = BytesParser(policy=policy.default).parsebytes(files[0].read_bytes())
+        row = self.call("managed-show", self.attempt_id)
+        notice = row["notices"]["primary"]
+        self.assertEqual(notice["mail_wake"]["state"], "stored")
+        self.assertEqual(str(message["Message-ID"]), notice["mail_wake"]["message_id"])
+        self.assertIn(notice["id"], str(message["Subject"]))
+        self.assertNotIn("fixture input", message.get_content())
+        self.assertNotIn("receipt", notice["mail_wake"])
+        self.assertEqual(row["review"]["state"], "pending")
+
+        # Produce a real formatted fixture receipt with the existing writer.
+        # This confirms that the poll preserves the watcher's fields exactly.
+        result = subprocess.run([sys.executable, "-c", """
+import importlib.machinery
+import importlib.util
+import sys
+loader = importlib.machinery.SourceFileLoader('fixture_mail', sys.argv[1])
+spec = importlib.util.spec_from_loader(loader.name, loader)
+mail = importlib.util.module_from_spec(spec)
+loader.exec_module(mail)
+mail.write_wake_receipt('coordinator', sys.argv[2], 'injected',
+                        transport_ack='stored', native_accepted=False)
+""", str(MAIL), str(message["Message-ID"])], env=self.env, capture_output=True, text=True, timeout=12)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.call("managed-sweep")
+        row = self.call("managed-show", self.attempt_id)
+        wake = row["notices"]["primary"]["mail_wake"]
+        self.assertEqual(wake["receipt"]["wake_state"], "injected")
+        self.assertFalse(wake["receipt"]["native_accepted"])
+
+        # The Maildir rename happened, but our process could have died before
+        # recording the MailCortex Message-ID. Recreate that observation gap.
+        row.pop("review_binding")
+        wake["state"] = "intent"
+        wake.pop("message_id")
+        wake.pop("receipt")
+        path = self.state / "managed" / self.attempt_id / "attempt.json"
+        path.write_text(json.dumps(row))
+        self.assertEqual(self.call("managed-sweep")[0]["mail_wake"]["primary"], "uncertain")
+        self.assertEqual(len(list(mailbox.iterdir())), 1)
+
+    def test_native_seat_rejects_unsigned_mail_before_send(self):
+        mailbox = self.prepare_mail("agent-peer-native")
+        self.start()
+        self.terminal()
+        self.assertEqual(self.call("managed-sweep")[0]["mail_wake"]["primary"], "pending")
+        row = self.call("managed-show", self.attempt_id)
+        self.assertEqual(row["notices"]["primary"]["state"], "stored")
+        self.assertIn("blocked", row["notices"]["primary"]["mail_wake"])
+        self.assertEqual(list(mailbox.iterdir()), [])
 
     def test_route_removed_then_retry(self):
         self.start()
