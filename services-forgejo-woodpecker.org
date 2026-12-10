@@ -58,7 +58,160 @@ Each platform has its own stage with explicit GATE messages and client handoff.
 The pipeline uses verified toolchain from tools-caddy-android.org.
 
 #+BEGIN_SRC yaml :tangle all/.local/share/dotcortex/forgejo-woodpecker/pipeline.yml
-# See all/.local/share/dotcortex/forgejo-woodpecker/pipeline.yml for canonical definition
+# Woodpecker CI/CD pipeline for Caddy Native Tauri builds
+# CONTRACT ONLY: This pipeline requires external Forgejo/Woodpecker infrastructure
+
+pipeline:
+  # Stage 0: Source validation
+  validate-source:
+    image: alpine:3.20
+    commands:
+      - apk add --no-cache git openssl coreutils
+      - test -n "$CI_COMMIT_SHA" || { echo "FAIL CLOSED: Missing CI_COMMIT_SHA"; exit 1; }
+      - test -n "$CI_COMMIT_REF" || { echo "FAIL CLOSED: Missing CI_COMMIT_REF"; exit 1; }
+      - test -n "$CI_REPO" || { echo "FAIL CLOSED: Missing CI_REPO"; exit 1; }
+      - git -C . log -1 --format='%H %ai %s' > source-head.log
+      - sha256sum source-head.log > source-head.log.sha256
+    when:
+      - event: [push, tag, pull_request]
+
+  # Stage 1: Toolchain verification
+  verify-toolchain:
+    image: rust:1.97.1-slim-bookworm@sha256:39f68a3e8e3ff425f8945ffa91128e60ff930d53e17fbb5214e95824bdd46f1b
+    commands:
+      - rustc --version > toolchain-rustc.txt || { echo "FAIL CLOSED: rustc missing"; exit 5; }
+      - cargo --version >> toolchain-rustc.txt || { echo "FAIL CLOSED: cargo missing"; exit 5; }
+      - cargo tauri --version >> toolchain-rustc.txt || { echo "FAIL CLOSED: cargo tauri missing"; exit 5; }
+      - sha256sum toolchain-rustc.txt > toolchain-rustc.txt.sha256
+    when:
+      - event: [push, tag, pull_request]
+
+  # Stage 2: Build Linux .deb
+  build-linux-deb:
+    image: rust:1.97.1-slim-bookworm@sha256:39f68a3e8e3ff425f8945ffa91128e60ff930d53e17fbb5214e95824bdd46f1b
+    commands:
+      - test -f tauri.conf.json || { echo "FAIL CLOSED: tauri.conf.json missing"; exit 5; }
+      - grep -q '"deb"' tauri.conf.json || { echo "FAIL CLOSED: deb not in bundle.targets"; exit 5; }
+      - command -v cargo-tauri || { echo "FAIL CLOSED: cargo-tauri not available"; exit 5; }
+      - cargo tauri build --target x86_64-unknown-linux-gnu --config tauri.conf.json || { echo "FAIL CLOSED: Build failed"; exit 3; }
+      - mkdir -p artifacts
+      - cp target/release/bundle/deb/*.deb artifacts/ 2>/dev/null || { echo "FAIL CLOSED: No .deb artifact found"; exit 3; }
+      - test -f artifacts/*.deb || { echo "FAIL CLOSED: No .deb artifact"; exit 3; }
+      - sha256sum artifacts/*.deb >> artifacts/checksums.sha256
+    when:
+      - event: [tag]
+      - branch: [main, master]
+
+  # Stage 3: Android APK (GATED)
+  build-android-apk:
+    image: alpine:3.20
+    commands:
+      - echo "FAIL CLOSED: Android runner not available - explicit open gate"
+      - exit 5
+    when:
+      - event: [tag]
+      - branch: [main, master]
+
+  # Stage 4: Windows .exe (GATED)
+  build-windows-exe:
+    image: alpine:3.20
+    commands:
+      - echo "FAIL CLOSED: Windows runner not available - explicit open gate"
+      - exit 5
+    when:
+      - event: [tag]
+      - branch: [main, master]
+
+  # Stage 5: Linux AppImage (GATED)
+  build-linux-appimage:
+    image: alpine:3.20
+    commands:
+      - echo "FAIL CLOSED: AppImage not in bundle.targets - explicit open gate"
+      - exit 5
+    when:
+      - event: [tag]
+      - branch: [main, master]
+
+  # Stage 6: Generate CCPR v1 receipts
+  generate-receipts:
+    image: alpine:3.20
+    commands:
+      - |
+        mkdir -p receipts
+        for f in artifacts/*.deb artifacts/*.apk artifacts/*.exe artifacts/*.AppImage; do
+          [ -f "$f" ] || continue
+          ARTIFACT_NAME=$(basename "$f")
+          ARTIFACT_FORMAT=$(echo "$f" | sed 's/.*\.//')
+          PLATFORM="unknown"
+          ARCH="unknown"
+          case "$f" in
+            *.deb) PLATFORM="linux"; ARCH="x86_64" ;;
+            *.apk) PLATFORM="android"; ARCH="aarch64" ;;
+            *.exe) PLATFORM="windows"; ARCH="x86_64" ;;
+            *.AppImage) PLATFORM="linux"; ARCH="x86_64" ;;
+          esac
+          DIGEST=$(sha256sum "$f" | awk '{print $1}')
+          TIMESTAMP=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          cat > "receipts/ccpr-v1-${PLATFORM}-${ARCH}-${ARTIFACT_FORMAT}-${ARTIFACT_NAME}.json" <<EOF
+{
+  "schema_version": "v1",
+  "source_revision": "$CI_COMMIT_SHA",
+  "source_ref": "$CI_COMMIT_REF",
+  "toolchain": "rust-1.97.1",
+  "platform": "${PLATFORM}",
+  "arch": "${ARCH}",
+  "channel": "${CHANNEL:-stable}",
+  "timestamp": "${TIMESTAMP}",
+  "artifact": "${ARTIFACT_NAME}",
+  "artifact_format": "${ARTIFACT_FORMAT}",
+  "artifact_digest": "${DIGEST}"
+}
+EOF
+          sha256sum "receipts/ccpr-v1-${PLATFORM}-${ARCH}-${ARTIFACT_FORMAT}-${ARTIFACT_NAME}.json" > "receipts/ccpr-v1-${PLATFORM}-${ARCH}-${ARTIFACT_FORMAT}-${ARTIFACT_NAME}.json.sha256"
+        done
+        sha256sum receipts/*.json > receipts/checksums.sha256 2>/dev/null || true
+    when:
+      - event: [tag]
+
+  # Stage 7: Verify artifacts
+  verify-artifacts:
+    image: alpine:3.20
+    commands:
+      - |
+        apk add --no-cache openssl coreutils
+        test -d artifacts || { echo "FAIL CLOSED: No artifacts directory"; exit 1; }
+        for f in artifacts/*.deb artifacts/*.apk artifacts/*.exe artifacts/*.AppImage; do
+          [ -f "$f" ] || continue
+          SIZE=$(stat -c%s "$f" 2>/dev/null || echo 0)
+          [ $SIZE -gt 0 ] || { echo "FAIL CLOSED: Empty artifact $f"; exit 1; }
+          sha256sum "$f" >> receipts/artifacts.checksums
+        done
+        echo "All artifacts verified and checksummed"
+    when:
+      - event: [tag]
+
+  # Stage 8: Release page (FAIL CLOSED if prerequisites not met)
+  release-page:
+    image: alpine:3.20
+    commands:
+      - test -n "$FORGEJO_TOKEN" || { echo "FAIL CLOSED: FORGEJO_TOKEN not set"; exit 1; }
+      - test $(find artifacts -name '*.deb' | wc -l) -gt 0 || { echo "FAIL CLOSED: No .deb artifact"; exit 1; }
+      - test $(find artifacts -name '*.apk' | wc -l) -gt 0 || { echo "FAIL CLOSED: No .apk artifact"; exit 1; }
+      - test $(find artifacts -name '*.exe' | wc -l) -gt 0 || { echo "FAIL CLOSED: No .exe artifact"; exit 1; }
+      - test $(find artifacts -name '*.AppImage' | wc -l) -gt 0 || { echo "FAIL CLOSED: No AppImage artifact"; exit 1; }
+      - echo "All artifacts present - HANDOFF: Implement Forgejo API upload with FORGEJO_TOKEN"
+    when:
+      - event: [tag]
+
+matrix:
+  include:
+    - CHANNEL: stable
+    - CHANNEL: beta
+    - CHANNEL: dev
+
+env:
+  - CCPR_VERSION: "v1"
+  - PROVENANCE_SCHEMA: "https://dotcortex.org/schemas/ccpr/v1"
 #+END_SRC
 
 * CCPR v1 Schema
@@ -85,6 +238,7 @@ with accurate terminology (checksum, NOT signature).
     "timestamp": { "type": "string", "format": "date-time" },
     "artifact": { "type": "string" },
     "artifact_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "artifact_format": { "type": "string", "enum": ["deb", "apk", "exe", "AppImage"] },
     "checksums": { "type": "object", "additionalProperties": { "type": "string", "pattern": "^[0-9a-f]{64}$" } },
     "signatures": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional cryptographic signatures (external, private)" }
   },
