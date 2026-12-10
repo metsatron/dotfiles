@@ -374,6 +374,7 @@ def child_environment(
     extra: dict[str, str],
 ) -> dict[str, str]:
     environment = dict(os.environ)
+    environment.pop("AGENT_PEER_NATIVE_RECEIPT", None)
     # VIBE_* env vars outrank TOML, and Vibe reads them case-insensitively.
     # Drop inherited overrides so the task config is the effective model pin.
     for key in list(environment):
@@ -466,18 +467,33 @@ def execute_vibe(
         )
         out_thread.start()
         err_thread.start()
+    interrupted = None
+
+    def stop_child(signum, _frame):
+        nonlocal interrupted
+        interrupted = interrupted or signum
+
+    handlers = {signum: signal.signal(signum, stop_child)
+                for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    deadline = started + timeout if timeout is not None else None
     try:
-        code = process.wait(timeout=timeout)
-        status = "ok" if code == 0 else "error"
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        process.wait()
-        code = EXIT_TIMEOUT
-        status = "timeout"
+        while process.poll() is None:
+            if interrupted is not None or (deadline is not None and time.monotonic() >= deadline):
+                status = "interrupted" if interrupted is not None else "timeout"
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait()
+                code = 128 + interrupted if interrupted is not None else EXIT_TIMEOUT
+                break
+            time.sleep(0.05)
+        else:
+            code = process.wait()
+            status = "ok" if code == 0 else "error"
     finally:
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
         for thread in (out_thread, err_thread):
             if thread is not None:
                 thread.join()
@@ -662,6 +678,9 @@ def command_start(args: argparse.Namespace) -> int:
         # A successful process exit is not proof that the requested model ran.
         receipt["status"] = "model-unverified"
     path = record_receipt(layout, receipt)
+    managed_receipt = os.environ.get("AGENT_PEER_NATIVE_RECEIPT")
+    if managed_receipt:
+        atomic_json(pathlib.Path(managed_receipt), receipt)
     emit({**receipt, "receipt_path": str(path)})
     if receipt["status"] in {"model-mismatch", "model-unverified"}:
         return EXIT_MODEL_MISMATCH
@@ -825,6 +844,8 @@ def command_peer_start(args: argparse.Namespace) -> int:
     ]
     for sender in args.accept_from:
         argv.extend(["--accept-from", sender])
+    if args.dispatch_contract:
+        argv.extend(["--dispatch-contract", args.dispatch_contract])
     argv.extend(["--", *inner])
     if args.dry_run:
         emit({"dry_run": True, "argv": argv, "inner": inner})
@@ -936,6 +957,7 @@ def build_parser() -> argparse.ArgumentParser:
     peer.add_argument("--trust-workspace", action="store_true")
     add_subscription_arguments(peer)
     peer.add_argument("--agent-peer-binary")
+    peer.add_argument("--dispatch-contract")
     peer.add_argument("--dry-run", action="store_true")
     peer.set_defaults(handler=command_peer_start)
 
