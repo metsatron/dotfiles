@@ -3367,7 +3367,8 @@ def lifecycle_records(peer_id: str) -> None:
 
 
 def lifecycle_gate(peer_id: str, *, retention: bool, require_complete: bool = True,
-                   permit_exited: bool = False, reviewed_terminal: bool = False) -> tuple[dict[str, object], dict[str, object]]:
+                   permit_exited: bool = False, reviewed_terminal: bool = False,
+                   record_only: bool = False) -> tuple[dict[str, object], dict[str, object]]:
     host, _, _ = parse_peer_id(peer_id)
     registry = read_registry()
     if host != registry["local_host_id"]:
@@ -3389,10 +3390,14 @@ def lifecycle_gate(peer_id: str, *, retention: bool, require_complete: bool = Tr
         raise PeerError("protected or unknown Herdr session")
     if endpoint.get("herdr_target") != peer_id.split("/")[2]:
         raise PeerError("worker target differs from owned identity")
+    if record_only and not lifecycle.get("attempt_id"):
+        raise PeerError("record-only retirement requires a managed worker")
     proof = require_managed_review(peer_id, lifecycle, complete=require_complete,
                                    reviewed_terminal=reviewed_terminal)
     if proof:
         row = read_attempt(lifecycle["attempt_id"])
+        if record_only and row["terminal"].get("status") in {None, "unknown"}:
+            raise PeerError("record-only retirement requires a known terminal outcome")
         leases = load_leases()["leases"]
         if any(
             active_lease(item) and item.get("checkout_id") == row["contract"]["checkout_id"]
@@ -3416,7 +3421,7 @@ def lifecycle_gate(peer_id: str, *, retention: bool, require_complete: bool = Tr
         raise PeerError("worker ownership has no exact pane")
     if not isinstance(lifecycle.get("terminal_id"), str) or not lifecycle["terminal_id"]:
         raise PeerError("worker ownership has no exact terminal")
-    if proof and permit_exited:
+    if proof and (permit_exited or record_only):
         # A signed terminal receipt accounts for the worker. Physical pane
         # closure still goes through the exact identity checks below.
         lifecycle_records(peer_id)
@@ -3463,14 +3468,17 @@ def command_complete(peer_id: str) -> int:
 
 
 def command_retire(peer_id: str, *, retention: bool = False, emit_result: bool = True,
-                   reviewed_terminal: bool = False) -> int:
+                   reviewed_terminal: bool = False, record_only: bool = False) -> int:
     lock = ledger_lock()
     try:
         endpoint, agent = lifecycle_gate(peer_id, retention=retention,
                                         require_complete=not reviewed_terminal,
-                                        reviewed_terminal=reviewed_terminal)
+                                        reviewed_terminal=reviewed_terminal, record_only=record_only)
+        lifecycle = endpoint["lifecycle"]
+        managed = bool(lifecycle.get("attempt_id"))
         session = str(endpoint["herdr_session"])
-        pane = str(agent["pane_id"])
+        pane = str(lifecycle["pane_id"] if record_only else agent["pane_id"])
+        terminal_id = lifecycle["terminal_id"] if record_only else agent.get("terminal_id")
         path = state_root() / "tombstones" / (peer_id.replace("/", "__") + ".json")
         if path.exists():
             raise PeerError("worker already has a tombstone; inspect it before retry")
@@ -3478,7 +3486,7 @@ def command_retire(peer_id: str, *, retention: bool = False, emit_result: bool =
         # unsupported key dialect fails closed before the pane close.
         # Pane identity is the ownership boundary.  Herdr 0.8 exposes prompts
         # through the agent API, but terminal control remains a pane operation.
-        if not endpoint["lifecycle"].get("attempt_id"):
+        if not managed:
             gentle = run(
                 [herdr_binary(), "--session", session, "pane", "send-keys", pane, "C-c"],
                 timeout=10,
@@ -3487,32 +3495,37 @@ def command_retire(peer_id: str, *, retention: bool = False, emit_result: bool =
                 raise PeerError(f"Herdr graceful interrupt failed: {(gentle.stderr or gentle.stdout).strip()}")
             time.sleep(1)
             endpoint, agent = lifecycle_gate(peer_id, retention=retention)
+            terminal_id = agent.get("terminal_id")
         tombstone = {
             "schema": "dotcortex.peer-tombstone.v1", "peer_id": peer_id,
             "herdr_session": session, "pane_id": pane,
-            "terminal_id": agent.get("terminal_id"),
-            "completed_at": endpoint["lifecycle"]["completed_at"],
+            "terminal_id": terminal_id,
+            "completed_at": endpoint["lifecycle"].get("completed_at"),
             "at": utc_now(), "state": "closing",
-            "tracking": "managed" if endpoint["lifecycle"].get("attempt_id") else "legacy-untracked",
+            "tracking": "managed" if managed else "legacy-untracked",
         }
-        managed = bool(endpoint["lifecycle"].get("attempt_id"))
-        if reviewed_terminal:
-            row = read_attempt(endpoint["lifecycle"]["attempt_id"])
+        if reviewed_terminal or record_only:
+            row = read_attempt(lifecycle["attempt_id"])
             proof = row["review"]["decision"]["proof"]
             tombstone.update(disposition=proof["decision"], review_sha256=digest(proof),
                              terminal_status=row["terminal"]["status"])
-        atomic_json(path, tombstone, durable=managed)
-        closed = run([herdr_binary(), "--session", session, "pane", "close", pane], timeout=15)
-        if closed.returncode != 0:
-            tombstone["state"] = "close-failed"
-            tombstone["error"] = (closed.stderr or closed.stdout).strip()
+        retirement = {}
+        if record_only:
+            retirement = {"retirement_mode": "record-only", "physical_resources": "untouched"}
+            tombstone.update(retirement, attempt_id=lifecycle["attempt_id"])
+        else:
             atomic_json(path, tombstone, durable=managed)
-            raise PeerError(f"Herdr pane close failed: {tombstone['error']}")
+            closed = run([herdr_binary(), "--session", session, "pane", "close", pane], timeout=15)
+            if closed.returncode != 0:
+                tombstone["state"] = "close-failed"
+                tombstone["error"] = (closed.stderr or closed.stdout).strip()
+                atomic_json(path, tombstone, durable=managed)
+                raise PeerError(f"Herdr pane close failed: {tombstone['error']}")
         tombstone["state"] = "retired"
         tombstone["retired_at"] = utc_now()
         atomic_json(path, tombstone, durable=managed)
         current = read_registry()
-        current["endpoints"][peer_id]["lifecycle"]["retired_at"] = tombstone["retired_at"]
+        current["endpoints"][peer_id]["lifecycle"].update(retirement, retired_at=tombstone["retired_at"])
         write_registry(current, durable=managed)
         if emit_result:
             emit(tombstone)
@@ -4529,6 +4542,8 @@ def build_parser() -> argparse.ArgumentParser:
     retire.add_argument("peer_id")
     retire.add_argument("--reviewed-terminal", action="store_true",
                         help="retire a known terminal worker after signed reject or blocked review")
+    retire.add_argument("--record-only", action="store_true",
+                        help="record a managed retirement without contacting Herdr")
     reap = sub.add_parser("reap")
     mode = reap.add_mutually_exclusive_group()
     mode.add_argument("--plan", action="store_true")
@@ -4650,7 +4665,8 @@ def main() -> int:
         if args.command == "complete":
             return command_complete(args.peer_id)
         if args.command == "retire":
-            return command_retire(args.peer_id, reviewed_terminal=args.reviewed_terminal)
+            return command_retire(args.peer_id, reviewed_terminal=args.reviewed_terminal,
+                                  record_only=args.record_only)
         if args.command == "reap":
             return command_reap(args.apply)
         if args.command == "outbound-pending":
