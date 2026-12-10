@@ -70,8 +70,27 @@ def load_json(path: pathlib.Path) -> Any:
         raise PeerError(f"invalid JSON in {path}: {error}") from error
 
 
-def atomic_json(path: pathlib.Path, payload: object, mode: int = 0o600) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def fsync_directory(path: pathlib.Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def durable_mkdir(path: pathlib.Path) -> None:
+    if path.is_dir():
+        return
+    durable_mkdir(path.parent)
+    path.mkdir(exist_ok=True, mode=0o700)
+    fsync_directory(path.parent)
+
+
+def atomic_json(path: pathlib.Path, payload: object, mode: int = 0o600, *, durable: bool = False) -> None:
+    if durable:
+        durable_mkdir(path.parent)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(
         prefix=f".{path.name}.", dir=str(path.parent)
     )
@@ -83,6 +102,8 @@ def atomic_json(path: pathlib.Path, payload: object, mode: int = 0o600) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, path)
+        if durable:
+            fsync_directory(path.parent)
     finally:
         try:
             os.unlink(temporary)
@@ -179,8 +200,8 @@ def read_registry(required: bool = True) -> dict[str, object]:
     return registry
 
 
-def write_registry(registry: dict[str, object]) -> None:
-    atomic_json(registry_path(), registry)
+def write_registry(registry: dict[str, object], *, durable: bool = False) -> None:
+    atomic_json(registry_path(), registry, durable=durable)
 
 
 def load_lab_module() -> Any:
@@ -318,6 +339,10 @@ def canonical_uuid(value: object, field: str) -> None:
         raise PeerError(f"{field} must be a canonical UUID")
 
 
+def write_attempt(row: dict) -> None:
+    atomic_json(managed_path(row["contract"]["attempt_id"]), row, durable=True)
+
+
 def read_attempt(attempt_id: str) -> dict:
     row = load_json(managed_path(attempt_id))
     if row.get("schema") != MANAGED_SCHEMA or row["contract"]["attempt_id"] != attempt_id:
@@ -453,6 +478,9 @@ def checkout_head(row: dict) -> str | None:
 
 def reserve_attempt(contract: dict, worker: str, argv: list[str], session: str) -> dict:
     path = managed_path(contract["attempt_id"])
+    durable_mkdir(state_root())
+    # The router may have created the state root before this reservation.
+    fsync_directory(state_root().parent)
     lock = ledger_lock()
     try:
         registry = read_registry()
@@ -473,19 +501,18 @@ def reserve_attempt(contract: dict, worker: str, argv: list[str], session: str) 
         info = pathlib.Path(contract["working_directory"]).stat()
         row["root_identity"] = {"device": info.st_dev, "inode": info.st_ino}
         row["base_commit"] = checkout_head(row)
-        path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        atomic_json(path, row)
+        write_attempt(row)
         return row
     finally:
         lock.close()
 
 
-def handback(row: dict, terminal: dict, *, orphan: bool = False) -> None:
+def handback(row: dict, terminal: dict, *, phase: str = "terminal") -> None:
     contract = row["contract"]
     namespace = uuid.UUID(contract["attempt_id"])
-    generation = "unknown" if orphan else "terminal"
+    generation = phase if phase == "terminal" else "unknown"
     row.update(
-        phase="orphan" if orphan else "terminal", terminal=terminal,
+        phase=phase, terminal=terminal,
         review={"id": str(uuid.uuid5(namespace, "peer-review")), "state": "pending",
                 "due_at": time.time() + contract["review_deadline_seconds"]},
         notices={"primary": {
@@ -497,14 +524,14 @@ def handback(row: dict, terminal: dict, *, orphan: bool = False) -> None:
 def finish_attempt(attempt_id: str, expected_phase: str, terminal: dict) -> None:
     with contextlib.closing(ledger_lock()):
         row = read_attempt(attempt_id)
-        if row["phase"] == "orphan" and expected_phase == row.get("orphan_from") == "running":
+        if row["phase"] in {"orphan", "attention"} and expected_phase == row.get("orphan_from") == "running":
             # A late authoritative receipt supersedes an unknown observation.
             # Keep its prior delivery/proof and issue a distinct stable notice.
             row["orphan_observation"] = {key: row[key] for key in ("terminal", "review", "notices")}
         elif row["phase"] != expected_phase:
             raise PeerError("attempt terminal observation conflicts with its recorded phase")
         handback(row, terminal)
-        atomic_json(managed_path(attempt_id), row)
+        write_attempt(row)
 
 
 def wrapper_generation(pid: int) -> str | None:
@@ -548,7 +575,7 @@ def command_run_managed(attempt_id: str, argv: list[str]) -> int:
             raise PeerError("managed runner does not own this reservation and checkout")
         row.update(phase="running", running_at=time.time(), wrapper_pid=os.getpid(),
                    wrapper_generation=wrapper_generation(os.getpid()))
-        atomic_json(managed_path(attempt_id), row)
+        write_attempt(row)
     finally:
         lock.close()
 
@@ -687,11 +714,11 @@ def deliver_managed_notice(attempt_id: str, lane: str) -> str:
         except (PeerError, ValueError, OSError):
             # Retain an earlier unknown outcome if this route became unavailable.
             notice["blocked"] = "notification route unavailable"
-            atomic_json(managed_path(attempt_id), row)
+            write_attempt(row)
             return notice["state"]
         notice.update(state="sending")
         notice.pop("blocked", None)
-        atomic_json(managed_path(attempt_id), row)
+        write_attempt(row)
     finally:
         lock.close()
 
@@ -720,7 +747,7 @@ def deliver_managed_notice(attempt_id: str, lane: str) -> str:
             notice.update(state="uncertain")
         else:
             raise PeerError("notification returned without an exact durable store receipt")
-        atomic_json(managed_path(attempt_id), row)
+        write_attempt(row)
         return notice["state"]
     finally:
         lock.close()
@@ -733,7 +760,7 @@ MANAGED_BLOCKERS = ("awaiting_user", "awaiting_dependency", "permission_denied",
 def command_checkpoint(attempt_id: str, commit: str | None, blocked: str | None) -> int:
     with contextlib.closing(ledger_lock()):
         row = read_attempt(attempt_id)
-        if (row["phase"] != "running"
+        if (row["phase"] not in {"running", "attention"}
                 or parse_peer_id(row["worker"])[0] != read_registry()["local_host_id"]):
             raise PeerError("checkpoint requires a running local attempt")
         now = time.time()
@@ -753,7 +780,7 @@ def command_checkpoint(attempt_id: str, commit: str | None, blocked: str | None)
             row["progress"] = {"commit": commit, "at": now}
             row.pop("blocker", None)
             result = row["progress"]
-        atomic_json(managed_path(attempt_id), row)
+        write_attempt(row)
     emit(result)
     return 0
 
@@ -827,21 +854,21 @@ def wake_managed_mail(attempt_id: str, lane: str, policy: str) -> str:
                         "wake_state", "handling_state", "transport_ack", "native_accepted",
                     ) if key in observed
                 }
-                atomic_json(managed_path(attempt_id), row)
+                write_attempt(row)
             return "stored"
         try:
             routes = handback_mail_policy(policy)
             route = handback_mail_route(mail, routes, notice["destination"])
         except (PeerError, OSError, ValueError, mail.MailCortexError):
             mail_state["blocked"] = "approved MailCortex route unavailable"
-            atomic_json(managed_path(attempt_id), row)
+            write_attempt(row)
             return "pending"
         token = str(uuid.uuid4())
         message_id = notice["id"]
         obligation = row["review"]["id"]
         mail_state.update(state="intent", token=token, seat=route["seat"], attempted_at=utc_now())
         mail_state.pop("blocked", None)
-        atomic_json(managed_path(attempt_id), row)
+        write_attempt(row)
 
     argv = [
         str(binary), "send", "--from", route["sender"], "--to", route["recipient"],
@@ -870,7 +897,7 @@ def wake_managed_mail(attempt_id: str, lane: str, policy: str) -> str:
             notice = row.get("orphan_observation", {}).get("notices", {}).get(lane)
         if notice and notice["id"] == message_id and notice["mail_wake"]["token"] == token:
             notice["mail_wake"].update(outcome)
-            atomic_json(managed_path(attempt_id), row)
+            write_attempt(row)
     return outcome["state"]
 
 
@@ -901,17 +928,18 @@ def command_managed_sweep() -> int:
                 else:
                     reason = "launch_unconfirmed"
                     orphan = time_due or progress_due
-                if not orphan:
+                if not orphan and not progress_due:
                     report.append({"attempt_id": attempt_id, "blocker": row.get("blocker"),
-                                   "state": "overdue" if time_due or progress_due else row["phase"]})
+                                   "state": "overdue" if time_due else row["phase"]})
                     continue
                 row["orphan_from"] = row["phase"]
                 handback(row, {
                     "status": "unknown", "exit_code": None, "signal": None,
-                    "candidate_commit": None, "evidence": {"reason": reason},
+                    "candidate_commit": None,
+                    "evidence": {"reason": reason if orphan else "progress_checkpoint_overdue"},
                     "finished_at": utc_now(),
-                }, orphan=True)
-                atomic_json(managed_path(attempt_id), row)
+                }, phase="orphan" if orphan else "attention")
+                write_attempt(row)
             if row["review"]["state"] == "decided":
                 report.append({"attempt_id": attempt_id, "review": "decided"})
                 continue
@@ -920,7 +948,7 @@ def command_managed_sweep() -> int:
                     "id": str(uuid.uuid5(uuid.UUID(attempt_id), f"peer-handback-fallback-{row['phase']}")),
                     "destination": row["contract"]["fallback"], "state": "pending",
                 }
-                atomic_json(managed_path(attempt_id), row)
+                write_attempt(row)
             lanes = tuple(row["notices"])
             phase = row["phase"]
         finally:
@@ -968,8 +996,8 @@ def review_grant(key_id: str, row: dict) -> bytes:
 
 
 def review_binding(row: dict) -> dict:
-    if row["phase"] not in {"terminal", "orphan"}:
-        raise PeerError("only a terminal or orphan observation can be reviewed")
+    if row["phase"] not in {"terminal", "orphan", "attention"}:
+        raise PeerError("there is no terminal or attention observation to review")
     contract, terminal = row["contract"], row["terminal"]
     return {
         "reviewer": contract["reviewer"], "worker": row["worker"],
@@ -1049,16 +1077,19 @@ def command_receive_review(proof: object) -> int:
             raise PeerError("attempt review is already claimed")
         review[slot] = {"proof": proof, "accepted_at": utc_now()}
         review["state"] = "claimed" if slot == "claim" else "decided"
-        atomic_json(managed_path(proof["attempt_id"]), row)
+        write_attempt(row)
     finally:
         lock.close()
     emit({"attempt_id": proof["attempt_id"], "state": review["state"]})
     return 0
 
 
-def require_managed_review(peer_id: str, lifecycle: dict, *, complete: bool) -> dict | None:
+def require_managed_review(peer_id: str, lifecycle: dict, *,
+                           complete: bool, reviewed_terminal: bool = False) -> dict | None:
     attempt_id = lifecycle.get("attempt_id")
     if attempt_id is None:
+        if reviewed_terminal:
+            raise PeerError("reviewed-terminal retirement requires a managed worker")
         if any(row["worker"] == peer_id for row in attempts()):
             raise PeerError("managed endpoint is missing its attempt binding")
         return None
@@ -1069,11 +1100,36 @@ def require_managed_review(peer_id: str, lifecycle: dict, *, complete: bool) -> 
     if row["review"]["state"] != "decided" or not proof:
         raise PeerError("managed worker requires an independent signed review decision")
     verify_peer_review(row, proof, fresh=False)
-    if proof["action"] != "decide" or proof["decision"] != "accept":
+    if reviewed_terminal:
+        if proof["action"] != "decide" or proof["decision"] not in {"reject", "blocked"}:
+            raise PeerError("reviewed-terminal retirement requires a signed reject or blocked decision")
+    elif proof["action"] != "decide" or proof["decision"] != "accept":
         raise PeerError("managed completion requires an accepted review")
     if complete and lifecycle.get("review_sha256") != digest(proof):
         raise PeerError("completion does not bind the current review decision")
     return proof
+
+
+def read_peer_intro(path: str | None) -> str | None:
+    if not path:
+        return None
+    text = pathlib.Path(path).expanduser().read_text(encoding="utf-8").strip()
+    if not text:
+        raise PeerError("intro file is empty")
+    return text
+
+
+def command_operator_peer_start(
+    herdr_session: str, agent_name: str, cwd: str, command: list[str],
+    workspace: str | None = None, tab: str | None = None, intro_file: str | None = None,
+) -> int:
+    if not command or (
+        herdr_session != "default" and not pathlib.PurePosixPath(command[0]).name.endswith("-warm")
+    ):
+        raise PeerError("operator-peer-start is limited to the default session or a warm wrapper")
+    started = start_peer(herdr_session, agent_name, cwd, command, workspace, tab, read_peer_intro(intro_file))
+    emit({**started, "tracking": "legacy-untracked"})
+    return 0
 
 
 def command_peer_start(
@@ -1088,96 +1144,87 @@ def command_peer_start(
     accept_from: list[str] | None = None,
     dispatch_contract: object = None,
 ) -> int:
-    intro_body: str | None = None
-    if intro_file:
-        intro_body = pathlib.Path(intro_file).expanduser().read_text(encoding="utf-8").strip()
-        if not intro_body:
-            raise PeerError("intro file is empty")
-    attempt_id = None
+    if not peer_id:
+        raise PeerError("managed peer-start requires --peer-id and --dispatch-contract")
+    intro_body = read_peer_intro(intro_file)
     launch_attempted = False
 
     def mark_launch_attempted():
         nonlocal launch_attempted
         launch_attempted = True
 
-    if peer_id:
-        if not command:
-            raise PeerError("managed peer-start requires an explicit command after --")
-        host, provider, identity = parse_peer_id(peer_id)
-        registry = read_registry()
-        if host != registry["local_host_id"] or identity != agent_name:
-            raise PeerError("managed peer ID must name this host and agent")
-        if herdr_session == "default" or pathlib.PurePosixPath(command[0]).name.endswith("-warm"):
-            raise PeerError("default and warm agents cannot be ephemeral workers")
-        if herdr_agent_kind(command[0]) != provider:
-            raise PeerError("managed peer provider does not match command")
-        if not accept_from:
-            raise PeerError("managed peer requires an exact --accept-from coordinator")
-        for sender in accept_from:
-            parse_peer_id(sender)
-        if peer_id in registry["endpoints"]:
-            raise PeerError("managed peer ID is already reserved or registered")
-        contract = validate_dispatch(dispatch_contract, peer_id, cwd, command, accept_from, registry)
-        if herdr_start_style() != "cwd":
-            raise PeerError("managed launch requires an argv-preserving Herdr dialect")
-        reserve_attempt(contract, peer_id, command, herdr_session)
-        attempt_id = contract["attempt_id"]
-        command = [str(pathlib.Path(__file__).resolve()), "_run-managed",
-                   attempt_id, str(state_root().resolve()), str(registry_path().resolve()),
-                   "--", *command]
-    elif accept_from or dispatch_contract is not None:
-        raise PeerError("--accept-from and --dispatch-contract require --peer-id")
+    if not command:
+        raise PeerError("managed peer-start requires an explicit command after --")
+    host, provider, identity = parse_peer_id(peer_id)
+    registry = read_registry()
+    if host != registry["local_host_id"] or identity != agent_name:
+        raise PeerError("managed peer ID must name this host and agent")
+    if herdr_session == "default" or pathlib.PurePosixPath(command[0]).name.endswith("-warm"):
+        raise PeerError("default and warm agents cannot be ephemeral workers")
+    if herdr_agent_kind(command[0]) != provider:
+        raise PeerError("managed peer provider does not match command")
+    if not accept_from:
+        raise PeerError("managed peer requires an exact --accept-from coordinator")
+    for sender in accept_from:
+        parse_peer_id(sender)
+    if peer_id in registry["endpoints"]:
+        raise PeerError("managed peer ID is already reserved or registered")
+    contract = validate_dispatch(dispatch_contract, peer_id, cwd, command, accept_from, registry)
+    if herdr_start_style() != "cwd":
+        raise PeerError("managed launch requires an argv-preserving Herdr dialect")
+    reserve_attempt(contract, peer_id, command, herdr_session)
+    attempt_id = contract["attempt_id"]
+    command = [str(pathlib.Path(__file__).resolve()), "_run-managed",
+               attempt_id, str(state_root().resolve()), str(registry_path().resolve()),
+               "--", *command]
     try:
         started = start_peer(herdr_session, agent_name, cwd, command, workspace, tab, intro_body,
-                             before_launch=mark_launch_attempted if attempt_id else None)
+                             before_launch=mark_launch_attempted)
     except (PeerError, OSError, ValueError) as error:
-        if attempt_id and not launch_attempted:
+        if not launch_attempted:
             finish_attempt(attempt_id, "reserved", {
                 "status": "launch_failure", "exit_code": None, "signal": None,
                 "evidence": {"launch_error": type(error).__name__},
                 "candidate_commit": None, "finished_at": utc_now(),
             })
-        elif attempt_id:
+        else:
             with contextlib.closing(ledger_lock()):
                 row = read_attempt(attempt_id)
                 if row["phase"] != "terminal":
                     row["launch_observation"] = "herdr_start_uncertain"
-                    atomic_json(managed_path(attempt_id), row)
+                    write_attempt(row)
         raise
-    if peer_id:
-        root = pathlib.Path(cwd).expanduser().resolve(strict=True)
-        endpoint = {
-            "provider": provider, "session_id": agent_name,
-            "herdr_session": herdr_session, "herdr_target": agent_name,
-            "repo_root": str(root), "accept_from": sorted(set(accept_from or [])),
-            "delivery": "pane",
-        }
-        agent = resolve_herdr_agent(endpoint)
-        if not isinstance(agent.get("terminal_id"), str) or not agent["terminal_id"]:
-            raise PeerError("managed peer has no exact Herdr terminal identity")
-        endpoint["lifecycle"] = {
-            "kind": "agent-peer-ephemeral-v1",
-            "pane_id": agent["pane_id"],
-            "terminal_id": agent.get("terminal_id"),
-            "created_at": utc_now(), "completed_at": None,
-            "attempt_id": attempt_id,
-        }
-        lock = ledger_lock()
-        try:
-            registry = read_registry()
-            endpoints = registry["endpoints"]
-            assert isinstance(endpoints, dict)
-            if peer_id in endpoints:
-                raise PeerError("managed peer ID was registered concurrently")
-            endpoints[peer_id] = endpoint
-            write_registry(registry)
-        finally:
-            lock.close()
-        started["peer_id"] = peer_id
-        started["lifecycle"] = endpoint["lifecycle"]
-        started["tracking"] = "managed"
-    else:
-        started["tracking"] = "legacy-untracked"
+    root = pathlib.Path(cwd).expanduser().resolve(strict=True)
+    endpoint = {
+        "provider": provider, "session_id": agent_name,
+        "herdr_session": herdr_session, "herdr_target": agent_name,
+        "repo_root": str(root), "accept_from": sorted(set(accept_from or [])),
+        "delivery": "pane",
+    }
+    agent = resolve_herdr_agent(endpoint)
+    if not isinstance(agent.get("terminal_id"), str) or not agent["terminal_id"]:
+        raise PeerError("managed peer has no exact Herdr terminal identity")
+    endpoint["lifecycle"] = {
+        "kind": "agent-peer-ephemeral-v1",
+        "pane_id": agent["pane_id"],
+        "terminal_id": agent.get("terminal_id"),
+        "created_at": utc_now(), "completed_at": None,
+        "attempt_id": attempt_id,
+    }
+    lock = ledger_lock()
+    try:
+        registry = read_registry()
+        endpoints = registry["endpoints"]
+        assert isinstance(endpoints, dict)
+        if peer_id in endpoints:
+            raise PeerError("managed peer ID was registered concurrently")
+        endpoints[peer_id] = endpoint
+        write_registry(registry, durable=True)
+    finally:
+        lock.close()
+    started["peer_id"] = peer_id
+    started["lifecycle"] = endpoint["lifecycle"]
+    started["tracking"] = "managed"
     emit(started)
     return 0
 
@@ -1930,6 +1977,8 @@ def write_record(
     box: str,
     envelope: dict[str, object],
     state: str,
+    *,
+    _durable: bool = False,
     **details: object,
 ) -> dict[str, object]:
     record = {
@@ -1940,7 +1989,7 @@ def write_record(
         "envelope": envelope,
         **details,
     }
-    atomic_json(record_path(box, str(envelope["message_id"])), record)
+    atomic_json(record_path(box, str(envelope["message_id"])), record, durable=_durable)
     return record
 
 
@@ -2584,7 +2633,7 @@ def receive_envelope(envelope: object, origin_host: str | None = None, *, _attes
         if _require_store:
             delivery = deliver_herdr(validated, endpoint)
             result = receipt(validated, "stored", delivery=delivery, duplicate=False)
-            write_record("inbox", validated, "stored", receipt=result, origin_host=origin_host)
+            write_record("inbox", validated, "stored", receipt=result, origin_host=origin_host, _durable=True)
             return result
         write_record("inbox", validated, "delivering", origin_host=origin_host, **auth_details)
     finally:
@@ -3205,7 +3254,7 @@ def lifecycle_records(peer_id: str) -> None:
 
 
 def lifecycle_gate(peer_id: str, *, retention: bool, require_complete: bool = True,
-                   permit_exited: bool = False) -> tuple[dict[str, object], dict[str, object]]:
+                   permit_exited: bool = False, reviewed_terminal: bool = False) -> tuple[dict[str, object], dict[str, object]]:
     host, _, _ = parse_peer_id(peer_id)
     registry = read_registry()
     if host != registry["local_host_id"]:
@@ -3227,7 +3276,8 @@ def lifecycle_gate(peer_id: str, *, retention: bool, require_complete: bool = Tr
         raise PeerError("protected or unknown Herdr session")
     if endpoint.get("herdr_target") != peer_id.split("/")[2]:
         raise PeerError("worker target differs from owned identity")
-    proof = require_managed_review(peer_id, lifecycle, complete=require_complete)
+    proof = require_managed_review(peer_id, lifecycle, complete=require_complete,
+                                   reviewed_terminal=reviewed_terminal)
     if proof:
         row = read_attempt(lifecycle["attempt_id"])
         leases = load_leases()["leases"]
@@ -3291,7 +3341,7 @@ def command_complete(peer_id: str) -> int:
         target["lifecycle"]["completed_at"] = utc_now()
         if proof:
             target["lifecycle"]["review_sha256"] = digest(proof)
-        write_registry(current)
+        write_registry(current, durable=bool(proof))
     finally:
         lock.close()
     emit({"peer_id": peer_id, "completed_at": target["lifecycle"]["completed_at"],
@@ -3299,10 +3349,13 @@ def command_complete(peer_id: str) -> int:
     return 0
 
 
-def command_retire(peer_id: str, *, retention: bool = False, emit_result: bool = True) -> int:
+def command_retire(peer_id: str, *, retention: bool = False, emit_result: bool = True,
+                   reviewed_terminal: bool = False) -> int:
     lock = ledger_lock()
     try:
-        endpoint, agent = lifecycle_gate(peer_id, retention=retention)
+        endpoint, agent = lifecycle_gate(peer_id, retention=retention,
+                                        require_complete=not reviewed_terminal,
+                                        reviewed_terminal=reviewed_terminal)
         session = str(endpoint["herdr_session"])
         pane = str(agent["pane_id"])
         path = state_root() / "tombstones" / (peer_id.replace("/", "__") + ".json")
@@ -3329,19 +3382,25 @@ def command_retire(peer_id: str, *, retention: bool = False, emit_result: bool =
             "at": utc_now(), "state": "closing",
             "tracking": "managed" if endpoint["lifecycle"].get("attempt_id") else "legacy-untracked",
         }
-        atomic_json(path, tombstone)
+        managed = bool(endpoint["lifecycle"].get("attempt_id"))
+        if reviewed_terminal:
+            row = read_attempt(endpoint["lifecycle"]["attempt_id"])
+            proof = row["review"]["decision"]["proof"]
+            tombstone.update(disposition=proof["decision"], review_sha256=digest(proof),
+                             terminal_status=row["terminal"]["status"])
+        atomic_json(path, tombstone, durable=managed)
         closed = run([herdr_binary(), "--session", session, "pane", "close", pane], timeout=15)
         if closed.returncode != 0:
             tombstone["state"] = "close-failed"
             tombstone["error"] = (closed.stderr or closed.stdout).strip()
-            atomic_json(path, tombstone)
+            atomic_json(path, tombstone, durable=managed)
             raise PeerError(f"Herdr pane close failed: {tombstone['error']}")
         tombstone["state"] = "retired"
         tombstone["retired_at"] = utc_now()
-        atomic_json(path, tombstone)
+        atomic_json(path, tombstone, durable=managed)
         current = read_registry()
         current["endpoints"][peer_id]["lifecycle"]["retired_at"] = tombstone["retired_at"]
-        write_registry(current)
+        write_registry(current, durable=managed)
         if emit_result:
             emit(tombstone)
         return 0
@@ -3682,8 +3741,8 @@ def command_selftest() -> int:
             write_result = receive_envelope(write_envelope)
             check("write-handoff-local-lease", write_result.get("state") == "delivered")
             with contextlib.redirect_stdout(io.StringIO()):
-                start_code = command_peer_start(
-                    "peer-lab", "codex", str(checkout), ["codex"]
+                start_code = command_operator_peer_start(
+                    "default", "codex", str(checkout), ["codex"]
                 )
             start_argv = json.loads(capture.read_text(encoding="utf-8"))
             check(
@@ -3708,7 +3767,7 @@ def command_selftest() -> int:
             os.environ["AGENT_PEER_TEST_BUSY_ONCE"] = str(busy_once)
             os.environ["AGENT_PEER_HERDR_PANE_READY_TIMEOUT_MS"] = "1000"
             with contextlib.redirect_stdout(io.StringIO()):
-                pane_code = command_peer_start(
+                pane_code = command_operator_peer_start(
                     "peer-lab",
                     "worker-pane",
                     str(checkout),
@@ -4253,17 +4312,20 @@ def build_parser() -> argparse.ArgumentParser:
     endpoint.add_argument("--accept-from", action="append", default=[])
     endpoint.add_argument("--delivery", choices=tuple(sorted(DELIVERY_MODES)), default="pane")
 
-    peer_start = sub.add_parser("peer-start")
-    peer_start.add_argument("--herdr-session", required=True)
-    peer_start.add_argument("--agent-name", required=True)
-    peer_start.add_argument("--cwd", required=True)
-    peer_start.add_argument("--workspace")
-    peer_start.add_argument("--tab")
-    peer_start.add_argument("--intro-file")
+    peer_start = sub.add_parser("peer-start", help="launch a managed worker")
+    operator_start = sub.add_parser("operator-peer-start", help="launch an unmanaged default or warm agent")
+    for start in (peer_start, operator_start):
+        start.add_argument("--herdr-session", required=True)
+        start.add_argument("--agent-name", required=True)
+        start.add_argument("--cwd", required=True)
+        start.add_argument("--workspace")
+        start.add_argument("--tab")
+        start.add_argument("--intro-file")
     peer_start.add_argument("--peer-id")
     peer_start.add_argument("--accept-from", action="append", default=[])
     peer_start.add_argument("--dispatch-contract")
-    peer_start.add_argument("peer_command", nargs=argparse.REMAINDER)
+    for start in (peer_start, operator_start):
+        start.add_argument("peer_command", nargs=argparse.REMAINDER)
 
     runner = sub.add_parser("_run-managed", help=argparse.SUPPRESS)
     runner.add_argument("attempt_id")
@@ -4352,6 +4414,8 @@ def build_parser() -> argparse.ArgumentParser:
     complete.add_argument("peer_id")
     retire = sub.add_parser("retire")
     retire.add_argument("peer_id")
+    retire.add_argument("--reviewed-terminal", action="store_true",
+                        help="retire a known terminal worker after signed reject or blocked review")
     reap = sub.add_parser("reap")
     mode = reap.add_mutually_exclusive_group()
     mode.add_argument("--plan", action="store_true")
@@ -4393,10 +4457,15 @@ def main() -> int:
                 args.accept_from,
                 args.delivery,
             )
-        if args.command == "peer-start":
+        if args.command in {"peer-start", "operator-peer-start"}:
             command = list(args.peer_command)
             if command and command[0] == "--":
                 command = command[1:]
+            if args.command == "operator-peer-start":
+                return command_operator_peer_start(
+                    args.herdr_session, args.agent_name, args.cwd, command,
+                    workspace=args.workspace, tab=args.tab, intro_file=args.intro_file,
+                )
             return command_peer_start(
                 args.herdr_session,
                 args.agent_name,
@@ -4468,7 +4537,7 @@ def main() -> int:
         if args.command == "complete":
             return command_complete(args.peer_id)
         if args.command == "retire":
-            return command_retire(args.peer_id)
+            return command_retire(args.peer_id, reviewed_terminal=args.reviewed_terminal)
         if args.command == "reap":
             return command_reap(args.apply)
         if args.command == "outbound-pending":
