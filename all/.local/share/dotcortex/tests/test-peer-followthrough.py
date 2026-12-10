@@ -1,0 +1,316 @@
+"""Exercise the actual managed dispatcher, child supervisor, inbox and review CLI."""
+
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import uuid
+
+ROOT = Path(__file__).resolve().parents[5]
+PEER = ROOT / "all/.local/bin/agent-peer"
+HOST = "fixture"
+WORKER = "fixture/codex/worker"
+COORDINATOR = "fixture/codex/coordinator"
+FALLBACK = "fixture/codex/fallback"
+
+FAKE_HERDR = """#!/usr/bin/env python3
+import json, os, pathlib, subprocess, sys
+root = pathlib.Path(os.environ["FIXTURE_HOME"])
+argv = sys.argv[1:]
+with (root / "herdr.log").open("a") as log:
+    log.write(json.dumps(argv) + "\\n")
+if argv[-2:] == ["api", "snapshot"]:
+    print(json.dumps({"agents": [{"name": "worker", "agent": "codex",
+        "terminal_id": "t-worker", "pane_id": "p-worker", "agent_status": "done"}]}))
+elif argv[2:4] == ["workspace", "create"]:
+    if os.environ.get("FIXTURE_MODE") == "workspace_failure":
+        sys.exit(1)
+    print(json.dumps({"result": {"workspace": {"workspace_id": "ws"}}}))
+elif argv[2:4] == ["agent", "start"]:
+    if os.environ.get("FIXTURE_MODE") != "missing_runner":
+        proc = subprocess.Popen(argv[argv.index("--") + 1:],
+            cwd=argv[argv.index("--cwd") + 1], stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        (root / "wrapper.pid").write_text(str(proc.pid))
+    print("started")
+elif argv[2:5] == ["pane", "close", "p-worker"]:
+    print("closed")
+else:
+    sys.exit(2)
+"""
+
+FAKE_CHILD = """#!/usr/bin/env python3
+import os, pathlib, sys, time
+root = pathlib.Path(os.environ["FIXTURE_HOME"])
+(root / "child-started").write_text(str(os.getpid()))
+if os.environ.get("FIXTURE_MODE") in ("sleep", "interrupt"):
+    time.sleep(10)
+if os.environ.get("FIXTURE_MODE") == "error":
+    print("fixture provider refused", file=sys.stderr)
+    sys.exit(7)
+print("fixture success")
+"""
+
+
+class ManagedHandback(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="peer-handback.")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.state = self.root / "state"
+        self.registry = self.root / "registry.json"
+        self.trust = self.root / "trust.json"
+        self.herdr = self.root / "herdr"
+        self.child = self.root / "codex"
+        for path, content in ((self.herdr, FAKE_HERDR), (self.child, FAKE_CHILD)):
+            path.write_text(content)
+            path.chmod(0o700)
+        self.env = {
+            **os.environ, "FIXTURE_HOME": str(self.root), "AGENT_PEER_STATE_DIR": str(self.state),
+            "AGENT_PEER_REGISTRY_FILE": str(self.registry),
+            "AGENT_PEER_COORDINATOR_TRUST_FILE": str(self.trust),
+            "AGENT_PEER_HERDR_BIN": str(self.herdr), "AGENT_PEER_HERDR_STYLE": "cwd",
+            "AGENT_PEER_HERDR_PROMPT": "pane-run", "XDG_RUNTIME_DIR": str(self.root / "runtime"),
+        }
+        self.attempt_id = str(uuid.uuid4())
+        self.call("init", "--host-id", HOST)
+        for recipient in (COORDINATOR, FALLBACK):
+            self.call("endpoint-set", recipient, "--herdr-session", "unused",
+                      "--herdr-target", "unused", "--repo-root", str(self.root),
+                      "--accept-from", WORKER, "--delivery", "store")
+        workspace = {"repo": "fixture", "repo_root": str(self.root), "checkout_id": "fixture:notify"}
+        self.contract = {
+            "schema": "dotcortex.peer-followthrough.v1", "task_id": "fixture",
+            "attempt_id": self.attempt_id, "coordinator": COORDINATOR,
+            "reviewer": COORDINATOR, "fallback": FALLBACK,
+            "working_directory": str(self.root), "repo": "fixture",
+            "checkout_id": "fixture:checkout", "lease_id": None, "access": "read",
+            "notification": {COORDINATOR: workspace, FALLBACK: workspace},
+            "time_bounds": {"max_turns": 1, "max_seconds": 5},
+            "progress_deadline_seconds": 4, "review_deadline_seconds": 60,
+            "handoff": {
+                "schema_version": "1.0", "id": "fixture", "scope": "fixture",
+                "working_directory": str(self.root), "goal": "prove the fake child ran",
+                "constraints": {"read_only": True, "allow_git": "none",
+                                "allowed_paths": {"read": ["readme"], "write": []},
+                                "forbidden_paths": ["LOGS/"]},
+                "steps": ["run fixture"], "deliverables": ["receipt"], "stop_conditions": ["exit"],
+            },
+        }
+
+    def call(self, *args, expected=0, more_env=None):
+        result = subprocess.run(
+            [sys.executable, str(PEER), *args],
+            env={**self.env, **(more_env or {})}, capture_output=True, text=True, timeout=12,
+        )
+        self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+        return json.loads(result.stdout)
+
+    def start(self, *, include_contract=True, expected=0, more_env=None):
+        path = self.root / "dispatch.json"
+        path.write_text(json.dumps(self.contract))
+        args = ["peer-start", "--herdr-session", "fixture-lab", "--agent-name", "worker",
+                "--cwd", str(self.root), "--peer-id", WORKER, "--accept-from", COORDINATOR]
+        if include_contract:
+            args.extend(["--dispatch-contract", str(path)])
+        return self.call(*args, "--", str(self.child), "exec", "fixture input",
+                         expected=expected, more_env=more_env)
+
+    def until(self, predicate):
+        limit = time.monotonic() + 8
+        while time.monotonic() < limit:
+            if predicate():
+                return
+            time.sleep(0.05)
+        self.fail("fixture condition was not observed")
+
+    def terminal(self):
+        path = self.state / "managed" / self.attempt_id / "attempt.json"
+        self.until(lambda: path.exists() and json.loads(path.read_text())["phase"] == "terminal")
+        return self.call("managed-show", self.attempt_id)
+
+    def trust_fixture(self, source=COORDINATOR):
+        key = self.root / "fixture.key"
+        key.write_bytes(b"fixture-only-key-never-used-for-real-authority")
+        key.chmod(0o600)
+        identity = self.root.stat()
+        grant = {
+            "source": source, "destination": COORDINATOR, "repo": "fixture",
+            "repo_root": str(self.root), "checkout_id": "fixture:checkout",
+            "root_identity": {"device": identity.st_dev, "inode": identity.st_ino},
+            "capabilities": ["peerReview"], "secret_file": str(key),
+        }
+        self.trust.write_text(json.dumps({"schema": "dotcortex.coordinator-trust.v1",
+                                        "coordinator_keys": {}, "review_keys": {"fixture": grant}}))
+        self.trust.chmod(0o600)
+
+    def sign(self, row, action="decide", decision="accept", expected=0):
+        bind = row["review_binding"]
+        args = ["review-sign", self.attempt_id, "--key-id", "fixture", "--action", action,
+                "--terminal-sha256", bind["terminal_sha256"], "--evidence-sha256", bind["evidence_sha256"]]
+        if decision:
+            args.extend(["--decision", decision])
+        if bind["candidate_commit"]:
+            args.extend(["--candidate-commit", bind["candidate_commit"]])
+        return self.call(*args, expected=expected)
+
+    def review(self, proof, expected=0):
+        path = self.root / "proof.json"
+        path.write_text(json.dumps(proof))
+        return self.call("review-receive", str(path), expected=expected)
+
+    def test_rejects_missing_invalid_and_pane_launch_before_herdr(self):
+        self.assertIn("dispatch contract", self.start(include_contract=False, expected=1)["error"])
+        self.assertIn("argv-preserving", self.start(expected=1,
+                      more_env={"AGENT_PEER_HERDR_STYLE": "pane"})["error"])
+        self.contract.pop("progress_deadline_seconds")
+        self.assertIn("dispatch contract", self.start(expected=1)["error"])
+        self.assertFalse((self.root / "herdr.log").exists())
+        self.assertFalse((self.root / "child-started").exists())
+
+    def test_terminal_and_signed_review_gate_with_exact_transport(self):
+        self.start()
+        row = self.terminal()
+        self.assertTrue((self.root / "child-started").exists())
+        self.assertEqual(row["terminal"]["status"], "success")
+        self.assertEqual(row["review"]["state"], "pending")
+        self.assertEqual(row["notices"]["primary"]["state"], "pending")
+        notice_id = row["notices"]["primary"]["id"]
+        self.assertEqual(self.call("inbox")["records"], [])
+        self.assertIn("signed review", self.call("complete", WORKER, expected=1)["error"])
+        self.assertIn("signed review", self.call("retire", WORKER, expected=1)["error"])
+        self.assertIn("already reserved", self.start(expected=1)["error"])
+        self.call("managed-sweep")
+        self.call("managed-sweep")
+        self.assertEqual([x["message_id"] for x in self.call("inbox")["records"]], [notice_id])
+        self.assertEqual(self.call("show", notice_id)["record"]["state"], "stored")
+        self.assertIn("signed review", self.call("complete", WORKER, expected=1)["error"])
+
+        self.trust_fixture(WORKER)
+        self.assertIn("scope", self.sign(row, expected=1)["error"])
+        self.trust_fixture()
+        claim = self.sign(row, action="claim", decision=None)
+        self.assertEqual(self.review(claim)["state"], "claimed")
+        self.assertIn("signed review", self.call("complete", WORKER, expected=1)["error"])
+        decision = self.sign(row)
+        for field in ("task_id", "attempt_id", "candidate_commit", "evidence_sha256", "mac"):
+            forged = {**decision, field: "different"}
+            self.assertIn("error", self.review(forged, expected=1))
+        self.assertEqual(self.review(decision)["state"], "decided")
+        self.assertTrue(self.review(decision)["duplicate"])
+        self.assertEqual(self.call("complete", WORKER)["tracking"], "managed")
+        self.assertEqual(self.call("retire", WORKER)["state"], "retired")
+        self.assertNotIn("send-keys", (self.root / "herdr.log").read_text())
+
+    def test_provider_nonzero_preserves_bounded_evidence(self):
+        self.start(more_env={"FIXTURE_MODE": "error"})
+        row = self.terminal()
+        self.assertEqual((row["terminal"]["status"], row["terminal"]["exit_code"]), ("error", 7))
+        evidence = row["terminal"]["evidence"]["stderr"]
+        self.assertGreater(evidence["stored_bytes"], 0)
+        self.assertEqual(len(evidence["sha256"]), 64)
+
+    def test_timeout_records_review(self):
+        self.contract["time_bounds"]["max_seconds"] = 1
+        self.start(more_env={"FIXTURE_MODE": "sleep"})
+        row = self.terminal()
+        self.assertEqual(row["terminal"]["status"], "timeout")
+        self.assertEqual(row["review"]["state"], "pending")
+
+    def test_signal_records_review(self):
+        self.start(more_env={"FIXTURE_MODE": "interrupt"})
+        self.until(lambda: (self.root / "child-started").exists())
+        os.kill(int((self.root / "wrapper.pid").read_text()), signal.SIGTERM)
+        row = self.terminal()
+        self.assertEqual(row["terminal"]["status"], "interrupted")
+        self.assertEqual(row["terminal"]["signal"], signal.SIGTERM)
+
+    def test_known_launch_failure_is_terminal(self):
+        self.start(expected=1, more_env={"FIXTURE_MODE": "workspace_failure"})
+        row = self.terminal()
+        self.assertEqual(row["terminal"]["status"], "launch_failure")
+        self.assertIsNone(row["terminal"]["exit_code"])
+        self.assertEqual(row["review"]["state"], "pending")
+        self.assertFalse((self.root / "child-started").exists())
+
+    def test_unknown_launch_is_observable_and_never_counted_as_success(self):
+        self.contract["progress_deadline_seconds"] = 1
+        self.start(more_env={"FIXTURE_MODE": "missing_runner"})
+        path = self.state / "managed" / self.attempt_id / "attempt.json"
+        row = json.loads(path.read_text())
+        row["reserved_at"] = time.time() - 2
+        path.write_text(json.dumps(row))
+        self.assertEqual(self.call("managed-sweep")[0]["state"], "orphan")
+        unknown = self.call("managed-show", self.attempt_id)
+        self.assertEqual(unknown["terminal"]["status"], "unknown")
+        self.assertEqual(unknown["terminal"]["evidence"]["reason"], "launch_unconfirmed")
+        self.assertIsNone(unknown["terminal"]["exit_code"])
+        self.assertEqual(unknown["review"]["state"], "pending")
+        self.assertEqual(unknown["notices"]["primary"]["state"], "stored")
+        self.assertFalse((self.root / "child-started").exists())
+
+    def test_wrapper_crash_yields_unknown_and_one_durable_review(self):
+        self.start(more_env={"FIXTURE_MODE": "sleep"})
+        self.until(lambda: (self.root / "child-started").exists())
+        child_pid = int((self.root / "child-started").read_text())
+        wrapper_pid = int((self.root / "wrapper.pid").read_text())
+        try:
+            os.kill(wrapper_pid, signal.SIGKILL)
+            self.until(lambda: self.call("managed-sweep")[0]["state"] == "orphan")
+            unknown = self.call("managed-show", self.attempt_id)
+            self.assertEqual(unknown["terminal"]["status"], "unknown")
+            self.assertEqual(unknown["terminal"]["evidence"]["reason"], "wrapper_generation_missing")
+            self.assertIn("exact terminal", self.call("complete", WORKER, expected=1)["error"])
+            os.kill(child_pid, 0)
+            self.call("managed-sweep")
+            self.assertEqual(len(self.call("inbox")["records"]), 1)
+        finally:
+            try:
+                os.kill(child_pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+
+    def test_post_store_restart_and_one_fallback(self):
+        self.start()
+        row = self.terminal()
+        self.call("managed-sweep")
+        row = self.call("managed-show", self.attempt_id)
+        primary = row["notices"]["primary"]["id"]
+        path = self.state / "managed" / self.attempt_id / "attempt.json"
+        row.pop("review_binding")
+        row["notices"]["primary"]["state"] = "sending"
+        row["review"]["due_at"] = time.time() - 1
+        path.write_text(json.dumps(row))
+        self.call("managed-sweep")
+        self.call("managed-sweep")
+        recovered = self.call("managed-show", self.attempt_id)
+        self.assertEqual(recovered["notices"]["primary"]["id"], primary)
+        self.assertEqual(recovered["notices"]["primary"]["state"], "stored")
+        self.assertEqual(recovered["notices"]["fallback"]["state"], "stored")
+        self.assertEqual(len(self.call("inbox")["records"]), 2)
+
+    def test_route_removed_then_retry(self):
+        self.start()
+        self.terminal()
+        original = json.loads(self.registry.read_text())
+        altered = json.loads(self.registry.read_text())
+        del altered["endpoints"][COORDINATOR]
+        self.registry.write_text(json.dumps(altered))
+        self.call("managed-sweep")
+        declined = self.call("managed-show", self.attempt_id)["notices"]["primary"]
+        self.assertEqual(declined["state"], "pending")
+        self.assertEqual(self.call("inbox")["records"], [])
+        self.registry.write_text(json.dumps(original))
+        self.call("managed-sweep")
+        stored = self.call("managed-show", self.attempt_id)["notices"]["primary"]
+        self.assertEqual(stored["id"], declined["id"])
+        self.assertEqual(stored["state"], "stored")
+
+
+if __name__ == "__main__":
+    unittest.main()
