@@ -369,6 +369,83 @@ def notice_endpoint(registry: dict, worker: str, destination: str, workspace: di
     match_endpoint_repo(endpoint, workspace, destination)
 
 
+def managed_git_environment() -> dict[str, str]:
+    return {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+
+
+def owns_git_metadata(info: os.stat_result) -> bool:
+    return (info.st_uid == os.geteuid() and not info.st_mode & 0o002
+            and (not info.st_mode & 0o020
+                 or (info.st_gid == os.getgid() and coordinator_private_group())))
+
+
+def managed_git_checkout_gate(working_directory: str) -> dict:
+    """Admit an attached owning-host linked worktree into the leased runner."""
+    root = pathlib.Path(working_directory).resolve(strict=True)
+    marker = root / ".git"
+    marker_info = marker.lstat()
+    if root.stat().st_uid != os.geteuid() or not owns_git_metadata(marker_info):
+        raise PeerError("managed checkout and Git marker must belong to the owning host user")
+    if stat.S_ISDIR(marker_info.st_mode):
+        git_checkout_gate(str(root))
+        return {"git_dir": str(marker), "device": marker_info.st_dev, "inode": marker_info.st_ino}
+    if not stat.S_ISREG(marker_info.st_mode):
+        raise PeerError("managed worktree Git marker must be an owned regular file")
+
+    def git_output(*args: str) -> str:
+        result = run(["git", "-C", str(root), *args], env=managed_git_environment())
+        if result.returncode != 0:
+            raise PeerError("could not verify the managed worktree's exact Git identity")
+        return result.stdout
+
+    identity = git_output("rev-parse", "--path-format=absolute", "--absolute-git-dir",
+                          "--git-common-dir", "--show-toplevel").splitlines()
+    if len(identity) != 3:
+        raise PeerError("linked worktree returned an ambiguous Git identity")
+    git_dir, common_dir, top = (pathlib.Path(value).resolve(strict=True) for value in identity)
+    if (top != root or git_dir.parent != common_dir / "worktrees"
+            or any(not path.is_dir() or not owns_git_metadata(path.stat())
+                   for path in (git_dir, common_dir))):
+        raise PeerError("managed worktree Git directories do not match their owning checkout")
+    backlink = git_dir / "gitdir"
+    backlink_info = backlink.lstat()
+    if not stat.S_ISREG(backlink_info.st_mode) or not owns_git_metadata(backlink_info):
+        raise PeerError("linked worktree backlink is not owned regular Git metadata")
+    if (git_dir / backlink.read_text().rstrip("\n")).resolve(strict=True) != marker:
+        raise PeerError("linked worktree Git backlink does not match its checkout")
+
+    records = []
+    for record in git_output("worktree", "list", "--porcelain", "-z").split("\0\0"):
+        if record:
+            row = {}
+            for field in record.split("\0"):
+                key, _, value = field.partition(" ")
+                if key:
+                    row[key] = value
+            records.append(row)
+    matches = [record for record in records if record.get("worktree") == str(root)]
+    branch = git_output("symbolic-ref", "--quiet", "HEAD").strip()
+    primary = records[0].get("branch") if records else None
+    if (len(matches) != 1 or not primary or not branch.startswith("refs/heads/")
+            or branch in {primary, "refs/heads/main", "refs/heads/master"}
+            or matches[0].get("branch") != branch
+            or {"bare", "detached", "prunable"} & matches[0].keys()):
+        raise PeerError("managed worktree must have an attached non-primary worker branch")
+
+    remote_types = {"cifs", "smb3", "smbfs", "sshfs", "9p", "afs",
+                    "ceph", "glusterfs", "virtiofs", "vboxsf"}
+    for path in (root, git_dir, common_dir):
+        mount = run(["findmnt", "--noheadings", "--output", "FSTYPE", "--target", str(path)])
+        filesystem = mount.stdout.strip().lower()
+        if mount.returncode != 0 or not filesystem or len(filesystem.split()) != 1:
+            raise PeerError("cannot prove the managed worktree filesystem is local")
+        if filesystem in remote_types or filesystem.startswith(("nfs", "fuse.")):
+            raise PeerError("remote-mounted checkout or Git metadata is forbidden for managed worktrees")
+    info = git_dir.stat()
+    return {"git_dir": str(git_dir), "common_dir": str(common_dir), "branch": branch,
+            "device": info.st_dev, "inode": info.st_ino}
+
+
 def verify_dispatch_lease(contract: dict, worker: str) -> None:
     access = contract["access"]
     if access == "write":
@@ -425,7 +502,7 @@ def validate_dispatch(value: object, worker: str, cwd: str, argv: list[str],
                     or relative.parts[0] in {"LOGS", "NEXUS", ".git"}):
                 raise PeerError("dispatch paths must be checkout-relative")
     if access == "write":
-        git_checkout_gate(str(root))
+        managed_git_checkout_gate(str(root))
     verify_dispatch_lease(value, worker)
     routes = value["notification"]
     if not isinstance(routes, dict) or set(routes) != {coordinator, fallback}:
@@ -471,7 +548,8 @@ def requires_single_value(argv: list[str], flag: str, limit: int) -> None:
 def checkout_head(row: dict) -> str | None:
     if row["contract"]["access"] == "read":
         return None
-    result = run(["git", "-C", row["contract"]["working_directory"], "rev-parse", "--verify", "HEAD^{commit}"])
+    result = run(["git", "-C", row["contract"]["working_directory"], "rev-parse", "--verify", "HEAD^{commit}"],
+                 env=managed_git_environment())
     commit = result.stdout.strip()
     return commit if result.returncode == 0 and re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", commit) else None
 
@@ -500,7 +578,14 @@ def reserve_attempt(contract: dict, worker: str, argv: list[str], session: str) 
         }
         info = pathlib.Path(contract["working_directory"]).stat()
         row["root_identity"] = {"device": info.st_dev, "inode": info.st_ino}
-        row["base_commit"] = checkout_head(row)
+        verify_dispatch_lease(contract, worker)
+        if contract["access"] == "write":
+            row["git_identity"] = managed_git_checkout_gate(contract["working_directory"])
+            row["base_commit"] = checkout_head(row)
+            if row["base_commit"] is None:
+                raise PeerError("managed write checkout has no verified base commit")
+        else:
+            row["base_commit"] = None
         write_attempt(row)
         return row
     finally:
@@ -511,10 +596,13 @@ def handback(row: dict, terminal: dict, *, phase: str = "terminal") -> None:
     contract = row["contract"]
     namespace = uuid.UUID(contract["attempt_id"])
     generation = phase if phase == "terminal" else "unknown"
+    previous_review = row.get("review")
+    due_at = (previous_review["due_at"] if previous_review
+              else time.time() + contract["review_deadline_seconds"])
     row.update(
         phase=phase, terminal=terminal,
         review={"id": str(uuid.uuid5(namespace, "peer-review")), "state": "pending",
-                "due_at": time.time() + contract["review_deadline_seconds"]},
+                "due_at": due_at},
         notices={"primary": {
             "id": str(uuid.uuid5(namespace, f"peer-handback-primary-{generation}")),
             "destination": contract["coordinator"], "state": "pending"}},
@@ -530,7 +618,12 @@ def finish_attempt(attempt_id: str, expected_phase: str, terminal: dict) -> None
             row["orphan_observation"] = {key: row[key] for key in ("terminal", "review", "notices")}
         elif row["phase"] != expected_phase:
             raise PeerError("attempt terminal observation conflicts with its recorded phase")
+        fallback = row.get("notices", {}).get("fallback")
         handback(row, terminal)
+        if fallback:
+            fallback.setdefault("created_at", row["orphan_observation"]["terminal"]["finished_at"])
+            row["notices"]["fallback"] = fallback
+            row["fallback_queued"] = True
         write_attempt(row)
 
 
@@ -581,7 +674,7 @@ def command_run_managed(attempt_id: str, argv: list[str]) -> int:
 
     directory = managed_path(attempt_id).parent
     native = pathlib.Path(argv[0]).name == "vibe-peer"
-    environment = os.environ.copy()
+    environment = managed_git_environment()
     environment.pop("AGENT_PEER_COORDINATOR_TRUST_FILE", None)
     environment.pop("AGENT_PEER_HANDBACK_MAIL_ROUTES", None)
     environment.pop("AGENT_PEER_NATIVE_RECEIPT", None)
@@ -599,6 +692,11 @@ def command_run_managed(attempt_id: str, argv: list[str]) -> int:
                 "evidence": {}, "candidate_commit": None}
     try:
         verify_dispatch_lease(row["contract"], row["worker"])
+        if row["contract"]["access"] == "write" and (
+            row.get("git_identity") != managed_git_checkout_gate(row["contract"]["working_directory"])
+            or row["base_commit"] != checkout_head(row)
+        ):
+            raise PeerError("managed write branch or base changed after dispatch")
         if received_signal is not None:
             terminal.update(status="interrupted", signal=received_signal)
         else:
@@ -666,6 +764,10 @@ def command_run_managed(attempt_id: str, argv: list[str]) -> int:
                             terminal["status"] = "model-unverified"
                 elif status in {"success", "error"}:
                     terminal["status"] = "provider_error"
+            if row["contract"]["access"] == "write" and (
+                row["git_identity"] != managed_git_checkout_gate(row["contract"]["working_directory"])
+            ):
+                raise PeerError("managed write branch changed before terminal receipt")
             terminal["candidate_commit"] = checkout_head(row)
     except OSError as error:
         terminal["evidence"]["operation_error"] = {"type": type(error).__name__, "errno": error.errno}
@@ -696,7 +798,7 @@ def managed_notice(row: dict, notice: dict) -> dict:
         handoff=None, allow_git=False, allow_push=False, allow_pull=False, lease_id=None,
         kind="control",
     )
-    envelope.update(message_id=notice["id"], created_at=row["terminal"]["finished_at"])
+    envelope.update(message_id=notice["id"], created_at=notice.get("created_at", row["terminal"]["finished_at"]))
     return validate_envelope(envelope)
 
 
@@ -774,7 +876,7 @@ def command_checkpoint(attempt_id: str, commit: str | None, blocked: str | None)
             if not commit or not prior or prior == commit or checkout_head(row) != commit:
                 raise PeerError("checkpoint requires a changed checkout commit")
             result = run(["git", "-C", contract["working_directory"],
-                          "merge-base", "--is-ancestor", prior, commit])
+                          "merge-base", "--is-ancestor", prior, commit], env=managed_git_environment())
             if result.returncode != 0:
                 raise PeerError("checkpoint candidate must advance the previous commit")
             row["progress"] = {"commit": commit, "at": now}
@@ -943,11 +1045,15 @@ def command_managed_sweep() -> int:
             if row["review"]["state"] == "decided":
                 report.append({"attempt_id": attempt_id, "review": "decided"})
                 continue
-            if time.time() >= row["review"]["due_at"] and "fallback" not in row["notices"]:
+            if (time.time() >= row["review"]["due_at"] and not row.get("fallback_queued")
+                    and "fallback" not in row["notices"]
+                    and "fallback" not in row.get("orphan_observation", {}).get("notices", {})):
                 row["notices"]["fallback"] = {
-                    "id": str(uuid.uuid5(uuid.UUID(attempt_id), f"peer-handback-fallback-{row['phase']}")),
+                    "id": str(uuid.uuid5(uuid.UUID(attempt_id), "peer-handback-fallback")),
                     "destination": row["contract"]["fallback"], "state": "pending",
+                    "created_at": row["terminal"]["finished_at"],
                 }
+                row["fallback_queued"] = True
                 write_attempt(row)
             lanes = tuple(row["notices"])
             phase = row["phase"]
@@ -1019,6 +1125,8 @@ def validate_review_action(row: dict, action: str, decision: object) -> None:
         if terminal["status"] != "success" or (
             contract["access"] == "write" and (
                 not terminal["candidate_commit"] or terminal["candidate_commit"] == row["base_commit"]
+                or terminal["candidate_commit"] != checkout_head(row)
+                or row["git_identity"] != managed_git_checkout_gate(contract["working_directory"])
             )
         ):
             raise PeerError("accept requires verified success and an exact candidate commit for write work")
@@ -2305,6 +2413,17 @@ def coordinator_material(value: dict) -> bytes:
                       separators=(",", ":"), allow_nan=False).encode("ascii")
 
 
+def coordinator_private_group() -> bool:
+    gid = os.getgid()
+    group = grp.getgrgid(gid)
+    members = {entry.pw_uid for entry in pwd.getpwall() if entry.pw_gid == gid}
+    try:
+        members.update(pwd.getpwnam(name).pw_uid for name in group.gr_mem)
+    except KeyError:
+        return False
+    return members == {os.geteuid()}
+
+
 def coordinator_private_bytes(path: pathlib.Path) -> bytes:
     """Open every component without following links; trust only root/this UID.
 
@@ -2318,13 +2437,7 @@ def coordinator_private_bytes(path: pathlib.Path) -> bytes:
     # Explicit OS-account private-primary-group semantics, not a file-local
     # inference: no other primary or supplementary member may be a principal.
     gid = os.getgid()
-    group = grp.getgrgid(gid)
-    members = {entry.pw_uid for entry in pwd.getpwall() if entry.pw_gid == gid}
-    try:
-        members.update(pwd.getpwnam(name).pw_uid for name in group.gr_mem)
-    except KeyError:
-        members.add(-1)
-    private_group = members == {os.geteuid()}
+    private_group = coordinator_private_group()
     try:
         descriptor = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
         for component in path.parts[1:-1]:

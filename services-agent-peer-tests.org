@@ -342,14 +342,18 @@ else:
 """
 
 FAKE_CHILD = """#!/usr/bin/env python3
-import os, pathlib, sys, time
+import os, pathlib, subprocess, sys, time
 root = pathlib.Path(os.environ["FIXTURE_HOME"])
 (root / "child-started").write_text(str(os.getpid()))
 if os.environ.get("FIXTURE_MODE") in ("sleep", "interrupt"):
-    time.sleep(10)
+    time.sleep(30)
 if os.environ.get("FIXTURE_MODE") == "error":
     print("fixture provider refused", file=sys.stderr)
     sys.exit(7)
+if os.environ.get("FIXTURE_MODE") == "write":
+    pathlib.Path("fixture.txt").write_text("fixture write\\n")
+    subprocess.run(["git", "add", "--", "fixture.txt"], check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "fixture candidate", "--", "fixture.txt"], check=True)
 print("fixture success")
 """
 
@@ -412,7 +416,7 @@ class ManagedHandback(unittest.TestCase):
         path = self.root / "dispatch.json"
         path.write_text(json.dumps(self.contract))
         args = ["peer-start", "--herdr-session", "fixture-lab", "--agent-name", "worker",
-                "--cwd", str(self.root), "--peer-id", WORKER, "--accept-from", COORDINATOR]
+                "--cwd", self.contract["working_directory"], "--peer-id", WORKER, "--accept-from", COORDINATOR]
         if include_contract:
             args.extend(["--dispatch-contract", str(path)])
         return self.call(*args, "--", str(self.child), "exec", "fixture input",
@@ -435,10 +439,11 @@ class ManagedHandback(unittest.TestCase):
         key = self.root / "fixture.key"
         key.write_bytes(b"fixture-only-key-never-used-for-real-authority")
         key.chmod(0o600)
-        identity = self.root.stat()
+        checkout = Path(self.contract["working_directory"])
+        identity = checkout.stat()
         grant = {
             "source": source, "destination": COORDINATOR, "repo": "fixture",
-            "repo_root": str(self.root), "checkout_id": "fixture:checkout",
+            "repo_root": str(checkout), "checkout_id": "fixture:checkout",
             "root_identity": {"device": identity.st_dev, "inode": identity.st_ino},
             "capabilities": ["peerReview"], "secret_file": str(key),
         }
@@ -527,6 +532,53 @@ class ManagedHandback(unittest.TestCase):
                          ("retired", "reject", "error"))
         self.assertIsNone(retired["completed_at"])
 
+    def test_owning_linked_worktree_requires_live_exact_lease_and_records_candidate(self):
+        origin = self.root / "origin"
+        checkout = self.root / "worker-checkout"
+
+        def git(cwd, *argv):
+            return subprocess.run(
+                ["git", "-C", str(cwd), *argv], env=self.env, check=True, capture_output=True,
+                text=True, timeout=15,
+            ).stdout.strip()
+
+        git(self.root, "init", "-q", "-b", "main", str(origin))
+        git(origin, "config", "user.name", "Fixture Worker")
+        git(origin, "config", "user.email", "fixture@example.invalid")
+        git(origin, "commit", "-q", "--allow-empty", "-m", "fixture base")
+        git(origin, "worktree", "add", "-q", "-b", "fixture-builder", str(checkout))
+        before = git(checkout, "rev-parse", "HEAD")
+        self.contract.update(access="write", working_directory=str(checkout), lease_id=str(uuid.uuid4()))
+        self.contract["handoff"]["working_directory"] = str(checkout)
+        self.contract["handoff"]["constraints"].update(
+            read_only=False, allow_git="commit_via_skill",
+            allowed_paths={"read": [], "write": ["fixture.txt"]},
+        )
+        self.assertIn("no active local checkout-write lease", self.start(expected=1)["error"])
+        lease = self.call("lease-acquire", "--scope", "checkout-write",
+                          "--checkout-id", "fixture:checkout", "--holder", WORKER)
+        self.assertIn("lease ID does not match", self.start(expected=1)["error"])
+        self.contract["lease_id"] = lease["lease_id"]
+        git(checkout, "checkout", "-q", "--detach")
+        self.assertIn("exact Git identity", self.start(expected=1)["error"])
+        self.assertFalse((self.root / "herdr.log").exists())
+
+        git(checkout, "switch", "-q", "fixture-builder")
+        self.start(more_env={"FIXTURE_MODE": "write"})
+        row = self.terminal()
+        self.assertEqual(row["terminal"]["status"], "success")
+        self.assertEqual(row["base_commit"], before)
+        self.assertEqual(row["terminal"]["candidate_commit"], git(checkout, "rev-parse", "HEAD"))
+        self.assertNotEqual(row["terminal"]["candidate_commit"], before)
+        self.assertEqual((checkout / "fixture.txt").read_text(), "fixture write\n")
+        self.trust_fixture()
+        signed = self.sign(row)
+        self.assertIn("exact attempt", self.review({**signed, "candidate_commit": before}, expected=1)["error"])
+        self.review(signed)
+        self.assertIn("active checkout", self.call("complete", WORKER, expected=1)["error"])
+        self.call("lease-release", lease["lease_id"])
+        self.assertEqual(self.call("complete", WORKER)["tracking"], "managed")
+
     def test_timeout_records_review(self):
         self.contract["time_bounds"]["max_seconds"] = 1
         self.start(more_env={"FIXTURE_MODE": "sleep"})
@@ -602,8 +654,17 @@ class ManagedHandback(unittest.TestCase):
             terminal = attention["terminal"]
             self.assertEqual(terminal["status"], "unknown")
             self.assertEqual(terminal["evidence"]["reason"], "progress_checkpoint_overdue")
+            self.call("managed-checkpoint", self.attempt_id, "--blocked", "awaiting_dependency")
             self.call("managed-sweep")
+            pending = self.call("managed-show", self.attempt_id)
+            self.assertEqual(pending["review"]["due_at"], attention["review"]["due_at"])
             self.assertEqual(len(self.call("inbox")["records"]), 1)
+            path = self.state / "managed" / self.attempt_id / "attempt.json"
+            pending.pop("review_binding")
+            pending["review"]["due_at"] = time.time() - 1
+            path.write_text(json.dumps(pending))
+            self.call("managed-sweep")
+            fallback_id = self.call("managed-show", self.attempt_id)["notices"]["fallback"]["id"]
             os.kill(wrapper_pid, 0)
             os.kill(child_pid, 0)
             os.kill(wrapper_pid, signal.SIGTERM)
@@ -613,6 +674,10 @@ class ManagedHandback(unittest.TestCase):
             self.assertNotEqual(observed["notices"]["primary"]["id"],
                                 attention["notices"]["primary"]["id"])
             self.assertEqual(observed["orphan_observation"]["terminal"], terminal)
+            self.assertEqual(observed["review"]["due_at"], pending["review"]["due_at"])
+            self.assertEqual(observed["notices"]["fallback"]["id"], fallback_id)
+            self.call("managed-sweep")
+            self.assertEqual(len(self.call("inbox")["records"]), 3)
         finally:
             try:
                 os.kill(wrapper_pid, signal.SIGTERM)
