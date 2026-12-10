@@ -168,6 +168,11 @@ class ManagedHandback(unittest.TestCase):
         return self.call("review-receive", str(path), expected=expected)
 
     def test_rejects_missing_invalid_and_pane_launch_before_herdr(self):
+        args = ("--herdr-session", "fixture-lab", "--agent-name", "worker",
+                "--cwd", str(self.root), "--", str(self.child), "exec", "fixture input")
+        self.assertIn("requires --peer-id", self.call("peer-start", *args, expected=1)["error"])
+        self.assertIn("limited to the default session", self.call("operator-peer-start", *args,
+                                                                  expected=1)["error"])
         self.assertIn("dispatch contract", self.start(include_contract=False, expected=1)["error"])
         self.assertIn("argv-preserving", self.start(expected=1,
                       more_env={"AGENT_PEER_HERDR_STYLE": "pane"})["error"])
@@ -217,6 +222,16 @@ class ManagedHandback(unittest.TestCase):
         evidence = row["terminal"]["evidence"]["stderr"]
         self.assertGreater(evidence["stored_bytes"], 0)
         self.assertEqual(len(evidence["sha256"]), 64)
+        self.assertIn("signed review", self.call("retire", WORKER, "--reviewed-terminal",
+                                                 expected=1)["error"])
+        self.trust_fixture()
+        self.review(self.sign(row, decision="reject"))
+        self.assertIn("accepted review", self.call("complete", WORKER, expected=1)["error"])
+        self.assertIn("accepted review", self.call("retire", WORKER, expected=1)["error"])
+        retired = self.call("retire", WORKER, "--reviewed-terminal")
+        self.assertEqual((retired["state"], retired["disposition"], retired["terminal_status"]),
+                         ("retired", "reject", "error"))
+        self.assertIsNone(retired["completed_at"])
 
     def test_timeout_records_review(self):
         self.contract["time_bounds"]["max_seconds"] = 1
@@ -269,12 +284,44 @@ class ManagedHandback(unittest.TestCase):
             self.assertEqual(unknown["terminal"]["status"], "unknown")
             self.assertEqual(unknown["terminal"]["evidence"]["reason"], "wrapper_generation_missing")
             self.assertIn("exact terminal", self.call("complete", WORKER, expected=1)["error"])
+            self.assertIn("exact terminal", self.call("retire", WORKER, "--reviewed-terminal",
+                                                       expected=1)["error"])
             os.kill(child_pid, 0)
             self.call("managed-sweep")
             self.assertEqual(len(self.call("inbox")["records"]), 1)
         finally:
             try:
                 os.kill(child_pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+
+    def test_live_overdue_progress_creates_attention_and_late_result_supersedes_it(self):
+        self.contract["time_bounds"]["max_seconds"] = 20
+        self.contract["progress_deadline_seconds"] = 1
+        self.start(more_env={"FIXTURE_MODE": "sleep"})
+        self.until(lambda: (self.root / "child-started").exists())
+        wrapper_pid = int((self.root / "wrapper.pid").read_text())
+        child_pid = int((self.root / "child-started").read_text())
+        try:
+            self.until(lambda: self.call("managed-sweep")[0]["state"] == "attention")
+            attention = self.call("managed-show", self.attempt_id)
+            terminal = attention["terminal"]
+            self.assertEqual(terminal["status"], "unknown")
+            self.assertEqual(terminal["evidence"]["reason"], "progress_checkpoint_overdue")
+            self.call("managed-sweep")
+            self.assertEqual(len(self.call("inbox")["records"]), 1)
+            os.kill(wrapper_pid, 0)
+            os.kill(child_pid, 0)
+            os.kill(wrapper_pid, signal.SIGTERM)
+            observed = self.terminal()
+            self.assertEqual(observed["terminal"]["status"], "interrupted")
+            self.assertEqual(observed["review"]["id"], attention["review"]["id"])
+            self.assertNotEqual(observed["notices"]["primary"]["id"],
+                                attention["notices"]["primary"]["id"])
+            self.assertEqual(observed["orphan_observation"]["terminal"], terminal)
+        finally:
+            try:
+                os.kill(wrapper_pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
 
