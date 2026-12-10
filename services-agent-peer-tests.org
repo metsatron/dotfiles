@@ -322,8 +322,10 @@ argv = sys.argv[1:]
 with (root / "herdr.log").open("a") as log:
     log.write(json.dumps(argv) + "\\n")
 if argv[-2:] == ["api", "snapshot"]:
-    print(json.dumps({"agents": [{"name": "worker", "agent": "codex",
-        "terminal_id": "t-worker", "pane_id": "p-worker", "agent_status": "done"}]}))
+    agents = [] if os.environ.get("FIXTURE_NO_AGENTS") else [
+        {"name": "worker", "agent": "codex", "terminal_id": "t-worker",
+         "pane_id": "p-worker", "agent_status": "done"}]
+    print(json.dumps({"agents": agents}))
 elif argv[2:4] == ["workspace", "create"]:
     if os.environ.get("FIXTURE_MODE") == "workspace_failure":
         sys.exit(1)
@@ -514,6 +516,92 @@ class ManagedHandback(unittest.TestCase):
         self.assertEqual(self.call("retire", WORKER)["state"], "retired")
         self.assertNotIn("send-keys", (self.root / "herdr.log").read_text())
 
+    def test_record_only_retires_a_completed_worker_without_a_herdr_agent(self):
+        self.start()
+        row = self.terminal()
+        self.env["FIXTURE_NO_AGENTS"] = "1"
+        log = self.root / "herdr.log"
+        launch_calls = log.read_bytes()
+        retire = ("retire", WORKER, "--record-only")
+        self.assertIn("signed review", self.call(*retire, expected=1)["error"])
+        self.assertEqual(log.read_bytes(), launch_calls)
+
+        self.trust_fixture()
+        self.review(self.sign(row))
+        self.assertIn("completion", self.call(*retire, expected=1)["error"])
+        self.call("complete", WORKER)
+        self.assertEqual(log.read_bytes(), launch_calls)
+        ready_registry = self.registry.read_text()
+        registry = json.loads(ready_registry)
+        lifecycle = registry["endpoints"][WORKER]["lifecycle"]
+        lifecycle["review_sha256"] = "0" * 64
+        self.registry.write_text(json.dumps(registry))
+        self.assertIn("current review decision", self.call(*retire, expected=1)["error"])
+        self.registry.write_text(ready_registry)
+
+        lease = self.call("lease-acquire", "--scope", "checkout-write", "--checkout-id",
+                          "fixture:checkout", "--holder", COORDINATOR)
+        self.assertIn("active checkout", self.call(*retire, expected=1)["error"])
+        self.call("lease-release", lease["lease_id"])
+
+        message_id = str(uuid.uuid4())
+        outbox = self.state / "outbox"
+        outbox.mkdir(exist_ok=True)
+        traffic = outbox / f"{message_id}.json"
+        traffic.write_text(json.dumps({
+            "schema": "dotcortex.peer-ledger.v1", "message_id": message_id, "state": "failed",
+            "envelope": {"from": {"peer_id": WORKER}, "to": {"peer_id": COORDINATOR},
+                         "workspace": {"checkout_id": "fixture:checkout"}},
+        }))
+        self.assertIn("outbound message", self.call(*retire, expected=1)["error"])
+        traffic.unlink()
+        self.assertEqual(log.read_bytes(), launch_calls)
+
+        self.assertIn("resolved to 0 agents", self.call("retire", WORKER, expected=1)["error"])
+        retirement_calls = log.read_bytes()
+        self.assertIn(b'"api", "snapshot"', retirement_calls[len(launch_calls):])
+        retired = self.call(*retire)
+        self.assertEqual(retired["state"], "retired")
+        self.assertEqual(retired["attempt_id"], self.attempt_id)
+        self.assertEqual(retired["disposition"], "accept")
+        self.assertEqual(retired["retirement_mode"], "record-only")
+        self.assertEqual(retired["physical_resources"], "untouched")
+        self.assertEqual(log.read_bytes(), retirement_calls)
+        endpoint = json.loads(self.registry.read_text())["endpoints"][WORKER]["lifecycle"]
+        self.assertEqual(endpoint["retirement_mode"], "record-only")
+        self.assertEqual(endpoint["physical_resources"], "untouched")
+        tombstone = self.state / "tombstones" / "fixture__codex__worker.json"
+        self.assertEqual(json.loads(tombstone.read_text()), retired)
+
+    def test_record_only_requires_a_managed_worker_and_can_record_a_reviewed_failure(self):
+        registry = json.loads(self.registry.read_text())
+        legacy = "fixture/codex/legacy"
+        registry["endpoints"][legacy] = {
+            "herdr_session": "fixture-lab", "herdr_target": "legacy",
+            "lifecycle": {"kind": "agent-peer-ephemeral-v1", "pane_id": "p-legacy",
+                          "terminal_id": "t-legacy"},
+        }
+        self.registry.write_text(json.dumps(registry))
+        self.assertIn("requires a managed worker",
+                      self.call("retire", legacy, "--record-only", expected=1)["error"])
+        self.assertFalse((self.root / "herdr.log").exists())
+
+        self.start(more_env={"FIXTURE_MODE": "error"})
+        row = self.terminal()
+        self.trust_fixture()
+        self.review(self.sign(row, decision="reject"))
+        self.env["FIXTURE_NO_AGENTS"] = "1"
+        log = self.root / "herdr.log"
+        launch_calls = log.read_bytes()
+        self.assertIn("accepted review", self.call("retire", WORKER, "--record-only",
+                                                   expected=1)["error"])
+        retired = self.call("retire", WORKER, "--record-only", "--reviewed-terminal")
+        self.assertEqual((retired["state"], retired["disposition"], retired["terminal_status"]),
+                         ("retired", "reject", "error"))
+        self.assertIsNone(retired["completed_at"])
+        self.assertEqual(retired["physical_resources"], "untouched")
+        self.assertEqual(log.read_bytes(), launch_calls)
+
     def test_provider_nonzero_preserves_bounded_evidence(self):
         self.start(more_env={"FIXTURE_MODE": "error"})
         row = self.terminal()
@@ -632,6 +720,8 @@ class ManagedHandback(unittest.TestCase):
             self.assertIn("exact terminal", self.call("complete", WORKER, expected=1)["error"])
             self.assertIn("exact terminal", self.call("retire", WORKER, "--reviewed-terminal",
                                                        expected=1)["error"])
+            self.assertIn("exact terminal", self.call("retire", WORKER, "--reviewed-terminal",
+                                                       "--record-only", expected=1)["error"])
             os.kill(child_pid, 0)
             self.call("managed-sweep")
             self.assertEqual(len(self.call("inbox")["records"]), 1)
