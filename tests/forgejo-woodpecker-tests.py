@@ -307,7 +307,7 @@ class TestDeploymentCheck(unittest.TestCase):
             "arch": "x86_64",
             "channel": channel,
             "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "digests": {"test.AppImage": "a" * 64},
+            "digests": {"test.deb": "a" * 64},
             "signatures": {},
         }
         receipt_path = self.temp_path / "receipt.json"

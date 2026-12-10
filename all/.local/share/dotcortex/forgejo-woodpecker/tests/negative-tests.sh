@@ -54,7 +54,7 @@ test_receipt() {
   "channel": "${channel:-stable}",
   "timestamp": "2026-12-09T00:00:00Z",
   "digests": {
-    "test-artifact.AppImage": "$(echo -n 'test content' | sha256sum | awk '{print $1}')"
+    "test-artifact.deb": "$(echo -n 'test content' | sha256sum | awk '{print $1}')"
   },
   "signatures": {}
 }
@@ -178,10 +178,10 @@ fi
 # Test 8: Artifact quarantine - mismatched digest
 TOTAL=$((TOTAL + 1))
 test_receipt "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2" "stable" "linux" "x86_64" "$TMP_DIR/receipt8.json"
-echo "different content" > "$TMP_DIR/test-artifact.AppImage"
+echo "different content" > "$TMP_DIR/test-artifact.deb"
 if "$VERIFY_SCRIPT" \
   --receipt "$TMP_DIR/receipt8.json" \
-  --artifact "$TMP_DIR/test-artifact.AppImage" \
+  --artifact "$TMP_DIR/test-artifact.deb" \
   --strict 2>&1 | grep -q "FAIL"; then
   pass_test "Test 8: Mismatched artifact digest is rejected (quarantine works)"
 else
@@ -191,10 +191,10 @@ fi
 # Test 9: Verify valid receipt passes all checks
 TOTAL=$((TOTAL + 1))
 test_receipt "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2" "stable" "linux" "x86_64" "$TMP_DIR/receipt9.json"
-echo -n 'test content' > "$TMP_DIR/test-artifact9.AppImage"
+echo -n 'test content' > "$TMP_DIR/test-artifact9.deb"
 if "$VERIFY_SCRIPT" \
   --receipt "$TMP_DIR/receipt9.json" \
-  --artifact "$TMP_DIR/test-artifact9.AppImage" \
+  --artifact "$TMP_DIR/test-artifact9.deb" \
   --source-revision "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2" \
   --channel "stable" \
   --platform "linux" \

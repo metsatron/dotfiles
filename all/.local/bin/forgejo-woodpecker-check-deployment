@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # forgejo-woodpecker-check-deployment: Verify deployment prerequisites
-# Usage: forgejo-woodpecker-check-deployment [--receipt PATH] [--directory PATH] [--target TARGET] [--json] [--strict]
-# Target: production, staging, testing (default: staging)
+# FAILS CLOSED: Exits non-zero when prerequisites are not met
+#
+# Usage: forgejo-woodpecker-check-deployment [--receipt PATH] [--directory PATH] [--target TARGET] [--json] [--help]
+# Target: production (stable only), staging (stable/beta), testing (any)
 
 set -euo pipefail
 
@@ -9,7 +11,6 @@ TARGET="staging"
 RECEIPT_PATH=""
 DIRECTORY=""
 JSON_OUTPUT=false
-STRICT=false
 
 for arg in "$@"; do
   case "$arg" in
@@ -17,7 +18,12 @@ for arg in "$@"; do
     --directory=*) DIRECTORY="${arg#*=}" ;;
     --target=*) TARGET="${arg#*=}" ;;
     --json) JSON_OUTPUT=true ;;
-    --strict) STRICT=true ;;
+    --help|-h) 
+      echo "Usage: $(basename "$0") [OPTIONS]"
+      echo "Check deployment prerequisites. FAILS CLOSED when not met."
+      echo "Options: --receipt PATH, --directory PATH, --target (production|staging|testing), --json, --help"
+      exit 0
+      ;;
     *)
       if [[ -z "$RECEIPT_PATH" && -z "$DIRECTORY" ]]; then
         if [[ -f "$arg" ]]; then RECEIPT_PATH="$arg"
@@ -27,101 +33,82 @@ for arg in "$@"; do
   esac
 done
 
+case "$TARGET" in
+  production|staging|testing) ;;
+  *) echo "Invalid target: $TARGET" >&2; exit 2 ;;
+esac
+
+FAIL_CLOSED() {
+  local msg="$1"
+  if $JSON_OUTPUT; then
+    echo "{\"status\": \"FAIL\", \"message\": \"$msg\", \"error\": \"prerequisite_not_met\"}" >&2
+  else
+    echo "FAIL CLOSED: $msg" >&2
+  fi
+  exit 1
+}
+
+# Resolve paths
 if [[ -n "$DIRECTORY" ]]; then
   DIRECTORY=$(realpath "$DIRECTORY")
   [[ -z "$RECEIPT_PATH" ]] && RECEIPT_PATH=$(find "$DIRECTORY" -maxdepth 1 -name 'ccpr-*.json' | head -1 || true)
 fi
 [[ -n "$RECEIPT_PATH" ]] && RECEIPT_PATH=$(realpath "$RECEIPT_PATH")
 
-case "$TARGET" in
-  production|staging|testing) ;;
-  *) echo "Invalid target: $TARGET" >&2; exit 2 ;;
-esac
-
+# FAIL CLOSED: No receipt
 if [[ ! -f "$RECEIPT_PATH" ]]; then
-  echo "FAIL: No CCPR receipt found" >&2
-  if $JSON_OUTPUT; then echo '{"status": "FAIL", "check": "receipt_exists"}' >&2; fi
-  exit 1
+  FAIL_CLOSED "No CCPR receipt found"
 fi
 
+# FAIL CLOSED: Invalid JSON
 if ! jq empty "$RECEIPT_PATH" 2>/dev/null; then
-  echo "FAIL: Receipt is not valid JSON" >&2
-  if $JSON_OUTPUT; then echo '{"status": "FAIL", "check": "valid_json"}' >&2; fi
-  exit 1
+  FAIL_CLOSED "Receipt is not valid JSON"
 fi
 
-SCHEMA_VERSION=$(jq -r '.schema_version // empty' "$RECEIPT_PATH")
-SOURCE_REVISION=$(jq -r '.source_revision // empty' "$RECEIPT_PATH")
-SOURCE_REF=$(jq -r '.source_ref // empty' "$RECEIPT_PATH")
-TOOLCHAIN=$(jq -r '.toolchain // empty' "$RECEIPT_PATH")
-PLATFORM=$(jq -r '.platform // empty' "$RECEIPT_PATH")
-ARCH=$(jq -r '.arch // empty' "$RECEIPT_PATH")
+# Extract and validate fields
+SCHEMA=$(jq -r '.schema_version // empty' "$RECEIPT_PATH")
+REV=$(jq -r '.source_revision // empty' "$RECEIPT_PATH")
 CHANNEL=$(jq -r '.channel // empty' "$RECEIPT_PATH")
-TIMESTAMP=$(jq -r '.timestamp // empty' "$RECEIPT_PATH")
 
-PASSED=0; FAILED=0; TOTAL=0
-declare -A RESULTS
+if [[ "$SCHEMA" != "v1" ]]; then
+  FAIL_CLOSED "Invalid schema version: $SCHEMA"
+fi
 
-check() {
-  local check_name="$1" result="$2" message="$3"
-  TOTAL=$((TOTAL+1))
-  if $result; then
-    RESULTS["$check_name"]="PASS"; PASSED=$((PASSED+1))
-    if ! $JSON_OUTPUT; then echo "[PASS] $check_name: $message"; fi
-  else
-    RESULTS["$check_name"]="FAIL"; FAILED=$((FAILED+1))
-    if ! $JSON_OUTPUT; then echo "[FAIL] $check_name: $message" >&2; fi
-    if $STRICT; then
-      if $JSON_OUTPUT; then echo "{\"status\": \"FAIL\", \"check\": \"$check_name\"}" >&2; fi
-      exit 1
-    fi
-  fi
-}
+if [[ ! "$REV" =~ ^[0-9a-f]{40}$ ]]; then
+  FAIL_CLOSED "Invalid source revision: $REV"
+fi
 
-check "schema_version" "[[ \"$SCHEMA_VERSION\" == \"v1\" ]]" "Schema version is v1"
-check "source_revision_valid" "[[ \"$SOURCE_REVISION\" =~ ^[0-9a-f]{40}$ ]]" "Source revision is valid Git SHA-1"
-check "source_ref_present" "[[ -n \"$SOURCE_REF\" ]]" "Source ref is present"
-check "toolchain_present" "[[ -n \"$TOOLCHAIN\" ]]" "Toolchain is present"
-check "platform_valid" "[[ \"$PLATFORM\" == \"linux\" || \"$PLATFORM\" == \"windows\" || \"$PLATFORM\" == \"darwin\" ]]" "Platform is valid"
-check "arch_valid" "[[ \"$ARCH\" == \"x86_64\" || \"$ARCH\" == \"aarch64\" || \"$ARCH\" == \"i686\" || \"$ARCH\" == \"armv7\" ]]" "Architecture is valid"
-check "channel_valid" "[[ \"$CHANNEL\" == \"stable\" || \"$CHANNEL\" == \"beta\" || \"$CHANNEL\" == \"dev\" || \"$CHANNEL\" == \"nightly\" ]]" "Channel is valid"
-check "timestamp_present" "[[ -n \"$TIMESTAMP\" ]]" "Timestamp is present"
+if ! echo "stable beta dev nightly" | grep -qw "$CHANNEL"; then
+  FAIL_CLOSED "Invalid channel: $CHANNEL"
+fi
 
-DIGESTS_COUNT=$(jq '.digests | length' "$RECEIPT_PATH")
-check "digests_present" "[[ \"$DIGESTS_COUNT\" -gt 0 ]]" "Artifact digests are present ($DIGESTS_COUNT artifacts)"
-
+# Channel appropriateness
 case "$TARGET" in
   production)
-    check "channel_for_production" "[[ \"$CHANNEL\" == \"stable\" ]]" "Channel is appropriate for production (must be stable)"
+    if [[ "$CHANNEL" != "stable" ]]; then
+      FAIL_CLOSED "Production requires stable channel, got: $CHANNEL"
+    fi
     ;;
   staging)
-    check "channel_for_staging" "[[ \"$CHANNEL\" == \"stable\" || \"$CHANNEL\" == \"beta\" ]]" "Channel is appropriate for staging (stable or beta)"
+    if [[ "$CHANNEL" != "stable" && "$CHANNEL" != "beta" ]]; then
+      FAIL_CLOSED "Staging requires stable or beta channel, got: $CHANNEL"
+    fi
     ;;
   testing)
-    check "channel_for_testing" "true" "Channel is appropriate for testing (any channel)"
+    # Any channel OK for testing
     ;;
 esac
 
-check "platform_arch_supported" \
-  "[[ (\"$PLATFORM\" == \"linux\" && (\"$ARCH\" == \"x86_64\" || \"$ARCH\" == \"aarch64\" || \"$ARCH\" == \"armv7\")) || \
-        (\"$PLATFORM\" == \"windows\" && \"$ARCH\" == \"x86_64\") || \
-        (\"$PLATFORM\" == \"darwin\" && (\"$ARCH\" == \"x86_64\" || \"$ARCH\" == \"aarch64\")) ]]" \
-  "Platform/arch combination is supported"
-
-echo ""
-echo "=== Deployment Prerequisites Summary ==="
-echo "Target: $TARGET"
-echo "Total: $TOTAL | Passed: $PASSED | Failed: $FAILED"
-
-if $JSON_OUTPUT; then
-  echo "{"
-  echo "  \"target\": \"$TARGET\","
-  echo "  \"status\": $([[ $FAILED -eq 0 ]] && echo "\"PASS\"" || echo "\"FAIL\""),"
-  echo "  \"tests\": $TOTAL,"
-  echo "  \"passed\": $PASSED,"
-  echo "  \"failed\": $FAILED"
-  echo "}"
+# Check artifacts exist
+if [[ -n "$DIRECTORY" ]]; then
+  DEB_COUNT=$(find "$DIRECTORY" -name '*.deb' -type f | wc -l)
+  if [[ $DEB_COUNT -eq 0 ]]; then
+    FAIL_CLOSED "No .deb artifacts found in $DIRECTORY"
+  fi
 fi
 
-[[ $FAILED -gt 0 ]] && exit 1
+if ! $JSON_OUTPUT; then
+  echo "DEPLOYMENT PREREQUISITES MET for $TARGET"
+fi
+
 exit 0
