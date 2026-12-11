@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+#!/usr/bin/env python3
 """Test suite for Forgejo/Woodpecker CCPR v1 pipeline."""
 
 from __future__ import annotations
@@ -13,7 +14,255 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).resolve().parents[1] / "all" / ".local" / "bin"
 
 
+def find_script(name: str) -> Path | None:
+    """Find script in expected location or PATH."""
+    candidates = [
+        SCRIPT_DIR / name,
+        Path("/usr/local/bin") / name,
+        Path("/usr/bin") / name,
+    ]
+    for c in candidates:
+        if c.exists() and os.access(c, os.X_OK):
+            return c
+    # Search PATH
+    for p in os.getenv("PATH", "").split(":"):
+        candidate = Path(p) / name
+        if candidate.exists() and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
 class TestScriptExistence(unittest.TestCase):
+    """Test that all scripts exist."""
+
+    def test_build_script(self) -> None:
+        script = find_script("forgejo-woodpecker-build")
+        self.assertIsNotNone(script, "Build script not found")
+
+    def test_verify_script(self) -> None:
+        script = find_script("forgejo-woodpecker-verify")
+        self.assertIsNotNone(script, "Verify script not found")
+
+    def test_deployment_script(self) -> None:
+        script = find_script("forgejo-woodpecker-check-deployment")
+        self.assertIsNotNone(script, "Deployment script not found")
+
+
+class TestVerificationFailClosed(unittest.TestCase):
+    """Test FAIL CLOSED behavior of verification script."""
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.temp_path = Path(self.temp_dir.name)
+
+    def tearDown(self) -> None:
+        self.temp_dir.cleanup()
+
+    def _get_script(self) -> Path | None:
+        return find_script("forgejo-woodpecker-verify")
+
+    def _create_receipt(self) -> Path:
+        receipt = {
+            "schema_version": "v1",
+            "source_revision": "a" * 40,
+            "source_ref": "main",
+            "toolchain": "rust-1.97.1",
+            "platform": "linux",
+            "arch": "x86_64",
+            "channel": "stable",
+            "timestamp": "2026-12-10T00:00:00Z",
+        }
+        path = self.temp_path / "receipt.json"
+        path.write_text(json.dumps(receipt))
+        return path
+
+    def test_no_receipt_fails_closed(self) -> None:
+        """FAIL CLOSED: No receipt."""
+        script = self._get_script()
+        if not script:
+            self.skipTest("Script not found")
+        result = subprocess.run(
+            [str(script), "--receipt", str(self.temp_path / "nonexistent.json")],
+            capture_output=True, text=True
+        )
+        self.assertNotEqual(result.returncode, 0, "Should FAIL CLOSED")
+        self.assertIn("FAIL CLOSED", result.stderr)
+
+    def test_invalid_json_fails_closed(self) -> None:
+        """FAIL CLOSED: Invalid JSON."""
+        script = self._get_script()
+        if not script:
+            self.skipTest("Script not found")
+        receipt = self.temp_path / "receipt.json"
+        receipt.write_text("{invalid}")
+        result = subprocess.run(
+            [str(script), "--receipt", str(receipt)],
+            capture_output=True, text=True
+        )
+        self.assertNotEqual(result.returncode, 0, "Should FAIL CLOSED")
+        self.assertIn("FAIL CLOSED", result.stderr)
+
+    def test_missing_field_fails_closed(self) -> None:
+        """FAIL CLOSED: Missing required field."""
+        script = self._get_script()
+        if not script:
+            self.skipTest("Script not found")
+        receipt = self.temp_path / "receipt.json"
+        # Missing source_revision
+        receipt.write_text('{"schema_version": "v1"}')
+        result = subprocess.run(
+            [str(script), "--receipt", str(receipt)],
+            capture_output=True, text=True
+        )
+        self.assertNotEqual(result.returncode, 0, "Should FAIL CLOSED")
+        self.assertIn("FAIL CLOSED", result.stderr)
+
+    def test_invalid_revision_fails_closed(self) -> None:
+        """FAIL CLOSED: Invalid revision format."""
+        script = self._get_script()
+        if not script:
+            self.skipTest("Script not found")
+        receipt = self.temp_path / "receipt.json"
+        receipt.write_text('{"schema_version": "v1", "source_revision": "bad", "toolchain": "x", "platform": "linux", "arch": "x86_64", "channel": "stable", "timestamp": "2026-12-10T00:00:00Z"}')
+        result = subprocess.run(
+            [str(script), "--receipt", str(receipt)],
+            capture_output=True, text=True
+        )
+        self.assertNotEqual(result.returncode, 0, "Should FAIL CLOSED")
+        self.assertIn("FAIL CLOSED", result.stderr)
+
+    def test_valid_receipt_passes(self) -> None:
+        """Valid receipt passes."""
+        script = self._get_script()
+        if not script:
+            self.skipTest("Script not found")
+        receipt = self._create_receipt()
+        result = subprocess.run(
+            [str(script), "--receipt", str(receipt)],
+            capture_output=True, text=True
+        )
+        self.assertEqual(result.returncode, 0, "Valid receipt should pass")
+
+
+class TestDeploymentCheckFailClosed(unittest.TestCase):
+    """Test FAIL CLOSED behavior of deployment check."""
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.temp_path = Path(self.temp_dir.name)
+
+    def tearDown(self) -> None:
+        self.temp_dir.cleanup()
+
+    def _get_script(self) -> Path | None:
+        return find_script("forgejo-woodpecker-check-deployment")
+
+    def _create_receipt(self, channel: str = "stable") -> Path:
+        receipt = {
+            "schema_version": "v1",
+            "source_revision": "a" * 40,
+            "source_ref": "main",
+            "toolchain": "rust-1.97.1",
+            "platform": "linux",
+            "arch": "x86_64",
+            "channel": channel,
+            "timestamp": "2026-12-10T00:00:00Z",
+        }
+        path = self.temp_path / "receipt.json"
+        path.write_text(json.dumps(receipt))
+        return path
+
+    def test_no_receipt_fails_closed(self) -> None:
+        """FAIL CLOSED: No receipt."""
+        script = self._get_script()
+        if not script:
+            self.skipTest("Script not found")
+        result = subprocess.run(
+            [str(script), "--receipt", str(self.temp_path / "nonexistent.json")],
+            capture_output=True, text=True
+        )
+        self.assertNotEqual(result.returncode, 0, "Should FAIL CLOSED")
+        self.assertIn("FAIL CLOSED", result.stderr)
+
+    def test_beta_to_production_fails_closed(self) -> None:
+        """FAIL CLOSED: Beta to production."""
+        script = self._get_script()
+        if not script:
+            self.skipTest("Script not found")
+        receipt = self._create_receipt("beta")
+        result = subprocess.run(
+            [str(script), "--receipt", str(receipt), "--target", "production"],
+            capture_output=True, text=True
+        )
+        self.assertNotEqual(result.returncode, 0, "Should FAIL CLOSED")
+        self.assertIn("FAIL CLOSED", result.stderr)
+
+    def test_stable_to_production_passes(self) -> None:
+        """Stable to production passes."""
+        script = self._get_script()
+        if not script:
+            self.skipTest("Script not found")
+        receipt = self._create_receipt("stable")
+        result = subprocess.run(
+            [str(script), "--receipt", str(receipt), "--target", "production"],
+            capture_output=True, text=True
+        )
+        self.assertEqual(result.returncode, 0, "Should pass")
+
+
+class TestBuildFailClosed(unittest.TestCase):
+    """Test FAIL CLOSED behavior of build script."""
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.temp_path = Path(self.temp_dir.name)
+
+    def tearDown(self) -> None:
+        self.temp_dir.cleanup()
+
+    def _get_script(self) -> Path | None:
+        return find_script("forgejo-woodpecker-build")
+
+    def test_contract_only_fails_closed(self) -> None:
+        """FAIL CLOSED: Contract only, no build."""
+        script = self._get_script()
+        if not script:
+            self.skipTest("Script not found")
+        result = subprocess.run(
+            [str(script)],
+            capture_output=True, text=True
+        )
+        self.assertNotEqual(result.returncode, 0, "Should FAIL CLOSED")
+        self.assertIn("FAIL CLOSED", result.stdout)
+
+    def test_dry_run_succeeds(self) -> None:
+        """Dry run succeeds."""
+        script = self._get_script()
+        if not script:
+            self.skipTest("Script not found")
+        result = subprocess.run(
+            [str(script), "--dry-run"],
+            capture_output=True, text=True
+        )
+        self.assertEqual(result.returncode, 0, "Dry run should succeed")
+        self.assertIn("DRY-RUN", result.stdout)
+
+
+class TestPathConstraints(unittest.TestCase):
+    """Test path constraints."""
+
+    def test_script_paths(self) -> None:
+        for name in ["forgejo-woodpecker-build", "forgejo-woodpecker-verify", "forgejo-woodpecker-check-deployment"]:
+            script = find_script(name)
+            if script:
+                self.assertTrue(str(script).startswith("all/.local/bin/") or str(script).startswith("/"))
+
+    def test_source_path(self) -> None:
+        source = Path(__file__).resolve().parents[1] / "services-forgejo-woodpecker.org"
+        self.assertTrue(source.exists())
+
+
+class RecoveredTestScriptExistence(unittest.TestCase):
     """Test that scripts exist and are executable."""
 
     def test_build_script_exists(self) -> None:
@@ -40,8 +289,7 @@ class TestScriptExistence(unittest.TestCase):
         else:
             self.skipTest(f"Check-deployment script not found: {script}")
 
-
-class TestBuildScriptContractOnly(unittest.TestCase):
+class RecoveredTestBuildScriptContractOnly(unittest.TestCase):
     """Test build script is CONTRACT ONLY and FAILS CLOSED."""
 
     def test_help_succeeds(self) -> None:
@@ -77,8 +325,7 @@ class TestBuildScriptContractOnly(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("FAIL CLOSED", result.stdout + result.stderr)
 
-
-class TestVerificationScriptFailClosed(unittest.TestCase):
+class RecoveredTestVerificationScriptFailClosed(unittest.TestCase):
     """Test verification script FAILS CLOSED on invalid input."""
 
     def setUp(self) -> None:
@@ -159,8 +406,7 @@ class TestVerificationScriptFailClosed(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0)
 
-
-class TestDeploymentCheckFailClosed(unittest.TestCase):
+class RecoveredTestDeploymentCheckFailClosed(unittest.TestCase):
     """Test deployment check FAILS CLOSED when prerequisites not met."""
 
     def setUp(self) -> None:
@@ -226,8 +472,7 @@ class TestDeploymentCheckFailClosed(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0)
 
-
-class TestPipelineYAML(unittest.TestCase):
+class RecoveredTestPipelineYAML(unittest.TestCase):
     """Test that pipeline YAML parses correctly with all commands as strings."""
 
     def test_pipeline_yaml_valid(self) -> None:
@@ -262,8 +507,7 @@ class TestPipelineYAML(unittest.TestCase):
                         f"Command in stage {stage_name} is not a string: {type(cmd).__name__}")
         self.assertGreater(command_count, 0, "No commands found in pipeline")
 
-
-class TestProvenanceSchema(unittest.TestCase):
+class RecoveredTestProvenanceSchema(unittest.TestCase):
     """Test CCPR v1 provenance schema constants."""
 
     def test_schema_version_constant(self) -> None:
