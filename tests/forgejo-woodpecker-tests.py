@@ -231,7 +231,7 @@ class TestPipelineYAML(unittest.TestCase):
     """Test that pipeline YAML parses correctly with all commands as strings."""
 
     def test_pipeline_yaml_valid(self) -> None:
-        """Test that pipeline.yml parses as valid YAML."""
+        """Test that pipeline.yml parses as valid YAML with modern steps root."""
         import yaml
         pipeline_path = Path(__file__).resolve().parents[1] / "all" / ".local" / "share" / "dotcortex" / "forgejo-woodpecker" / "pipeline.yml"
         if not pipeline_path.exists():
@@ -239,7 +239,8 @@ class TestPipelineYAML(unittest.TestCase):
         with open(pipeline_path) as f:
             data = yaml.safe_load(f)
         self.assertIsInstance(data, dict)
-        self.assertIn("pipeline", data)
+        # Modern Woodpecker 1.0+ uses steps, not pipeline
+        self.assertIn("steps", data)
 
     def test_all_commands_are_strings(self) -> None:
         """Test that all commands in pipeline are strings, not dicts."""
@@ -252,7 +253,8 @@ class TestPipelineYAML(unittest.TestCase):
         
         # Count commands and verify they are all strings
         command_count = 0
-        for stage_name, stage_data in data.get("pipeline", {}).items():
+        # Modern Woodpecker 1.0+ uses steps, not pipeline
+        for stage_name, stage_data in data.get("steps", {}).items():
             if isinstance(stage_data, dict) and "commands" in stage_data:
                 for cmd in stage_data["commands"]:
                     command_count += 1
