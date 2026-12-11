@@ -102,7 +102,12 @@ def hold_timeout_seconds(unattended_section, default_minutes=10):
 
 
 class PtyHoldTimer:
-    """Time one exact screen; changed or absent prompts reset the deadline."""
+    """Time one exact screen; changed or absent prompts reset the deadline.
+
+    "idle is idle" (2026-12-11): the timer can also be armed from the approval
+    gate's own Desk record (record_gate) when the screen reader cannot
+    recognise the dialog at all.  The deadline then belongs to the request,
+    not to the pixels."""
     def __init__(self, timeout):
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("hold timeout")
@@ -119,6 +124,24 @@ class PtyHoldTimer:
         self._identity = identity
         self._first_seen = float(now)
         return True
+
+    def record_gate(self, identity, now):
+        """Arm the deadline from the gate's Desk record identity, not the screen."""
+        if not isinstance(identity, str) or not identity:
+            self.clear()
+            return False
+        if identity == self._identity:
+            return False
+        self._identity = identity
+        self._first_seen = float(now)
+        return True
+
+    def force_expire(self):
+        """Make an armed timer due now (an open prompt is declined before a
+        due compaction runs); the identity is kept so the deny stays bound to
+        the exact recorded request."""
+        if self._identity is not None:
+            self._first_seen = float("-inf")
 
     def expired(self, now):
         return (self._identity is not None and self._first_seen is not None
@@ -192,6 +215,86 @@ def deny_expired_prompt(owner, timer, profile, read_screen, now, queue_write):
                 return False
             # A failed resume acknowledgement does not erase an already
             # completed deny. Preserve its request once and report the fault.
+            logger = getattr(owner, "_guard_log", None)
+            if callable(logger):
+                logger("pty-hold-resume-failed")
+        try:
+            queue_write(expected)
+        except Exception:
+            # The deny landed. Never repeat it because recording failed.
+            logger = getattr(owner, "_guard_log", None)
+            if callable(logger):
+                logger("pty-hold-queue-failed")
+        return True
+
+
+def deny_expired_gate_prompt(owner, timer, profile, gate_check, read_screen, now, queue_write):
+    """Decline a held request on time even when the dialog is not recognised.
+
+    "idle is idle" (2026-12-11): the identity comes from the approval gate's
+    own Desk record (gate_check returns the gate's current ask record for this
+    session, re-checked under the owner lock), never from the screen.  When
+    read_screen() cannot recognise the dialog the deny still fires -- the
+    screen is evidence, not the gate -- and the owner logs dialog_unknown with
+    the visible rows, rate-limited, which must never stop the timeout.  All
+    other guards are exactly deny_expired_prompt's: owner lock, pending input,
+    acknowledged process-tree pause, bounded drain, one deny write, no replay.
+    """
+    expected = timer.identity()
+    lock = getattr(owner, "mailcortex_admission_lock", None)
+    if lock is None or expected is None or not timer.expired(now()):
+        return False
+    with lock:
+        if timer.identity() != expected or not timer.expired(now()):
+            return False
+        written = False
+        try:
+            pending = getattr(owner, "_hold_input_pending", None)
+            barrier = getattr(owner, "_mailcortex_barrier", None)
+            drain = getattr(owner, "_mailcortex_refresh_screen", None)
+            if not all(callable(guard) for guard in (pending, barrier, drain)):
+                timer.clear()
+                return False
+            if _owner_busy(owner) or pending():
+                timer.clear()
+                return False
+            with barrier():
+                if drain() or _owner_busy(owner) or pending():
+                    timer.clear()
+                    return False
+                # Re-check the gate's record under the lock: the same Desk item
+                # must still be held and unanswered for this session.
+                gate = gate_check() if callable(gate_check) else None
+                if not isinstance(gate, dict) or "gate:" + str(gate.get("queue_id")) != expected:
+                    timer.clear()
+                    return False
+                visible = read_screen()
+                if visible is None:
+                    # Dialog not recognised: record it (rate-limited) but the
+                    # timeout still fires -- the Desk never depends on pixels.
+                    log_unknown = getattr(owner, "_hold_log_unknown", None)
+                    if callable(log_unknown):
+                        try:
+                            log_unknown()
+                        except Exception:
+                            pass
+                # No callback or state-file I/O between the final drain/input
+                # check and the single write. The acknowledged tree is paused.
+                data = deny_bytes(profile)
+                fd = owner.master_fd
+                if os.get_blocking(fd):
+                    raise ValueError("PTY deny requires a nonblocking owner descriptor")
+                if drain() or _owner_busy(owner) or pending():
+                    timer.clear()
+                    return False
+                if os.write(fd, data) != len(data):
+                    raise OSError("partial PTY deny write")
+                written = True
+                timer.clear()
+        except (OSError, ValueError, AttributeError, RuntimeError, TypeError):
+            timer.clear()
+            if not written:
+                return False
             logger = getattr(owner, "_guard_log", None)
             if callable(logger):
                 logger("pty-hold-resume-failed")

@@ -3140,8 +3140,10 @@ class CapacityTriggerTests(AlarmLeakGuard):
             owner=self.owner();setattr(owner,field,value);deadline=owner.timer_deadline
             self.assertFalse(self.mod.schedule_size_compaction(owner),(field,value))
             self.assertEqual(owner.timer_deadline,deadline)
+        # idle-is-idle (2026-12-11): a draft in the input box never refuses
+        # compaction -- the pressure arms exactly as on an empty prompt.
         owner=self.owner();owner.screen_classifier.prompt_input_state=lambda:"dirty"
-        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
         owner=self.owner();owner._read_snapshot=lambda:(None,"status-session-mismatch")
         self.assertFalse(self.mod.schedule_size_compaction(owner))
         owner=self.owner();owner.offline_size_attempt_epoch=(owner.session_id,owner.completed_turn_epoch)
@@ -3216,12 +3218,14 @@ class CapacityTriggerTests(AlarmLeakGuard):
         self.assertTrue(self.mod.schedule_size_compaction(owner))
 
     def test_owner_input_quiet_logs_which_condition_vetoed(self):
-        """Round 5 (item 3 watch): a veto names the condition that fired -- draft,
-        queued input, or PTY readable via select -- in the guard event's fields,
-        so a spurious veto (a repainting TUI) can be told from a real one."""
+        """Round 5 (item 3 watch): a veto names the condition that fired --
+        queued input, PTY readable via select, or status not idle -- in the
+        guard event's fields, so a spurious veto (a repainting TUI) can be
+        told from a real one.  idle-is-idle (2026-12-11): a draft in the
+        input box is NOT a veto -- the screen classification never refuses
+        compaction; the supervisor only uses it to preserve the draft."""
         import types
         cases = [
-            ({"screen_classifier": types.SimpleNamespace(prompt_input_state=lambda: "dirty")}, "draft"),
             ({"mailcortex_input_dirty": True}, "queued-input"),
             ({"selector": types.SimpleNamespace(select=lambda timeout: [("master",)])}, "pty-readable"),
             ({"status": "active"}, "status-not-idle"),
@@ -3243,6 +3247,14 @@ class CapacityTriggerTests(AlarmLeakGuard):
                 else:
                     setattr(owner, key, {"status": "idle", "mailcortex_input_dirty": False}[key])
             self.assertTrue(self.mod.owner_input_quiet(owner), patch)
+        # A draft does not veto (idle-is-idle): the seat stays quiet and no
+        # owner-input-not-quiet event is logged for the prompt box.
+        owner = self.owner()
+        events = []
+        owner._guard_log = lambda event, **fields: events.append((event, fields))
+        owner.screen_classifier = types.SimpleNamespace(prompt_input_state=lambda: "dirty")
+        self.assertTrue(self.mod.owner_input_quiet(owner))
+        self.assertNotIn(("owner-input-not-quiet", {"condition": "draft"}), events)
 
     def test_the_snapshot_read_is_cached_per_stop_epoch(self):
         """Round 5 (item 4 nit): the idle loop runs schedule_size_compaction every
@@ -3323,13 +3335,15 @@ class CapacityTriggerTests(AlarmLeakGuard):
         self.assertEqual(len(attempts), 1, "a failed read is cached per epoch too")
         self.assertIsNone(failing.timer_kind)
 
-    def test_draft_or_queued_input_between_arm_and_fire_skips_the_pass(self):
-        # Review finding (b) + boundary: the timer armed on an empty prompt,
-        # then a draft or queued operator input appeared before the fire.  The
-        # fire must recheck both BEFORE the synchronous pass starts and skip.
+    def test_queued_input_or_readable_pty_between_arm_and_fire_refuses_but_a_draft_never_does(self):
+        # Review finding (b) + boundary, kept for real pending input: the
+        # timer armed on an empty prompt, then queued operator input or a
+        # readable PTY appeared before the fire.  The fire must recheck both
+        # BEFORE the synchronous pass starts and refuse.  idle-is-idle
+        # (2026-12-11): a draft in the input box is NOT pending input -- the
+        # gate no longer refuses on the screen classification.
         import types
         patches=[
-            {"screen_classifier":types.SimpleNamespace(prompt_input_state=lambda:"dirty")},
             {"mailcortex_input_dirty":True},
             {"selector":types.SimpleNamespace(select=lambda timeout:[("master",)])},
         ]
@@ -3348,13 +3362,18 @@ class CapacityTriggerTests(AlarmLeakGuard):
             with tempfile.TemporaryDirectory() as tmp:
                 source=Path(tmp)/"transcript.jsonl";source.write_text("{}\n")
                 owner._offline_transcript_path=lambda:source
-                # Arm first on an empty prompt, THEN the draft/queued input
-                # appears between arm and fire.
+                # Arm first on an empty prompt, THEN the queued input or
+                # readable PTY appears between arm and fire.
                 self.assertTrue(self.mod.schedule_size_compaction(owner),patch)
                 for key,value in patch.items(): setattr(owner,key,value)
                 outcome,reason=self.warm.Supervisor._offline_compact_attempt(owner)
             self.assertEqual((outcome,reason),("refused","pending-input-or-pty"),patch)
             self.assertNotIn("start",events,patch)
+        # A draft between arm and fire does not refuse the pass: the input
+        # gate stays quiet with a dirty prompt box.
+        owner=self.owner()
+        owner.screen_classifier=types.SimpleNamespace(prompt_input_state=lambda:"dirty")
+        self.assertTrue(self.mod.owner_input_quiet(owner))
 
 
 class Round7IdleNeverSilentlySkippedTests(AlarmLeakGuard):
@@ -4248,9 +4267,11 @@ class SourceStillCurrentNamesTheCondition(unittest.TestCase):
         self.assertEqual(self.reason(owner), "no-classifier")
 
     def test_draft(self):
+        # idle-is-idle (2026-12-11): a draft never vetoes adoption -- the
+        # screen classification is not a condition any more.
         owner = _ReasonOwner(self.mod, self.source)
         owner.screen_classifier = owner._Classifier("draft text")
-        self.assertEqual(self.reason(owner), "draft")
+        self.assertEqual(self.reason(owner), "current")
 
     def test_pty_not_owned(self):
         owner = _ReasonOwner(self.mod, self.source, _pty_owned=False)
@@ -4612,14 +4633,19 @@ class NoCountdownTests(AlarmLeakGuard):
         self.assertTrue(settings.owner_input_quiet(obj))
         self.assertFalse(obj.mailcortex_input_dirty)
         self.assertEqual(obj.mailcortex_delivery["status"], "unknown")
-        for draft, input_at, epoch in (("nonempty", None, 2), ("empty", obj.last_normal_stop + 1, 2),
-                                       ("empty", None, 1)):
+        # idle-is-idle (2026-12-11): the prompt-box read no longer gates this
+        # reconciliation -- a draft does not keep the latch closed.  The latch
+        # settles on a later completed main turn with an owned prompt and no
+        # local input after the Stop; otherwise queued input still vetoes.
+        for draft, input_at, epoch, quiet in (("nonempty", None, 2, True),
+                                             ("empty", obj.last_normal_stop + 1, 2, False),
+                                             ("empty", None, 1, False)):
             with self.subTest(draft=draft, input_at=input_at, epoch=epoch):
                 obj.mailcortex_input_dirty = True
                 obj.screen_classifier = types.SimpleNamespace(prompt_input_state=lambda: draft)
                 obj.last_local_input, obj.completed_turn_epoch = input_at, epoch
-                self.assertFalse(settings.owner_input_quiet(obj))
-                self.assertTrue(obj.mailcortex_input_dirty)
+                self.assertEqual(settings.owner_input_quiet(obj), quiet, draft)
+                self.assertEqual(obj.mailcortex_input_dirty, not quiet, draft)
 
     def test_cache_policy_cannot_postpone_the_fifty_five_minute_due_rule(self):
         warm = self.warm
