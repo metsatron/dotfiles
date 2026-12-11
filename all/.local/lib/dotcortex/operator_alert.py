@@ -12,6 +12,15 @@ import urllib.request
 
 TIMEOUT_SECONDS = 10
 
+# The Bot API base is overridable only so tests can point the sender at a dead
+# local endpoint (OPERATOR_ALERT_API_BASE); production leaves the default.
+DEFAULT_API_BASE = "https://api.telegram.org"
+
+
+def api_base() -> str:
+    return os.environ.get("OPERATOR_ALERT_API_BASE", DEFAULT_API_BASE).rstrip("/")
+
+
 # Round 6 (test-alarm leak): fixture alarms from the test suites must never
 # reach the operator's real Telegram.  When CLAUDE_WARM_TEST=1 is set, or the
 # session id is one of the known test-fixture ids the suites use, alert()
@@ -157,14 +166,17 @@ def route() -> tuple[str, str] | None:
 
 
 def send(target: tuple[str, str], text: str, ledger: pathlib.Path, label: str, event: str,
-         plain: str | None = None) -> None:
-    """Send one alarm and ledger the outcome; never raises."""
+         plain: str | None = None) -> str:
+    """Send one alarm and ledger the outcome; never raises.
+
+    Returns the delivery outcome: "delivered", "rejected", or "failed:<Error>".
+    Callers that do not care (the alert daemon thread) may ignore the return."""
     token, chat = target
 
     def post(body: dict) -> str:
         payload = urllib.parse.urlencode(body).encode("utf-8")
         request = urllib.request.Request(
-            f"https://api.telegram.org/bot{token}/sendMessage", data=payload, method="POST"
+            f"{api_base()}/bot{token}/sendMessage", data=payload, method="POST"
         )
         try:
             with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
@@ -181,6 +193,7 @@ def send(target: tuple[str, str], text: str, ledger: pathlib.Path, label: str, e
         append(ledger, {"timestamp": time.time(), "seat": label, "event": event, "delivery": outcome})
     except OSError:
         pass
+    return outcome
 
 
 def alert(owner: object, event: str, fields: dict) -> None:
