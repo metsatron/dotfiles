@@ -7802,8 +7802,23 @@ def main():
         sys.stdout.write(json.dumps(ALLOW_OUTPUT, separators=(',', ':')) + '\n')
     elif away_reason != 'away_flag' and hold_status is None and _present_refusal(manifest) == 'ask':
         # Every refusal asks; the PTY owner's hold timeout is the AFK test.
+        # idle-is-idle (2026-12-11): the Desk never depends on the PTY owner's
+        # screen reader.  File the held request NOW, carrying its reason, so a
+        # dialog the supervisor cannot recognise still reaches the Desk; the
+        # supervisor's hold timeout then only declines an item already there.
+        # No Telegram notification and no decision output: the native prompt
+        # stays exactly as today.
         _write_verdict_record(event, manifest, 'defer', reason)
-        _log_decision.extras.update(decision='ask', away_reason=away_reason, morning_queued=False, notification_status='not_requested')
+        try:
+            item_id = _queue_upsert(event, reason, away_reason, manifest, status='held')
+            hold_nonce = _queue_begin_hold(item_id, manifest) if item_id else None
+            hold_status = 'held' if hold_nonce else None
+        except (OSError, ValueError, TypeError, TimeoutError):
+            item_id, hold_nonce, hold_status = item_id, None, None
+        _log_decision.extras.update(decision='ask', away_reason=away_reason,
+                                    morning_queued=item_id is not None, queue_id=item_id,
+                                    hold_status=hold_status, hold_nonce=hold_nonce,
+                                    notification_status='not_requested')
     else:
         _write_verdict_record(event, manifest, 'deny', reason)
         try:
