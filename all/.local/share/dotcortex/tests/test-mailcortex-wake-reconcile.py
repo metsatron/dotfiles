@@ -122,8 +122,15 @@ class WakeFixture(unittest.TestCase):
         return self.reconciler_module
 
     def scan(self, adapter, now: float) -> int:
-        """One watcher cycle over this seat, through the scan the daemon runs."""
-        return self.watcher.scan_seats({"seats": {SEAT: dict(DELIVERY_RECORD)}}, adapter, now)
+        """One watcher cycle over this seat, through the scan the daemon runs.
+
+        The wake-stall alarm's two channels are stubbed here so a stalled fixture
+        receipt raises its alarm into the void instead of mailing into the fixture
+        mailbox; WakeStallAlarmTest patches the same names to observe them.
+        """
+        with mock.patch.object(self.watcher, "send_alarm_mail", return_value=True), \
+                mock.patch.object(self.watcher, "operator_wake_alert", return_value=True):
+            return self.watcher.scan_seats({"seats": {SEAT: dict(DELIVERY_RECORD)}}, adapter, now)
 
     def lost_wake_bound(self) -> float:
         """The stated lost-wake bound, or a failure that names what is missing."""
@@ -1713,7 +1720,7 @@ class WakeStallAlarmTest(WakeFixture):
         fields = sent["alert"][0][2]
         self.assertEqual(fields.get("seat"), SEAT, "the alarm names the seat")
         self.assertEqual(fields.get("message_id"), mid, "and the message id")
-        self.assertIn("age", fields, "and the age of the mail")
+        self.assertIn("age_minutes", fields, "and the age of the mail")
         self.assertIn("busy", str(fields.get("reasons", "")), "and the last refusal reasons")
         self.assertEqual(self.read(mid)[self.alarm_field()], NOW,
                          "the guard is recorded with the alarm")
@@ -1873,13 +1880,13 @@ class WakeStallAlarmTest(WakeFixture):
         receipt = self.stalled(mid, "busy", streak=3, age=45,
                                wake_defer_until=NOW + 3600, wake_deferred=True)
         sent, mail_send, alert = self.channels()
-        raise_alarm = self.consumer(self.watcher, "raise_wake_alarm", "the watcher")
-        maybe = self.consumer(self.watcher, "maybe_raise_wake_alarm", "the watcher")
+        self.consumer(self.watcher, "raise_wake_alarm", "the watcher")
+        self.consumer(self.watcher, "maybe_raise_wake_alarm", "the watcher")
         transport = FakeTransport()
         with mock.patch.object(self.watcher, "send_alarm_mail", side_effect=mail_send), \
                 mock.patch.object(self.watcher, "operator_wake_alert", side_effect=alert), \
                 contextlib.redirect_stderr(io.StringIO()):
-            self.scan(transport, NOW)
+            self.watcher.scan_seats({"seats": {SEAT: dict(DELIVERY_RECORD)}}, transport, NOW)
         self.assertEqual(sent["mail"], [(SEAT, mid)],
                          "one scan mails the coordinator about the stalled wake")
         self.assertEqual(len(sent["alert"]), 1)
