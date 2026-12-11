@@ -659,6 +659,11 @@ class SparseTests(AlarmLeakGuard):
             self.assertTrue(idle_matchers(fleet, event) <= lane_matchers,
                             f"{event}: the lane does not register claude-hook-idle-event where the fleet does")
 
+    def test_settings_turn_off_official_marketplace_auto_update(self):
+        # R-0210: the bots run the Telegram plugin fork from the official marketplace's cache.
+        settings = json.loads((SHARE / "claude-settings.json").read_text())
+        self.assertIs(settings["extraKnownMarketplaces"]["claude-plugins-official"]["autoUpdate"], False)
+
     def test_settings_enable_the_telegram_plugin(self):
         # The preflight reads this file, not the agent account's ~/.claude/settings.json.
         settings = json.loads((SHARE / "claude-settings.json").read_text())
