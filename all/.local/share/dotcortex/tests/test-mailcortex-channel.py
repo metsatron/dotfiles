@@ -5,6 +5,7 @@ import json
 import hashlib
 import hmac
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -13,6 +14,19 @@ from pathlib import Path
 
 CHANNEL = os.environ.get("MAILCORTEX_CHANNEL", str(Path("~/.local/bin/mailcortex-channel").expanduser()))
 AGENT, FACE, STRANGER = "fable@test.helm", "seat+xmpp-bridge@test.helm", "stranger@test.helm"
+ROOT = Path(__file__).resolve().parents[5]
+AURYN_ARTIFACT = ROOT / "all/.config/dotcortex/mailcortex-channel-auryn.json"
+# The supervisor's own development-channel entry pattern (agents-claude-idle-supervisor.org):
+DEVELOPMENT_CHANNEL_ENTRY_RE = re.compile(
+    r"^(?:server:[A-Za-z0-9_.:-]{1,160}|plugin:[A-Za-z0-9_.:-]{1,96}@[A-Za-z0-9_.:-]{1,96})$"
+)
+FLEET_SEAT_ADDRESSES = {
+    "auryn@kikin.helm", "aura@honey.helm", "bunta@kikin.helm", "claudeificus@kikin.helm",
+    "ecco@kikin.helm", "fable@kikin.helm", "gemma@kikin.helm", "haiku@kikin.helm",
+    "helmastra@kikin.helm", "helmductor@kikin.helm", "hermes@kikin.helm",
+    "honey-badger@honey.helm", "honey-codex@honey.helm", "nano@kikin.helm",
+    "orcinus-orca@kikin.helm", "sasuke@kikin.helm", "shoukichi@kikin.helm",
+}
 
 
 class ChannelTest(unittest.TestCase):
@@ -174,6 +188,65 @@ class PermissionChannelTest(unittest.TestCase):
         self.assertEqual(decision["params"], {"request_id": "abcde", "behavior": "allow"})
         self.deliver(body="yes abcde", auth=self.auth("fable", "abcde", "allow", int(time.time())))
         self.ordinary()
+
+
+class AurynActivationArtifactTest(unittest.TestCase):
+    """The auryn@kikin.helm channel-trial artifact, validated from the repo only.
+
+    No live binary, no mailbox, no route: this suite reads the tangled review
+    artifact and checks the exact launch-config change the coordinator applies
+    in ~/HelmCortex/FORGE/bin/claude-auryn, plus the prepared (not applied)
+    seat-registry delta. Pure file assertions, so it passes on any machine.
+    """
+
+    def setUp(self):
+        self.assertTrue(AURYN_ARTIFACT.is_file(),
+                        "all/.config/dotcortex/mailcortex-channel-auryn.json is not tangled")
+        self.artifact = json.loads(AURYN_ARTIFACT.read_text(encoding="utf-8"))
+
+    def test_schema_seat_and_unapplied(self):
+        self.assertEqual(self.artifact["schema"], "dotcortex.mailcortex-channel-activation.v1")
+        self.assertEqual(self.artifact["seat"], "auryn")
+        self.assertEqual(self.artifact["address"], "auryn@kikin.helm")
+        self.assertIs(self.artifact["applied"], False, "a review artifact is never applied by tangle")
+
+    def test_mcp_server_is_registered_for_her_address_only(self):
+        server = self.artifact["launch"]["mcp_server"]
+        self.assertEqual(self.artifact["launch"]["mcp_server_name"], "mailcortex")
+        self.assertEqual(server["command"], "mailcortex-channel")
+        args = server["args"]
+        self.assertEqual(args[args.index("--address") + 1], "auryn@kikin.helm")
+        allow = [args[i + 1] for i, value in enumerate(args) if value == "--allow-from"]
+        self.assertEqual(sorted(allow), sorted(self.artifact["allow_from"]))
+        self.assertNotIn("--permission-secret", args, "permission relay stays off")
+        self.assertNotIn("--bridge-address", args, "permission relay stays off")
+        self.assertEqual(self.artifact["launch"]["permission_relay"], "off")
+
+    def test_allow_from_covers_the_fleet_seat_addresses_that_mail_her(self):
+        self.assertTrue(FLEET_SEAT_ADDRESSES.issubset(set(self.artifact["allow_from"])),
+                        f"missing: {sorted(FLEET_SEAT_ADDRESSES - set(self.artifact['allow_from']))}")
+
+    def test_channels_add_server_mailcortex_and_keep_telegram(self):
+        launch = self.artifact["launch"]
+        self.assertEqual(launch["channels_before"], ["plugin:telegram@claude-plugins-official"])
+        self.assertEqual(launch["channels_after"],
+                         ["plugin:telegram@claude-plugins-official", "server:mailcortex"])
+        self.assertEqual(launch["warm"], "mailcortex-claude-warm")
+
+    def test_dev_channel_opt_in_matches_the_supervisors_entry_pattern(self):
+        env = self.artifact["launch"]["env"]
+        self.assertEqual(env, {"CLAUDE_WARM_ACCEPT_DEV_CHANNELS": "server:mailcortex"})
+        self.assertIsNotNone(DEVELOPMENT_CHANNEL_ENTRY_RE.fullmatch(env["CLAUDE_WARM_ACCEPT_DEV_CHANNELS"]),
+                             "accepted_development_channels() validates entries with this pattern")
+
+    def test_registry_delta_parks_auryn_without_touching_other_fields(self):
+        delta = self.artifact["registry_delta"]
+        self.assertEqual(delta["file"], "~/.config/mailcortex/seats.json")
+        self.assertEqual(delta["host"], "kikin-kushi")
+        self.assertEqual(delta["seat"], "auryn")
+        self.assertIn("\"parked\": true", delta["change"])
+        self.assertIn("mailcortex-channel", delta["parked_reason"])
+        self.assertIn("revalidates the registry between scans", delta["change"])
 
 
 if __name__ == "__main__":
