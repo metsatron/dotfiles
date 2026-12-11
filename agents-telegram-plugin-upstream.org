@@ -1,0 +1,264 @@
+#+TITLE: Telegram plugin upstream watch
+#+DESCRIPTION: Daily check of the official Telegram plugin against the version the fleet's fork is built on; one notice to Mètsàtron per new upstream.
+
+* Why
+
+Every Claude seat runs the fleet's fork of the official Telegram channel plugin (HelmCortex =CORE/TelegramPlugin=, installed into the official marketplace's cache). On 2026-12-11 Mètsàtron ruled (R-0210): "D2 Yes turn off auto updates for the Telegram plugin and add a notification when a new plugin comes out."
+
+- Automatic updates of the official marketplace are off in the shared settings baseline ([[file:agents-hooks.org][agents-hooks.org]]) and in Honey's bot settings ([[file:agents-bots-honey.org][agents-bots-honey.org]]). An update would add a new version folder, and the next launch would load upstream instead of the fork.
+- This watch is the other half. Once a day, it fetches the upstream plugin's =plugin.json= and =server.ts= and compares them with the version and pristine =server.ts= hash recorded in the fork's =UPSTREAM.md=. When upstream differs, it sends Mètsàtron one Telegram notice per distinct upstream =server.ts=, through the operator alert route ([[file:agents-claude-idle-supervisor.org][operator_alert.py]]). A new upstream means the fork needs a rebase (UPSTREAM.md rule 2), never an automatic update.
+- It only reads. It installs nothing and changes no plugin, and a network failure sends no notice. A failure is logged, and the run exits 1 so cron mail or a later run shows it.
+
+* The check
+
+#+BEGIN_SRC python :tangle all/.local/bin/claude-telegram-plugin-upstream-check :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755) :comments no
+"""Compare the official Telegram plugin upstream with the fork's pin; notify once per new upstream."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import pathlib
+import re
+import sys
+import time
+import urllib.request
+
+TAG = "claude-telegram-plugin-upstream-check"
+DEFAULT_BASE = "https://raw.githubusercontent.com/anthropics/claude-plugins-official/HEAD/external_plugins/telegram"
+DEFAULT_UPSTREAM_MD = "~/HelmCortex/CORE/TelegramPlugin/UPSTREAM.md"
+DEFAULT_STATE = "~/.local/state/dotcortex/telegram-plugin-upstream.json"
+TIMEOUT = 20
+
+
+def pinned(upstream_md: pathlib.Path) -> tuple[str, str]:
+    """Return (plugin.json version, pristine server.ts sha256) recorded in the fork's UPSTREAM.md."""
+    text = upstream_md.read_text(encoding="utf-8")
+    version = re.search(r"plugin\.json says ([0-9][0-9A-Za-z.\-+]*)\)", text)
+    sha = re.search(r"Pristine server\.ts sha256:\s*([0-9a-f]{64})", text)
+    if not version or not sha:
+        raise ValueError(f"cannot read the pinned version and hash from {upstream_md}")
+    return version.group(1), sha.group(1)
+
+
+def fetch(url: str) -> bytes:
+    with urllib.request.urlopen(url, timeout=TIMEOUT) as response:
+        return response.read()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog=TAG, description=__doc__)
+    parser.add_argument("--dry-run", action="store_true", help="print the notice instead of sending it; record nothing")
+    args = parser.parse_args(argv)
+
+    base = os.environ.get("TELEGRAM_PLUGIN_UPSTREAM_BASE", DEFAULT_BASE).rstrip("/")
+    upstream_md = pathlib.Path(os.environ.get("TELEGRAM_FORK_UPSTREAM_MD", DEFAULT_UPSTREAM_MD)).expanduser()
+    state_path = pathlib.Path(os.environ.get("TELEGRAM_PLUGIN_UPSTREAM_STATE", DEFAULT_STATE)).expanduser()
+
+    try:
+        pin_version, pin_sha = pinned(upstream_md)
+        manifest = json.loads(fetch(f"{base}/.claude-plugin/plugin.json"))
+        server = fetch(f"{base}/server.ts")
+    except Exception as error:  # network, parse or missing pin: log, never notify
+        print(f"{TAG}: check failed: {type(error).__name__}: {error}", file=sys.stderr)
+        return 1
+    version = str(manifest.get("version", "?"))
+    sha = hashlib.sha256(server).hexdigest()
+
+    if version == pin_version and sha == pin_sha:
+        print(f"{TAG}: upstream matches the fork's pin (version {version}, server.ts {sha[:12]})")
+        return 0
+
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        state = {}
+    if state.get("notified_sha") == sha:
+        print(f"{TAG}: upstream {version} ({sha[:12]}) already notified")
+        return 0
+
+    plain = (f"New official Telegram plugin: version {version} (the fork is built on {pin_version}). "
+             f"Upstream server.ts {sha[:12]}, pinned {pin_sha[:12]}. Automatic updates are off, so nothing "
+             f"changed on the seats; the fork needs a rebase (CORE/TelegramPlugin/UPSTREAM.md rule 2).")
+    if args.dry_run:
+        print(f"would notify: {plain}")
+        return 0
+
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "lib/dotcortex"))
+    import operator_alert  # noqa: E402  (fleet module, beside this script's tree)
+
+    target = operator_alert.route()
+    if target is None:
+        print(f"{TAG}: no operator alert route (set CLAUDE_IDLE_ALERT_STATE_DIR); not notified", file=sys.stderr)
+        return 1
+    operator_alert.send(target, operator_alert.escape(plain), operator_alert.ledger_path(),
+                        "telegram-plugin-upstream", "upstream-changed", plain=plain)
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(json.dumps({"notified_sha": sha, "version": version, "at": time.time()}) + "\n",
+                          encoding="utf-8")
+    print(f"{TAG}: notified upstream {version} ({sha[:12]})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+#+END_SRC
+
+* Daily schedule
+
+=claude-telegram-plugin-upstream-cron-apply --host kikin-kushi= installs =/etc/cron.d/dotcortex-telegram-plugin-upstream=. It runs the check daily at 09:17 as the installing user. The notice routes through Auryn's Telegram state folder, whose bot reaches Mètsàtron only. =--dry-run= prints the entry, and =--remove= deletes it.
+
+#+BEGIN_SRC bash :tangle all/.local/bin/claude-telegram-plugin-upstream-cron-apply :shebang "#!/usr/bin/env bash" :tangle-mode (identity #o755) :comments no
+set -euo pipefail
+
+TAG="claude-telegram-plugin-upstream-cron-apply"
+TARGET="/etc/cron.d/dotcortex-telegram-plugin-upstream"
+EXPECTED_HOST=""
+DRY=0
+REMOVE=0
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --host) [ "$#" -ge 2 ] || { echo "$TAG: --host requires a value" >&2; exit 2; }; EXPECTED_HOST="$2"; shift ;;
+    --dry-run) DRY=1 ;;
+    --remove) REMOVE=1 ;;
+    -h|--help|help) echo "Usage: $TAG --host EXACT_HOST [--dry-run] [--remove]"; exit 0 ;;
+    *) echo "$TAG: unknown argument: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+run_priv() { if [ "$(id -u)" = 0 ]; then "$@"; else sudo -n "$@"; fi; }
+
+if [ "$REMOVE" = 1 ]; then
+  if [ "$DRY" = 1 ]; then echo "remove $TARGET"; else run_priv rm -f "$TARGET"; echo "$TAG: removed $TARGET"; fi
+  exit 0
+fi
+
+[ -n "$EXPECTED_HOST" ] || { echo "$TAG: --host EXACT_HOST is required" >&2; exit 2; }
+[ "$(hostname)" = "$EXPECTED_HOST" ] || { echo "$TAG: refusing installation on $(hostname); expected $EXPECTED_HOST" >&2; exit 1; }
+
+USER_NAME="$(id -un)"
+TARGET_HOME="$HOME"
+CHECK="$TARGET_HOME/.local/bin/claude-telegram-plugin-upstream-check"
+ALERT_DIR="$TARGET_HOME/.claude/channels/telegram-auryn"
+[ "$DRY" = 1 ] || [ -x "$CHECK" ] || { echo "$TAG: $CHECK missing; stow DotCortex first" >&2; exit 1; }
+
+TMP="$(mktemp)"
+trap 'rm -f "$TMP"' EXIT
+cat >"$TMP" <<EOF
+# DotCortex Telegram plugin upstream watch (R-0210); managed by $TAG.
+17 9 * * * ${USER_NAME} HOME=${TARGET_HOME} PATH=/usr/local/bin:/usr/bin:/bin CLAUDE_IDLE_ALERT_STATE_DIR=${ALERT_DIR} ${CHECK} >>${TARGET_HOME}/.local/state/dotcortex/telegram-plugin-upstream.log 2>&1
+EOF
+
+if [ "$DRY" = 1 ]; then
+  cat "$TMP"
+else
+  run_priv install -o root -g root -m 0644 "$TMP" "$TARGET"
+  echo "$TAG: installed $TARGET"
+fi
+#+END_SRC
+
+* Tests
+
+#+BEGIN_SRC python :tangle all/.local/share/dotcortex/tests/test-claude-telegram-plugin-upstream-check.py :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755) :comments no
+"""The upstream watch is quiet when upstream matches the pin, notifies once per new upstream, never on failure."""
+import hashlib
+import json
+import os
+import pathlib
+import subprocess
+import tempfile
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[5]
+CHECK = ROOT / "all/.local/bin/claude-telegram-plugin-upstream-check"
+PRISTINE = b"// pristine server.ts\n"
+UPSTREAM_MD = f"""# UPSTREAM
+- Plugin version: 0.0.7 (package.json says 0.0.1, plugin.json says 0.0.7)
+- Pristine server.ts sha256: {hashlib.sha256(PRISTINE).hexdigest()}
+"""
+
+
+class UpstreamCheckTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = pathlib.Path(self.tmp.name)
+        self.up = self.dir / "upstream"
+        (self.up / ".claude-plugin").mkdir(parents=True)
+        (self.dir / "UPSTREAM.md").write_text(UPSTREAM_MD)
+        self.publish("0.0.7", PRISTINE)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def publish(self, version, server):
+        (self.up / ".claude-plugin/plugin.json").write_text(json.dumps({"name": "telegram", "version": version}))
+        (self.up / "server.ts").write_bytes(server)
+
+    def run_check(self, *args, state=None):
+        env = {**os.environ,
+               "TELEGRAM_PLUGIN_UPSTREAM_BASE": self.up.as_uri(),
+               "TELEGRAM_FORK_UPSTREAM_MD": str(self.dir / "UPSTREAM.md"),
+               "TELEGRAM_PLUGIN_UPSTREAM_STATE": str(state or self.dir / "state.json"),
+               "CLAUDE_IDLE_ALERT_STATE_DIR": str(self.dir / "no-such-telegram-dir"),
+               "TELEGRAM_STATE_DIR": ""}
+        return subprocess.run([str(CHECK), *args], capture_output=True, text=True, env=env)
+
+    def test_help_has_no_side_effect(self):
+        result = self.run_check("--help")
+        self.assertEqual(result.returncode, 0)
+        self.assertFalse((self.dir / "state.json").exists())
+
+    def test_matching_upstream_is_quiet(self):
+        result = self.run_check("--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("matches the fork's pin", result.stdout)
+        self.assertNotIn("would notify", result.stdout)
+
+    def test_new_upstream_is_announced_with_versions(self):
+        self.publish("0.0.8", b"// new upstream\n")
+        result = self.run_check("--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("would notify: New official Telegram plugin: version 0.0.8", result.stdout)
+        self.assertIn("built on 0.0.7", result.stdout)
+
+    def test_same_version_with_changed_server_is_announced(self):
+        self.publish("0.0.7", b"// silently changed\n")
+        self.assertIn("would notify", self.run_check("--dry-run").stdout)
+
+    def test_already_notified_upstream_is_quiet(self):
+        server = b"// new upstream\n"
+        self.publish("0.0.8", server)
+        state = self.dir / "state.json"
+        state.write_text(json.dumps({"notified_sha": hashlib.sha256(server).hexdigest()}))
+        result = self.run_check("--dry-run", state=state)
+        self.assertIn("already notified", result.stdout)
+
+    def test_no_route_is_a_failure_and_records_nothing(self):
+        self.publish("0.0.8", b"// new upstream\n")
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no operator alert route", result.stderr)
+        self.assertFalse((self.dir / "state.json").exists())
+
+    def test_fetch_failure_never_notifies(self):
+        (self.up / "server.ts").unlink()
+        result = self.run_check("--dry-run")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("check failed", result.stderr)
+        self.assertNotIn("would notify", result.stdout)
+
+    def test_cron_apply_dry_run_names_the_alert_route(self):
+        apply = ROOT / "all/.local/bin/claude-telegram-plugin-upstream-cron-apply"
+        host = subprocess.run(["hostname"], capture_output=True, text=True).stdout.strip()
+        result = subprocess.run([str(apply), "--host", host, "--dry-run"], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("CLAUDE_IDLE_ALERT_STATE_DIR=", result.stdout)
+        self.assertIn("claude-telegram-plugin-upstream-check", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
+#+END_SRC
