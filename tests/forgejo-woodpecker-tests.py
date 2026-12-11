@@ -227,6 +227,40 @@ class TestDeploymentCheckFailClosed(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
 
 
+class TestPipelineYAML(unittest.TestCase):
+    """Test that pipeline YAML parses correctly with all commands as strings."""
+
+    def test_pipeline_yaml_valid(self) -> None:
+        """Test that pipeline.yml parses as valid YAML."""
+        import yaml
+        pipeline_path = Path(__file__).resolve().parents[1] / "all" / ".local" / "share" / "dotcortex" / "forgejo-woodpecker" / "pipeline.yml"
+        if not pipeline_path.exists():
+            self.skipTest(f"Pipeline file not found: {pipeline_path}")
+        with open(pipeline_path) as f:
+            data = yaml.safe_load(f)
+        self.assertIsInstance(data, dict)
+        self.assertIn("pipeline", data)
+
+    def test_all_commands_are_strings(self) -> None:
+        """Test that all commands in pipeline are strings, not dicts."""
+        import yaml
+        pipeline_path = Path(__file__).resolve().parents[1] / "all" / ".local" / "share" / "dotcortex" / "forgejo-woodpecker" / "pipeline.yml"
+        if not pipeline_path.exists():
+            self.skipTest(f"Pipeline file not found: {pipeline_path}")
+        with open(pipeline_path) as f:
+            data = yaml.safe_load(f)
+        
+        # Count commands and verify they are all strings
+        command_count = 0
+        for stage_name, stage_data in data.get("pipeline", {}).items():
+            if isinstance(stage_data, dict) and "commands" in stage_data:
+                for cmd in stage_data["commands"]:
+                    command_count += 1
+                    self.assertIsInstance(cmd, str, 
+                        f"Command in stage {stage_name} is not a string: {type(cmd).__name__}")
+        self.assertGreater(command_count, 0, "No commands found in pipeline")
+
+
 class TestProvenanceSchema(unittest.TestCase):
     """Test CCPR v1 provenance schema constants."""
 
