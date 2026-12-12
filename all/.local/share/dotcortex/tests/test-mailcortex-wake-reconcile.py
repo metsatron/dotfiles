@@ -1779,6 +1779,15 @@ class WakeStallAlarmTest(WakeFixture):
         self.assertFalse(due(handled, NOW, seat_idle=True),
                          "a terminal handling state is not a stall")
 
+    def test_the_alarm_mail_goes_to_the_coordinator_not_the_stalled_seat(self):
+        receipt = self.stalled("<wa-to@node.helm>", "busy", streak=3, age=45)
+        record = dict(DELIVERY_RECORD, mailbox="consorts/builder")
+        with mock.patch.object(self.watcher.MAILCORTEX, "deliver") as deliver:
+            self.assertTrue(self.watcher.send_alarm_mail(
+                SEAT, record, "<wa-to@node.helm>", receipt, NOW))
+        self.assertEqual(deliver.call_args.args[0].to, "auryn@kikin.helm",
+                         "a stalled seat cannot be told by mail that it is stalled")
+
     def test_exactly_one_alarm_per_message(self):
         mid = "<wa-once@node.helm>"
         receipt = self.stalled(mid, "busy", streak=3, age=45)
