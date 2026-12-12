@@ -83,6 +83,19 @@ class UpstreamCheckTest(unittest.TestCase):
         result = self.run_check("--dry-run", state=state)
         self.assertIn("already notified", result.stdout)
 
+    def test_old_format_state_with_version_key_is_still_quiet(self):
+        # State written before 866cbed6f stored the version under the key
+        # "version"; reading only "notified_version" would send one duplicate
+        # notice after upgrade (Codex review of 866cbed6f).
+        server = b"// new upstream\n"
+        self.publish("0.0.8", server)
+        state = self.dir / "state.json"
+        state.write_text(json.dumps({"notified_sha": hashlib.sha256(server).hexdigest(),
+                                      "version": "0.0.8"}))
+        result = self.run_check("--dry-run", state=state)
+        self.assertIn("already notified", result.stdout)
+        self.assertNotIn("would notify", result.stdout)
+
     def test_two_version_only_releases_each_notify(self):
         # server.ts never changes; only plugin.json's version bumps, twice.
         # Each release must notify: the dedupe key is the (version, sha)
