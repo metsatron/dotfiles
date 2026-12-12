@@ -287,6 +287,17 @@ def deny_expired_gate_prompt(owner, timer, profile, gate_check, read_screen, now
                 if drain() or _owner_busy(owner) or pending():
                     timer.clear()
                     return False
+                # Final gate re-check at the last moment before the single
+                # write (review of dd3c6dcc8): an operator answer that landed
+                # on the Desk since the first check makes the live gate record
+                # disappear, and the deny must stop here -- no ESC after an
+                # answer.  The queue write is additionally protected by
+                # _finish_hold rejecting an already-answered item, so a truly
+                # concurrent answer can never be lost either.
+                gate = gate_check() if callable(gate_check) else None
+                if not isinstance(gate, dict) or "gate:" + str(gate.get("queue_id")) != expected:
+                    timer.clear()
+                    return False
                 if os.write(fd, data) != len(data):
                     raise OSError("partial PTY deny write")
                 written = True
