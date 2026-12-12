@@ -3305,6 +3305,118 @@ class IdleIsIdleTests(unittest.TestCase):
             actions = [json.loads(line)["action"] for line in ledger.read_text().splitlines()]
             self.assertIn("hold_timeout_denied", actions)
 
+    # ------------------- review of dd3c6dcc8 (Codex verdict: CHANGES REQUESTED)
+    RECOGNISED_PROMPT = (
+        "Bash command: rm -rf /fixture\r\n"
+        "Do you want to proceed?\r\n"
+        "\u276f 1. Yes  2. No (esc to cancel)\r\n"
+    )
+
+    def test_recognised_desk_held_prompt_uses_the_gate_record_not_the_screen_timer(self):
+        env = self.gate_env()
+        item_id, nonce, reason = self.file_ask_on_desk(env)
+        owner, read_fd, write_fd = self.hold_owner(b"", env, _hold_screen=lambda: self.RECOGNISED_PROMPT)
+        with mock.patch.dict(os.environ, env):
+            owner._hold_maybe_record("blocked")
+            self.assertIsNotNone(owner.hold_timer)
+            # A recognised prompt with a live Desk record must arm the GATE
+            # identity, so the timeout finishes the Desk item itself instead
+            # of falling back to the legacy screen timer.
+            self.assertEqual(owner.hold_timer.identity(), "gate:" + item_id)
+            owner.hold_timer._first_seen = 0.0
+            owner._hold_expire()
+            self.assertEqual(os.read(read_fd, 16), b"\x1b")
+            with self.queue.open() as handle:
+                records = self.runtime._queue_read(handle)
+            self.assertEqual(len(records), 1)  # no legacy fallback queue item
+            item = records[0]
+            self.assertEqual(item["id"], item_id)
+            self.assertEqual(item["status"], "open")
+            self.assertEqual(item["away_reason"], "hold_timeout")
+            self.assertNotIn("hold_nonce", item)
+
+    def test_operator_answer_between_the_gate_check_and_the_write_blocks_the_deny(self):
+        env = self.gate_env()
+        item_id, nonce, reason = self.file_ask_on_desk(env)
+        manifest = json.loads(pathlib.Path(env["SO_APPROVAL_KIKIN_MANIFEST"]).read_text())
+        manifest["unattended"]["admiral_telegram_user_id"] = "424242"
+        manifest["unattended"]["presence_file"] = str(self.base / "last-seen")
+        owner, read_fd, write_fd = self.hold_owner(stuck_screen(), env)
+        with mock.patch.dict(os.environ, env):
+            owner._hold_maybe_record("unknown")
+            self.assertEqual(owner.hold_timer.identity(), "gate:" + item_id)
+            # Deterministic interleaving: the operator answers through the
+            # Desk after the deny path's first gate check but before the
+            # single ESC write (injected at the screen read in between).
+            real_screen = owner._hold_screen
+            def racing_screen():
+                self.assertTrue(self.runtime._queue_answer(item_id, nonce, "allow", "424242", manifest))
+                return real_screen()
+            owner._hold_screen = racing_screen
+            owner.hold_timer._first_seen = 0.0
+            owner._hold_expire()
+            with self.assertRaises(BlockingIOError):
+                os.read(read_fd, 16)  # no deny key was written
+            with self.queue.open() as handle:
+                records = self.runtime._queue_read(handle)
+            item = next(row for row in records if row["id"] == item_id)
+            self.assertEqual(item["status"], "held")
+            self.assertEqual(item.get("hold_answer"), "allow")
+            # A stale timeout must never clobber the operator's answer.
+            self.assertFalse(self.runtime._finish_hold(item_id, nonce, "timeout"))
+            with self.queue.open() as handle:
+                records = self.runtime._queue_read(handle)
+            item = next(row for row in records if row["id"] == item_id)
+            self.assertEqual(item["status"], "held")
+            self.assertEqual(item.get("hold_answer"), "allow")
+
+    def test_automatic_compaction_refuses_on_a_genuinely_open_turn_or_tool(self):
+        transcript = self.base / "open-tool.jsonl"
+        transcript.write_text(json.dumps({
+            "type": "assistant",
+            "message": {"id": "m1", "content": [{"type": "tool_use", "id": "t1", "name": "Bash",
+                                                  "input": {"command": "rm -rf /fixture"}}]},
+        }) + "\n")
+        common = dict(
+            offline_compact_stage=None, enabled=True, dirty=True, pid=os.getpid(), compacting=False,
+            transcript_quiescence_deadline=None, current_tokens=10**9, offline_compact_ceiling=10**9,
+            _guard_offline=mock.Mock(), _offline_compact_trigger=lambda manual=False: (False, "cache-warm"),
+             _offline_idle_age=lambda: 0, usage_limit_until=0, cache_idle_seconds=None,
+        )
+        owner = self.quiet_owner("\u276f\r\n\u2570\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u256f\r\n", turn_open=True, **common)
+        self.assertEqual(self.warm.Supervisor._offline_compact_pass.__get__(owner)(manual=False),
+                         ("refused", "turn-open"))
+        owner2 = self.quiet_owner("\u276f\r\n\u2570\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u256f\r\n", transcript_path=transcript, **common)
+        self.assertEqual(self.warm.Supervisor._offline_compact_pass.__get__(owner2)(manual=False),
+                         ("refused", "tool-use-open"))
+
+    def test_held_desk_item_without_nonce_is_filed_open_not_stranded(self):
+        env = self.gate_env()
+        manifest = json.loads(pathlib.Path(env["SO_APPROVAL_KIKIN_MANIFEST"]).read_text())
+        event = {"hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                 "tool_input": {"command": "rm -rf /fixture"}, "cwd": str(self.base),
+                 "session_id": "fixture-session"}
+        with mock.patch.dict(os.environ, env):
+            item_id = self.runtime._queue_upsert(event, "compound_refused:seg:rm:TimeoutError", "presence",
+                                                 manifest, status="held")
+            # hold acquisition failed: the item is 'held' but has no nonce/deadline
+            self.gate_log.write_text(json.dumps({
+                "ts": "2026-12-11T04:14:19Z", "session": "fixture-session", "tool": "Bash",
+                "decision": "ask", "reason": "compound_refused:seg:rm:TimeoutError",
+                "input_sha": "abcdef123456", "queue_id": item_id, "hold_status": "held",
+            }) + "\n")
+        owner, read_fd, write_fd = self.hold_owner(stuck_screen(), env)
+        with mock.patch.dict(os.environ, env):
+            owner._hold_maybe_record("unknown")
+            self.assertEqual(owner.hold_timer.identity(), "gate:" + item_id)
+            owner.hold_timer._first_seen = 0.0
+            owner._hold_expire()
+            self.assertEqual(os.read(read_fd, 16), b"\x1b")
+            with self.queue.open() as handle:
+                records = self.runtime._queue_read(handle)
+            item = next(row for row in records if row["id"] == item_id)
+            self.assertEqual(item["status"], "open")  # released, never stranded 'held'
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
