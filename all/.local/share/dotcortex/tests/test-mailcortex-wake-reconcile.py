@@ -122,8 +122,15 @@ class WakeFixture(unittest.TestCase):
         return self.reconciler_module
 
     def scan(self, adapter, now: float) -> int:
-        """One watcher cycle over this seat, through the scan the daemon runs."""
-        return self.watcher.scan_seats({"seats": {SEAT: dict(DELIVERY_RECORD)}}, adapter, now)
+        """One watcher cycle over this seat, through the scan the daemon runs.
+
+        The wake-stall alarm's two channels are stubbed here so a stalled fixture
+        receipt raises its alarm into the void instead of mailing into the fixture
+        mailbox; WakeStallAlarmTest patches the same names to observe them.
+        """
+        with mock.patch.object(self.watcher, "send_alarm_mail", return_value=True), \
+                mock.patch.object(self.watcher, "operator_wake_alert", return_value=True):
+            return self.watcher.scan_seats({"seats": {SEAT: dict(DELIVERY_RECORD)}}, adapter, now)
 
     def lost_wake_bound(self) -> float:
         """The stated lost-wake bound, or a failure that names what is missing."""
@@ -1608,6 +1615,639 @@ class WakeIncidentAllowanceTest(WakeLostHelpers, WakeFixture):
                 self.assertNotIn(field, self.read(mid), "a receipt past the allowance gets nothing")
                 self.assertEqual(self.read(mid)["wake_state"], "injected",
                                  "and stays injected for the next scan")
+
+
+class WakeStallAlarmTest(WakeFixture):
+    """2026-12-11: a mail whose wake never reached delivery raises ONE alarm.
+
+    The 11:04-14:12 Auryn receipt (16 offers, 8 cool-offs, never attempted) and the
+    two briefs that sat `busy` for over an hour while their seat read idle are the
+    cases: the deferral machinery retries forever, which is right, but nothing
+    told anyone.  The bound is the earlier of WAKE_ALARM_IDLE_STREAK consecutive
+    refusals while the seat reads idle, or WAKE_ALARM_MAX_AGE_SECONDS from the
+    first offer.  The alarm goes by MailCortex to the seat's coordinator and to
+    the operator through lib/dotcortex/operator_alert.py (route() then send();
+    only a "delivered" outcome counts - "rejected"/"failed:..."/None retry),
+    names the seat, the message id, the age and the last refusal reasons, and is
+    guarded once per message by WAKE_ALARM_FIELD.  A wake that finally lands
+    after the alarm gets one WAKE_ALARM_DELIVERED_FIELD note.  Retrying never
+    stops: the alarm changes no wake state and moves no mail.
+    """
+
+    def alarm_bound(self) -> float:
+        value = getattr(self.watcher, "WAKE_ALARM_MAX_AGE_SECONDS", None)
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or value <= 0:
+            self.fail("the watcher states no WAKE_ALARM_MAX_AGE_SECONDS; the alarm bound "
+                      "must be a named constant, not a magic number at the call site")
+        return float(value)
+
+    def alarm_streak(self) -> int:
+        value = getattr(self.watcher, "WAKE_ALARM_IDLE_STREAK", None)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 2:
+            self.fail("the watcher states no WAKE_ALARM_IDLE_STREAK; the idle-refusal arm "
+                      "of the bound must be a named constant")
+        return value
+
+    def alarm_field(self) -> str:
+        value = getattr(self.watcher, "WAKE_ALARM_FIELD", None)
+        if not isinstance(value, str) or not value:
+            self.fail("the watcher has no WAKE_ALARM_FIELD; the once-per-message alarm "
+                      "guard is not implemented on this tree")
+        return value
+
+    def delivered_field(self) -> str:
+        value = getattr(self.watcher, "WAKE_ALARM_DELIVERED_FIELD", None)
+        if not isinstance(value, str) or not value:
+            self.fail("the watcher has no WAKE_ALARM_DELIVERED_FIELD; the "
+                      "'delivered after alarm' note is not implemented on this tree")
+        return value
+
+    def stalled(self, mid: str, reason: str, streak: int, age: float,
+                wake_state: str = "queued", **extra) -> dict:
+        self.deliver(mid, "new", seen=False)
+        fields = {"reason": reason, "wake_attempts": streak,
+                  "wake_first_offer_at": NOW - age, "wake_updated_at": NOW - 30,
+                  "wake_refusal_streak": streak, "wake_last_refusal_reason": reason,
+                  "wake_refusal_reasons": [reason] * streak}
+        fields.update(extra)
+        self.receipt(mid, wake_state=wake_state, **fields)
+        return self.read(mid)
+
+    def channels(self):
+        sent = {"mail": [], "alert": []}
+
+        def mail_send(seat, record, mid, receipt, now):
+            sent["mail"].append((seat, mid))
+            return True
+
+        def alert(label, event, fields):
+            sent["alert"].append((label, event, dict(fields)))
+            return True
+
+        return sent, mail_send, alert
+
+    def test_the_bound_is_the_earlier_of_streak_while_idle_or_ten_minutes(self):
+        self.assertEqual(self.alarm_bound(), 600.0,
+                         "the age arm is ten minutes from the first offer: under the "
+                         "15-minute first cool-off, so no mail can sit silently past it")
+        self.assertEqual(self.alarm_streak(), 3,
+                         "the idle arm is three consecutive refusals while the seat reads idle")
+        due = self.consumer(self.watcher, "wake_alarm_due", "the watcher")
+        receipt = self.stalled("<wa-bound@node.helm>", "busy", streak=1, age=599)
+        self.assertFalse(due(receipt, NOW, seat_idle=False),
+                         "inside both arms nothing is due, even idle")
+        self.assertFalse(due(receipt, NOW, seat_idle=True),
+                         "one refusal is not the streak, however idle the seat reads")
+        receipt = self.stalled("<wa-bound2@node.helm>", "busy", streak=1, age=601)
+        self.assertTrue(due(receipt, NOW, seat_idle=False),
+                        "the age arm fires without any idle reading")
+        receipt = self.stalled("<wa-bound3@node.helm>", "busy", streak=3, age=30)
+        self.assertFalse(due(receipt, NOW, seat_idle=False),
+                         "the streak arm needs the seat to read idle")
+        self.assertTrue(due(receipt, NOW, seat_idle=True),
+                        "three consecutive refusals while idle fire immediately")
+
+    def test_busy_refusal_class_alarms_and_names_the_facts(self):
+        mid = "<wa-busy@node.helm>"
+        receipt = self.stalled(mid, "busy", streak=3, age=45)
+        sent, mail_send, alert = self.channels()
+        raise_alarm = self.consumer(self.watcher, "raise_wake_alarm", "the watcher")
+        self.assertTrue(raise_alarm(SEAT, DELIVERY_RECORD, mid, receipt, NOW,
+                                    seat_idle=True, mail_send=mail_send, alert=alert),
+                        "three busy refusals while the seat reads idle raise the alarm")
+        self.assertEqual(sent["mail"], [(SEAT, mid)], "the alarm is mailed by MailCortex once")
+        self.assertEqual(len(sent["alert"]), 1, "and sent to the operator once")
+        fields = sent["alert"][0][2]
+        self.assertEqual(fields.get("seat"), SEAT, "the alarm names the seat")
+        self.assertEqual(fields.get("message_id"), mid, "and the message id")
+        self.assertIn("age_minutes", fields, "and the age of the mail")
+        self.assertIn("busy", str(fields.get("reasons", "")), "and the last refusal reasons")
+        self.assertEqual(self.read(mid)[self.alarm_field()], NOW,
+                         "the guard is recorded with the alarm")
+
+    def test_screen_unknown_refusal_class_alarms(self):
+        mid = "<wa-screen@node.helm>"
+        receipt = self.stalled(mid, "screen-unknown", streak=3, age=20,
+                               wake_error="Claude local authority returned status unknown")
+        sent, mail_send, alert = self.channels()
+        raise_alarm = self.consumer(self.watcher, "raise_wake_alarm", "the watcher")
+        self.assertTrue(raise_alarm(SEAT, DELIVERY_RECORD, mid, receipt, NOW,
+                                    seat_idle=True, mail_send=mail_send, alert=alert),
+                        "a screen-unknown refusal is a refusal class of its own")
+        self.assertIn("screen-unknown", str(sent["alert"][0][2].get("reasons", "")))
+
+    def test_not_admitted_refusal_class_alarms(self):
+        mid = "<wa-nadm@node.helm>"
+        receipt = self.stalled(mid, "not-admitted", streak=3, age=20,
+                               wake_error="Prompt prompt not admitted: busy")
+        sent, mail_send, alert = self.channels()
+        raise_alarm = self.consumer(self.watcher, "raise_wake_alarm", "the watcher")
+        self.assertTrue(raise_alarm(SEAT, DELIVERY_RECORD, mid, receipt, NOW,
+                                    seat_idle=True, mail_send=mail_send, alert=alert),
+                        "a not-admitted refusal is a refusal class of its own")
+        self.assertIn("not-admitted", str(sent["alert"][0][2].get("reasons", "")))
+
+    def test_age_arm_alarms_without_an_idle_reading(self):
+        mid = "<wa-age@node.helm>"
+        receipt = self.stalled(mid, "busy", streak=1, age=self.alarm_bound() + 1)
+        sent, mail_send, alert = self.channels()
+        raise_alarm = self.consumer(self.watcher, "raise_wake_alarm", "the watcher")
+        self.assertTrue(raise_alarm(SEAT, DELIVERY_RECORD, mid, receipt, NOW,
+                                    seat_idle=False, mail_send=mail_send, alert=alert),
+                        "ten minutes from the first offer alarms even if the seat reads busy")
+        self.assertEqual(len(sent["mail"]), 1)
+
+    def test_nothing_inside_the_bound_and_no_guard_is_written(self):
+        mid = "<wa-calm@node.helm>"
+        receipt = self.stalled(mid, "busy", streak=1, age=60)
+        sent, mail_send, alert = self.channels()
+        raise_alarm = self.consumer(self.watcher, "raise_wake_alarm", "the watcher")
+        self.assertFalse(raise_alarm(SEAT, DELIVERY_RECORD, mid, receipt, NOW,
+                                     seat_idle=False, mail_send=mail_send, alert=alert))
+        self.assertEqual(sent, {"mail": [], "alert": []})
+        self.assertNotIn(self.alarm_field(), self.read(mid))
+
+    def test_delivered_or_terminally_handled_mail_never_alarms(self):
+        due = self.consumer(self.watcher, "wake_alarm_due", "the watcher")
+        injected = self.stalled("<wa-inj@node.helm>", "busy", streak=9, age=9999,
+                                wake_state="injected", delivered_at=NOW - 9999)
+        self.assertFalse(due(injected, NOW, seat_idle=True),
+                         "a wake that reached delivery is not a stall")
+        handled = self.stalled("<wa-done@node.helm>", "busy", streak=9, age=9999,
+                               handling_state="handling_completed",
+                               handling_updated_at=NOW - 30)
+        self.assertFalse(due(handled, NOW, seat_idle=True),
+                         "a terminal handling state is not a stall")
+
+    def test_the_alarm_mail_goes_to_the_coordinator_not_the_stalled_seat(self):
+        receipt = self.stalled("<wa-to@node.helm>", "busy", streak=3, age=45)
+        record = dict(DELIVERY_RECORD, mailbox="consorts/builder")
+        with mock.patch.object(self.watcher.MAILCORTEX, "deliver") as deliver:
+            self.assertTrue(self.watcher.send_alarm_mail(
+                SEAT, record, "<wa-to@node.helm>", receipt, NOW))
+        self.assertEqual(deliver.call_args.args[0].to, "auryn@kikin.helm",
+                         "a stalled seat cannot be told by mail that it is stalled")
+
+    def test_exactly_one_alarm_per_message(self):
+        mid = "<wa-once@node.helm>"
+        receipt = self.stalled(mid, "busy", streak=3, age=45)
+        sent, mail_send, alert = self.channels()
+        raise_alarm = self.consumer(self.watcher, "raise_wake_alarm", "the watcher")
+        self.assertTrue(raise_alarm(SEAT, DELIVERY_RECORD, mid, receipt, NOW,
+                                    seat_idle=True, mail_send=mail_send, alert=alert))
+        self.assertFalse(raise_alarm(SEAT, DELIVERY_RECORD, mid, self.read(mid), NOW + 60,
+                                     seat_idle=True, mail_send=mail_send, alert=alert),
+                         "a guarded receipt never alarms again")
+        self.assertEqual(len(sent["mail"]), 1)
+        self.assertEqual(len(sent["alert"]), 1)
+        self.assertEqual(self.in_new(), 1, "the alarm moves no mail")
+        self.assertEqual(self.read(mid)["wake_state"], "queued",
+                         "and changes no wake state: retrying never stops")
+
+    def test_a_refused_alarm_is_retried_not_silenced(self):
+        mid = "<wa-retry@node.helm>"
+        receipt = self.stalled(mid, "busy", streak=3, age=45)
+        raise_alarm = self.consumer(self.watcher, "raise_wake_alarm", "the watcher")
+        self.assertFalse(raise_alarm(SEAT, DELIVERY_RECORD, mid, receipt, NOW,
+                                     seat_idle=True,
+                                     mail_send=lambda *a: False,
+                                     alert=lambda *a: False),
+                         "neither channel accepting means nobody was alarmed")
+        self.assertNotIn(self.alarm_field(), self.read(mid),
+                         "so the next scan retries the alarm")
+        sent, mail_send, alert = self.channels()
+        self.assertTrue(raise_alarm(SEAT, DELIVERY_RECORD, mid, self.read(mid), NOW + 2,
+                                    seat_idle=True, mail_send=mail_send, alert=alert))
+        self.assertEqual(self.read(mid)[self.alarm_field()], NOW + 2)
+
+    def test_operator_alert_outcome_must_be_delivered(self):
+        alert_fn = self.consumer(self.watcher, "operator_wake_alert", "the watcher")
+
+        class FakeAlertModule:
+            def __init__(self, outcome, routed=True):
+                self.outcome = outcome
+                self.routed = routed
+                self.calls = []
+
+            def route(self):
+                return ("token", "chat") if self.routed else None
+
+            def messages(self, label, event, fields, channel, session):
+                return "marked", "plain"
+
+            def send(self, target, text, ledger, label, event, plain=None):
+                self.calls.append((target, text, label, event))
+                return self.outcome
+
+        import pathlib
+        ledger = pathlib.Path(self.home / "alerts.jsonl")
+        none_module = FakeAlertModule(None)
+        self.assertFalse(alert_fn(SEAT, "mailcortex-wake-stalled", {"seat": SEAT},
+                                  alert_module=none_module, ledger=ledger),
+                         "send() returning None is a swallowed failure, not a delivery: "
+                         "the alarm must be retried, never recorded as delivered")
+        self.assertEqual(len(none_module.calls), 1, "route() then send(), once")
+        delivered_module = FakeAlertModule("delivered")
+        self.assertTrue(alert_fn(SEAT, "mailcortex-wake-stalled", {"seat": SEAT},
+                                 alert_module=delivered_module, ledger=ledger),
+                        "the newer send() returns 'delivered' on success")
+        rejected_module = FakeAlertModule("rejected")
+        self.assertFalse(alert_fn(SEAT, "mailcortex-wake-stalled", {"seat": SEAT},
+                                  alert_module=rejected_module, ledger=ledger),
+                         "an explicit refusal is not a delivered alarm and is retried")
+        unrouted = FakeAlertModule(None, routed=False)
+        self.assertTrue(alert_fn(SEAT, "mailcortex-wake-stalled", {"seat": SEAT},
+                                 alert_module=unrouted, ledger=ledger),
+                        "no route on this host: the mail channel carries the alarm and the "
+                        "guard may still be written, with the gap on stderr")
+        self.assertEqual(len(unrouted.calls), 0, "route() is consulted before send()")
+
+    def test_delivered_after_alarm_is_noted_exactly_once(self):
+        mid = "<wa-note@node.helm>"
+        self.stalled(mid, "busy", streak=3, age=45)
+        sent, mail_send, alert = self.channels()
+        raise_alarm = self.consumer(self.watcher, "raise_wake_alarm", "the watcher")
+        raise_alarm(SEAT, DELIVERY_RECORD, mid, self.read(mid), NOW,
+                    seat_idle=True, mail_send=mail_send, alert=alert)
+        note_fields = self.consumer(self.watcher, "delivered_after_alarm_fields", "the watcher")
+        old = self.read(mid)
+        fields = note_fields(old, NOW + 120)
+        self.assertEqual(fields, {}, "a wake that is still queued gets no note")
+        self.mailcortex.write_wake_receipt(SEAT, mid, "injected", filename="f",
+                                           delivered_at=NOW + 120, wake_updated_at=NOW + 120)
+        fields = note_fields(self.read(mid), NOW + 120)
+        self.assertEqual(fields, {self.delivered_field(): NOW + 120},
+                         "the wake that finally lands after the alarm is noted once")
+        self.mailcortex.write_wake_receipt(SEAT, mid, "injected", filename="f",
+                                           delivered_at=NOW + 120, wake_updated_at=NOW + 121,
+                                           **fields)
+        self.assertEqual(note_fields(self.read(mid), NOW + 122), {},
+                         "the note is not written twice")
+
+    def test_scan_raises_the_alarm_for_a_deferred_stalled_mail(self):
+        """The alarm is evaluated before the cool-off skip, or a 12 h window hides it."""
+        mid = "<wa-scan@node.helm>"
+        receipt = self.stalled(mid, "busy", streak=3, age=45,
+                               wake_defer_until=NOW + 3600, wake_deferred=True)
+        sent, mail_send, alert = self.channels()
+        self.consumer(self.watcher, "raise_wake_alarm", "the watcher")
+        self.consumer(self.watcher, "maybe_raise_wake_alarm", "the watcher")
+        transport = FakeTransport()
+        with mock.patch.object(self.watcher, "send_alarm_mail", side_effect=mail_send), \
+                mock.patch.object(self.watcher, "operator_wake_alert", side_effect=alert), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.watcher.scan_seats({"seats": {SEAT: dict(DELIVERY_RECORD)}}, transport, NOW)
+        self.assertEqual(sent["mail"], [(SEAT, mid)],
+                         "one scan mails the coordinator about the stalled wake")
+        self.assertEqual(len(sent["alert"]), 1)
+        self.assertEqual(self.read(mid)[self.alarm_field()], NOW, "guarded in the scan")
+        self.assertEqual(transport.prompts, [],
+                         "the cool-off still holds: the wake is not offered inside its window")
+        self.assertEqual(self.read(mid)["wake_state"], "queued",
+                         "and the mail stays queued: retrying never stops")
+
+    def test_the_alarm_mail_itself_is_never_woken(self):
+        mid = "<wa-self@node.helm>"
+        path = self.mailbox / "new" / "1_waself.kikin-kushi"
+        path.write_text(
+            "From: mailcortex@kikin.helm\nTo: builder@kikin.helm\n"
+            "Subject: [mailcortex-alarm] seat builder: wake undelivered\n"
+            f"Message-ID: {mid}\nDate: Mon, 30 Nov 2026 03:00:00 +1100\n\nbody\n",
+            encoding="utf-8")
+        transport = FakeTransport()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.scan(transport, NOW)
+        self.assertEqual(transport.prompts, [],
+                         "an alarm notice is filed observed, never woken")
+        receipt = self.read(mid)
+        self.assertIsNotNone(receipt)
+        self.assertEqual(receipt.get("reason"), "alarm_notice")
+
+    def test_parked_channel_trial_seat_is_valid_and_never_woken(self):
+        """Part B registry delta: parked auryn keeps her spool and is never typed into."""
+        load_registry = self.consumer(self.watcher, "load_registry", "the watcher")
+        record = {
+            "host": "kikin-kushi", "mailbox": "consorts/auryn", "harness": "claude",
+            "transport": "claude-local", "rate_limit_seconds": 0,
+            "claude_target": {"tmux_socket": "/tmp/sock", "tmux_session": "s",
+                              "runtime_dir": "/run/user/1000"},
+            "parked": True,
+            "parked_reason": "mailcortex-channel trial: wakes arrive as channel events",
+        }
+        registry_path = self.home / "seats.json"
+        registry_path.write_text(json.dumps(
+            {"schema": "mailcortex.seats.v1", "host": "kikin-kushi",
+             "seats": {"auryn": record}}), encoding="utf-8")
+        registry_path.chmod(0o600)
+        loaded = load_registry(registry_path, "kikin-kushi")
+        self.assertIn("auryn", loaded["seats"],
+                      "the parked channel-trial entry is schema-legal as written")
+        auryn_mailbox = self.home / "Mail" / "consorts" / "auryn"
+        for sub in ("new", "cur", "tmp"):
+            (auryn_mailbox / sub).mkdir(parents=True, exist_ok=True)
+        (auryn_mailbox / "new" / "1_trial.kikin-kushi").write_text(
+            mail_file("<trial@node.helm>"), encoding="utf-8")
+        transport = FakeTransport()
+        with contextlib.redirect_stderr(io.StringIO()):
+            count = self.watcher.scan_seats({"seats": {"auryn": record}}, transport, NOW)
+        self.assertEqual(count, 0)
+        self.assertEqual(transport.prompts, [],
+                         "a parked seat is never woken: the channel owns delivery now")
+
+
+class WakeStallAlarmReviewTest(WakeFixture):
+    """2026-12-12 Codex review of the wake-stall alarm: five findings, one test each.
+
+    F1 a partially delivered alarm must resend only the failed channel; F2 an
+    operator_alert send() outcome of None/"rejected"/"failed:..." is not a
+    delivered alarm (and send() itself must return its outcome); F3 the
+    PromptNotAdmittedError path must record first-offer/streak so the bound can
+    fire through the real refusal path; F4 an alarm and a delivery in the SAME
+    scan must still write the one 'delivered after alarm' note; F5 the
+    WAKE_ALARMS_PER_SCAN budget is per watcher scan, not per seat.  Every channel
+    is stubbed or mocked: nothing mails, pages, or touches a live route, mailbox,
+    receipt or registry outside the temp HOME.
+    """
+
+    def mail_field(self) -> str:
+        return getattr(self.watcher, "WAKE_ALARM_MAIL_FIELD", "wake_alarm_mail_at")
+
+    def alert_field(self) -> str:
+        return getattr(self.watcher, "WAKE_ALARM_ALERT_FIELD", "wake_alarm_alert_at")
+
+    def alarm_field(self) -> str:
+        value = getattr(self.watcher, "WAKE_ALARM_FIELD", None)
+        if not isinstance(value, str) or not value:
+            self.fail("the watcher has no WAKE_ALARM_FIELD; the once-per-message alarm "
+                      "guard is not implemented on this tree")
+        return value
+
+    def delivered_field(self) -> str:
+        value = getattr(self.watcher, "WAKE_ALARM_DELIVERED_FIELD", None)
+        if not isinstance(value, str) or not value:
+            self.fail("the watcher has no WAKE_ALARM_DELIVERED_FIELD; the "
+                      "'delivered after alarm' note is not implemented on this tree")
+        return value
+
+    def stalled(self, mid: str, reason: str, streak: int, age: float,
+                wake_state: str = "queued", **extra) -> dict:
+        self.deliver(mid, "new", seen=False)
+        fields = {"reason": reason, "wake_attempts": streak,
+                  "wake_first_offer_at": NOW - age, "wake_updated_at": NOW - 30,
+                  "wake_refusal_streak": streak, "wake_last_refusal_reason": reason,
+                  "wake_refusal_reasons": [reason] * streak}
+        fields.update(extra)
+        self.receipt(mid, wake_state=wake_state, **fields)
+        return self.read(mid)
+
+    def channels(self):
+        sent = {"mail": [], "alert": []}
+
+        def mail_send(seat, record, mid, receipt, now):
+            sent["mail"].append((seat, mid))
+            return True
+
+        def alert(label, event, fields):
+            sent["alert"].append((label, event, dict(fields)))
+            return True
+
+        return sent, mail_send, alert
+
+    def test_f1_partial_delivery_resends_only_the_failed_channel(self):
+        mid = "<rev-partial@node.helm>"
+        receipt = self.stalled(mid, "busy", streak=3, age=45)
+        raise_alarm = self.consumer(self.watcher, "raise_wake_alarm", "the watcher")
+        sent = {"mail": [], "alert": []}
+
+        def mail_ok(seat, record, m, r, now):
+            sent["mail"].append(m)
+            return True
+
+        def alert_refused(label, event, fields):
+            sent["alert"].append(label)
+            return False
+
+        self.assertFalse(raise_alarm(SEAT, DELIVERY_RECORD, mid, receipt, NOW,
+                                      seat_idle=True, mail_send=mail_ok, alert=alert_refused),
+                         "one channel refusing means the alarm is not raised yet")
+        after = self.read(mid)
+        self.assertIn(self.mail_field(), after,
+                      "the channel that accepted is recorded per-channel")
+        self.assertNotIn(self.alarm_field(), after,
+                         "but the once-per-message guard waits for both channels")
+
+        def alert_ok(label, event, fields):
+            sent["alert"].append(label)
+            return True
+
+        self.assertTrue(raise_alarm(SEAT, DELIVERY_RECORD, mid, self.read(mid), NOW + 5,
+                                   seat_idle=True, mail_send=mail_ok, alert=alert_ok),
+                        "the retry completes the alarm once the second channel accepts")
+        self.assertEqual(sent["mail"], [mid],
+                         "the channel that already accepted is never resent")
+        self.assertEqual(sent["alert"], [SEAT, SEAT], "only the failed channel is retried")
+        self.assertEqual(self.read(mid)[self.alarm_field()], NOW + 5,
+                         "the guard lands once both channels have accepted")
+        self.assertFalse(raise_alarm(SEAT, DELIVERY_RECORD, mid, self.read(mid), NOW + 10,
+                                      seat_idle=True, mail_send=mail_ok, alert=alert_ok),
+                         "and the message never alarms again")
+        self.assertEqual(sent["mail"], [mid])
+        self.assertEqual(len(sent["alert"]), 2)
+
+    def test_f2_operator_alert_send_failure_is_not_delivered(self):
+        alert_fn = self.consumer(self.watcher, "operator_wake_alert", "the watcher")
+
+        class FakeAlertModule:
+            def __init__(self, outcome):
+                self.outcome = outcome
+                self.calls = 0
+
+            def route(self):
+                return ("token", "chat")
+
+            def messages(self, label, event, fields, channel, session):
+                return "marked", "plain"
+
+            def send(self, target, text, ledger, label, event, plain=None):
+                self.calls += 1
+                return self.outcome
+
+        import pathlib
+        ledger = pathlib.Path(self.home / "alerts.jsonl")
+        for refused in (None, "rejected", "failed:URLError"):
+            module = FakeAlertModule(refused)
+            self.assertFalse(alert_fn(SEAT, "mailcortex-wake-stalled", {"seat": SEAT},
+                                      alert_module=module, ledger=ledger),
+                             f"send() returning {refused!r} is not a delivered alarm: "
+                             "the next scan must retry it")
+            self.assertEqual(module.calls, 1)
+        delivered = FakeAlertModule("delivered")
+        self.assertTrue(alert_fn(SEAT, "mailcortex-wake-stalled", {"seat": SEAT},
+                                 alert_module=delivered, ledger=ledger),
+                        "only an explicit 'delivered' counts as delivered")
+
+    def test_f2_operator_alert_send_returns_its_outcome(self):
+        path = ROOT / "all/.local/lib/dotcortex/operator_alert.py"
+        self.assertTrue(path.is_file(), "operator_alert.py is tangled in the lib beside the watcher")
+        loader = importlib.machinery.SourceFileLoader(f"operator_alert_review_{id(self)}",
+                                                       str(path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        ledger = self.home / "alerts.jsonl"
+
+        class OkResponse:
+            status = 200
+
+            def read(self):
+                return b'{"ok": true}'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with mock.patch.object(module.urllib.request, "urlopen", return_value=OkResponse()):
+            outcome = module.send(("token", "chat"), "text", ledger, SEAT,
+                                  "mailcortex-wake-stalled", "plain")
+        self.assertEqual(outcome, "delivered",
+                         "send() must return its outcome so a failure is never read as success")
+        with mock.patch.object(module.urllib.request, "urlopen",
+                               side_effect=OSError("dead route")):
+            outcome = module.send(("token", "chat"), "text", ledger, SEAT,
+                                  "mailcortex-wake-stalled", "plain")
+        self.assertTrue(str(outcome).startswith("failed:"),
+                        "a transport failure is reported as failed:..., not swallowed into None")
+
+    def test_f3_prompt_not_admitted_refusals_reach_the_alarm_bound(self):
+        mid = "<rev-nadm@node.helm>"
+        self.deliver(mid, "new", seen=False)
+        transport = FakeTransport(self.watcher.PromptNotAdmittedError("busy"))
+        sent, mail_send, alert = self.channels()
+        with mock.patch.object(self.watcher, "send_alarm_mail", side_effect=mail_send), \
+                mock.patch.object(self.watcher, "operator_wake_alert", side_effect=alert), \
+                contextlib.redirect_stderr(io.StringIO()):
+            for step in range(4):
+                self.watcher.scan_seats({"seats": {SEAT: dict(DELIVERY_RECORD)}}, transport,
+                                        NOW + 60 * step)
+                self.watcher.clear_failure(SEAT)  # each refusal backs the seat off; reset it
+        self.assertEqual(sent["mail"], [(SEAT, mid)],
+                         "repeated prompt-admission refusals alarm through the streak arm")
+        self.assertEqual(len(sent["alert"]), 1)
+        receipt = self.read(mid)
+        self.assertEqual(receipt.get("wake_first_offer_at"), NOW,
+                         "the refusal path records the first offer once and never resets it")
+        self.assertEqual(receipt[self.alarm_field()], NOW + 180,
+                         "the alarm fires when the streak reaches the bound while the seat reads idle")
+
+    def test_f4_alarm_and_delivery_in_one_scan_still_notes_the_delivery(self):
+        mid = "<rev-same@node.helm>"
+        self.stalled(mid, "busy", streak=3, age=45)
+        sent, mail_send, alert = self.channels()
+        transport = FakeTransport()
+        with mock.patch.object(self.watcher, "send_alarm_mail", side_effect=mail_send), \
+                mock.patch.object(self.watcher, "operator_wake_alert", side_effect=alert), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.watcher.scan_seats({"seats": {SEAT: dict(DELIVERY_RECORD)}}, transport, NOW)
+        receipt = self.read(mid)
+        self.assertEqual(receipt[self.alarm_field()], NOW, "the stall alarm fired in this scan")
+        self.assertEqual(receipt["wake_state"], "injected",
+                         "and the wake delivered in the same scan")
+        self.assertEqual(receipt.get(self.delivered_field()), NOW,
+                         "a delivery in the same scan as the alarm is still noted exactly once")
+
+    def test_f5_stall_alarm_budget_is_per_scan_not_per_seat(self):
+        per_scan = self.consumer(self.watcher, "WAKE_ALARMS_PER_SCAN", "the watcher")
+        seats = {}
+        for index in range(per_scan + 2):
+            seat = f"builder{index}"
+            record = dict(DELIVERY_RECORD, mailbox=f"consorts/{seat}", hermes_target=seat)
+            mailbox = self.home / "Mail" / "consorts" / seat
+            for sub in ("new", "cur", "tmp"):
+                (mailbox / sub).mkdir(parents=True, exist_ok=True)
+            mid = f"<rev-fleet{index}@node.helm>"
+            (mailbox / "new" / f"1_fleet{index}.kikin-kushi").write_text(mail_file(mid),
+                                                                         encoding="utf-8")
+            self.mailcortex.write_wake_receipt(
+                seat, mid, "queued", reason="busy", wake_attempts=3,
+                wake_first_offer_at=NOW - 45, wake_refusal_streak=3,
+                wake_last_refusal_reason="busy", wake_refusal_reasons=["busy"],
+                wake_updated_at=NOW - 30)
+            seats[seat] = record
+        sent, mail_send, alert = self.channels()
+        transport = FakeTransport()
+        with mock.patch.object(self.watcher, "send_alarm_mail", side_effect=mail_send), \
+                mock.patch.object(self.watcher, "operator_wake_alert", side_effect=alert), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.watcher.scan_once({"seats": seats}, transport, NOW)
+        self.assertEqual(len(sent["mail"]), per_scan,
+                         "one watcher pass over many seats raises at most "
+                         "WAKE_ALARMS_PER_SCAN stall alarms in total, not one budget per seat")
+
+    def alarm_notice_mail(self, mid: str) -> Path:
+        path = self.mailbox / "new" / f"1_notice_{mid.strip('<>').split('@')[0]}.kikin-kushi"
+        path.write_text(
+            "From: mailcortex@kikin.helm\nTo: builder@kikin.helm\n"
+            "Subject: [mailcortex-alarm] seat builder: wake undelivered for 9 min\n"
+            f"Message-ID: {mid}\nDate: Mon, 30 Nov 2026 03:00:00 +1100\n\nbody\n",
+            encoding="utf-8")
+        return path
+
+    def test_alarm_notice_is_never_alarmed_on_the_normal_path(self):
+        """Re-review High: the subject guard must run BEFORE maybe_raise_wake_alarm.
+
+        An alarm notice carrying a stale receipt must be filed as observed and
+        never raise another alarm about itself.
+        """
+        mid = "<rev-notice@node.helm>"
+        self.alarm_notice_mail(mid)
+        self.receipt(mid, wake_state="queued", reason="busy", wake_attempts=3,
+                   wake_first_offer_at=NOW - 45, wake_refusal_streak=3,
+                   wake_last_refusal_reason="busy", wake_refusal_reasons=["busy"],
+                   wake_updated_at=NOW - 30)
+        sent, mail_send, alert = self.channels()
+        transport = FakeTransport()
+        with mock.patch.object(self.watcher, "send_alarm_mail", side_effect=mail_send), \
+                mock.patch.object(self.watcher, "operator_wake_alert", side_effect=alert), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.watcher.scan_seats({"seats": {SEAT: dict(DELIVERY_RECORD)}}, transport, NOW)
+        self.assertEqual(sent, {"mail": [], "alert": []},
+                         "an alarm notice never raises a stall alarm about itself")
+        self.assertEqual(transport.prompts, [], "and is never woken")
+        receipt = self.read(mid)
+        self.assertEqual(receipt.get("reason"), "alarm_notice")
+        self.assertEqual(receipt.get("wake_state"), "observed")
+
+    def test_alarm_notice_is_never_stored_on_the_native_path(self):
+        """Re-review High: the agent-peer-native store must also sit behind the subject guard."""
+        mid = "<rev-notice-native@node.helm>"
+        self.alarm_notice_mail(mid)
+
+        class FakeNativePeer:
+            class CoordinatorUnavailable(Exception):
+                pass
+
+        class FakeNativeAdapter:
+            peer = FakeNativePeer
+
+            def __init__(self):
+                self.stored = []
+
+            def store(self, record, path):
+                self.stored.append(path.name)
+                return {"state": "accepted", "message_id": "peer-1"}
+
+        record = dict(DELIVERY_RECORD, transport="agent-peer-native",
+                      native_endpoint="http://unreachable.invalid")
+        adapter = FakeNativeAdapter()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.watcher.scan_seats({"seats": {SEAT: record}}, adapter, NOW)
+        self.assertEqual(adapter.stored, [],
+                         "an alarm notice is never stored into the native peer's wake queue")
+        receipt = self.read(mid)
+        self.assertEqual(receipt.get("reason"), "alarm_notice")
+        self.assertEqual(receipt.get("wake_state"), "observed")
 
 
 if __name__ == "__main__":
