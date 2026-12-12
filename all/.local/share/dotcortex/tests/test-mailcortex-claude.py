@@ -985,6 +985,70 @@ class ClaudeWakeTests(unittest.TestCase):
             alert.assert_called_once()
         self.assertEqual(self.receipt(1)["wake_state"], "delivery_unknown")
 
+    def alarm_notice(self, n):
+        m = EmailMessage()
+        m["Message-ID"] = f"<notice{n}@fixture.helm>"
+        m["From"] = "mailcortex@fixture.helm"
+        m["To"] = "worker@fixture.helm"
+        m["Subject"] = "[mailcortex-alarm] seat worker: wake undelivered for 9 min"
+        m.set_content("alarm notice body")
+        (self.mailbox / "new" / str(n)).write_bytes(m.as_bytes())
+
+    def test_claude_ssh_alarm_notice_is_filed_never_batched(self):
+        """Re-review High: scan_batch must run the alarm-subject guard before batching.
+
+        The watcher's own alarm mail is a notice, never a wake, on the claude-ssh
+        path too: it must be filed observed/alarm_notice and never enter the batch.
+        """
+        self.mail(1)
+        self.alarm_notice(2)
+        a = self.adapter()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.w.locked_scan(self.registry, a, now=30)  # coalesce window
+            self.w.locked_scan(self.registry, a, now=40)  # batch delivers
+        notice = self.w.MAILCORTEX.load_receipt("worker", "<notice2@fixture.helm>")
+        self.assertEqual(notice.get("reason"), "alarm_notice",
+                         "an alarm notice is filed as a notice on the claude-ssh path too")
+        self.assertEqual(notice.get("wake_state"), "observed",
+                         "and is never batched into the seat's terminal")
+        self.assertEqual(self.receipt(1)["wake_state"], "injected",
+                         "the ordinary mail still wakes normally")
+
+    def test_claude_ssh_refusals_record_tracking_and_the_alarm_bound_fires(self):
+        """Re-review F3: batch refusals carry first-offer/streak, and the stall
+        alarm is evaluated for claude-ssh pending mail, so repeated busy refusals
+        cannot evade the bound."""
+        self.mail(1)
+        busy = self.adapter(status="busy")
+        sent = {"mail": [], "alert": []}
+
+        def mail_send(seat, record, mid, receipt, now):
+            sent["mail"].append(mid)
+            return True
+
+        def alert(label, event, fields):
+            sent["alert"].append(label)
+            return True
+
+        with mock.patch.object(self.w, "send_alarm_mail", side_effect=mail_send), \
+                mock.patch.object(self.w, "operator_wake_alert", side_effect=alert), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.w.locked_scan(self.registry, busy, now=30)   # coalesce
+            self.w.locked_scan(self.registry, busy, now=40)   # busy refusal #1
+            self.w.locked_scan(self.registry, busy, now=100)  # refusal #2
+            self.w.locked_scan(self.registry, busy, now=160)  # refusal #3
+            receipt = self.receipt(1)
+            self.assertEqual(receipt.get("wake_refusal_streak"), 3,
+                             "each batch refusal counts the streak")
+            self.assertEqual(receipt.get("wake_first_offer_at"), 40,
+                             "the first offer is pinned, not refreshed by each refusal")
+            idle = self.adapter()
+            self.w.locked_scan(self.registry, idle, now=200)
+        self.assertEqual(sent["mail"], ["<m1@fixture.helm>"],
+                         "the stall alarm fires on the claude-ssh path once the bound is reached")
+        self.assertEqual(len(sent["alert"]), 1)
+        self.assertIn("wake_alarm_at", self.receipt(1))
+
     def test_malformed_message_is_quarantined_and_valid_same_seat_continues(self):
         (self.mailbox / "new/0bad").write_text("not a valid message")
         self.mail(1); a = self.adapter()
