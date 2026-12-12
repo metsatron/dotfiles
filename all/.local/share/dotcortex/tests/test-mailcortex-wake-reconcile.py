@@ -1945,5 +1945,235 @@ class WakeStallAlarmTest(WakeFixture):
                          "a parked seat is never woken: the channel owns delivery now")
 
 
+class WakeStallAlarmReviewTest(WakeFixture):
+    """2026-12-12 Codex review of the wake-stall alarm: five findings, one test each.
+
+    F1 a partially delivered alarm must resend only the failed channel; F2 an
+    operator_alert send() outcome of None/"rejected"/"failed:..." is not a
+    delivered alarm (and send() itself must return its outcome); F3 the
+    PromptNotAdmittedError path must record first-offer/streak so the bound can
+    fire through the real refusal path; F4 an alarm and a delivery in the SAME
+    scan must still write the one 'delivered after alarm' note; F5 the
+    WAKE_ALARMS_PER_SCAN budget is per watcher scan, not per seat.  Every channel
+    is stubbed or mocked: nothing mails, pages, or touches a live route, mailbox,
+    receipt or registry outside the temp HOME.
+    """
+
+    def mail_field(self) -> str:
+        return getattr(self.watcher, "WAKE_ALARM_MAIL_FIELD", "wake_alarm_mail_at")
+
+    def alert_field(self) -> str:
+        return getattr(self.watcher, "WAKE_ALARM_ALERT_FIELD", "wake_alarm_alert_at")
+
+    def alarm_field(self) -> str:
+        value = getattr(self.watcher, "WAKE_ALARM_FIELD", None)
+        if not isinstance(value, str) or not value:
+            self.fail("the watcher has no WAKE_ALARM_FIELD; the once-per-message alarm "
+                      "guard is not implemented on this tree")
+        return value
+
+    def delivered_field(self) -> str:
+        value = getattr(self.watcher, "WAKE_ALARM_DELIVERED_FIELD", None)
+        if not isinstance(value, str) or not value:
+            self.fail("the watcher has no WAKE_ALARM_DELIVERED_FIELD; the "
+                      "'delivered after alarm' note is not implemented on this tree")
+        return value
+
+    def stalled(self, mid: str, reason: str, streak: int, age: float,
+                wake_state: str = "queued", **extra) -> dict:
+        self.deliver(mid, "new", seen=False)
+        fields = {"reason": reason, "wake_attempts": streak,
+                  "wake_first_offer_at": NOW - age, "wake_updated_at": NOW - 30,
+                  "wake_refusal_streak": streak, "wake_last_refusal_reason": reason,
+                  "wake_refusal_reasons": [reason] * streak}
+        fields.update(extra)
+        self.receipt(mid, wake_state=wake_state, **fields)
+        return self.read(mid)
+
+    def channels(self):
+        sent = {"mail": [], "alert": []}
+
+        def mail_send(seat, record, mid, receipt, now):
+            sent["mail"].append((seat, mid))
+            return True
+
+        def alert(label, event, fields):
+            sent["alert"].append((label, event, dict(fields)))
+            return True
+
+        return sent, mail_send, alert
+
+    def test_f1_partial_delivery_resends_only_the_failed_channel(self):
+        mid = "<rev-partial@node.helm>"
+        receipt = self.stalled(mid, "busy", streak=3, age=45)
+        raise_alarm = self.consumer(self.watcher, "raise_wake_alarm", "the watcher")
+        sent = {"mail": [], "alert": []}
+
+        def mail_ok(seat, record, m, r, now):
+            sent["mail"].append(m)
+            return True
+
+        def alert_refused(label, event, fields):
+            sent["alert"].append(label)
+            return False
+
+        self.assertFalse(raise_alarm(SEAT, DELIVERY_RECORD, mid, receipt, NOW,
+                                      seat_idle=True, mail_send=mail_ok, alert=alert_refused),
+                         "one channel refusing means the alarm is not raised yet")
+        after = self.read(mid)
+        self.assertIn(self.mail_field(), after,
+                      "the channel that accepted is recorded per-channel")
+        self.assertNotIn(self.alarm_field(), after,
+                         "but the once-per-message guard waits for both channels")
+
+        def alert_ok(label, event, fields):
+            sent["alert"].append(label)
+            return True
+
+        self.assertTrue(raise_alarm(SEAT, DELIVERY_RECORD, mid, self.read(mid), NOW + 5,
+                                   seat_idle=True, mail_send=mail_ok, alert=alert_ok),
+                        "the retry completes the alarm once the second channel accepts")
+        self.assertEqual(sent["mail"], [mid],
+                         "the channel that already accepted is never resent")
+        self.assertEqual(sent["alert"], [SEAT, SEAT], "only the failed channel is retried")
+        self.assertEqual(self.read(mid)[self.alarm_field()], NOW + 5,
+                         "the guard lands once both channels have accepted")
+        self.assertFalse(raise_alarm(SEAT, DELIVERY_RECORD, mid, self.read(mid), NOW + 10,
+                                      seat_idle=True, mail_send=mail_ok, alert=alert_ok),
+                         "and the message never alarms again")
+        self.assertEqual(sent["mail"], [mid])
+        self.assertEqual(len(sent["alert"]), 2)
+
+    def test_f2_operator_alert_send_failure_is_not_delivered(self):
+        alert_fn = self.consumer(self.watcher, "operator_wake_alert", "the watcher")
+
+        class FakeAlertModule:
+            def __init__(self, outcome):
+                self.outcome = outcome
+                self.calls = 0
+
+            def route(self):
+                return ("token", "chat")
+
+            def messages(self, label, event, fields, channel, session):
+                return "marked", "plain"
+
+            def send(self, target, text, ledger, label, event, plain=None):
+                self.calls += 1
+                return self.outcome
+
+        import pathlib
+        ledger = pathlib.Path(self.home / "alerts.jsonl")
+        for refused in (None, "rejected", "failed:URLError"):
+            module = FakeAlertModule(refused)
+            self.assertFalse(alert_fn(SEAT, "mailcortex-wake-stalled", {"seat": SEAT},
+                                      alert_module=module, ledger=ledger),
+                             f"send() returning {refused!r} is not a delivered alarm: "
+                             "the next scan must retry it")
+            self.assertEqual(module.calls, 1)
+        delivered = FakeAlertModule("delivered")
+        self.assertTrue(alert_fn(SEAT, "mailcortex-wake-stalled", {"seat": SEAT},
+                                 alert_module=delivered, ledger=ledger),
+                        "only an explicit 'delivered' counts as delivered")
+
+    def test_f2_operator_alert_send_returns_its_outcome(self):
+        path = ROOT / "all/.local/lib/dotcortex/operator_alert.py"
+        self.assertTrue(path.is_file(), "operator_alert.py is tangled in the lib beside the watcher")
+        loader = importlib.machinery.SourceFileLoader(f"operator_alert_review_{id(self)}",
+                                                       str(path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        ledger = self.home / "alerts.jsonl"
+
+        class OkResponse:
+            status = 200
+
+            def read(self):
+                return b'{"ok": true}'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with mock.patch.object(module.urllib.request, "urlopen", return_value=OkResponse()):
+            outcome = module.send(("token", "chat"), "text", ledger, SEAT,
+                                  "mailcortex-wake-stalled", "plain")
+        self.assertEqual(outcome, "delivered",
+                         "send() must return its outcome so a failure is never read as success")
+        with mock.patch.object(module.urllib.request, "urlopen",
+                               side_effect=OSError("dead route")):
+            outcome = module.send(("token", "chat"), "text", ledger, SEAT,
+                                  "mailcortex-wake-stalled", "plain")
+        self.assertTrue(str(outcome).startswith("failed:"),
+                        "a transport failure is reported as failed:..., not swallowed into None")
+
+    def test_f3_prompt_not_admitted_refusals_reach_the_alarm_bound(self):
+        mid = "<rev-nadm@node.helm>"
+        self.deliver(mid, "new", seen=False)
+        transport = FakeTransport(self.watcher.PromptNotAdmittedError("busy"))
+        sent, mail_send, alert = self.channels()
+        with mock.patch.object(self.watcher, "send_alarm_mail", side_effect=mail_send), \
+                mock.patch.object(self.watcher, "operator_wake_alert", side_effect=alert), \
+                contextlib.redirect_stderr(io.StringIO()):
+            for step in range(4):
+                self.watcher.scan_seats({"seats": {SEAT: dict(DELIVERY_RECORD)}}, transport,
+                                        NOW + 60 * step)
+        self.assertEqual(sent["mail"], [(SEAT, mid)],
+                         "repeated prompt-admission refusals alarm through the streak arm")
+        self.assertEqual(len(sent["alert"]), 1)
+        receipt = self.read(mid)
+        self.assertEqual(receipt.get("wake_first_offer_at"), NOW,
+                         "the refusal path records the first offer once and never resets it")
+        self.assertEqual(receipt[self.alarm_field()], NOW + 180,
+                         "the alarm fires when the streak reaches the bound while the seat reads idle")
+
+    def test_f4_alarm_and_delivery_in_one_scan_still_notes_the_delivery(self):
+        mid = "<rev-same@node.helm>"
+        self.stalled(mid, "busy", streak=3, age=45)
+        sent, mail_send, alert = self.channels()
+        transport = FakeTransport()
+        with mock.patch.object(self.watcher, "send_alarm_mail", side_effect=mail_send), \
+                mock.patch.object(self.watcher, "operator_wake_alert", side_effect=alert), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.watcher.scan_seats({"seats": {SEAT: dict(DELIVERY_RECORD)}}, transport, NOW)
+        receipt = self.read(mid)
+        self.assertEqual(receipt[self.alarm_field()], NOW, "the stall alarm fired in this scan")
+        self.assertEqual(receipt["wake_state"], "injected",
+                         "and the wake delivered in the same scan")
+        self.assertEqual(receipt.get(self.delivered_field()), NOW,
+                         "a delivery in the same scan as the alarm is still noted exactly once")
+
+    def test_f5_stall_alarm_budget_is_per_scan_not_per_seat(self):
+        per_scan = self.consumer(self.watcher, "WAKE_ALARMS_PER_SCAN", "the watcher")
+        seats = {}
+        for index in range(per_scan + 2):
+            seat = f"builder{index}"
+            record = dict(DELIVERY_RECORD, mailbox=f"consorts/{seat}", hermes_target=seat)
+            mailbox = self.home / "Mail" / "consorts" / seat
+            for sub in ("new", "cur", "tmp"):
+                (mailbox / sub).mkdir(parents=True, exist_ok=True)
+            mid = f"<rev-fleet{index}@node.helm>"
+            (mailbox / "new" / f"1_fleet{index}.kikin-kushi").write_text(mail_file(mid),
+                                                                         encoding="utf-8")
+            self.mailcortex.write_wake_receipt(
+                seat, mid, "queued", reason="busy", wake_attempts=3,
+                wake_first_offer_at=NOW - 45, wake_refusal_streak=3,
+                wake_last_refusal_reason="busy", wake_refusal_reasons=["busy"],
+                wake_updated_at=NOW - 30)
+            seats[seat] = record
+        sent, mail_send, alert = self.channels()
+        transport = FakeTransport()
+        with mock.patch.object(self.watcher, "send_alarm_mail", side_effect=mail_send), \
+                mock.patch.object(self.watcher, "operator_wake_alert", side_effect=alert), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.watcher.scan_once({"seats": seats}, transport, NOW)
+        self.assertEqual(len(sent["mail"]), per_scan,
+                         "one watcher pass over many seats raises at most "
+                         "WAKE_ALARMS_PER_SCAN stall alarms in total, not one budget per seat")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
