@@ -192,19 +192,29 @@ class RemotePresenceTests(unittest.TestCase):
         self.assertTrue(self.stamp.exists())
 
     def test_present_hold_timeout_queues_and_note_has_id(self):
-        # pty-hold-20261012: the Telegram plugin hold is gone. When the
-        # Admiral is present the gate returns the NATIVE ask exactly as
-        # today (the harness relay shows it; nothing is queued at the gate).
-        # The PTY owner (claude-warm) owns the timeout and writes the queue
-        # item with reason hold_timeout when the prompt outlives the
-        # deadline (covered by test-approval-pty-hold.py).
+        # idle-is-idle (2026-12-11): the Desk never depends on the PTY
+        # owner's screen reader. When the Admiral is present the gate still
+        # returns the NATIVE ask (no decision output; the harness relay shows
+        # the prompt exactly as today), but it files the held request on the
+        # Desk AT ONCE, carrying its reason, a hold nonce and a deadline.
+        # The PTY owner's hold timeout (claude-warm; covered by
+        # test-approval-pty-hold.py) then only declines an item already on
+        # the Desk.
         self.configure()
         self.stamp.touch()
         self.manifest['unattended'].pop('hold_notify_argv', None)
         result = self.hook(self.event('rm report'))
         self.assertEqual(result['behavior'], 'ask')
-        self.assertFalse(self.queue.exists(),
-                         'the present gate must not write the queue')
+        self.assertTrue(self.queue.exists(),
+                        'ask must file the held request on the Desk at once')
+        records = self.records()
+        self.assertEqual(len(records), 1)
+        item = records[0]
+        self.assertEqual(item['status'], 'held')
+        self.assertTrue(item.get('reason'), 'the held Desk item carries its reason')
+        self.assertRegex(item.get('hold_nonce') or '', r'^[0-9a-f]{32}$')
+        self.assertGreater(item.get('hold_deadline', 0), time.time())
+        self.assertTrue(item.get('away_reason'))
 
     def test_later_policy_allow_resolves_same_request(self):
         self.configure()
@@ -548,6 +558,76 @@ class RemotePresenceTests(unittest.TestCase):
 
 
 
+    def test_ask_files_held_desk_item_with_reason_at_ask_time(self):
+        # idle-is-idle (2026-12-11): the Desk never depends on the PTY owner's
+        # screen reader.  The moment the gate returns ask, the held request is
+        # already on the Desk (status 'held', with nonce and deadline), carrying
+        # its reason; the supervisor's hold timeout later only declines that item.
+        self.configure()
+        self.flag.unlink(missing_ok=True)
+        self.stamp.touch()  # fresh presence, no away flag
+        result = self.hook(self.event('rm README.org'))
+        self.assertEqual(result, {'behavior': 'ask'})  # native prompt preserved, no decision output
+        self.assertTrue(self.queue.exists(), 'ask must file the held request on the Desk at once')
+        records = self.records()
+        self.assertEqual(len(records), 1)
+        item = records[0]
+        self.assertEqual(item['status'], 'held')
+        self.assertTrue(item.get('hold_nonce'))
+        self.assertTrue(item.get('hold_deadline'))
+        self.assertEqual(item.get('session'), 'YOUR_SESSION')
+        self.assertTrue(item.get('reason'))
+        ledger = [json.loads(line) for line in self.ledger.read_text().splitlines()]
+        asks = [row for row in ledger if row.get('decision') == 'ask']
+        self.assertEqual(len(asks), 1)
+        self.assertEqual(asks[0].get('queue_id'), item['id'])
+        self.assertEqual(asks[0].get('hold_status'), 'held')
+        self.assertEqual(asks[0].get('hold_nonce'), item['hold_nonce'])
+        self.assertEqual(asks[0].get('reason'), item['reason'])
+
+    def test_failed_hold_acquisition_releases_the_held_desk_item(self):
+        # review of dd3c6dcc8: a Desk item must never stay 'held' with no
+        # nonce/deadline when hold acquisition fails -- that strands the
+        # request.  The gate files it as a plain open item instead.
+        self.configure()
+        self.flag.unlink(missing_ok=True)
+        self.stamp.touch()
+        with mock.patch.object(e, '_queue_begin_hold', return_value=None):
+            result = self.hook(self.event('rm README.org'))
+        self.assertEqual(result, {'behavior': 'ask'})
+        self.assertTrue(self.queue.exists())
+        records = self.records()
+        self.assertEqual(len(records), 1)
+        item = records[0]
+        self.assertEqual(item['status'], 'open', 'failed hold acquisition must not strand the item as held')
+        self.assertNotIn('hold_nonce', item)
+        ledger = [json.loads(line) for line in self.ledger.read_text().splitlines()]
+        asks = [row for row in ledger if row.get('decision') == 'ask']
+        self.assertEqual(len(asks), 1)
+        self.assertIsNone(asks[0].get('hold_status'))
+
+    def test_failed_release_still_retires_the_held_item(self):
+        # review of 93f07a64a: when the release itself fails, the gate must not
+        # ignore it -- it forces a hold deadline so the sweeper retires the
+        # nonce-less held item instead of stranding it forever.
+        self.configure()
+        self.flag.unlink(missing_ok=True)
+        self.stamp.touch()
+        with mock.patch.object(e, '_queue_begin_hold', return_value=None), \
+                mock.patch.object(e, '_queue_release_hold', return_value=False):
+            result = self.hook(self.event('rm README.org'))
+        self.assertEqual(result, {'behavior': 'ask'})
+        item = self.records()[0]
+        self.assertEqual(item['status'], 'held')  # release failed; deadline forced instead
+        self.assertIsNotNone(item.get('hold_deadline'))
+        self.assertLessEqual(item['hold_deadline'], time.time())
+        with self.queue_env():
+            e._queue_sweep()
+        item = self.records()[0]
+        self.assertEqual(item['status'], 'open', 'sweeper must retire a nonce-less held item')
+        self.assertEqual(item.get('away_reason'), 'hold_timeout')
+
+
 class WrapperAskProtocolTests(unittest.TestCase):
     """Native blank ASK is successful, even without a fresh presence stamp."""
     SPEC = importlib.util.spec_from_file_location('wrapper_inversion_fixture',
@@ -612,6 +692,7 @@ class WrapperAskProtocolTests(unittest.TestCase):
                                 mock.patch.object(engine.sys, 'stdin', io.StringIO(json.dumps(self.event('rm README.org')))), \
                                 mock.patch.object(engine, '_desk_approval_consume', return_value=None), \
                                 mock.patch.object(engine, '_queue_upsert', return_value='b' * 24) as native_queue, \
+                                mock.patch.object(engine, '_queue_begin_hold', return_value='n' * 32), \
                                 mock.patch.object(engine, '_notify_admiral', return_value='sent') as notify, \
                                 mock.patch.object(engine, '_log_decision'), contextlib.redirect_stdout(native):
                             self.assertEqual(engine.main(), 0)
@@ -621,7 +702,11 @@ class WrapperAskProtocolTests(unittest.TestCase):
                         self.assertEqual(behavior, expected)
                         queue.assert_not_called()  # No engine_unavailable reclassification.
                         self.assertEqual(process.call_count, 1)  # Engine only; no duplicate notifier.
-                        self.assertEqual(native_queue.call_count, int(expected == 'deny'))
+                        # idle-is-idle (2026-12-11): ask files the held request on the
+                        # Desk at once (status='held'), deny queues it as before.
+                        self.assertEqual(native_queue.call_count, 1)
+                        if expected == 'ask':
+                            self.assertEqual(native_queue.call_args.kwargs.get('status'), 'held')
                         self.assertEqual(notify.call_count, int(expected == 'deny'))
                         if expected == 'ask':
                             self.assertEqual(output, '')

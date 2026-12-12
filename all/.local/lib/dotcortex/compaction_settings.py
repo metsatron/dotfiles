@@ -276,9 +276,10 @@ def schedule_size_compaction(owner):
             and not getattr(owner, "mailcortex_input_dirty", False)
             and not getattr(owner, "offline_compact_retry_count", 0)):
         return False
-    classifier = getattr(owner, "screen_classifier", None)
-    if classifier is None or classifier.prompt_input_state() != "empty":
-        return False
+    # "idle is idle" (2026-12-11): the screen reader never gates arming.  A
+    # draft, a Tip line, a banner or an unrecognised screen is not a refusal;
+    # the supervisor captures a readable draft and types it back unsubmitted
+    # after the relaunch instead.
     # Round 5 nit: the idle loop runs this every tick, so the snapshot READ is
     # cached per Stop epoch -- a read already valid for this epoch is reused
     # instead of rewriting supervisor state on every tick.  Round 6 (R5-1,
@@ -435,13 +436,19 @@ def seat_idle_for_compaction(owner) -> bool:
 
 
 def owner_input_quiet(owner):
-    """Check draft and pending input before synchronous paging work starts.
+    """Check pending input and PTY ownership before synchronous paging work.
 
     A veto logs ``owner-input-not-quiet`` with the condition that fired:
-    ``status-not-idle``, ``queued-input`` (MailCortex input pending),
-    ``no-classifier``, ``draft`` (the prompt box is not empty),
-    ``pty-not-owned``, ``pty-readable`` (select(0) saw PTY output) or
-    ``error:<TypeName>``.
+    ``transcript-uncertain-or-partial``, ``status-not-idle``, ``queued-input``
+    (MailCortex input pending), ``no-classifier``, ``pty-not-owned``,
+    ``pty-readable`` (select(0) saw PTY output) or ``error:<TypeName>``.
+
+    "idle is idle" (2026-12-11): idle is decided from transcript and
+    lifecycle state ONLY -- never from the screen classification.  A draft in
+    the input box, a Tip line, an update banner or an unrecognised screen is
+    NOT a veto (there is no ``draft`` condition any more): the supervisor
+    captures a readable draft before the relaunch and types it back
+    unsubmitted, and compacts anyway when it cannot be read.
 
     Round 7: ``status-not-idle`` fires only when the seat is not idle for
     compaction (see seat_idle_for_compaction); background work alone does
@@ -462,8 +469,10 @@ def owner_input_quiet(owner):
             return False
         if getattr(owner, "mailcortex_input_dirty", False):
             # A failed wake latch must not outlive a later completed main
-            # turn with an owned empty prompt. The unknown delivery receipt
+            # turn with an owned prompt. The unknown delivery receipt
             # remains unknown: this never resends or consumes that message.
+            # "idle is idle": the prompt-box read is no longer part of this
+            # reconciliation -- a draft does not keep the latch closed.
             delivery = getattr(owner, "mailcortex_delivery", None) or {}
             epoch = delivery.get("epoch")
             completed = getattr(owner, "completed_turn_epoch", None)
@@ -474,7 +483,6 @@ def owner_input_quiet(owner):
                        and stop is not None and (last_input is None or last_input <= stop)
                        and not getattr(owner, "turn_open", False)
                        and getattr(owner, "transcript_quiescence_deadline", None) is None
-                       and classifier is not None and classifier.prompt_input_state() == "empty"
                        and owner._pty_still_owned())
             if settled:
                 owner.mailcortex_input_dirty = False
@@ -484,9 +492,6 @@ def owner_input_quiet(owner):
                 return False
         if classifier is None:
             _input_veto(owner, "no-classifier")
-            return False
-        if classifier.prompt_input_state() != "empty":
-            _input_veto(owner, "draft")
             return False
         if not owner._pty_still_owned():
             _input_veto(owner, "pty-not-owned")
@@ -535,8 +540,12 @@ def source_still_current_reason(owner, source, digest, epoch):
     Returns "current" when every condition still holds, else one of:
     ``session-changed``, ``pid-changed``, ``timer-generation-changed``,
     ``idle-anchor-changed``, ``status-not-idle``, ``queued-input``,
-    ``source-changed``, ``no-classifier``, ``draft``, ``pty-not-owned``,
+    ``source-changed``, ``no-classifier``, ``pty-not-owned``,
     ``pty-readable``, ``epoch-unavailable`` or ``error:<TypeName>``.
+
+    "idle is idle" (2026-12-11): there is no ``draft`` condition any more --
+    the screen classification never vetoes adoption; a readable draft is
+    captured and restored around the relaunch instead.
     """
     import hashlib
     try:
@@ -574,8 +583,6 @@ def source_still_current_reason(owner, source, digest, epoch):
         classifier = getattr(owner, "screen_classifier", None)
         if classifier is None:
             return "no-classifier"
-        if classifier.prompt_input_state() != "empty":
-            return "draft"
         if not owner._pty_still_owned():
             return "pty-not-owned"
         if not selector_quiet_for_adoption(getattr(owner, "selector", None)):
@@ -595,8 +602,9 @@ def source_adoption_permitted(owner, epoch):
 
     R-0070 (round 15): a pass is re-applied over appended records, never
     abandoned, but only while the seat is otherwise unchanged -- same session,
-    pid and timer generation, idle for compaction, no queued input, no draft and
-    a quiet PTY.  A seat in a live turn still abandons.
+    pid and timer generation, idle for compaction, no queued input and a quiet
+    PTY.  A seat in a live turn still abandons.  "idle is idle" (2026-12-11):
+    no draft condition -- the screen reader never vetoes adoption.
     """
     try:
         drain = getattr(owner, "_drain_compaction_events", None)
@@ -611,7 +619,7 @@ def source_adoption_permitted(owner, epoch):
         if not seat_idle_for_compaction(owner) or getattr(owner, "mailcortex_input_dirty", False):
             return False
         classifier = getattr(owner, "screen_classifier", None)
-        if classifier is None or classifier.prompt_input_state() != "empty":
+        if classifier is None:
             return False
         if not owner._pty_still_owned():
             return False
