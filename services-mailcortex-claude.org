@@ -272,7 +272,7 @@ def quarantine_message(w, seat, mailbox, path, error, now):
     w.report_error(seat, path.name, w.WatcherError("Malformed Claude mail quarantined; operator review required"))
 
 
-def scan_batch(api, seat, record, adapter, now):
+def scan_batch(api, seat, record, adapter, now, stall_budget=None):
     """One durable, bounded-window wake for every pending Message-ID in a scan."""
     w = types.SimpleNamespace(**api)
     mailbox = w.MAILCORTEX.mail_root() / record["mailbox"]
@@ -294,19 +294,38 @@ def scan_batch(api, seat, record, adapter, now):
             continue
         seen.add(mid)
         old = w.safe_receipt(seat, mid)
+        # 2026-12-12 re-review: the alarm-subject guard runs FIRST here too - the
+        # watcher's own alarm mail is a notice, never a wake, on the claude-ssh
+        # batch path as well, so it is filed observed and never enters `pending`.
+        parsed = w.BytesParser(policy=w.policy.default).parsebytes(path.read_bytes())
+        if str(parsed.get("Subject", "")).startswith(w.WAKE_ALARM_SUBJECT_PREFIX):
+            if not old or old.get("reason") != "alarm_notice":
+                w.MAILCORTEX.write_wake_receipt(seat, mid, "observed", filename=path.name,
+                                              reason="alarm_notice", wake_updated_at=now)
+            continue
+        # The stall alarm is evaluated for batched mail too: without the tracking on
+        # the refusal writes below, repeated busy refusals here evaded the bound.
+        if old:
+            w.maybe_raise_wake_alarm(seat, record, mid, old, now, adapter, budget=stall_budget)
         if old and old["wake_state"] in {"injecting", "injected", "delivery_unknown"}:
             continue
         first = old.get("first_observed_at", now) if old else now
         w.MAILCORTEX.write_wake_receipt(seat, mid, "queued", filename=path.name,
             first_observed_at=first, reason="coalescing", wake_updated_at=now)
-        pending.append((mid, path, first))
+        pending.append((mid, path, first, old))
     if not pending:
         return 0
 
-    def receipts(state, **fields):
-        for mid, path, first in pending:
+    def receipts(state, reason=None, **fields):
+        for mid, path, first, old in pending:
+            extra = dict(fields)
+            if reason is not None:
+                # 2026-12-12 re-review (F3): every refusal reason on the batch path
+                # carries the first-offer/streak tracking, so the alarm bound can
+                # fire for claude-ssh seats exactly as on the normal path.
+                extra.update(w.refusal_tracking_fields(old, reason, now))
             w.MAILCORTEX.write_wake_receipt(seat, mid, state, filename=path.name,
-                first_observed_at=first, wake_updated_at=now, **fields)
+                first_observed_at=first, wake_updated_at=now, **extra)
 
     # Fixed window from the oldest pending arrival: continuous mail cannot starve a wake.
     if now < min(item[2] for item in pending) + record["coalesce_seconds"]:
