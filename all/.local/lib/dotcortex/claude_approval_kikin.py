@@ -3796,7 +3796,12 @@ def _queue_sweep():
         window = None
     with _morning_queue_file() as file:
         for item in _queue_read(file):
-            if item['status'] == 'held' and item.get('hold_deadline', float('inf')) <= time.time():
+            deadline = item.get('hold_deadline')
+            valid = isinstance(deadline, (int, float)) and not isinstance(deadline, bool)
+            # A held item with a missing/invalid deadline is ALREADY due
+            # (review of 93f07a64a): the old float('inf') default stranded a
+            # nonce-less held item forever.
+            if item['status'] == 'held' and (not valid or deadline <= time.time()):
                 item.update(status='open', away_reason='hold_timeout')
                 item.pop('hold_nonce', None)
                 _queue_append(file, item);expired.append(dict(item))
@@ -4042,6 +4047,31 @@ def _queue_release_hold(item_id):
         item.pop('hold_nonce', None)
         item.pop('hold_deadline', None)
         item.pop('hold_started', None)
+        return True
+    return _queue_update(item_id, update)
+
+
+def _queue_peek_item(item_id):
+    """Read one queue item WITHOUT taking the queue lock.  Only for callers
+    that already hold it (the PTY deny's critical section): a nested flock
+    on another descriptor would be refused and stall the peek."""
+    try:
+        with open(_morning_queue_path(), 'r', encoding='utf-8') as file:
+            for row in _queue_read(file):
+                if isinstance(row, dict) and row.get('id') == item_id:
+                    return row
+    except (OSError, ValueError, TypeError):
+        return None
+    return None
+
+
+def _queue_force_hold_deadline(item_id):
+    """Give a nonce-less held item a deadline of now (review of 93f07a64a), so
+    the sweeper retires it even when the release itself failed."""
+    def update(item):
+        if item['status'] != 'held' or item.get('hold_nonce') or item.get('hold_answer'):
+            return False
+        item.update(hold_deadline=0)
         return True
     return _queue_update(item_id, update)
 
@@ -7833,10 +7863,12 @@ def main():
             item_id = _queue_upsert(event, reason, away_reason, manifest, status='held')
             hold_nonce = _queue_begin_hold(item_id, manifest) if item_id else None
             if item_id and hold_nonce is None:
-                # Hold acquisition failed (review of dd3c6dcc8): never leave
-                # the Desk item 'held' with no nonce/deadline -- release it
-                # to a plain open item so it cannot strand.
-                _queue_release_hold(item_id)
+                # Hold acquisition failed (review of dd3c6dcc8/93f07a64a): never
+                # leave the Desk item 'held' with no nonce/deadline.  Release it
+                # to a plain open item; if the release itself fails, force a
+                # deadline of now so the sweeper still retires the item.
+                if not _queue_release_hold(item_id):
+                    _queue_force_hold_deadline(item_id)
             hold_status = 'held' if hold_nonce else None
         except (OSError, ValueError, TypeError, TimeoutError):
             item_id, hold_nonce, hold_status = item_id, None, None

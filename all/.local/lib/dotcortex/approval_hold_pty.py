@@ -8,6 +8,7 @@ bounded screen drain, pending-input check and attributed screen classifier.
 from __future__ import annotations
 
 from collections import namedtuple
+import contextlib
 import hashlib
 import math
 import os
@@ -228,7 +229,8 @@ def deny_expired_prompt(owner, timer, profile, read_screen, now, queue_write):
         return True
 
 
-def deny_expired_gate_prompt(owner, timer, profile, gate_check, read_screen, now, queue_write):
+def deny_expired_gate_prompt(owner, timer, profile, gate_check, read_screen, now, queue_write,
+                             queue_lock=None, gate_live=None):
     """Decline a held request on time even when the dialog is not recognised.
 
     "idle is idle" (2026-12-11): the identity comes from the approval gate's
@@ -287,21 +289,24 @@ def deny_expired_gate_prompt(owner, timer, profile, gate_check, read_screen, now
                 if drain() or _owner_busy(owner) or pending():
                     timer.clear()
                     return False
-                # Final gate re-check at the last moment before the single
-                # write (review of dd3c6dcc8): an operator answer that landed
-                # on the Desk since the first check makes the live gate record
-                # disappear, and the deny must stop here -- no ESC after an
-                # answer.  The queue write is additionally protected by
-                # _finish_hold rejecting an already-answered item, so a truly
-                # concurrent answer can never be lost either.
-                gate = gate_check() if callable(gate_check) else None
-                if not isinstance(gate, dict) or "gate:" + str(gate.get("queue_id")) != expected:
+                # Final gate check and the single write are ATOMIC against an
+                # operator answer (review of 93f07a64a): the deny and
+                # _queue_answer both take the queue file lock, so an answer
+                # lands either before this critical section (the deny aborts
+                # here) or after the write (the finished item refuses the
+                # answer) -- never between the check and the write.  gate_live
+                # peeks WITHOUT re-locking, because the lock is already held.
+                lock_ctx = queue_lock() if callable(queue_lock) else contextlib.nullcontext()
+                with lock_ctx:
+                    live = gate_live() if callable(gate_live) else (
+                        gate_check() if callable(gate_check) else None)
+                    if not isinstance(live, dict) or "gate:" + str(live.get("queue_id")) != expected:
+                        timer.clear()
+                        return False
+                    if os.write(fd, data) != len(data):
+                        raise OSError("partial PTY deny write")
+                    written = True
                     timer.clear()
-                    return False
-                if os.write(fd, data) != len(data):
-                    raise OSError("partial PTY deny write")
-                written = True
-                timer.clear()
         except (OSError, ValueError, AttributeError, RuntimeError, TypeError):
             timer.clear()
             if not written:
