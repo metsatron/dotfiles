@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Compare the official Telegram plugin upstream with the fork's pin; notify once per new upstream release."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import pathlib
+import re
+import sys
+import time
+import urllib.request
+
+TAG = "claude-telegram-plugin-upstream-check"
+DEFAULT_BASE = "https://raw.githubusercontent.com/anthropics/claude-plugins-official/HEAD/external_plugins/telegram"
+DEFAULT_UPSTREAM_MD = "~/HelmCortex/CORE/TelegramPlugin/UPSTREAM.md"
+DEFAULT_STATE = "~/.local/state/dotcortex/telegram-plugin-upstream.json"
+TIMEOUT = 20
+
+
+def pinned(upstream_md: pathlib.Path) -> tuple[str, str]:
+    """Return (plugin.json version, pristine server.ts sha256) recorded in the fork's UPSTREAM.md."""
+    text = upstream_md.read_text(encoding="utf-8")
+    version = re.search(r"plugin\.json says ([0-9][0-9A-Za-z.\-+]*)\)", text)
+    sha = re.search(r"Pristine server\.ts sha256:\s*([0-9a-f]{64})", text)
+    if not version or not sha:
+        raise ValueError(f"cannot read the pinned version and hash from {upstream_md}")
+    return version.group(1), sha.group(1)
+
+
+def fetch(url: str) -> bytes:
+    with urllib.request.urlopen(url, timeout=TIMEOUT) as response:
+        return response.read()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog=TAG, description=__doc__)
+    parser.add_argument("--dry-run", action="store_true", help="print the notice instead of sending it; record nothing")
+    args = parser.parse_args(argv)
+
+    base = os.environ.get("TELEGRAM_PLUGIN_UPSTREAM_BASE", DEFAULT_BASE).rstrip("/")
+    upstream_md = pathlib.Path(os.environ.get("TELEGRAM_FORK_UPSTREAM_MD", DEFAULT_UPSTREAM_MD)).expanduser()
+    state_path = pathlib.Path(os.environ.get("TELEGRAM_PLUGIN_UPSTREAM_STATE", DEFAULT_STATE)).expanduser()
+
+    try:
+        pin_version, pin_sha = pinned(upstream_md)
+        manifest = json.loads(fetch(f"{base}/.claude-plugin/plugin.json"))
+        server = fetch(f"{base}/server.ts")
+    except Exception as error:  # network, parse or missing pin: log, never notify
+        print(f"{TAG}: check failed: {type(error).__name__}: {error}", file=sys.stderr)
+        return 1
+    version = str(manifest.get("version", "?"))
+    sha = hashlib.sha256(server).hexdigest()
+
+    if version == pin_version and sha == pin_sha:
+        print(f"{TAG}: upstream matches the fork's pin (version {version}, server.ts {sha[:12]})")
+        return 0
+
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        state = {}
+    # State written before 866cbed6f stored the version under the key
+    # "version"; prefer "notified_version" and fall back, so an old state file
+    # does not cause one duplicate notice after the upgrade.
+    notified_version = state.get("notified_version", state.get("version"))
+    if state.get("notified_sha") == sha and notified_version == version:
+        print(f"{TAG}: upstream {version} ({sha[:12]}) already notified")
+        return 0
+
+    plain = (f"New official Telegram plugin: version {version} (the fork is built on {pin_version}). "
+             f"Upstream server.ts {sha[:12]}, pinned {pin_sha[:12]}. Automatic updates are off, so nothing "
+             f"changed on the seats; the fork needs a rebase (CORE/TelegramPlugin/UPSTREAM.md rule 2).")
+    if args.dry_run:
+        print(f"would notify: {plain}")
+        return 0
+
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "lib/dotcortex"))
+    import operator_alert  # noqa: E402  (fleet module, beside this script's tree)
+
+    target = operator_alert.route()
+    if target is None:
+        print(f"{TAG}: no operator alert route (set CLAUDE_IDLE_ALERT_STATE_DIR); not notified", file=sys.stderr)
+        return 1
+    outcome = operator_alert.send(target, operator_alert.escape(plain), operator_alert.ledger_path(),
+                                  "telegram-plugin-upstream", "upstream-changed", plain=plain)
+    if outcome != "delivered":
+        # Record nothing on a failed notice: the next run must notify again.
+        print(f"{TAG}: notice not delivered ({outcome}); will retry on the next run", file=sys.stderr)
+        return 1
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(json.dumps({"notified_sha": sha, "notified_version": version, "at": time.time()}) + "\n",
+                          encoding="utf-8")
+    print(f"{TAG}: notified upstream {version} ({sha[:12]})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
