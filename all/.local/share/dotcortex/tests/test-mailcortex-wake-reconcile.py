@@ -2239,7 +2239,7 @@ class WakeStallAlarmReviewTest(WakeFixture):
                 return {"state": "accepted", "message_id": "peer-1"}
 
         record = dict(DELIVERY_RECORD, transport="agent-peer-native",
-                      native_endpoint="http://127.0.0.1:9")
+                      native_endpoint="http://unreachable.invalid")
         adapter = FakeNativeAdapter()
         with contextlib.redirect_stderr(io.StringIO()):
             self.watcher.scan_seats({"seats": {SEAT: record}}, adapter, NOW)
