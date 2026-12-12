@@ -1627,7 +1627,7 @@ class WakeStallAlarmTest(WakeFixture):
     refusals while the seat reads idle, or WAKE_ALARM_MAX_AGE_SECONDS from the
     first offer.  The alarm goes by MailCortex to the seat's coordinator and to
     the operator through lib/dotcortex/operator_alert.py (route() then send();
-    send() returns "delivered" on the newer module and None on the older one),
+    only a "delivered" outcome counts - "rejected"/"failed:..."/None retry),
     names the seat, the message id, the age and the last refusal reasons, and is
     guarded once per message by WAKE_ALARM_FIELD.  A wake that finally lands
     after the alarm gets one WAKE_ALARM_DELIVERED_FIELD note.  Retrying never
@@ -1811,7 +1811,7 @@ class WakeStallAlarmTest(WakeFixture):
                                     seat_idle=True, mail_send=mail_send, alert=alert))
         self.assertEqual(self.read(mid)[self.alarm_field()], NOW + 2)
 
-    def test_operator_alert_tolerates_none_delivered_and_rejected(self):
+    def test_operator_alert_outcome_must_be_delivered(self):
         alert_fn = self.consumer(self.watcher, "operator_wake_alert", "the watcher")
 
         class FakeAlertModule:
@@ -1833,9 +1833,10 @@ class WakeStallAlarmTest(WakeFixture):
         import pathlib
         ledger = pathlib.Path(self.home / "alerts.jsonl")
         none_module = FakeAlertModule(None)
-        self.assertTrue(alert_fn(SEAT, "mailcortex-wake-stalled", {"seat": SEAT},
-                                 alert_module=none_module, ledger=ledger),
-                        "the older operator_alert.py returns None from send(); tolerate it")
+        self.assertFalse(alert_fn(SEAT, "mailcortex-wake-stalled", {"seat": SEAT},
+                                  alert_module=none_module, ledger=ledger),
+                         "send() returning None is a swallowed failure, not a delivery: "
+                         "the alarm must be retried, never recorded as delivered")
         self.assertEqual(len(none_module.calls), 1, "route() then send(), once")
         delivered_module = FakeAlertModule("delivered")
         self.assertTrue(alert_fn(SEAT, "mailcortex-wake-stalled", {"seat": SEAT},
@@ -2121,6 +2122,7 @@ class WakeStallAlarmReviewTest(WakeFixture):
             for step in range(4):
                 self.watcher.scan_seats({"seats": {SEAT: dict(DELIVERY_RECORD)}}, transport,
                                         NOW + 60 * step)
+                self.watcher.clear_failure(SEAT)  # each refusal backs the seat off; reset it
         self.assertEqual(sent["mail"], [(SEAT, mid)],
                          "repeated prompt-admission refusals alarm through the streak arm")
         self.assertEqual(len(sent["alert"]), 1)

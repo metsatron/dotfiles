@@ -157,8 +157,11 @@ def route() -> tuple[str, str] | None:
 
 
 def send(target: tuple[str, str], text: str, ledger: pathlib.Path, label: str, event: str,
-         plain: str | None = None) -> None:
-    """Send one alarm and ledger the outcome; never raises."""
+         plain: str | None = None) -> str:
+    """Send one alarm, ledger it and RETURN the outcome ("delivered", "rejected",
+    "failed:..."); never raises.  Callers must not read None as success: on
+    2026-12-12 a review found the watcher recording a swallowed failure as a
+    delivered operator alert because send() returned None."""
     token, chat = target
 
     def post(body: dict) -> str:
@@ -181,6 +184,7 @@ def send(target: tuple[str, str], text: str, ledger: pathlib.Path, label: str, e
         append(ledger, {"timestamp": time.time(), "seat": label, "event": event, "delivery": outcome})
     except OSError:
         pass
+    return outcome
 
 
 def alert(owner: object, event: str, fields: dict) -> None:
