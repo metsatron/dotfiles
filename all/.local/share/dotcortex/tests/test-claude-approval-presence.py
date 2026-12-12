@@ -606,6 +606,27 @@ class RemotePresenceTests(unittest.TestCase):
         self.assertEqual(len(asks), 1)
         self.assertIsNone(asks[0].get('hold_status'))
 
+    def test_failed_release_still_retires_the_held_item(self):
+        # review of 93f07a64a: when the release itself fails, the gate must not
+        # ignore it -- it forces a hold deadline so the sweeper retires the
+        # nonce-less held item instead of stranding it forever.
+        self.configure()
+        self.flag.unlink(missing_ok=True)
+        self.stamp.touch()
+        with mock.patch.object(e, '_queue_begin_hold', return_value=None), \
+                mock.patch.object(e, '_queue_release_hold', return_value=False):
+            result = self.hook(self.event('rm README.org'))
+        self.assertEqual(result, {'behavior': 'ask'})
+        item = self.records()[0]
+        self.assertEqual(item['status'], 'held')  # release failed; deadline forced instead
+        self.assertIsNotNone(item.get('hold_deadline'))
+        self.assertLessEqual(item['hold_deadline'], time.time())
+        with self.queue_env():
+            e._queue_sweep()
+        item = self.records()[0]
+        self.assertEqual(item['status'], 'open', 'sweeper must retire a nonce-less held item')
+        self.assertEqual(item.get('away_reason'), 'hold_timeout')
+
 
 class WrapperAskProtocolTests(unittest.TestCase):
     """Native blank ASK is successful, even without a fresh presence stamp."""

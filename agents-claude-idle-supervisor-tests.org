@@ -3246,9 +3246,11 @@ class IdleIsIdleTests(unittest.TestCase):
         )
         for name in ("_hold_screen", "_hold_maybe_record", "_hold_expire", "_hold_denied",
                      "_hold_open_gate_record", "_hold_gate_records", "_hold_gate_item_live",
-                     "_hold_log_unknown",
+                     "_hold_gate_live_peek", "_hold_log_unknown",
                      "_decline_open_hold_now", "_capture_offline_draft", "_maybe_restore_draft"):
-            setattr(owner, name, getattr(self.warm.Supervisor, name).__get__(owner))
+            fn = getattr(self.warm.Supervisor, name, None)
+            if fn is not None:
+                setattr(owner, name, fn.__get__(owner))
         for key, value in over.items():
             setattr(owner, key, value)
         return owner, read_fd, write_fd
@@ -3416,6 +3418,74 @@ class IdleIsIdleTests(unittest.TestCase):
                 records = self.runtime._queue_read(handle)
             item = next(row for row in records if row["id"] == item_id)
             self.assertEqual(item["status"], "open")  # released, never stranded 'held'
+
+    def test_answer_cannot_land_inside_the_deny_critical_section(self):
+        # review of 93f07a64a: the final gate check and the ESC write must be
+        # atomic against an operator answer -- both take the queue file lock,
+        # so the answer lands either before the check (deny aborts) or after
+        # the write (item already finished) -- never in between.  The
+        # interleaving is injected deterministically: the answer is attempted
+        # while the deny holds the lock.
+        env = self.gate_env()
+        item_id, nonce, reason = self.file_ask_on_desk(env)
+        manifest = json.loads(pathlib.Path(env["SO_APPROVAL_KIKIN_MANIFEST"]).read_text())
+        manifest["unattended"]["admiral_telegram_user_id"] = "424242"
+        manifest["unattended"]["presence_file"] = str(self.base / "last-seen")
+        owner, read_fd, write_fd = self.hold_owner(stuck_screen(), env)
+        with mock.patch.dict(os.environ, env):
+            owner._hold_maybe_record("unknown")
+            timer = owner.hold_timer
+            timer._first_seen = 0.0
+            profile = self.warm._hold_profile()
+            gate = owner._hold_open_gate_record()
+            self.assertIsNotNone(gate)
+            attempts = []
+            def gate_live():
+                try:
+                    with mock.patch.dict(os.environ, env):
+                        attempts.append(self.runtime._queue_answer(
+                            item_id, nonce, "allow", "424242", manifest))
+                except OSError:
+                    attempts.append("blocked")
+                return gate
+            queue_write = mock.Mock()
+            result = self.hold.deny_expired_gate_prompt(
+                owner, timer, profile,
+                gate_check=lambda: gate,
+                read_screen=owner._hold_screen,
+                now=self.warm._hold_now,
+                queue_write=queue_write,
+                queue_lock=lambda: self.runtime._morning_queue_file(),
+                gate_live=gate_live,
+            )
+            self.assertTrue(result)
+            self.assertEqual(attempts, ["blocked"])  # the lock refused the answer in-window
+            self.assertEqual(os.read(read_fd, 16), b"\x1b")
+            queue_write.assert_called_once()
+            with self.queue.open() as handle:
+                records = self.runtime._queue_read(handle)
+            item = next(row for row in records if row["id"] == item_id)
+            self.assertEqual(item["status"], "held")
+            self.assertNotIn("hold_answer", item)  # no answer landed inside the window
+
+    def test_held_item_without_deadline_is_swept_open_not_infinite(self):
+        # review of 93f07a64a: the sweeper must not treat a missing hold
+        # deadline as infinity -- a nonce-less held item is retired, not
+        # stranded forever.
+        env = self.gate_env()
+        manifest = json.loads(pathlib.Path(env["SO_APPROVAL_KIKIN_MANIFEST"]).read_text())
+        event = {"hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                 "tool_input": {"command": "rm -rf /fixture"}, "cwd": str(self.base),
+                 "session_id": "fixture-session"}
+        with mock.patch.dict(os.environ, env):
+            item_id = self.runtime._queue_upsert(event, "compound_refused:x", "presence",
+                                                 manifest, status="held")
+            self.runtime._queue_sweep()
+            with self.queue.open() as handle:
+                records = self.runtime._queue_read(handle)
+            item = next(row for row in records if row["id"] == item_id)
+            self.assertEqual(item["status"], "open")
+            self.assertEqual(item["away_reason"], "hold_timeout")
 
 
 if __name__ == "__main__":
