@@ -2344,7 +2344,7 @@ def _hold_runtime():
     return runtime
 
 
-def _hold_queue_write(supervisor, profile, identity, gate=None, *, no_card=False):
+def _hold_queue_write(supervisor, profile, identity, gate=None):
     """Preserve the request in the real queue; log recording errors.
 
     Then tell the owner the deny landed (2026-11-07, Bunta's overnight stall):
@@ -2363,11 +2363,7 @@ def _hold_queue_write(supervisor, profile, identity, gate=None, *, no_card=False
         notify = getattr(supervisor, "_hold_denied", None)
         if callable(notify):
             try:
-                queue_id = getattr(supervisor, "hold_last_queue_id", None)
-                if no_card:
-                    notify(queue_id, no_card=True)
-                else:
-                    notify(queue_id)
+                notify(getattr(supervisor, "hold_last_queue_id", None))
             except Exception:
                 supervisor._guard_log("pty-hold-notice-failed")
 
@@ -7382,7 +7378,6 @@ class Supervisor:
             self.dialog_timer.clear()
         self._close_development_channel_acceptance("local-input")
         self.last_local_input = now()
-        self.last_hold_local_input = self.last_local_input
         self.last_local_input_classification = ",".join(sorted(summary))
         if not pending:
             self._write_state()
@@ -7538,23 +7533,22 @@ class Supervisor:
         self._hold_gate_cache = (stamp, records)
         return records
 
-    def _hold_gate_item(self, queue_id):
-        """Read the current held, unanswered Desk item under its usual lock."""
+    def _hold_gate_item_live(self, queue_id) -> bool:
+        """True when the Desk item is still held and unanswered right now."""
         if not queue_id:
-            return None
+            return False
         try:
             runtime = _hold_runtime()
             path = runtime._morning_queue_path()
             if not path.exists():
-                return None
+                return False
             with runtime._morning_queue_file() as file:
                 items = runtime._queue_read(file)
         except (OSError, ValueError, TypeError, TimeoutError):
-            return None
+            return False
         item = next((row for row in items if row.get("id") == queue_id), None)
-        if isinstance(item, dict) and item.get("status") == "held" and not item.get("hold_answer"):
-            return item
-        return None
+        return bool(isinstance(item, dict) and item.get("status") == "held"
+                    and not item.get("hold_answer"))
 
     def _hold_gate_live_peek(self, gate):
         """Lock-free liveness peek for the deny's critical section, where the
@@ -7568,9 +7562,6 @@ class Supervisor:
         row = peek(gate.get("queue_id"))
         if not isinstance(row, dict) or row.get("status") != "held" or row.get("hold_answer"):
             return None
-        if (row.get("card_request") != gate.get("card_request")
-                or gate.get("card_request") is not None and row.get("hold_nonce") != gate.get("hold_nonce")):
-            return None
         return gate
 
     def _hold_open_gate_record(self):
@@ -7580,14 +7571,9 @@ class Supervisor:
         if not session:
             return None
         for row in reversed(self._hold_gate_records()):
-            if row.get("decision") != "ask" or row.get("session") != session:
-                continue
-            item = self._hold_gate_item(row.get("queue_id"))
-            if item is None or item.get("card_request") != row.get("card_request"):
-                continue
-            if row.get("card_request") is not None and item.get("hold_nonce") != row.get("hold_nonce"):
-                continue
-            return dict(row, request=item.get("request"))
+            if (row.get("decision") == "ask" and row.get("session") == session
+                    and row.get("queue_id") and self._hold_gate_item_live(row.get("queue_id"))):
+                return row
         return None
 
     def _hold_log_unknown(self) -> None:
@@ -7616,40 +7602,16 @@ class Supervisor:
         visible = self._hold_screen()
         gate_fn = getattr(self, "_hold_open_gate_record", None)
         gate = gate_fn() if callable(gate_fn) else None
-        card_request = gate.get("card_request") if gate is not None else None
-        watch = getattr(self, "_hold_card_watch", None)
         if gate is not None and not self.mailcortex_input_dirty:
             # The gate's live Desk record owns the deadline EVEN WHEN the
             # dialog is recognised on screen (review of dd3c6dcc8): the
             # timeout must then finish the Desk item itself
             # (deny_expired_gate_prompt), never fall back to the legacy
             # screen timer and its duplicate queue path.
-            module = _hold_module()
-            identity = module.gate_hold_identity(gate)
-            if identity == getattr(self, "_hold_declined_gate", None):
-                if self.hold_timer is not None:
-                    self.hold_timer.clear()
-                return
             if self.hold_timer is None:
-                self.hold_timer = module.PtyHoldTimer(timeout=_hold_timeout_seconds())
-            current = _hold_now()
-            if self.hold_timer.record_gate(identity, now=current):
+                self.hold_timer = _hold_module().PtyHoldTimer(timeout=_hold_timeout_seconds())
+            if self.hold_timer.record_gate("gate:" + str(gate.get("queue_id")), now=_hold_now()):
                 self.hold_started_wall = time.time()
-            if isinstance(card_request, dict) and (watch is None or watch.identity != identity):
-                try:
-                    section = _hold_runtime()._runtime_manifest().get("unattended", {})
-                    seconds = module.card_confirmation_seconds(section)
-                except (OSError, ValueError, TypeError, AttributeError):
-                    seconds = 20
-                self._hold_previous_card_watch = watch
-                self._hold_card_watch = module.CardConfirmation(
-                    gate, os.environ.get("TELEGRAM_STATE_DIR"), seconds, current, time.time())
-                watch = self._hold_card_watch
-                watch.legacy_deadline = current + self.hold_timer.timeout
-            if (watch is not None and watch.identity == identity and watch.deadline is not None
-                    and getattr(self, "last_hold_local_input", 0) >= watch.request["requested_at"]):
-                self.hold_timer.clear()
-                return
             if visible is None:
                 # "idle is idle": the dialog is not recognised on screen,
                 # but the gate's own Desk record arms the deadline all the
@@ -7658,91 +7620,31 @@ class Supervisor:
                 if callable(log_unknown):
                     log_unknown()
         elif visible is not None and not self.mailcortex_input_dirty:
-            if (getattr(watch, "unidentified", False)
-                    or profile.identity(visible) == getattr(self, "_hold_declined_screen", None)):
-                return
             if self.hold_timer is None:
                 self.hold_timer = _hold_module().PtyHoldTimer(timeout=_hold_timeout_seconds())
             if self.hold_timer.record(visible, profile, now=_hold_now()):
                 self.hold_started_wall = time.time()
         elif self.hold_timer is not None:
-            if state == "idle" and getattr(watch, "unidentified", False):
-                watch.unidentified = False
-            self._hold_declined_screen = None
             self.hold_timer.clear()
 
     def _hold_expire(self) -> None:
         timer = self.hold_timer
-        if timer is None or timer.identity() is None:
-            return
-        current = _hold_now()
-        identity = timer.identity()
-        watch = getattr(self, "_hold_card_watch", None)
-        no_card = False
-        if watch is not None and watch.identity == identity and watch.deadline is not None:
-            if (watch.confirmed_at is None and not watch.missing
-                    and (current >= getattr(watch, "next_poll", 0) or current >= watch.deadline)):
-                watch.next_poll = current + 1
-                watch.poll(current, time.time(), self._hold_gate_records(),
-                           getattr(self, "_hold_previous_card_watch", None))
-            no_card = watch.missing
-        if not no_card and not timer.expired(current):
+        if timer is None or not timer.expired(_hold_now()):
             return
         profile = _hold_profile()
         if profile is None:
             return
         module = _hold_module()
+        identity = timer.identity() or ""
         if identity.startswith("gate:"):
             gate_fn = getattr(self, "_hold_open_gate_record", None)
             gate = gate_fn() if callable(gate_fn) else None
-            require_screen = watch is not None and watch.identity == identity and (
-                watch.deadline is not None and watch.confirmed_at is None)
-            matched_screen = None
-            if require_screen:
-                if gate is None or module.gate_hold_identity(gate) != identity:
-                    timer.clear()
-                    return
-                visible = self._hold_screen()
-                request = gate.get("request")
-                if isinstance(request, dict) and module.screen_matches_request(visible, profile, request):
-                    matched_screen = profile.identity(visible)
-                if matched_screen is None:
-                    if (no_card and current >= watch.legacy_deadline and not self.mailcortex_input_dirty
-                            and not self._hold_input_pending()):
-                        # There is authority to open the existing Desk item.
-                        # The operator still owns the unrecognised dialog.
-                        try:
-                            released = _hold_runtime()._finish_hold(gate["queue_id"], gate["hold_nonce"], "timeout")
-                        except (OSError, ValueError, TypeError, TimeoutError):
-                            self._guard_log("pty-hold-finish-failed")
-                        else:
-                            if released:
-                                self._hold_declined_gate = identity
-                                watch.unidentified = True
-                                timer.clear()
-                                self._guard_log("pty-hold-no-card-unidentified", queue_id=gate["queue_id"])
-                    return
-
-            def queue_write(ident):
-                if no_card:
-                    self._hold_declined_gate = identity
-                    self._hold_declined_screen = matched_screen
-                    _hold_queue_write(self, profile, ident, gate=gate, no_card=True)
-                else:
-                    _hold_queue_write(self, profile, ident, gate=gate)
-
-            def screen_check(visible):
-                return (profile.identity(visible) == matched_screen
-                        and module.screen_matches_request(visible, profile, request))
-
             module.deny_expired_gate_prompt(
                 self, timer, profile, gate_check=lambda: gate_fn() if callable(gate_fn) else None,
                 read_screen=self._hold_screen, now=_hold_now,
                 queue_lock=lambda: _hold_runtime()._morning_queue_file(),
                 gate_live=lambda: self._hold_gate_live_peek(gate),
-                queue_write=queue_write,
-                due=(lambda: watch.missing) if no_card else None,
-                screen_check=screen_check if require_screen else None)
+                queue_write=lambda ident: _hold_queue_write(self, profile, ident, gate=gate))
         else:
             module.deny_expired_prompt(
                 self, timer, profile, read_screen=self._hold_screen, now=_hold_now,
@@ -7775,22 +7677,15 @@ class Supervisor:
         if gate is not None:
             # The live Desk record wins over the pixels: the decline is
             # bound to the gate item and finishes it on the Desk.
-            if gate.get("card_request") is not None:
-                self._hold_maybe_record(getattr(self, "screen_state", None))
-                if self.hold_timer.identity() != module.gate_hold_identity(gate):
-                    return
-            else:
-                self.hold_timer.record_gate(module.gate_hold_identity(gate), now=_hold_now())
+            self.hold_timer.record_gate("gate:" + str(gate.get("queue_id")), now=_hold_now())
         elif visible is not None:
-            if getattr(getattr(self, "_hold_card_watch", None), "unidentified", False):
-                return
             self.hold_timer.record(visible, profile, now=_hold_now())
         self.hold_timer.force_expire()
         expire = getattr(self, "_hold_expire", None)
         if callable(expire):
             expire()
 
-    def _hold_denied(self, queue_id, *, no_card=False) -> None:
+    def _hold_denied(self, queue_id) -> None:
         """A hold-timeout deny landed. The plain owner cannot admit text, so
         it only records the fact; the mail-wake owner explains the refusal.
 
@@ -7799,10 +7694,7 @@ class Supervisor:
         matching end of the prompt-submit that marked it active) and the
         next timer is armed through the normal quiescence path."""
         self._mark_turn_ended("hold-denied")
-        if no_card:
-            self._guard_log("pty-hold-denied-unexplained", reason="no Telegram approval card delivered")
-        else:
-            self._guard_log("pty-hold-denied-unexplained")
+        self._guard_log("pty-hold-denied-unexplained")
 
     def _hold_notice_tick(self) -> None:
         """Loop hook for owners that deliver a pending hold notice."""
@@ -8009,7 +7901,7 @@ class Supervisor:
                 # Universal PTY hold-with-timeout: fire the guarded deny when
                 # the recorded permission prompt outlives the deadline. The
                 # deny itself re-validates everything under the owner lock.
-                if self.hold_timer is not None:
+                if self.hold_timer is not None and self.hold_timer.expired(_hold_now()):
                     self._hold_expire()
                 self._hold_notice_tick()
                 # "idle is idle" (2026-12-11): arm the hold from the gate's

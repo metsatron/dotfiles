@@ -3392,7 +3392,7 @@ def _queue_context(event):
     return context
 
 
-def _queue_upsert(event, reason, away_reason, manifest, status='open', *, card_request=None):
+def _queue_upsert(event, reason, away_reason, manifest, status='open'):
     payload = dict(event) if isinstance(event, dict) else {}
     notification_sha = hashlib.sha256(json.dumps(event,sort_keys=True,default=str).encode()).hexdigest()[:16]
     payload['cwd'] = _absolute_cwd(payload)
@@ -3423,10 +3423,6 @@ def _queue_upsert(event, reason, away_reason, manifest, status='open', *, card_r
             item.update(timestamp=now, tool=payload.get('tool_name'), command=tool.get('command'),
                 cwd=payload.get('cwd'), session=payload.get('session_id'), intent=intent or item.get('intent', ''),
                 reason=reason, away_reason=away_reason, request=payload, notification_sha=notification_sha)
-            if card_request is None:
-                item.pop('card_request', None)
-            else:
-                item['card_request'] = card_request
         elif not item.get('intent') and intent:
             item['intent'] = intent
         # Dedupe counts/history may grow while held, but the nonce is bound to
@@ -7764,7 +7760,6 @@ def _vr_log_shape(event, manifest):
 
 def main():
     global _approval_deadline, _coordinator_proof_cache
-    requested_at = time.time()
     event, manifest, allow, reason = None, {}, False, 'error:initialization'
     away, away_reason = _away_status(manifest)
     _log_decision.extras = {}
@@ -7863,17 +7858,9 @@ def main():
         # supervisor's hold timeout then only declines an item already there.
         # No Telegram notification and no decision output: the native prompt
         # stays exactly as today.
-        card_key = None
-        if isinstance(event, dict):
-            try:
-                _, card_key = verdict_key(event.get('tool_name'), event.get('tool_input'))
-            except VerdictRefuse:
-                pass
-        card_request = {'key': card_key, 'requested_at': requested_at}
         _write_verdict_record(event, manifest, 'defer', reason)
         try:
-            item_id = _queue_upsert(event, reason, away_reason, manifest, status='held',
-                                    card_request=card_request)
+            item_id = _queue_upsert(event, reason, away_reason, manifest, status='held')
             hold_nonce = _queue_begin_hold(item_id, manifest) if item_id else None
             if item_id and hold_nonce is None:
                 # Hold acquisition failed (review of dd3c6dcc8/93f07a64a): never
@@ -7889,8 +7876,6 @@ def main():
                                     morning_queued=item_id is not None, queue_id=item_id,
                                     hold_status=hold_status, hold_nonce=hold_nonce,
                                     notification_status='not_requested')
-        if hold_nonce:
-            _log_decision.extras['card_request'] = card_request
     else:
         _write_verdict_record(event, manifest, 'deny', reason)
         try:

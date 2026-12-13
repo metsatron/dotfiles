@@ -32,18 +32,6 @@ canonical source for =approval_hold_pty.py= and its tests.
   evidence, never the gate.
 - AWAY: unchanged; the gate defers to the queue at once.
 
-Under R-0219, a held request carries its verdict contract key and request
-timestamp. A seat with a valid Telegram card capability looks for a timely
-delivery marker in =TELEGRAM_STATE_DIR/gate=. The confirmation window is
-=unattended.card_confirmation_seconds= (20 seconds by default, bounded to
-1–60 seconds). A confirmed card keeps the existing hold. Without a timely
-marker, the owner declines once it can bind the recognised permission dialog
-to the held request, then opens that same Desk item and schedules the no-card
-hold notice. An ambiguous marker shared by identical requests cannot confirm
-either occurrence without evidence tying it to that occurrence. If the screen
-still cannot identify the request by the original hold deadline, the owner
-opens the Desk item and logs the unresolved terminal prompt.
-
 * Hard rules (test-enforced)
 
 - Deny-ONLY, structurally: a profile whose deny sequence contains
@@ -89,12 +77,9 @@ from __future__ import annotations
 from collections import namedtuple
 import contextlib
 import hashlib
-import json
 import math
 import os
-from pathlib import Path
 import re
-import stat
 
 
 def _deny_keys(keys):
@@ -182,154 +167,6 @@ def hold_timeout_seconds(unattended_section, default_minutes=10):
     if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw) or raw <= 0:
         raw = default_minutes
     return float(raw) * 60
-
-
-def card_confirmation_seconds(unattended_section):
-    raw = unattended_section.get("card_confirmation_seconds", 20) if isinstance(unattended_section, dict) else 20
-    if type(raw) not in (int, float) or not -float("inf") < raw < float("inf"):
-        return 20
-    return min(60, max(1, raw))
-
-
-def _epoch(value):
-    return type(value) in (int, float) and 0 < value < 2**53
-
-
-def _read_gate_signal(state, name, kind):
-    if not state or not Path(state).is_absolute():
-        return None
-    dirs = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    try:
-        with contextlib.ExitStack() as stack:
-            state_fd = os.open(state, dirs)
-            stack.callback(os.close, state_fd)
-            info = os.fstat(state_fd)
-            if info.st_uid != os.getuid() or info.st_mode & 0o022:
-                return None
-            gate_fd = os.open("gate", dirs, dir_fd=state_fd)
-            stack.callback(os.close, gate_fd)
-            info = os.fstat(gate_fd)
-            if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
-                return None
-            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=gate_fd)
-            with os.fdopen(fd, "rb") as stream:
-                info = os.fstat(stream.fileno())
-                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                        or info.st_mode & 0o022 or info.st_size > 4096):
-                    return None
-                raw = stream.read(4097)
-            if len(raw) > 4096:
-                return None
-            record = json.loads(raw)
-            if (isinstance(record, dict) and type(record.get("schema")) is int
-                    and record["schema"] == 1 and record.get("kind") == kind
-                    and _epoch(record.get("ts"))):
-                return record, info.st_mtime
-    except (OSError, ValueError, RecursionError):
-        return None
-    return None
-
-
-def gate_hold_identity(gate):
-    identity = "gate:" + str(gate.get("queue_id"))
-    nonce = gate.get("hold_nonce")
-    if isinstance(gate.get("card_request"), dict) and isinstance(nonce, str) and nonce:
-        identity += ":" + nonce
-    return identity
-
-
-class CardConfirmation:
-    """Latch capability and delivery per hold nonce, with a monotonic deadline."""
-
-    def __init__(self, gate, state, seconds, now, wall):
-        self.identity = gate_hold_identity(gate)
-        self.state = state
-        self.request = gate["card_request"]
-        self.deadline = None
-        self.confirmed_at = None
-        self.missing = False
-        requested_at = self.request.get("requested_at")
-        if not _epoch(requested_at):
-            return
-        capability = _read_gate_signal(state, "card-capability.json", "capability")
-        if capability is None:
-            return
-        pid = capability[0].get("pid")
-        if capability[0].get("card_markers") is not True or type(pid) is not int or not 0 < pid < 2**31:
-            return
-        try:
-            os.kill(pid, 0)
-        except OSError:
-            return
-        self.wall_deadline = requested_at + seconds
-        self.deadline = now + min(seconds, max(0, self.wall_deadline - wall))
-
-    def poll(self, now, wall, records, previous):
-        if self.deadline is None or self.confirmed_at is not None or self.missing:
-            return
-        requested_at = self.request["requested_at"]
-        key = self.request.get("key")
-        marker = (_read_gate_signal(self.state, key[:32] + ".card.json", "card")
-                  if isinstance(key, str) and re.fullmatch(r"[0-9a-f]{64}", key) else None)
-        if marker is not None:
-            record, published = marker
-            stamp = record["ts"]
-            if (record.get("key") == key and requested_at - 10 <= stamp <= min(wall, self.wall_deadline)
-                    and published <= self.wall_deadline
-                    and self._unambiguous(stamp, records, previous)):
-                self.confirmed_at = stamp
-                return
-        self.missing = now >= self.deadline
-
-    def _unambiguous(self, stamp, records, previous):
-        # One marker file covers all occurrences of a key. An earlier request
-        # in the same window may own it, even if this owner never observed it.
-        for row in records:
-            other = row.get("card_request")
-            if (not isinstance(other, dict) or other.get("key") != self.request.get("key")
-                    or gate_hold_identity(row) == self.identity or not _epoch(other.get("requested_at"))):
-                continue
-            start = other["requested_at"]
-            if start - 10 <= stamp <= start + 60:
-                if (start >= self.request["requested_at"] or stamp <= self.request["requested_at"]
-                        or previous is None or previous.identity != gate_hold_identity(row)
-                        or previous.confirmed_at is None or stamp <= previous.confirmed_at):
-                    return False
-        return True
-
-
-def screen_matches_request(visible, profile, request):
-    """Require the rendered permission dialog to show the held Bash command verbatim."""
-    if not profile.matches(visible) or request.get("tool_name") != "Bash":
-        return False
-    tool_input = request.get("tool_input")
-    command = tool_input.get("command") if isinstance(tool_input, dict) else None
-    if not isinstance(command, str) or not command.strip():
-        return False
-    questions = list(re.finditer(
-        r"^[ \t]*(?:do you want to proceed\?|would you like to proceed\?|allow command\?)[^\n]*$",
-        visible, re.IGNORECASE | re.MULTILINE))
-    if not questions:
-        return False
-    question = questions[-1].start()
-    after = questions[-2].end() if len(questions) > 1 else 0
-    headers = list(_DIALOG_HEADER.finditer(visible, after, question))
-    if not headers:
-        return False
-    header = headers[-1]
-    heading = header.group().strip()
-    body = [line.lstrip() for line in visible[header.end():question].splitlines() if line.strip()]
-    if heading.startswith("Bash command: "):
-        return not body and heading == "Bash command: " + command
-    if heading != "Bash command" and not heading.startswith("Bash command · "):
-        return False
-    if not body or not re.fullmatch(r"[─╌┄═]{4,}", body[-1]):
-        return False
-    start = len(body) - 1
-    while start > 0 and body[start - 1].startswith("│ "):
-        start -= 1
-    return (start > 0 and re.fullmatch(r"[─╌┄═]{4,}", body[start - 1]) is not None
-            and "\n".join(line.removeprefix("│ ") for line in body[start:-1]) == command)
 
 
 class PtyHoldTimer:
@@ -460,21 +297,24 @@ def deny_expired_prompt(owner, timer, profile, read_screen, now, queue_write):
 
 
 def deny_expired_gate_prompt(owner, timer, profile, gate_check, read_screen, now, queue_write,
-                             queue_lock=None, gate_live=None, due=None, screen_check=None):
-    """Decline a held request through the owner's guarded single write.
+                             queue_lock=None, gate_live=None):
+    """Decline a held request on time even when the dialog is not recognised.
 
-    The Desk record identifies the hold. Legacy expiry can use that record
-    alone. A caller supplying screen_check also requires the barrier-paused
-    screen to show that request. Both paths use the owner lock, pending input
-    checks, acknowledged process-tree pause, bounded drain and Desk lock.
+    "idle is idle" (2026-12-11): the identity comes from the approval gate's
+    own Desk record (gate_check returns the gate's current ask record for this
+    session, re-checked under the owner lock), never from the screen.  When
+    read_screen() cannot recognise the dialog the deny still fires -- the
+    screen is evidence, not the gate -- and the owner logs dialog_unknown with
+    the visible rows, rate-limited, which must never stop the timeout.  All
+    other guards are exactly deny_expired_prompt's: owner lock, pending input,
+    acknowledged process-tree pause, bounded drain, one deny write, no replay.
     """
-    expired = due if due is not None else lambda: timer.expired(now())
     expected = timer.identity()
     lock = getattr(owner, "mailcortex_admission_lock", None)
-    if lock is None or expected is None or not expired():
+    if lock is None or expected is None or not timer.expired(now()):
         return False
     with lock:
-        if timer.identity() != expected or not expired():
+        if timer.identity() != expected or not timer.expired(now()):
             return False
         written = False
         try:
@@ -494,12 +334,10 @@ def deny_expired_gate_prompt(owner, timer, profile, gate_check, read_screen, now
                 # Re-check the gate's record under the lock: the same Desk item
                 # must still be held and unanswered for this session.
                 gate = gate_check() if callable(gate_check) else None
-                if not isinstance(gate, dict) or gate_hold_identity(gate) != expected:
+                if not isinstance(gate, dict) or "gate:" + str(gate.get("queue_id")) != expected:
                     timer.clear()
                     return False
                 visible = read_screen()
-                if screen_check is not None and not screen_check(visible):
-                    return False
                 if visible is None:
                     # Dialog not recognised: record it (rate-limited) but the
                     # timeout still fires -- the Desk never depends on pixels.
@@ -529,10 +367,8 @@ def deny_expired_gate_prompt(owner, timer, profile, gate_check, read_screen, now
                 with lock_ctx:
                     live = gate_live() if callable(gate_live) else (
                         gate_check() if callable(gate_check) else None)
-                    if not isinstance(live, dict) or gate_hold_identity(live) != expected:
+                    if not isinstance(live, dict) or "gate:" + str(live.get("queue_id")) != expected:
                         timer.clear()
-                        return False
-                    if screen_check is not None and (drain() or _owner_busy(owner) or pending()):
                         return False
                     if os.write(fd, data) != len(data):
                         raise OSError("partial PTY deny write")
