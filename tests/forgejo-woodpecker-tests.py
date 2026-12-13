@@ -534,5 +534,47 @@ class RecoveredTestProvenanceSchema(unittest.TestCase):
             self.assertIn(channel, valid_channels)
 
 
+class DebianStagingTests(unittest.TestCase):
+    def test_real_step_with_stub_toolchain(self):
+        import yaml
+        root = Path(__file__).resolve().parents[1]
+        pipeline = root / "all/.local/share/dotcortex/forgejo-woodpecker/pipeline.yml"
+        commands = yaml.safe_load(pipeline.read_text())["steps"]["build-linux-deb"]["commands"]
+        for case in ("ok", "missing", "empty", "multiple", "stale", "failed"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temp:
+                work = Path(temp)
+                app = work / "CORE/Caddy/native/caddy-shell"
+                app.mkdir(parents=True)
+                (app / "tauri.conf.json").write_text('{"bundle":{"targets":["deb"]}}')
+                if case == "stale":
+                    (work / "artifacts").mkdir()
+                    (work / "artifacts/old.deb").write_text("old")
+                stub = work / "cargo"
+                stub.write_text("""#!/bin/sh
+set -eu
+test -f tauri.conf.json
+test "$*" = "tauri build --target x86_64-unknown-linux-gnu --config tauri.conf.json --bundles deb"
+out="$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/bundle/deb"
+mkdir -p "$out"
+case "$CASE" in
+  missing) exit 0 ;;
+  failed) exit 1 ;;
+  empty) touch "$out/test.deb"; exit 0 ;;
+  multiple) echo duplicate > "$out/extra.deb" ;;
+esac
+echo new > "$out/test.deb"
+""")
+                stub.chmod(0o755)
+                (work / "cargo-tauri").symlink_to(stub)
+                env = dict(os.environ, CASE=case, PATH=temp + os.pathsep + os.environ["PATH"])
+                result = subprocess.run(["sh", "-c", "\n".join(commands)], cwd=work,
+                                        env=env, capture_output=True)
+                self.assertEqual(result.returncode == 0, case == "ok", result.stderr)
+                sums = work / "artifacts/checksums.sha256"
+                self.assertEqual(sums.exists(), case == "ok")
+                if case == "ok":
+                    subprocess.run(["sha256sum", "-c", str(sums)], cwd=work, check=True)
+
+
 if __name__ == "__main__":
     unittest.main()
