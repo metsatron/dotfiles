@@ -13,12 +13,17 @@ label. Nothing here executes a submitted command or touches a live manifest.
 
 #+BEGIN_SRC python :tangle all/.local/share/dotcortex/tests/test-claude-approval-desk.py :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
+from importlib.machinery import SourceFileLoader
 import io
 import json
 import os
 from pathlib import Path
+import signal
+import subprocess
 import tempfile
+from textwrap import dedent
 import time
 import unittest
 from unittest import mock
@@ -74,7 +79,8 @@ class DeskApprovalGateTests(unittest.TestCase):
     def run_hook(self, event, answers=None, status='ok'):
         self.path.write_text(json.dumps(self.manifest))
         out = io.StringIO()
-        with mock.patch.dict(os.environ, self.env()), \
+        env = {**self.env(), 'DOTCORTEX_APPROVAL_HOOK_STARTED_MS': str(time.time_ns() // 1_000_000)}
+        with mock.patch.dict(os.environ, env), \
                 mock.patch.object(e.sys, 'stdin', io.StringIO(json.dumps(event))), \
                 mock.patch.object(e, '_decider_post', return_value=(answers, status)), \
                 contextlib.redirect_stdout(out):
@@ -312,6 +318,254 @@ class DeskApprovalGateTests(unittest.TestCase):
                            'compound_refused:segment_1:cat:floor', 'engine_unavailable', 'error:ValueError'):
                 self.assertIsNone(e._desk_approval_consume(self.event(), self.manifest, reason))
             probe.assert_not_called()
+
+    def setup_card_proof(self):
+        self.flag.unlink()
+        self.manifest['gate_inversion']['present_refusal'] = 'ask'
+        self.manifest['verdict_records'] = {'enabled': True}
+        self.state = self.base / '.claude/channels/telegram-auryn'
+        self.proof = self.state / 'card-proof'
+        self.proof.mkdir(mode=0o700, parents=True)
+        self.capability = self.proof / 'capability.json'
+        self.write_proof(self.capability, schema=1, kind='capability', card_markers=True, pid=os.getpid())
+        self.event_with_card = self.event()
+        self.key = e.verdict_key('Bash', self.event_with_card['tool_input'])[1]
+        self.marker = self.proof / (self.key[:32] + '.card.json')
+        self.enterContext(mock.patch.dict(os.environ, {'HOME': str(self.base), 'TELEGRAM_STATE_DIR': str(self.state)}))
+        self.enterContext(mock.patch.object(e, 'CARD_PROOF_WAIT_SECONDS', 0.25))
+        self.enterContext(mock.patch.object(e, '_enter_card_wait', return_value=True))
+        self.outcome = self.enterContext(mock.patch.object(e, '_telegram_outcome'))
+
+    def write_proof(self, path, **fields):
+        fields.setdefault('ts_ms', time.time_ns() // 1_000_000)
+        temp = path.with_suffix('.tmp')
+        temp.write_text(json.dumps(fields))
+        temp.chmod(0o600)
+        temp.replace(path)
+
+    def write_card(self, **fields):
+        self.write_proof(self.marker, **({'schema': 1, 'kind': 'card', 'key': self.key} | fields))
+
+    def assert_no_card_deny(self, decision):
+        self.assertEqual(decision['behavior'], 'deny')
+        self.assertIs(decision['interrupt'], False)
+        item, = (item for item in self.queue_items() if item['status'] == 'open')
+        self.assertEqual(item['request'], self.event_with_card)
+        self.assertNotIn('hold_nonce', item)
+        for text in ('No Telegram card could be delivered', item['id'], 'Desk', 'Do not retry', 'Carry on'):
+            self.assertIn(text, decision['message'])
+        return item['id']
+
+    def test_card_arrives_while_hook_is_running(self):
+        self.setup_card_proof()
+        def deliver():
+            record = self.state / 'gate' / (self.key[:32] + '.1.json')
+            deadline = time.monotonic() + 3
+            while not record.is_file() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            self.assertEqual(json.loads(record.read_text())['decision'], 'defer')
+            time.sleep(0.075)
+            self.write_card()
+
+        with ThreadPoolExecutor(max_workers=1) as plugin, mock.patch.object(e, 'CARD_PROOF_WAIT_SECONDS', 2.0):
+            sent = plugin.submit(deliver)
+            self.assertEqual(self.run_hook(self.event_with_card), {'behavior': 'ask'})
+            self.assertTrue(self.marker.is_file(), 'hook returned before card delivery')
+            sent.result()
+        self.assertEqual(self.queue_items()[0]['status'], 'held')
+
+    def test_no_card_opens_desk_item_and_later_approval_is_relayable(self):
+        self.setup_card_proof()
+        item_id = self.assert_no_card_deny(self.run_hook(self.event_with_card))
+        item, outcome = self.outcome.call_args.args
+        self.assertEqual((item['id'], item['status'], outcome), (item_id, 'open', 'hold_unavailable'))
+        self.assertEqual(self.desk_cycle(self.event_with_card), item_id)
+        self.assertEqual(self.run_hook(self.event_with_card)['behavior'], 'allow')
+        self.assertEqual(self.ledger()['decision_path'], 'desk_approval')
+
+    def test_card_arriving_after_window_does_not_prevent_denial(self):
+        self.setup_card_proof()
+        decision = self.run_hook(self.event_with_card)
+        self.write_card()
+        self.assert_no_card_deny(decision)
+
+    def test_card_timestamp_breaks_tie_when_the_last_poll_wakes_after_deadline(self):
+        self.setup_card_proof()
+        started_ms = time.time_ns() // 1_000_000
+        for delivery_ms, missing in ((249, False), (251, True)):
+            with self.subTest(delivery_ms=delivery_ms):
+                self.marker.unlink(missing_ok=True)
+                clock = 100.0
+                def wake_after_deadline(_delay):
+                    nonlocal clock
+                    self.write_card(ts_ms=started_ms + delivery_ms)
+                    clock = 100.251
+                with mock.patch.object(e.time, 'monotonic', side_effect=lambda: clock), \
+                        mock.patch.object(e.time, 'time_ns', return_value=started_ms * 1_000_000), \
+                        mock.patch.object(e.time, 'sleep', side_effect=wake_after_deadline):
+                    self.assertIs(e._card_proof_missing(self.key, started_ms), missing)
+
+    def test_stale_card_for_identical_request_is_ignored(self):
+        self.setup_card_proof()
+        write_verdict = e._write_verdict_record
+        def write_and_deliver(*args):
+            key = write_verdict(*args)
+            self.write_card()
+            return key
+        with mock.patch.object(e, '_write_verdict_record', side_effect=write_and_deliver):
+            self.assertEqual(self.run_hook(self.event_with_card), {'behavior': 'ask'})
+        earlier, = self.queue_items()
+        time.sleep(0.005)
+        self.assert_no_card_deny(self.run_hook(self.event_with_card))
+        held, = (item for item in self.queue_items() if item['status'] == 'held')
+        self.assertEqual((held['id'], held['hold_nonce']), (earlier['id'], earlier['hold_nonce']))
+
+    def test_dead_pid_keeps_native_ask(self):
+        self.setup_card_proof()
+        with subprocess.Popen(['/bin/true']) as child:
+            dead_pid = child.pid
+        self.write_proof(self.capability, schema=1, kind='capability', card_markers=True, pid=dead_pid)
+        self.assertEqual(self.run_hook(self.event_with_card), {'behavior': 'ask'})
+
+    def test_unsafe_capability_and_directory_keep_native_ask(self):
+        self.setup_card_proof()
+        for path, mode in ((self.capability, 0o620), (self.capability, 0o602), (self.proof, 0o750)):
+            with self.subTest(path=path.name, mode=oct(mode)):
+                old_mode = path.stat().st_mode & 0o777
+                path.chmod(mode)
+                self.assertEqual(self.run_hook(self.event_with_card), {'behavior': 'ask'})
+                path.chmod(old_mode)
+        for path in (self.capability, self.proof):
+            with self.subTest(symlink=path.name):
+                target = path.with_name(path.name + '.real')
+                path.rename(target)
+                path.symlink_to(target)
+                self.assertEqual(self.run_hook(self.event_with_card), {'behavior': 'ask'})
+                path.unlink()
+                target.rename(path)
+
+    def test_unsafe_card_markers_are_ignored(self):
+        self.setup_card_proof()
+        write_verdict = e._write_verdict_record
+        for fault in ('mode', 'symlink', 'size', 'key'):
+            with self.subTest(fault=fault):
+                def write_and_deliver(*args):
+                    result = write_verdict(*args)
+                    self.write_card(key='f' * 64 if fault == 'key' else self.key)
+                    if fault == 'mode':
+                        self.marker.chmod(0o622)
+                    elif fault == 'symlink':
+                        target = self.marker.with_suffix('.real')
+                        self.marker.rename(target)
+                        self.marker.symlink_to(target)
+                    elif fault == 'size':
+                        with self.marker.open('a') as file:
+                            file.write(' ' * 4096)
+                    return result
+
+                with mock.patch.object(e, '_write_verdict_record', side_effect=write_and_deliver):
+                    self.assert_no_card_deny(self.run_hook(self.event_with_card))
+                self.marker.unlink()
+
+    def test_wait_error_keeps_native_ask(self):
+        self.setup_card_proof()
+        open_file = os.open
+        for error in (PermissionError, TimeoutError):
+            def fail_on_card(path, *args, **kwargs):
+                if path == self.marker.name:
+                    raise error('fixture')
+                return open_file(path, *args, **kwargs)
+
+            with self.subTest(error=error.__name__), mock.patch.object(e.os, 'open', side_effect=fail_on_card):
+                self.assertEqual(self.run_hook(self.event_with_card), {'behavior': 'ask'})
+        self.assertEqual(self.queue_items()[0]['status'], 'held')
+
+    def test_no_capability_keeps_native_ask(self):
+        self.setup_card_proof()
+        self.capability.unlink()
+        self.assertEqual(self.run_hook(self.event_with_card), {'behavior': 'ask'})
+
+    def test_no_telegram_state_keeps_native_ask(self):
+        self.setup_card_proof()
+        os.environ.pop('TELEGRAM_STATE_DIR')
+        self.assertEqual(self.run_hook(self.event_with_card), {'behavior': 'ask'})
+
+    def prepare_card_wait_timeout(self):
+        self.setup_card_proof()
+        self.path.write_text(json.dumps(self.manifest))
+        polling = self.base / 'polling'
+        engine = self.base / 'slow-engine.py'
+        engine.write_text(dedent(f'''\
+            from pathlib import Path
+            import sys
+            import time
+            sys.path.insert(0, {str(Path(e.__file__).parent)!r})
+            import claude_approval_kikin as approval
+
+            read_proof = approval._card_proof_read
+
+            def stall_on_card(directory, name, kind):
+                if kind == 'card':
+                    Path({str(polling)!r}).touch()
+                    time.sleep(60)
+                return read_proof(directory, name, kind)
+
+            approval._card_proof_read = stall_on_card
+            raise SystemExit(approval.main())
+        '''))
+        env = {**os.environ, **self.env(), 'DOTCORTEX_KIKIN_APPROVAL_ENGINE': str(engine)}
+        return env, polling
+
+    def test_engine_subprocess_timeout_during_card_wait_keeps_native_ask(self):
+        env, polling = self.prepare_card_wait_timeout()
+        path = REPO / 'all/.local/bin/claude-hook-approval-inverted'
+        spec = importlib.util.spec_from_loader('desk_wrapper', SourceFileLoader('desk_wrapper', str(path)))
+        wrapper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(wrapper)
+        raw = json.dumps(self.event_with_card)
+        out = io.StringIO()
+        run = subprocess.run
+
+        def run_until_timeout(*args, **kwargs):
+            with self.assertRaises(subprocess.TimeoutExpired) as timeout:
+                run(*args, **(kwargs | {'timeout': 3}))
+            self.assertTrue(polling.is_file(), 'engine timed out before polling for the card')
+            raise timeout.exception
+
+        with mock.patch.dict(os.environ, env), mock.patch.object(wrapper, 'recall_prompt') as recall:
+            # The same request is eligible for the restored pre-wait fallback.
+            self.assertEqual(wrapper.defer(raw)['hookSpecificOutput']['decision']['behavior'], 'allow')
+            with mock.patch.object(wrapper, 'defer', wraps=wrapper.defer) as fallback, \
+                    mock.patch.object(wrapper.sys, 'stdin', io.StringIO(raw)), \
+                    mock.patch.object(wrapper.subprocess, 'run', side_effect=run_until_timeout), \
+                    contextlib.redirect_stdout(out):
+                self.assertEqual(wrapper.main(), 0)
+            self.assertEqual(out.getvalue(), '')
+            fallback.assert_not_called()
+            recall.assert_not_called()
+        self.assertEqual(self.queue_items()[0]['status'], 'held')
+
+    def test_outer_hook_timeout_during_card_wait_emits_no_allow(self):
+        env, polling = self.prepare_card_wait_timeout()
+        path = REPO / 'all/.local/bin/claude-hook-approval-inverted'
+        with subprocess.Popen(['/usr/bin/python3', str(path)], env=env, start_new_session=True,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as hook:
+            try:
+                hook.stdin.write(json.dumps(self.event_with_card))
+                hook.stdin.close()
+                hook.stdin = None
+                deadline = time.monotonic() + 5
+                while not polling.is_file() and hook.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(polling.is_file(), 'engine never reached the card wait')
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    hook.communicate(timeout=0.05)
+            finally:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(hook.pid, signal.SIGKILL)
+            stdout, _ = hook.communicate(timeout=2)
+        self.assertEqual(stdout, '')
+        self.assertEqual(self.queue_items()[0]['status'], 'held')
 
 
 class ReplayClaimReaperTests(unittest.TestCase):

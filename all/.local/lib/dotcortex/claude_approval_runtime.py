@@ -566,7 +566,7 @@ def _queue_context(event):
     return context
 
 
-def _queue_upsert(event, reason, away_reason, manifest, status='open'):
+def _queue_upsert(event, reason, away_reason, manifest, status='open', *, preserve_held=False):
     payload = dict(event) if isinstance(event, dict) else {}
     notification_sha = hashlib.sha256(json.dumps(event,sort_keys=True,default=str).encode()).hexdigest()[:16]
     payload['cwd'] = _absolute_cwd(payload)
@@ -574,9 +574,10 @@ def _queue_upsert(event, reason, away_reason, manifest, status='open'):
     seat, sha, intent = _queue_identity(payload, manifest)
     now = _utc()
     context = _queue_context(payload)  # bounded probes stay OUTSIDE the interprocess lock
+    eligible = {'open'} if preserve_held else {'open', 'held'}
     with _morning_queue_file() as file:
         items = _queue_read(file)
-        item = next((x for x in items if x.get('seat') == seat and x['status'] in {'open', 'held'}
+        item = next((x for x in items if x.get('seat') == seat and x['status'] in eligible
             and (sha in x.get('command_hashes', []) or intent and intent == x.get('intent'))), None)
         inflight = item is not None and item.get('status') == 'held'
         if item is None:

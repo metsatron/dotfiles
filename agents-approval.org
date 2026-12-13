@@ -1333,18 +1333,36 @@ def recall_prompt(raw, started, outcome=None):
 
 def main():
     import time
-    started = time.time()
+    started_ns = time.time_ns()
+    started = started_ns / 1_000_000_000
     raw = sys.stdin.read(1024*1024+1)
     here = Path(__file__).resolve()
     override = os.environ.get('DOTCORTEX_KIKIN_APPROVAL_ENGINE') or os.environ.get('DOTCORTEX_APPROVAL_ENGINE')
     candidates = [Path(override)] if override else [here.parent/'claude_approval_kikin.py', here.parents[1]/'lib/dotcortex/claude_approval_kikin.py']
     output = None
+    card_wait_entered = False
     try:
         engine = next(p for p in candidates if p.is_file())
         manifest = _runtime._runtime_manifest()
         away, why = _away_status(manifest)
-        budget = 6.0 + (_runtime._hold_seconds(manifest) if not away and why == 'presence' else 0)
-        result = subprocess.run(['/usr/bin/python3',str(engine)],input=raw,text=True,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=budget,check=False)
+        budget = 18.0 + (_runtime._hold_seconds(manifest) if not away and why == 'presence' else 0)
+        wait_read, wait_write = os.pipe()
+        try:
+            os.set_blocking(wait_read, False)
+            env = {**os.environ, 'DOTCORTEX_APPROVAL_HOOK_STARTED_MS': str(started_ns // 1_000_000),
+                   'DOTCORTEX_APPROVAL_CARD_WAIT_FD': str(wait_write)}
+            result = subprocess.run(['/usr/bin/python3', str(engine)], input=raw, text=True,
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=budget,
+                                    check=False, env=env, pass_fds=(wait_write,))
+        finally:
+            os.close(wait_write)
+            try:
+                # Read after subprocess.run has reaped the engine, even on timeout.
+                card_wait_entered = os.read(wait_read, 1) == b'1'
+            except BlockingIOError:
+                pass
+            finally:
+                os.close(wait_read)
         # rc0/blank is native ASK, not engine failure. Only the explicit
         # away latch suppresses it; stale presence leaves the PTY owner in charge.
         if result.returncode == 0 and not result.stdout.strip() and why != 'away_flag' and _present_refusal(manifest) == 'ask':
@@ -1355,7 +1373,8 @@ def main():
             output = parsed
     except (StopIteration, OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired):
         pass
-    if output is None: output = defer(raw)
+    if output is None and not card_wait_entered:
+        output = defer(raw)
     if output is not None: print(json.dumps(output,ensure_ascii=True,separators=(',',':')), flush=True)
     if output is not None and output['hookSpecificOutput']['decision']['behavior'] == 'allow':
         recall_prompt(raw, started)
@@ -1371,9 +1390,10 @@ if __name__ == '__main__':
 
 Install the reviewed engine, independent shared runtime, wrapper, queue CLI,
 presence/observer helpers and Telegram bridge for BOTH seats. Set each private
-PermissionRequest outer timeout to hold_timeout_minutes*60+9 (609 seconds for
-the default ten minutes). The wrapper allows six seconds beyond the bounded
-hold for classification and queue/notification work. Missing or failed engines
+PermissionRequest outer timeout to hold_timeout_minutes*60+21 (621 seconds for
+the default ten minutes). The wrapper allows 12 seconds for card proof and
+six seconds beyond those waits for classification and queue/notification work.
+Missing or failed engines
 use the same shared presence decision and smart queue; a fresh stamp fails
 closed to queued denial when the engine cannot validate the request. Missing or
 stale presence follows the away queue-and-notify path, and successful
@@ -1597,7 +1617,7 @@ and notified rather than silently held nowhere. With fresh presence a refusal
 is HELD by the hook, relayed to the paired Telegram plugin, and answered by the
 authenticated Admiral once. Timeout defaults to ten minutes, then DENY with
 interrupt:false and an open smart queue item. There is no terminal-only
-fallback. Use a hook timeout of hold_timeout_minutes*60+9.
+fallback. Use a hook timeout of hold_timeout_minutes*60+21.
 
 One shared =agents-approval-unattended.org= body provides all presence decisions
 to the engine, wrapper and helpers. A remote seat may set presence_host to the
@@ -1944,8 +1964,8 @@ contract, with the record schema, the key and the shared test vectors, is CORE/T
   and not group- or world-writable. The gate folder is created mode 0700 and is ignored if it is not.
 - What: one JSON file per decision, named =FIRST32HEXOFKEY.SEQ.json=, published without overwriting, mode 0600. The decision is allow, defer (the
   native ask) or deny (deferred to the queue). The reason and the context come from this engine's own decision record, never from the transcript.
-- No rule and no verdict changes. The write runs after the verdict is known and before the answer is printed, every failure is swallowed, and
-  record files older than fifteen minutes are removed so the folder cannot grow for ever.
+- The write runs after the verdict is known and before the answer is printed. A write failure leaves the existing verdict in place. Records older than fifteen minutes are pruned.
+- A published defer starts the card-proof path when the relay advertises schema 1 in =card-proof/capability.json= with =card_markers=true= and a live PID. The hook waits up to 12 seconds for a marker with the full request key and a timestamp at or after the hook start. Delivery keeps the native prompt. Expiry opens the held Desk item using the existing hold-unavailable transition and denies the request without interrupting the turn. A missing capability or a read error keeps the native prompt. Once polling starts, loss of the engine also leaves the native prompt in place.
 - Test: =test-claude-approval-verdict-record.py= reads the shared vectors from =fixtures/canonical-vectors.json=, whose sha256 is pinned in the test.
 - Enabling it on a seat is a separate step: set =verdict_records.enabled= in that seat's manifest, after the plugin fork is installed and
   =permissionTo= is set in that seat's =access.json=. The existing recall call in the hook wrapper stays until the fork is live.

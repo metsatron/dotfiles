@@ -3392,7 +3392,7 @@ def _queue_context(event):
     return context
 
 
-def _queue_upsert(event, reason, away_reason, manifest, status='open'):
+def _queue_upsert(event, reason, away_reason, manifest, status='open', *, preserve_held=False):
     payload = dict(event) if isinstance(event, dict) else {}
     notification_sha = hashlib.sha256(json.dumps(event,sort_keys=True,default=str).encode()).hexdigest()[:16]
     payload['cwd'] = _absolute_cwd(payload)
@@ -3400,9 +3400,10 @@ def _queue_upsert(event, reason, away_reason, manifest, status='open'):
     seat, sha, intent = _queue_identity(payload, manifest)
     now = _utc()
     context = _queue_context(payload)  # bounded probes stay OUTSIDE the interprocess lock
+    eligible = {'open'} if preserve_held else {'open', 'held'}
     with _morning_queue_file() as file:
         items = _queue_read(file)
-        item = next((x for x in items if x.get('seat') == seat and x['status'] in {'open', 'held'}
+        item = next((x for x in items if x.get('seat') == seat and x['status'] in eligible
             and (sha in x.get('command_hashes', []) or intent and intent == x.get('intent'))), None)
         inflight = item is not None and item.get('status') == 'held'
         if item is None:
@@ -7667,7 +7668,7 @@ def _vr_next_seq(gate, prefix):
 
 
 def _write_verdict_record(event, manifest, decision, reason):
-    """Write one record for this decision. Never raises, never delays or changes the verdict."""
+    """Publish the decision and return a successfully published defer's key."""
     try:
         import datetime
         enabled, _ = _vr_settings(manifest)
@@ -7707,7 +7708,7 @@ def _write_verdict_record(event, manifest, decision, reason):
                 handle.write(json.dumps(record, separators=(',', ':'), ensure_ascii=True))
             try:
                 os.link(temp, final)  # publishes without ever overwriting a record that another hook process just wrote
-                return
+                return key if decision == 'defer' else None
             except FileExistsError:
                 seq += 1  # another hook process took this number; the next one is free or taken in turn
                 continue
@@ -7715,6 +7716,92 @@ def _write_verdict_record(event, manifest, decision, reason):
                 os.unlink(temp)
     except Exception:
         pass
+
+
+CARD_PROOF_WAIT_SECONDS = 12.0
+CARD_PROOF_MAX_BYTES = 4096
+
+
+def _card_proof_read(directory, name, kind):
+    import errno
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    except OSError as exc:
+        if exc.errno in {errno.ENOENT, errno.ELOOP}:
+            return None
+        raise
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o022 or info.st_size > CARD_PROOF_MAX_BYTES):
+            return None
+        body = os.read(fd, CARD_PROOF_MAX_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(body) > CARD_PROOF_MAX_BYTES:
+        return None
+    proof = json.loads(body)
+    if (isinstance(proof, dict) and type(proof.get('schema')) is int and proof['schema'] == 1
+            and proof.get('kind') == kind and type(proof.get('ts_ms')) is int and proof['ts_ms'] > 0):
+        return proof
+    return None
+
+
+def _card_proof_capable(directory):
+    info = os.fstat(directory)
+    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        return False
+    capability = _card_proof_read(directory, 'capability.json', 'capability')
+    if not capability or capability.get('card_markers') is not True:
+        return False
+    pid = capability.get('pid')
+    if type(pid) is not int or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def _enter_card_wait():
+    fd = int(os.environ.get('DOTCORTEX_APPROVAL_CARD_WAIT_FD', '-1'))
+    return fd >= 3 and os.write(fd, b'1') == 1
+
+
+def _card_proof_missing(key, started_ms):
+    """True only after a capable relay's delivery window expires without proof."""
+    try:
+        state = _vr_state_dir()
+        if state is None:
+            return False
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        state_fd = os.open(state, flags)
+        try:
+            directory = os.open('card-proof', flags, dir_fd=state_fd)
+        finally:
+            os.close(state_fd)
+        try:
+            if not _card_proof_capable(directory) or not _enter_card_wait():
+                return False
+            name = key[:32] + '.card.json'
+            deadline = time.monotonic() + CARD_PROOF_WAIT_SECONDS
+            deadline_ns = time.time_ns() + int(CARD_PROOF_WAIT_SECONDS * 1_000_000_000)
+            while True:
+                marker = _card_proof_read(directory, name, 'card')
+                remaining = deadline - time.monotonic()
+                if marker and marker.get('key') == key and marker['ts_ms'] >= started_ms:
+                    # A final poll may wake late even when delivery was in time.
+                    if remaining > 0 or marker['ts_ms'] * 1_000_000 <= deadline_ns:
+                        return False
+                if remaining <= 0:
+                    return _card_proof_capable(directory)
+                time.sleep(min(0.05, remaining))
+        finally:
+            os.close(directory)
+    except Exception:
+        # I/O and parsing failures leave the original native prompt in place.
+        return False
 
 
 def _vr_kind(value):
@@ -7760,6 +7847,12 @@ def _vr_log_shape(event, manifest):
 
 def main():
     global _approval_deadline, _coordinator_proof_cache
+    # The inverted wrapper supplies its own start and budgets for the wait.
+    # Other engine callers may have a shorter registered hook timeout.
+    try:
+        started_ms = int(os.environ.get('DOTCORTEX_APPROVAL_HOOK_STARTED_MS', '0'))
+    except ValueError:
+        started_ms = 0
     event, manifest, allow, reason = None, {}, False, 'error:initialization'
     away, away_reason = _away_status(manifest)
     _log_decision.extras = {}
@@ -7856,9 +7949,8 @@ def main():
         # screen reader.  File the held request NOW, carrying its reason, so a
         # dialog the supervisor cannot recognise still reaches the Desk; the
         # supervisor's hold timeout then only declines an item already there.
-        # No Telegram notification and no decision output: the native prompt
-        # stays exactly as today.
-        _write_verdict_record(event, manifest, 'defer', reason)
+        # Publish before waiting so the plugin can send during the hook.
+        key = _write_verdict_record(event, manifest, 'defer', reason)
         try:
             item_id = _queue_upsert(event, reason, away_reason, manifest, status='held')
             hold_nonce = _queue_begin_hold(item_id, manifest) if item_id else None
@@ -7872,10 +7964,27 @@ def main():
             hold_status = 'held' if hold_nonce else None
         except (OSError, ValueError, TypeError, TimeoutError):
             item_id, hold_nonce, hold_status = item_id, None, None
-        _log_decision.extras.update(decision='ask', away_reason=away_reason,
+        card_missing = False
+        if (started_ms > 0 and key and item_id and event.get('hook_event_name') == 'PermissionRequest'
+                and _card_proof_missing(key, started_ms)):
+            try:
+                if hold_nonce:
+                    card_missing = _finish_hold(item_id, hold_nonce, 'unavailable')
+                else:
+                    # An older identical request can still own the shared hold.
+                    # File this denial without opening or clearing that hold.
+                    item_id = _queue_upsert(event, reason, 'hold_unavailable', manifest, preserve_held=True)
+                    card_missing = True
+            except (OSError, ValueError, TypeError, TimeoutError):
+                pass
+        if card_missing:
+            message = f'No Telegram card could be delivered. Filed on the Desk as {item_id}. Do not retry it. Carry on with other work.'
+            sys.stdout.write(json.dumps(_deny_output(message), separators=(',', ':')) + '\n')
+            away_reason, hold_status, hold_nonce = 'hold_unavailable', 'unavailable', None
+        _log_decision.extras.update(decision='deny' if card_missing else 'ask', away_reason=away_reason,
                                     morning_queued=item_id is not None, queue_id=item_id,
                                     hold_status=hold_status, hold_nonce=hold_nonce,
-                                    notification_status='not_requested')
+                                    notification_status='unavailable' if card_missing else 'not_requested')
     else:
         _write_verdict_record(event, manifest, 'deny', reason)
         try:
