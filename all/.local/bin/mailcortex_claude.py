@@ -769,11 +769,14 @@ HOLD_NOTICE = ("[approval-hold] That refusal was not Metsatron. Your tool call w
                "approval, nobody answered, and the hold timed out and denied it. It is queued "
                "on the Desk as {queue}. Do not retry it; his answer will be relayed to you. "
                "Carry on with work that needs no approval.")
+NO_CARD_HOLD_NOTICE = ("[approval-hold] Your tool call was refused because no approval card could be delivered "
+                       "to Telegram in time. It is queued on the Desk as {queue}. Do not retry it. "
+                       "Carry on with work that needs no approval.")
 
 
-def hold_notice_text(queue_id):
+def hold_notice_text(queue_id, *, no_card=False):
     label = queue_id if isinstance(queue_id, str) and HOLD_QUEUE_ID.fullmatch(queue_id) else "unrecorded"
-    return HOLD_NOTICE.format(queue=label)
+    return (NO_CARD_HOLD_NOTICE if no_card else HOLD_NOTICE).format(queue=label)
 
 
 def self_admission_request(owner, text):
@@ -789,10 +792,10 @@ def self_admission_request(owner, text):
             "command": "mailcortex-admit", "text": text}
 
 
-def hold_notice_record(owner, queue_id, warm):
+def hold_notice_record(owner, queue_id, warm, *, no_card=False):
     with owner.mailcortex_admission_lock:
         current = warm.now()
-        owner.mailcortex_hold_notice = hold_notice_text(queue_id)
+        owner.mailcortex_hold_notice = hold_notice_text(queue_id, no_card=no_card)
         owner.mailcortex_hold_denied_at = current
         owner.mailcortex_hold_notice_next = current + HOLD_NOTICE_SETTLE_SECONDS
         owner._guard_log("hold-notice-pending", queued=owner.mailcortex_hold_notice.find("unrecorded") < 0)
@@ -1149,8 +1152,9 @@ def launch(argv):
         def _mailcortex_barrier(self):
             return paused_child(self)
 
-        def _hold_denied(self, queue_id):
-            hold_notice_record(self, queue_id, types.SimpleNamespace(now=warm.now, write_all=write_wake))
+        def _hold_denied(self, queue_id, *, no_card=False):
+            hold_notice_record(self, queue_id, types.SimpleNamespace(now=warm.now, write_all=write_wake),
+                               no_card=no_card)
 
         def _hold_notice_tick(self):
             if self.mailcortex_hold_notice is None:

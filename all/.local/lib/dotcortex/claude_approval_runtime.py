@@ -566,7 +566,7 @@ def _queue_context(event):
     return context
 
 
-def _queue_upsert(event, reason, away_reason, manifest, status='open'):
+def _queue_upsert(event, reason, away_reason, manifest, status='open', *, card_request=None):
     payload = dict(event) if isinstance(event, dict) else {}
     notification_sha = hashlib.sha256(json.dumps(event,sort_keys=True,default=str).encode()).hexdigest()[:16]
     payload['cwd'] = _absolute_cwd(payload)
@@ -597,6 +597,10 @@ def _queue_upsert(event, reason, away_reason, manifest, status='open'):
             item.update(timestamp=now, tool=payload.get('tool_name'), command=tool.get('command'),
                 cwd=payload.get('cwd'), session=payload.get('session_id'), intent=intent or item.get('intent', ''),
                 reason=reason, away_reason=away_reason, request=payload, notification_sha=notification_sha)
+            if card_request is None:
+                item.pop('card_request', None)
+            else:
+                item['card_request'] = card_request
         elif not item.get('intent') and intent:
             item['intent'] = intent
         # Dedupe counts/history may grow while held, but the nonce is bound to

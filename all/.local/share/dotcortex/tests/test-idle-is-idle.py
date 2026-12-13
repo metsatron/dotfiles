@@ -25,9 +25,11 @@ import importlib.util
 import json
 import os
 import pathlib
+import shutil
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from unittest import mock
@@ -207,7 +209,8 @@ class IdleIsIdleTests(unittest.TestCase):
             "APPROVAL_TELEGRAM_BOT_TOKEN": "",
         }
 
-    def file_ask_on_desk(self, env, session="fixture-session", reason="compound_refused:segment_0:rm:TimeoutError"):
+    def file_ask_on_desk(self, env, session="fixture-session", reason="compound_refused:segment_0:rm:TimeoutError",
+                         card_request=None):
         """File a held Desk item through the real runtime, then log the ask."""
         manifest = json.loads(pathlib.Path(env["SO_APPROVAL_KIKIN_MANIFEST"]).read_text())
         event = {"hook_event_name": "PermissionRequest", "tool_name": "Bash",
@@ -217,11 +220,15 @@ class IdleIsIdleTests(unittest.TestCase):
             item_id = self.runtime._queue_upsert(event, reason, "presence", manifest, status="held")
             nonce = self.runtime._queue_begin_hold(item_id, manifest)
             self.assertIsNotNone(nonce)
-            self.gate_log.write_text(json.dumps({
+            if card_request is not None:
+                self.runtime._queue_update(item_id, lambda item: item.update(card_request=card_request))
+            with self.gate_log.open("a") as log:
+                log.write(json.dumps({
                 "ts": "2026-12-11T04:14:19Z", "session": session, "tool": "Bash",
                 "decision": "ask", "reason": reason, "input_sha": "abcdef123456",
                 "queue_id": item_id, "hold_status": "held", "hold_nonce": nonce,
-            }) + "\n")
+                **({"card_request": card_request} if card_request is not None else {}),
+                }) + "\n")
         return item_id, nonce, reason
 
     def hold_owner(self, screen_bytes, env, **over):
@@ -243,7 +250,7 @@ class IdleIsIdleTests(unittest.TestCase):
             _guard_log=mock.Mock(), _hold_denied=mock.Mock(), _mark_turn_ended=mock.Mock(),
         )
         for name in ("_hold_screen", "_hold_maybe_record", "_hold_expire", "_hold_denied",
-                     "_hold_open_gate_record", "_hold_gate_records", "_hold_gate_item_live",
+                     "_hold_open_gate_record", "_hold_gate_records", "_hold_gate_item",
                      "_hold_gate_live_peek", "_hold_log_unknown",
                      "_decline_open_hold_now", "_capture_offline_draft", "_maybe_restore_draft"):
             fn = getattr(self.warm.Supervisor, name, None)
@@ -309,8 +316,201 @@ class IdleIsIdleTests(unittest.TestCase):
     RECOGNISED_PROMPT = (
         "Bash command: rm -rf /fixture\r\n"
         "Do you want to proceed?\r\n"
-        "\u276f 1. Yes  2. No (esc to cancel)\r\n"
+        "\u276f 1. Yes\r\n"
+        "  2. No\r\n"
+        "Esc to cancel\r\n"
     )
+
+    CARD_KEY = "1a" * 32
+
+    @contextlib.contextmanager
+    def card_fixture(self, capability="valid", screen=None):
+        env = self.gate_env()
+        state = self.base / ".claude/channels/telegram-fixture"
+        self.card_dir = state / "gate"
+        self.card_dir.mkdir(parents=True, mode=0o700)
+        env["TELEGRAM_STATE_DIR"] = str(state)
+        self.card_clock = time.time()
+        self.card_key = self.CARD_KEY
+        self.card_at = self.card_clock
+        if capability != "absent":
+            self.card_file("card-capability.json", {
+                "schema": 1, "kind": "capability", "card_markers": True,
+                "pid": os.getpid() if capability != "dead" else 2147483647, "ts": self.card_at,
+            }, capability)
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(self.warm, "_hold_now", side_effect=lambda: self.card_clock), \
+                mock.patch.object(time, "time", side_effect=lambda: self.card_clock):
+            item, nonce, _ = self.file_ask_on_desk(env, card_request={
+                "key": self.card_key, "requested_at": self.card_at})
+            owner, read_fd, _ = self.hold_owner(self.RECOGNISED_PROMPT.encode(), env,
+                                                _hold_denied=mock.Mock())
+            if screen is not None:
+                owner._hold_screen = screen
+            else:
+                self.assertIsNotNone(owner._hold_screen())
+            owner._hold_maybe_record("blocked")
+            yield env, item, nonce, owner, read_fd
+
+    def card_file(self, name, record, mode="valid"):
+        path = self.card_dir / name
+        target = path.with_suffix(".target") if mode == "symlink" else path
+        target.write_text(json.dumps(record))
+        target.chmod(0o660 if mode == "writable" else 0o600)
+        if mode == "symlink":
+            path.symlink_to(target)
+
+    def put_card(self, ts, mode="valid", key=None):
+        self.card_file(self.card_key[:32] + ".card.json", {
+            "schema": 1, "kind": "card", "key": key or self.card_key, "ts": ts,
+        }, mode)
+
+    def assert_no_deny(self, read_fd):
+        with self.assertRaises(BlockingIOError):
+            os.read(read_fd, 16)
+
+    def test_missing_card_declines_once_and_keeps_the_desk_item(self):
+        with self.card_fixture() as (_, item, _, owner, read_fd):
+            self.card_clock += 19
+            owner._hold_expire()
+            self.assert_no_deny(read_fd)
+            self.card_clock += 1
+            owner._hold_expire()
+            self.assertEqual(os.read(read_fd, 16), b"\x1b")
+            row = self.runtime._queue_peek_item(item)
+            self.assertEqual(row["status"], "open")
+            self.assertEqual(row["away_reason"], "hold_timeout")
+            owner._hold_denied.assert_called_once_with(item, no_card=True)
+            owner._hold_expire()
+            self.assert_no_deny(read_fd)
+
+    def test_timely_card_keeps_the_original_hold(self):
+        with self.card_fixture() as (_, item, _, owner, read_fd):
+            self.put_card(self.card_at + 2)
+            self.card_clock += 20
+            owner._hold_expire()
+            self.assert_no_deny(read_fd)
+            self.card_clock += 580
+            owner._hold_expire()
+            self.assertEqual(os.read(read_fd, 16), b"\x1b")
+            owner._hold_denied.assert_called_once_with(item)
+
+    def test_missing_or_invalid_capability_keeps_the_original_hold(self):
+        for cap in ("absent", "dead", "symlink", "writable"):
+            with self.subTest(cap=cap), self.card_fixture(cap) as (_, _, _, owner, read_fd):
+                self.card_clock += 20
+                owner._hold_expire()
+                self.assert_no_deny(read_fd)
+                self.card_clock += 580
+                owner._hold_expire()
+                self.assertEqual(os.read(read_fd, 16), b"\x1b")
+            shutil.rmtree(self.card_dir.parent)
+            self.gate_log.unlink()
+            self.queue.unlink()
+
+    def test_late_stale_wrong_key_and_insecure_markers_do_not_hold(self):
+        for offset, mode, key in ((21, "valid", None), (-11, "valid", None),
+                                  (2, "symlink", None), (2, "writable", None),
+                                  (2, "valid", self.CARD_KEY[:32] + "ab" * 16)):
+            with self.subTest(offset=offset, mode=mode, key=key), \
+                    self.card_fixture() as (_, _, _, owner, read_fd):
+                self.put_card(self.card_at + offset, mode, key)
+                self.card_clock += 21
+                owner._hold_expire()
+                self.assertEqual(os.read(read_fd, 16), b"\x1b")
+            shutil.rmtree(self.card_dir.parent)
+            self.gate_log.unlink()
+            self.queue.unlink()
+
+    def test_two_identical_requests_cannot_share_a_card(self):
+        with self.card_fixture() as (env, item, nonce, owner, read_fd):
+            self.card_clock += 2
+            self.put_card(self.card_clock)
+            owner._hold_expire()
+            self.assert_no_deny(read_fd)
+            self.assertTrue(self.runtime._finish_hold(item, nonce, "timeout"))
+            self.card_clock += 1
+            second, second_nonce, _ = self.file_ask_on_desk(env, card_request={
+                "key": self.card_key, "requested_at": self.card_clock})
+            self.assertEqual(second, item)
+            self.assertNotEqual(second_nonce, nonce)
+            owner._hold_maybe_record("blocked")
+            self.card_clock += 20
+            owner._hold_expire()
+            self.assertEqual(os.read(read_fd, 16), b"\x1b")
+
+    def test_two_identical_requests_with_distinct_cards_can_both_wait(self):
+        with self.card_fixture() as (env, item, nonce, owner, read_fd):
+            self.card_clock += 2
+            self.put_card(self.card_clock)
+            owner._hold_expire()
+            self.assertTrue(self.runtime._finish_hold(item, nonce, "timeout"))
+            self.card_clock += 1
+            self.file_ask_on_desk(env, card_request={
+                "key": self.card_key, "requested_at": self.card_clock})
+            owner._hold_maybe_record("blocked")
+            self.card_clock += 2
+            self.put_card(self.card_clock)
+            self.card_clock += 18
+            owner._hold_expire()
+            self.assert_no_deny(read_fd)
+            self.card_clock += 580
+            owner._hold_expire()
+            self.assertEqual(os.read(read_fd, 16), b"\x1b")
+
+    def test_no_card_does_not_deny_unidentified_changed_or_answered_screen(self):
+        screen = [self.RECOGNISED_PROMPT]
+        with self.card_fixture(screen=lambda: screen[0]) as (_, item, _, owner, read_fd):
+            self.card_clock += 20
+            for visible in (None, self.RECOGNISED_PROMPT.replace("/fixture", "/another"), self.RECOGNISED_PROMPT):
+                screen[0] = visible
+                owner._hold_input_pending = lambda: visible == self.RECOGNISED_PROMPT
+                owner._hold_expire()
+                self.assert_no_deny(read_fd)
+                self.assertEqual(self.runtime._queue_peek_item(item)["status"], "held")
+            # The operator's terminal input clears the armed timer.
+            owner.hold_timer.clear()
+            owner.mailcortex_input_dirty = True
+            owner.last_hold_local_input = self.card_clock
+            screen[0] = None
+            owner._hold_maybe_record("idle")
+            owner.mailcortex_input_dirty = False
+            screen[0] = self.RECOGNISED_PROMPT
+            owner._hold_maybe_record("blocked")
+            owner._hold_expire()
+            self.assert_no_deny(read_fd)
+
+    def test_no_card_and_unrecognised_screen_releases_the_desk_at_legacy_deadline(self):
+        with self.card_fixture(screen=lambda: None) as (_, item, _, owner, read_fd):
+            self.card_clock += 20
+            owner._hold_expire()
+            self.assert_no_deny(read_fd)
+            self.assertEqual(self.runtime._queue_peek_item(item)["status"], "held")
+            self.card_clock += 580
+            owner._hold_expire()
+            self.assert_no_deny(read_fd)
+            self.assertEqual(self.runtime._queue_peek_item(item)["status"], "open")
+            owner._hold_denied.assert_not_called()
+
+    def test_confirmation_window_is_bounded(self):
+        name = "card_confirmation_seconds"
+        for raw, expected in ((None, 20), (False, 20), (float("inf"), 20), (0, 1), (12, 12), (360, 60)):
+            with self.subTest(raw=raw):
+                self.assertEqual(self.hold.card_confirmation_seconds({name: raw}), expected)
+
+    def test_card_expiry_matches_the_command_box_immediately_above_the_question(self):
+        box = ("Bash command · From the general-purpose agent\n"
+               "Run the fixture command\n"
+               "────────────────\n"
+               "│ rm -rf /fixture\n"
+               "────────────────\n")
+        question = "Do you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel\n"
+        request = {"tool_name": "Bash", "tool_input": {"command": "rm -rf /fixture"}}
+        matches = self.hold.screen_matches_request
+        profile = self.hold.CLAUDE_CODE_PROFILE
+        self.assertTrue(matches(box + question, profile, request))
+        self.assertFalse(matches(box + "MCP tool (unrelated)\n" + question, profile, request))
+        self.assertFalse(matches(box + question + "Write file\n" + question, profile, request))
 
     def test_recognised_desk_held_prompt_uses_the_gate_record_not_the_screen_timer(self):
         env = self.gate_env()

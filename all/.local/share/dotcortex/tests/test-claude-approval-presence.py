@@ -229,6 +229,18 @@ class RemotePresenceTests(unittest.TestCase):
         self.assertTrue(self.records()[0]['resolution'].startswith('approved live at '))
         self.assertEqual(json.loads(self.ledger.read_text().splitlines()[-1])['decision'], 'allow')
 
+    def test_held_request_carries_the_verdict_contract_key(self):
+        self.configure()
+        self.stamp.touch()
+        request = self.event('rm report')
+        self.assertEqual(self.hook(request)['behavior'], 'ask')
+        expected = e.verdict_key(request['tool_name'], request['tool_input'])[1]
+        item, = self.records()
+        self.assertEqual(item['card_request']['key'], expected)
+        self.assertAlmostEqual(item['card_request']['requested_at'], time.time(), delta=5)
+        self.assertEqual(json.loads(self.ledger.read_text().splitlines()[-1])['card_request'],
+                         item['card_request'])
+
     def test_queue_dedupe_by_hash_intent_and_seat(self):
         self.configure()
         with self.queue_env():
