@@ -180,6 +180,8 @@ by this source.
 from __future__ import annotations
 
 import argparse
+import errno
+import fcntl
 import hashlib
 import json
 import mimetypes
@@ -247,7 +249,9 @@ HANDLING_STATES = {
     # recorded as such. Terminal, because a mail nobody will ever handle must stop
     # waking somebody -- and honest, because it does not claim a seat handled it.
     "handling_expired",
+    "handling_turn_completed",
 }
+TERMINAL_HANDLING_STATES = frozenset(HANDLING_STATES - {"handling_deferred"})
 
 
 SHARED_ROOT_FILE = Path("/etc/mailcortex/root")
@@ -767,7 +771,8 @@ def load_receipt(seat: str, message_id: str) -> dict[str, object] | None:
         not isinstance(current, dict)
         or current.get("schema") != "mailcortex.receipt.v2"
         or current.get("seat") != seat
-        or current.get("message_id") != message_id
+        or not isinstance(current.get("message_id"), str)
+        or canonical_message_id(current["message_id"]) != canonical_message_id(message_id)
         or current.get("wake_state") not in WAKE_STATES
         or current.get("handling_state") not in HANDLING_STATES | {None}
     ):
@@ -775,19 +780,35 @@ def load_receipt(seat: str, message_id: str) -> dict[str, object] | None:
     return current
 
 
+def update_receipt(seat: str, message_id: str, update) -> bool:
+    path = receipt_path(seat, message_id)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(path.parent / ".write.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "r+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current = load_receipt(seat, message_id) or {
+            "schema": "mailcortex.receipt.v2", "seat": seat, "message_id": message_id,
+            "wake_state": "manual", "handling_state": None,
+        }
+        if not update(current):
+            return False
+        atomic_json(path, current)
+        return True
+
+
 def write_wake_receipt(seat: str, message_id: str, state: str, **extra: object) -> None:
     if state not in WAKE_STATES - {"manual"}:
         raise MailCortexError(f"unknown wake state: {state}")
-    path = receipt_path(seat, message_id)
-    current = load_receipt(seat, message_id) or {
-        "schema": "mailcortex.receipt.v2", "seat": seat,
-        "message_id": message_id, "handling_state": None,
-    }
-    current.update({"wake_state": state, "wake_updated_at": time.time(), **extra})
-    atomic_json(path, current)
+
+    def apply(current):
+        current.update({"wake_state": state, "wake_updated_at": time.time(), **extra})
+        return True
+
+    update_receipt(seat, message_id, apply)
 
 
 WAKE_DEFERRED_FIELD = "wake_deferred"
+SEAT_DEFERRAL_REASON = "seat_deferral"
 LEGACY_DEFERRED_SUFFIX = "_deferred"
 # Only these bases were ever written with the suffix by the watcher's
 # requeue_with_attempts, so only they are read back as legacy deferrals.
@@ -824,28 +845,58 @@ def wake_reason(receipt: dict | None) -> tuple[str | None, bool]:
 
 
 def write_handling_receipt(seat: str, message_id: str, state: str,
-                           *, read_at: float | None = None, **extra: object) -> None:
+                           *, read_at: float | None = None, implicit_read: bool = False, **extra: object) -> None:
     if state not in HANDLING_STATES:
         raise MailCortexError(f"unknown handling state: {state}")
-    path = receipt_path(seat, message_id)
-    current = load_receipt(seat, message_id) or {
-        "schema": "mailcortex.receipt.v2", "seat": seat,
-        "message_id": message_id, "wake_state": "manual",
-    }
-    current.update({"handling_state": state, "handling_updated_at": time.time()})
-    # Provenance for a policy settlement: when it happened and by which cutoff, so an
-    # audit can tell "a seat closed this" from "the fleet retired it".
-    for key, value in extra.items():
-        if value is not None:
-            current[key] = value
-    # Rev 3 (wake-lane-defer-orphan A8, Ecco): the read transition is stamped as its own
-    # fact, because a Maildir seen flag is current state and can never order a completion
-    # against a read. First read wins: reading IS handling here, so a later re-read must
-    # not drag the stamp past the completion it already explains. Additive field, so the
-    # receipt schema stays v2 and older receipts keep loading.
-    if read_at is not None and not isinstance(current.get("read_at"), (int, float)):
-        current["read_at"] = float(read_at)
-    atomic_json(path, current)
+    def apply(current):
+        if not (implicit_read and current.get("handling_state") in TERMINAL_HANDLING_STATES):
+            current.update({"handling_state": state, "handling_updated_at": time.time()})
+        current.update({key: value for key, value in extra.items() if value is not None})
+        # Keep the first read transition for the audit.
+        if read_at is not None and not isinstance(current.get("read_at"), (int, float)):
+            current["read_at"] = float(read_at)
+        return True
+
+    update_receipt(seat, message_id, apply)
+
+
+def record_wake_turn_completion(seat: str, message_id: str, evidence: dict, now: float,
+                                *, defer_until: float | None = None) -> bool:
+    """Return true if the transport evidence closed the mail under the receipt lock."""
+    closed = False
+
+    def apply(current):
+        nonlocal closed
+        state = current.get("handling_state")
+        if state in TERMINAL_HANDLING_STATES:
+            return False
+        attempts = current.get("completion_attempts") or []
+        latest = not attempts or evidence == attempts[-1]
+        attempted_at = evidence.get("attempted_at")
+        if attempted_at is None and latest:
+            # Older receipts only stored timing for the latest wake.
+            attempted_at = current.get("delivered_at", current.get("wake_updated_at"))
+        handled_at = current.get("handling_updated_at")
+        if state is not None and not (
+            type(handled_at) in (int, float) and type(attempted_at) in (int, float)
+            and handled_at < attempted_at
+        ):
+            if (state == "handling_deferred" and defer_until is not None and latest
+                    and current["wake_state"] in {"injecting", "injected", "delivery_unknown", "wake_lost"}):
+                # The latest wake ran and the seat asked to revisit the mail. Clear its
+                # evidence so it cannot close the mail after a fresh offer.
+                current.update(wake_state="queued", reason=SEAT_DEFERRAL_REASON, wake_deferred=True,
+                               wake_attempts=0, reinject_attempts=0, wake_updated_at=now,
+                               wake_defer_until=defer_until, completion_attempts=[])
+                return True
+            return False
+        current.update(handling_state="handling_turn_completed", handling_updated_at=now,
+                       completion_evidence=evidence)
+        closed = True
+        return True
+
+    update_receipt(seat, message_id, apply)
+    return closed
 
 
 def receipt(args: argparse.Namespace) -> int:
@@ -946,17 +997,11 @@ def receipt(args: argparse.Namespace) -> int:
     else:
         raise MailCortexError("a receipt needs a Message-ID or the word last")
 
-    if match.parent.name == "new":
-        # A receipt claims the seat is done, so the mail leaves new/ in the same act. The
-        # move is part of the claim: if it fails, writing the receipt would leave a
-        # terminal record of work the mailbox still advertises, so report instead.
-        target = match.parent.parent / "cur" / (match.name + ":2,S")
+    if args.state in TERMINAL_HANDLING_STATES:
         try:
-            os.replace(match, target)
+            mark_message_seen(match)
         except OSError as error:
-            raise MailCortexError(
-                f"cannot move {match.name} from new/ to cur/: {error}; receipt not written"
-            ) from error
+            raise MailCortexError(f"cannot move {match.name} to seen mail: {error}") from error
     write_handling_receipt(args.seat, filed_as, args.state)
     return 0
 
@@ -1406,9 +1451,9 @@ def deliver(args: argparse.Namespace) -> int:
             stream.flush()
             if args.shared_delivery:
                 os.fchmod(stream.fileno(), 0o640)
+            grant_mailbox_read(temporary, target, shared=args.shared_delivery)
             os.fsync(stream.fileno())
         os.replace(temporary, delivered)
-        _grant_mailbox_read(delivered, target)
         fsync_directory(target / "new")
     except Exception:
         try:
@@ -1423,25 +1468,35 @@ def deliver(args: argparse.Namespace) -> int:
     return 0
 
 
-def _grant_mailbox_read(delivered: Path, mailbox: Path) -> None:
-    """Keep a seat's mailbox readable by the seat, not just by its owner.
+def grant_mailbox_read(path: Path, mailbox: Path, *, shared: bool = False) -> None:
+    """Make the recipient and inherited named ACL entries readable before publication."""
+    import subprocess
 
-    Mail landed 0600 and, where an ACL already existed, with mask `---`: the seat
-    was granted read and the mask denied it, so eleven messages sat invisible in
-    Ecco's mailbox while she honestly reported "no new mail". Repair the mask.
-    """
+    owner = mailbox.stat().st_uid
+    writer = path.stat().st_uid
+    getxattr = getattr(os, "getxattr", None)
+    if getxattr is None and owner == writer:
+        return
+    if getxattr is not None:
+        try:
+            getxattr(path, "system.posix_acl_access")
+        except OSError as error:
+            if error.errno not in (errno.ENODATA, errno.ENOTSUP):
+                raise
+            if owner == writer:
+                return
+    entries = ["m::r--"]
+    if not shared:
+        entries.append("g::---")
+    if owner != writer:
+        entries.append(f"u:{owner}:r--")
+    # A 0600 creation leaves inherited named ACL entries present with an empty mask.
+    # Restore read access without granting access to other users through other::.
     try:
-        owner = mailbox.stat().st_uid
-        import pwd
-        import subprocess
-        seat = pwd.getpwuid(owner).pw_name
-        # Repair the mask even when the sender IS the mailbox owner. Returning early
-        # there left an inherited ACL mask of `---` in place, so a cross-uid seat's
-        # copy of the message stayed unreadable while the delivery looked successful.
-        subprocess.run(["setfacl", "-m", f"u:{seat}:rw-,m::rw-", str(delivered)],
-                       check=False, capture_output=True)
-    except (OSError, KeyError):
-        pass
+        subprocess.run(["setfacl", "-m", ",".join(entries), str(path)], check=True,
+                       capture_output=True)
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise MailCortexError(f"cannot grant recipient read access to {path.name}") from error
 
 
 def parse_message(path: Path) -> EmailMessage:
@@ -1489,6 +1544,7 @@ def locate_message(maildir: Path, name: str) -> tuple[str, Path]:
     if not token:
         raise MailCortexError(f"message not found: {name}")
     matches: list[tuple[str, Path]] = []
+    unreadable = []
     for state, path in messages(maildir):
         key = path.name.partition(":2,")[0]
         if key.startswith(token):
@@ -1496,15 +1552,18 @@ def locate_message(maildir: Path, name: str) -> tuple[str, Path]:
             continue
         try:
             message_id = str(parse_message(path).get("Message-ID", "")).strip().strip("<>")
-        except Exception:
-            message_id = ""
-        if message_id and message_id == token:
+        except PermissionError:
+            unreadable.append(path.name)
+            continue
+        if canonical_message_id(message_id) == canonical_message_id(token):
             matches.append((state, path))
     if len(matches) == 1:
         return matches[0]
     if len(matches) > 1:
         listing = ", ".join(path.name for _state, path in matches[:5])
         raise MailCortexError(f"ambiguous message reference ({len(matches)} matches): {listing}")
+    if unreadable:
+        raise MailCortexError(f"unreadable mail while resolving {name!r}: {', '.join(unreadable[:5])}")
     raise MailCortexError(f"message not found: {name}")
 
 
@@ -1523,29 +1582,42 @@ def close_read_receipt(address: str, message: object,
     if not local or not message_id:
         return
     try:
-        write_handling_receipt(local, message_id, "handling_completed", read_at=read_at)
+        write_handling_receipt(local, message_id, "handling_completed", read_at=read_at, implicit_read=True)
     except (MailCortexError, OSError, ValueError):
         return
 
 
-def read_message(args: argparse.Namespace) -> int:
-    maildir = require_maildir(args.address)
-    state, path = locate_message(maildir, args.message)
-    message = parse_message(path)
+def mark_message_seen(path: Path) -> float | None:
     key, _separator, flags = path.name.partition(":2,")
     seen_name = key + ":2," + "".join(sorted(set(flags) | {"S"}))
-    destination = maildir / "cur" / seen_name
-    read_at = None
-    if path != destination:
-        if destination.exists():
-            raise MailCortexError(f"seen-message destination already exists: {seen_name}")
-        # The stamp belongs to the transition, so it is taken as the rename happens
-        # rather than after the receipt write that follows it.
-        read_at = time.time()
+    destination = path.parent.parent / "cur" / seen_name
+    if path == destination:
+        return None
+    if destination.exists():
+        if not path.exists():
+            return None  # Another reader moved this same message.
+        raise MailCortexError(f"seen-message destination already exists: {seen_name}")
+    read_at = time.time()
+    try:
         os.replace(path, destination)
-        fsync_directory(path.parent)
-        if path.parent != destination.parent:
-            fsync_directory(destination.parent)
+    except FileNotFoundError:
+        if destination.exists():
+            return None
+        raise
+    fsync_directory(path.parent)
+    if path.parent != destination.parent:
+        fsync_directory(destination.parent)
+    return read_at
+
+
+def read_message(args: argparse.Namespace) -> int:
+    maildir = require_maildir(args.address)
+    _state, path = locate_message(maildir, args.message)
+    try:
+        message = parse_message(path)
+    except PermissionError as error:
+        raise MailCortexError(f"unreadable message: {path.name}") from error
+    read_at = mark_message_seen(path)
 
     # Reading is handling. Without this the wake receipt stays `queued`/`busy` and the
     # watcher re-offers the same message on every scan, because it can only see spool
@@ -1609,7 +1681,7 @@ def build_parser() -> argparse.ArgumentParser:
     acknowledge = subparsers.add_parser("receipt", help="record a durable handling receipt")
     acknowledge.add_argument("seat", type=validate_component)
     acknowledge.add_argument("message_id", type=validate_receipt_target)
-    acknowledge.add_argument("state", choices=sorted(HANDLING_STATES))
+    acknowledge.add_argument("state", choices=sorted(HANDLING_STATES - {"handling_turn_completed"}))
     acknowledge.set_defaults(function=receipt)
 
     expire_parser = subparsers.add_parser(

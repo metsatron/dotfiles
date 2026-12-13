@@ -78,6 +78,49 @@ class MailCortexTests(unittest.TestCase):
         self.assertEqual(private.returncode, 0, private.stderr)
         self.assertEqual((self.maildir / "new" / private.stdout.strip()).stat().st_mode & 0o777, 0o600)
 
+    def test_delivery_repairs_inherited_acl_before_publishing(self):
+        import importlib.machinery
+        import importlib.util
+        from unittest import mock
+
+        loader = importlib.machinery.SourceFileLoader("mail_acl_fixture", str(COMMAND))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mail = importlib.util.module_from_spec(spec)
+        loader.exec_module(mail)
+        for leaf in ("tmp", "new"):
+            (self.maildir / leaf).chmod(0o3700)
+
+        for shared in (False, True):
+            with self.subTest(shared=shared):
+                def set_acl(argv, **options):
+                    path = Path(argv[-1])
+                    self.assertEqual(path.parent, self.maildir / "tmp")
+                    self.assertFalse((self.maildir / "new" / path.name).exists())
+                    self.assertIn("m::r--", argv[2])
+                    self.assertTrue(options["check"])
+                    return subprocess.CompletedProcess(argv, 0)
+
+                argv = ["send", "--from", "writer@node-a.helm", "--to", self.address,
+                        "--subject", "fixture", "--body", "body", "--recipient-local-only"]
+                if shared:
+                    argv.append("--shared-delivery")
+                args = mail.build_parser().parse_args(argv)
+                with mock.patch.dict(os.environ, self.env), \
+                        mock.patch.object(os, "getxattr", return_value=b"inherited ACL"), \
+                        mock.patch.object(subprocess, "run", side_effect=set_acl) as repair:
+                    self.assertEqual(mail.deliver(args), 0)
+                repair.assert_called_once()
+
+    def test_read_by_id_names_the_unreadable_file(self):
+        path = self.maildir / "new" / "unreadable-fixture"
+        path.write_text("Message-ID: <inaccessible@node.helm>\n\nbody")
+        path.chmod(0)
+        result = self.run_command("read", self.address, "<inaccessible@node.helm>")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("unreadable", result.stderr)
+        self.assertIn(path.name, result.stderr)
+        self.assertNotIn("message not found", result.stderr)
+
     def test_shared_delivery_refuses_unprovisioned_directory_before_writing(self):
         sent = self.run_command("send", "--from", "writer@node-a.helm", "--to", self.address,
                                 "--subject", "shared", "--body", "literal body", "--shared-delivery")
@@ -594,6 +637,14 @@ class ClosureTests(unittest.TestCase):
         self.assertEqual(closed.returncode, 0, closed.stderr)
         self.assertIn("already closed", closed.stdout)
 
+    def test_terminal_receipt_adds_seen_flag_to_mail_already_in_cur(self):
+        path = self.deliver("filed@node.helm", "Tue, 01 Dec 2026 10:00:00 +1100")
+        filed = self.maildir / "cur" / (path.name + ":2,F")
+        path.rename(filed)
+        result = self.command("receipt", "reader", "<filed@node.helm>", "handling_rejected")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(filed.parent.iterdir()), [filed.with_name(path.name + ":2,FS")])
+
     def test_receipt_reports_a_failed_move_and_writes_no_receipt(self) -> None:
         self.deliver("stuck@node.helm", "Tue, 01 Dec 2026 10:00:00 +1100")
         (self.maildir / "cur").chmod(0o500)
@@ -689,7 +740,7 @@ class ClosureTests(unittest.TestCase):
         loader.exec_module(module)
         path = self.deliver("wake@node.helm", "Tue, 01 Dec 2026 10:00:00 +1100")
         prompt = module.wake_prompt({"transport": "opencode", "mailbox": "consorts/reader"}, path)
-        self.assertIn("mailcortex receipt reader last handling_completed", prompt)
+        self.assertIn("mailcortex receipt reader '<wake@node.helm>' handling_completed", prompt)
 
 
 if __name__ == "__main__":

@@ -124,13 +124,9 @@ class WakeFixture(unittest.TestCase):
     def scan(self, adapter, now: float) -> int:
         """One watcher cycle over this seat, through the scan the daemon runs.
 
-        The wake-stall alarm's two channels are stubbed here so a stalled fixture
-        receipt raises its alarm into the void instead of mailing into the fixture
-        mailbox; WakeStallAlarmTest patches the same names to observe them.
+        Stall alarms are local diagnostics. Use scan_once to test the operator digest.
         """
-        with mock.patch.object(self.watcher, "send_alarm_mail", return_value=True), \
-                mock.patch.object(self.watcher, "operator_wake_alert", return_value=True):
-            return self.watcher.scan_seats({"seats": {SEAT: dict(DELIVERY_RECORD)}}, adapter, now)
+        return self.watcher.scan_seats({"seats": {SEAT: dict(DELIVERY_RECORD)}}, adapter, now)
 
     def lost_wake_bound(self) -> float:
         """The stated lost-wake bound, or a failure that names what is missing."""
@@ -230,7 +226,8 @@ class TerminalReceiptTest(WakeFixture):
     def test_terminal_receipt_is_never_reinjected(self):
         """A3: completed, rejected and failed are all final, and none of them moves."""
         self.assertEqual(self.terminal_states(),
-                         {"handling_completed", "handling_rejected", "handling_failed"},
+                         {"handling_completed", "handling_rejected", "handling_failed",
+                          "handling_expired", "handling_turn_completed"},
                          "the terminal set is the schema's terminal handling states")
         self.assertNotIn("handling_deferred", self.terminal_states(),
                          "a deferred handling is not terminal: the seat has not finished")
@@ -245,7 +242,7 @@ class TerminalReceiptTest(WakeFixture):
         self.assertEqual(self.watcher.requeue_stalled(SEAT, self.mailbox, NOW), 0,
                          "the mover must move nothing for a terminal receipt")
         self.assertEqual(self.in_new(), 0)
-        self.assertEqual(self.in_cur(), 3, "every terminal message stays exactly where it is")
+        self.assertEqual(self.in_cur(), len(self.terminal_states()))
         for state in sorted(self.terminal_states()):
             self.assertEqual(self.read(f"<a3-{state}@node.helm>")["handling_state"], state,
                              "the mover must not rewrite a terminal receipt")
@@ -736,51 +733,22 @@ class LostWakeAlarmTest(WakeFixture):
         self.assertFalse(turn(self.read(before), before_path, NOW),
                          "a read stamped before the wake cannot be evidence about the wake")
 
-    def test_one_alarm_per_message_id_and_never_a_reinjection(self):
+    def test_touched_unclosed_wake_is_logged_once_and_never_paged(self):
         mid = "<a9alarm@node.helm>"
-        self.deliver(mid, "cur", seen=True)
+        self.deliver(mid, "new", seen=False)
         self.receipt(mid, wake_state="injected", delivered_at=NOW - 3600,
-                     wake_updated_at=NOW - 3600, handling_state="handling_deferred",
-                     handling_updated_at=NOW - 1800)
-        sent: list[dict] = []
-
-        def notify(event: dict) -> bool:
-            sent.append(event)
-            return True
-
-        alarm = self.consumer(self.watcher, "raise_lost_wake_alarm", "the watcher")
-        field = self.alarm_field()
-        self.assertTrue(alarm(SEAT, DELIVERY_RECORD, mid, self.read(mid), NOW, notify=notify),
-                        "a wake whose turn ran and left the mail unhandled raises an alarm")
-        self.assertEqual(len(sent), 1)
-        event = sent[0]
-        self.assertEqual(event["kind"], "mail_wake_lost_unhandled")
-        self.assertEqual(event["identity"]["agent"], SEAT, "the alarm names the seat")
-        self.assertTrue(event["evidence"]["source_ref"].endswith(mid),
-                        "and it names the message id it is about")
-        self.assertEqual(self.read(mid)[field], NOW,
-                         "the guard is recorded so no second alarm is raised")
-        self.assertFalse(alarm(SEAT, DELIVERY_RECORD, mid, self.read(mid), NOW + 60,
-                               notify=notify),
-                         "at most one alarm per message id")
-        self.assertEqual(len(sent), 1)
-        self.assertEqual(self.in_cur(), 1, "an alarm never moves the mail")
-        self.assertEqual(self.read(mid)["wake_state"], "injected",
-                         "and never changes the wake state")
-
-    def test_an_undelivered_alarm_is_retried_not_silenced(self):
-        mid = "<a9alarmfail@node.helm>"
-        self.deliver(mid, "cur", seen=True)
-        self.receipt(mid, wake_state="injected", delivered_at=NOW - 3600,
-                     wake_updated_at=NOW - 3600, handling_state="handling_deferred",
-                     handling_updated_at=NOW - 1800)
-        alarm = self.consumer(self.watcher, "raise_lost_wake_alarm", "the watcher")
-        field = self.alarm_field()
-        self.assertFalse(alarm(SEAT, DELIVERY_RECORD, mid, self.read(mid), NOW,
-                               notify=lambda event: False),
-                         "a Herald that refuses the alarm has not alarmed anyone")
-        self.assertNotIn(field, self.read(mid),
-                         "the guard is spent only by an accepted alarm, so the next scan retries")
+                     handling_state="handling_deferred", handling_updated_at=NOW - 1800)
+        registry = {"seats": {SEAT: dict(DELIVERY_RECORD)}}
+        transport = FakeTransport()
+        with mock.patch.object(self.watcher, "operator_wake_alert") as alert, \
+                contextlib.redirect_stderr(io.StringIO()) as log:
+            self.watcher.scan_once(registry, transport, NOW)
+            self.watcher.scan_once(registry, transport, NOW + 60)
+        alert.assert_not_called()
+        self.assertEqual(log.getvalue().count(mid), 1)
+        self.assertEqual(self.read(mid)[self.alarm_field()], NOW)
+        self.assertEqual(self.read(mid)["wake_state"], "injected")
+        self.assertEqual(transport.prompts, [])
 
     def test_a_turn_that_ran_is_an_alarm_not_a_reinjection(self):
         """The whole rule, through the scan: handled-or-touched mail is never re-woken."""
@@ -974,7 +942,7 @@ class DeferCapTest(DeferCapHelpers, WakeFixture):
     def test_cap_raises_one_alarm(self):
         mid = self.churning("<a10@node.helm>", offers=self.cap("MAX_WAKE_OFFERS") - 1)
         sent: list[dict] = []
-        with mock.patch.object(self.watcher, "herald_notify",
+        with mock.patch.object(self.watcher, "log_delivery_alarm",
                                side_effect=lambda event: sent.append(event) or True), \
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(self.cool_off(mid), 0)
@@ -1006,7 +974,7 @@ class DeferCapTest(DeferCapHelpers, WakeFixture):
     def test_cap_alarm_is_not_repeated(self):
         mid = self.churning("<a10b@node.helm>", offers=self.cap("MAX_WAKE_OFFERS") - 1)
         sent: list[dict] = []
-        with mock.patch.object(self.watcher, "herald_notify",
+        with mock.patch.object(self.watcher, "log_delivery_alarm",
                                side_effect=lambda event: sent.append(event) or True), \
                 contextlib.redirect_stderr(io.StringIO()):
             self.cool_off(mid)
@@ -1019,7 +987,7 @@ class DeferCapTest(DeferCapHelpers, WakeFixture):
                          "the second cool-off still happens; only the alarm is spent")
 
         refused = self.churning("<a10c@node.helm>", offers=self.cap("MAX_WAKE_OFFERS") - 1)
-        with mock.patch.object(self.watcher, "herald_notify", return_value=False), \
+        with mock.patch.object(self.watcher, "log_delivery_alarm", return_value=False), \
                 contextlib.redirect_stderr(io.StringIO()):
             self.cool_off(refused)
         receipt = self.read(refused)
@@ -1028,7 +996,7 @@ class DeferCapTest(DeferCapHelpers, WakeFixture):
         self.assertEqual(receipt["wake_state"], "queued",
                          "and the failed alarm never becomes a terminal state")
         retried: list[dict] = []
-        with mock.patch.object(self.watcher, "herald_notify",
+        with mock.patch.object(self.watcher, "log_delivery_alarm",
                                side_effect=lambda event: retried.append(event) or True), \
                 contextlib.redirect_stderr(io.StringIO()):
             self.receipt(refused, reason="busy", wake_deferred=True,
@@ -1046,7 +1014,7 @@ class DeferCapTest(DeferCapHelpers, WakeFixture):
               for i in range(per_scan + 1)]
         sent: list[dict] = []
         scan_one = self.budget()
-        with mock.patch.object(self.watcher, "herald_notify",
+        with mock.patch.object(self.watcher, "log_delivery_alarm",
                                side_effect=lambda event: sent.append(event) or True), \
                 contextlib.redirect_stderr(io.StringIO()):
             for mid in ids:  # scan one: ONE budget for the whole scan, not one per receipt
@@ -1088,7 +1056,7 @@ class DeferCapTest(DeferCapHelpers, WakeFixture):
 
         mid = self.churning("<a11@node.helm>", cycles=cap, offers=100)
         seen = []
-        with mock.patch.object(self.watcher, "herald_notify", return_value=True), \
+        with mock.patch.object(self.watcher, "log_delivery_alarm", return_value=True), \
                 contextlib.redirect_stderr(io.StringIO()):
             for step in range(3):
                 at = NOW + step * 100000
@@ -1114,7 +1082,7 @@ class DeferCapTest(DeferCapHelpers, WakeFixture):
         for written in (threshold - 1, threshold, threshold + 1):
             mid = self.churning(f"<a20{written}@node.helm>", offers=written - 1)
             sent: list[dict] = []
-            with mock.patch.object(self.watcher, "herald_notify",
+            with mock.patch.object(self.watcher, "log_delivery_alarm",
                                    side_effect=lambda event: sent.append(event) or True), \
                     contextlib.redirect_stderr(io.StringIO()):
                 self.cool_off(mid)
@@ -1152,7 +1120,7 @@ class DeferCapTest(DeferCapHelpers, WakeFixture):
         self.assertEqual(offers_of({}), 0, "a receipt that has spent nothing has spent nothing")
         mid = self.churning("<a18@node.helm>", cycles=25, offers=None)
         sent: list[dict] = []
-        with mock.patch.object(self.watcher, "herald_notify",
+        with mock.patch.object(self.watcher, "log_delivery_alarm",
                                side_effect=lambda event: sent.append(event) or True), \
                 contextlib.redirect_stderr(io.StringIO()):
             self.cool_off(mid)
@@ -1179,7 +1147,7 @@ class DeferCapTest(DeferCapHelpers, WakeFixture):
             order.append("write")
             raise OSError("receipt store is not writable")
 
-        with mock.patch.object(self.watcher, "herald_notify", side_effect=notify), \
+        with mock.patch.object(self.watcher, "log_delivery_alarm", side_effect=notify), \
                 mock.patch.object(self.mailcortex, "write_wake_receipt",
                                   side_effect=failing_write), \
                 contextlib.redirect_stderr(io.StringIO()):
@@ -1193,7 +1161,7 @@ class DeferCapTest(DeferCapHelpers, WakeFixture):
                          "a failed write leaves no guard and no window on disk")
         self.assertEqual((self.in_new(), self.in_cur()), (1, 0), "and moves no mail")
         again: list[dict] = []
-        with mock.patch.object(self.watcher, "herald_notify",
+        with mock.patch.object(self.watcher, "log_delivery_alarm",
                                side_effect=lambda event: again.append(event) or True), \
                 contextlib.redirect_stderr(io.StringIO()):
             self.cool_off(mid)
@@ -1202,7 +1170,7 @@ class DeferCapTest(DeferCapHelpers, WakeFixture):
         self.assertEqual(self.read(mid)[self.guard_field()], NOW,
                          "and the accepted write that follows spends the guard")
         third: list[dict] = []
-        with mock.patch.object(self.watcher, "herald_notify",
+        with mock.patch.object(self.watcher, "log_delivery_alarm",
                                side_effect=lambda event: third.append(event) or True), \
                 contextlib.redirect_stderr(io.StringIO()):
             self.receipt(mid, reason="busy", wake_deferred=True,
@@ -1212,7 +1180,7 @@ class DeferCapTest(DeferCapHelpers, WakeFixture):
         self.assertEqual(third, [], "but never a third: the guard is what halts the repeat")
 
         refused = self.churning("<a19b@node.helm>", offers=self.cap("MAX_WAKE_OFFERS") - 1)
-        with mock.patch.object(self.watcher, "herald_notify", return_value=False), \
+        with mock.patch.object(self.watcher, "log_delivery_alarm", return_value=False), \
                 contextlib.redirect_stderr(io.StringIO()):
             self.cool_off(refused)
         receipt = self.read(refused)
@@ -1229,7 +1197,7 @@ class DeferCapTest(DeferCapHelpers, WakeFixture):
         before = self.mailcortex.receipt_path(SEAT, mid).read_bytes()
         sent: list[dict] = []
         budget = self.budget()
-        with mock.patch.object(self.watcher, "herald_notify",
+        with mock.patch.object(self.watcher, "log_delivery_alarm",
                                side_effect=lambda event: sent.append(event) or True), \
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(self.cool_off(mid, budget=budget), 0)
@@ -1242,7 +1210,7 @@ class DeferCapTest(DeferCapHelpers, WakeFixture):
     # -- A14 -------------------------------------------------------------
     def test_transient_refusal_is_never_terminated(self):
         mid = self.churning("<a14@node.helm>", cycles=999, offers=9999)
-        with mock.patch.object(self.watcher, "herald_notify", return_value=True), \
+        with mock.patch.object(self.watcher, "log_delivery_alarm", return_value=True), \
                 contextlib.redirect_stderr(io.StringIO()):
             for step in range(2):
                 transport = FakeTransport()
@@ -1268,7 +1236,7 @@ class DeferCapTest(DeferCapHelpers, WakeFixture):
         names = lambda folder: sorted(path.name.split(":2,", 1)[0]
                                       for path in (self.mailbox / folder).iterdir())
         before = (names("new"), names("cur"))
-        with mock.patch.object(self.watcher, "herald_notify", return_value=True), \
+        with mock.patch.object(self.watcher, "log_delivery_alarm", return_value=True), \
                 contextlib.redirect_stderr(io.StringIO()):
             for step in range(2):
                 transport = FakeTransport()
@@ -1405,71 +1373,6 @@ class WakeLostTest(WakeLostHelpers, WakeFixture):
         field = self.consumer(self.watcher, "LOST_WAKE_ALARM_FIELD", "the watcher")
         return state, field
 
-    def test_spent_reinjection_settles_once_and_never_reinjects(self):
-        state, field = self.recoil()
-        mid = self.spent("<r5blost@node.helm>")
-        sent: list[dict] = []
-
-        def notify(event: dict) -> bool:
-            sent.append(event)
-            return True
-
-        transport = FakeTransport()
-        with mock.patch.object(self.watcher, "herald_notify", side_effect=notify), \
-                contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(self.scan(transport, NOW), 0,
-                             "a spent wake is settled, not re-offered")
-            receipt = self.read(mid)
-            self.assertEqual(receipt["wake_state"], state,
-                             "the receipt is terminal on the wake lane")
-            self.assertEqual(receipt["reason"], self.watcher.WAKE_LOST_REASON,
-                             "with a reason of its own, not a handling verdict")
-            self.assertIsNone(receipt.get("handling_state"),
-                              "nothing is written as the seat's statement: it said nothing")
-            self.assertEqual(receipt[field], NOW,
-                             "the guard is written in the same receipt write as the state")
-            self.assertEqual(len(sent), 1, "exactly one incident, never a burst")
-            event = sent[0]
-            self.assertEqual(event["kind"], "mail_wake_lost_unhandled",
-                             "the kind that already existed is the kind used")
-            self.assertEqual(event["identity"]["agent"], SEAT, "the incident names the seat")
-            self.assertTrue(event["evidence"]["source_ref"].endswith(mid),
-                            "and the message id a person can find")
-            self.assertEqual(transport.prompts, [], "and there is no third injection")
-            # A second scan finds a settled receipt and must do nothing at all.
-            self.assertEqual(self.scan(transport, NOW + 60), 0)
-            self.assertEqual(len(sent), 1, "one incident per message id, not one per scan")
-            self.assertEqual(transport.prompts, [], "still no injection")
-        self.assertEqual((self.in_new(), self.in_cur()), (1, 0),
-                         "the mail stays in new/, where the seat finds its unread mail")
-
-    def test_a_refused_herald_retries_instead_of_silencing(self):
-        state, field = self.recoil()
-        mid = self.spent("<r5bretry@node.helm>")
-        before = self.read(mid)
-        transport = FakeTransport()
-        with mock.patch.object(self.watcher, "herald_notify", return_value=False), \
-                contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(self.scan(transport, NOW), 0)
-        after = self.read(mid)
-        self.assertEqual(after["wake_state"], "injected",
-                         "a refused notification writes nothing: no state, no guard")
-        self.assertNotIn(field, after,
-                         "the guard is spent only by an accepted notification")
-        self.assertEqual({k: after.get(k) for k in before},
-                         {k: before.get(k) for k in before},
-                         "the receipt a failed alarm leaves behind is the one it found")
-        self.assertEqual(transport.prompts, [], "and a failed alarm never re-injects")
-        sent: list[dict] = []
-        with mock.patch.object(self.watcher, "herald_notify",
-                               side_effect=lambda event: sent.append(event) or True), \
-                contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(self.scan(transport, NOW + 60), 0)
-        self.assertEqual(len(sent), 1, "the next scan raises the alarm it could not raise")
-        self.assertEqual(self.read(mid)["wake_state"], state,
-                         "and only then does the receipt settle")
-        self.assertEqual(self.in_new(), 1, "mail never moved through any of it")
-
     def test_terminal_handling_and_answered_mail_are_never_settled_as_lost(self):
         """A12 before A10, and the mail-back control: the state is for silence, not for
         every receipt that happens to be past the reattempt ceiling."""
@@ -1509,112 +1412,6 @@ class WakeLostTest(WakeLostHelpers, WakeFixture):
             {"by_seat": {}, "by_reason": {}, "totals": {"wake_lost": 1}}, {}, NOW,
             watcher=self.watcher),
                       "the report says the shape by name")
-
-
-class WakeIncidentAllowanceTest(WakeLostHelpers, WakeFixture):
-    """Rev 5c (Ecco, 2026-11-30 16:46): one scan-wide allowance for ALL mail_wake incidents.
-
-    Measured 2026-11-30 16:35 over the fleet's receipts: 490 spent-budget receipts, 282 of
-    them with their mail still in new/. Unbudgeted, the first scan of the rev-5b build would
-    raise 282 incidents in one pass - true, and unusable. The allowance is five for the
-    whole scan and it is SHARED with the defer cap alarm rather than a second independent
-    five, so no mix of the two shapes can exceed five.
-
-    Deterministic precedence, and the order is the requirement: terminal handling first (a
-    settled receipt never reaches the budget), then eligible settlements in receipt order. A
-    receipt whose notification was accepted spends one; a guarded receipt spends none, so the
-    tail advances instead of starving. A spent allowance writes no state and no guard, leaves
-    the receipt injected, and the next scan settles it.
-    """
-
-    def spent_many(self, count: int, prefix: str = "r5c") -> list[str]:
-        return [self.spent(f"<{prefix}-{n}@node.helm>") for n in range(count)]
-
-    def test_five_per_scan_and_the_sixth_waits_for_the_next(self):
-        state, field = self.recoil()
-        allowance = self.allowance()
-        mids = self.spent_many(allowance + 1)
-        sent: list[dict] = []
-        transport = FakeTransport()
-        self.scan_with(transport, NOW, sent)
-        self.assertEqual(len(sent), allowance,
-                         "one scan raises no more incidents than the allowance")
-        settled = [mid for mid in mids if self.read(mid)["wake_state"] == state]
-        waiting = [mid for mid in mids if self.read(mid)["wake_state"] != state]
-        self.assertEqual((len(settled), len(waiting)), (allowance, 1),
-                         "five settle and exactly one is left for the next scan")
-        self.assertNotIn(field, self.read(waiting[0]),
-                         "a deferred settlement writes no guard: nothing was announced")
-        self.assertEqual(transport.prompts, [], "and no receipt was re-injected while waiting")
-        self.assertEqual(self.in_new(), len(mids), "no mail moved at any point")
-        sent.clear()
-        self.scan_with(transport, NOW + 60, sent)
-        self.assertEqual(len(sent), 1, "the next scan settles the tail, one incident")
-        self.assertEqual(self.read(waiting[0])["wake_state"], state,
-                         "and only then is the sixth settled")
-        self.assertTrue(all(self.read(mid)["wake_state"] == state for mid in mids),
-                        "the backlog drains rather than being starved")
-
-    def test_a_guarded_receipt_spends_no_allowance(self):
-        """One more eligible receipt than the allowance, plus a guarded one.
-
-        The counts are chosen so this bites on the unbudgeted tree: with allowance+1 fresh
-        receipts, a settle path that ignores the budget raises allowance+1 incidents and
-        settles the lot. Adding the guarded receipt is what proves it spent nothing - if it
-        had, one fresh receipt would be left waiting.
-        """
-        state, field = self.recoil()
-        allowance = self.allowance()
-        guarded = self.spent("<r5c-guarded@node.helm>")
-        self.receipt(guarded, wake_state="injected", delivered_at=NOW - 3600,
-                     wake_updated_at=NOW - 3600, reinject_attempts=2, **{field: NOW - 30})
-        mids = self.spent_many(allowance + 1, prefix="r5c-fresh")
-        sent: list[dict] = []
-        self.scan_with(FakeTransport(), NOW, sent)
-        self.assertEqual(len(sent), allowance,
-                         "the guarded receipt spends nothing, so the allowance is unspent for "
-                         "the fresh ones and still stops one short of them all")
-        subjects = [e["evidence"]["source_ref"] for e in sent]
-        self.assertEqual(subjects.count(f"mailcortex:receipt:{guarded}"), 0,
-                         "a guarded receipt is not the subject of any incident")
-        self.assertEqual(self.read(guarded)["wake_state"], state,
-                         "but it is still settled, with no second incident")
-        settled_fresh = [mid for mid in mids if self.read(mid)["wake_state"] == state]
-        waiting = [mid for mid in mids if self.read(mid)["wake_state"] != state]
-        self.assertEqual((len(settled_fresh), len(waiting)), (allowance, 1),
-                         "every unit of the allowance reached a fresh receipt")
-        self.assertNotIn(field, self.read(waiting[0]), "the waiting receipt got no guard")
-
-    def test_cap_and_lost_incidents_cannot_exceed_the_allowance_together(self):
-        allowance = self.allowance()
-        state, field = self.recoil()
-        sent: list[dict] = []
-        budget = self.budget()
-        cap_receipts = [self.churning(f"<r5c-cap-{n}@node.helm>",
-                                      offers=self.cap("MAX_WAKE_OFFERS") - 1)
-                        for n in range(3)]
-        with mock.patch.object(self.watcher, "herald_notify",
-                               side_effect=lambda event: sent.append(event) or True), \
-                contextlib.redirect_stderr(io.StringIO()):
-            for mid in cap_receipts:
-                self.cool_off(mid, budget=budget)
-            spent_receipts = [f"<r5c-spent-{n}@node.helm>" for n in range(4)]
-            for mid in spent_receipts:
-                self.deliver(mid, "new", seen=False)
-                self.receipt(mid, wake_state="injected", delivered_at=NOW - 3600,
-                             wake_updated_at=NOW - 3600, reinject_attempts=2)
-                self.watcher.settle_wake_lost(SEAT, DELIVERY_RECORD, mid, self.read(mid),
-                                              NOW, budget=budget)
-        self.assertEqual(len(sent), allowance,
-                         "three cap alarms plus a settlement tail still total five incidents")
-        settled = [mid for mid in spent_receipts if self.read(mid)["wake_state"] == state]
-        self.assertEqual(len(settled), allowance - len(cap_receipts),
-                         "the remainder of the allowance goes to the settlements")
-        for mid in spent_receipts:
-            if mid not in settled:
-                self.assertNotIn(field, self.read(mid), "a receipt past the allowance gets nothing")
-                self.assertEqual(self.read(mid)["wake_state"], "injected",
-                                 "and stays injected for the next scan")
 
 
 class WakeStallAlarmTest(WakeFixture):
@@ -1673,19 +1470,6 @@ class WakeStallAlarmTest(WakeFixture):
         self.receipt(mid, wake_state=wake_state, **fields)
         return self.read(mid)
 
-    def channels(self):
-        sent = {"mail": [], "alert": []}
-
-        def mail_send(seat, record, mid, receipt, now):
-            sent["mail"].append((seat, mid))
-            return True
-
-        def alert(label, event, fields):
-            sent["alert"].append((label, event, dict(fields)))
-            return True
-
-        return sent, mail_send, alert
-
     def test_the_bound_is_the_earlier_of_streak_while_idle_or_ten_minutes(self):
         self.assertEqual(self.alarm_bound(), 600.0,
                          "the age arm is ten minutes from the first offer: under the "
@@ -1707,64 +1491,30 @@ class WakeStallAlarmTest(WakeFixture):
         self.assertTrue(due(receipt, NOW, seat_idle=True),
                         "three consecutive refusals while idle fire immediately")
 
-    def test_busy_refusal_class_alarms_and_names_the_facts(self):
-        mid = "<wa-busy@node.helm>"
-        receipt = self.stalled(mid, "busy", streak=3, age=45)
-        sent, mail_send, alert = self.channels()
-        raise_alarm = self.consumer(self.watcher, "raise_wake_alarm", "the watcher")
-        self.assertTrue(raise_alarm(SEAT, DELIVERY_RECORD, mid, receipt, NOW,
-                                    seat_idle=True, mail_send=mail_send, alert=alert),
-                        "three busy refusals while the seat reads idle raise the alarm")
-        self.assertEqual(sent["mail"], [(SEAT, mid)], "the alarm is mailed by MailCortex once")
-        self.assertEqual(len(sent["alert"]), 1, "and sent to the operator once")
-        fields = sent["alert"][0][2]
-        self.assertEqual(fields.get("seat"), SEAT, "the alarm names the seat")
-        self.assertEqual(fields.get("message_id"), mid, "and the message id")
-        self.assertIn("age_minutes", fields, "and the age of the mail")
-        self.assertIn("busy", str(fields.get("reasons", "")), "and the last refusal reasons")
-        self.assertEqual(self.read(mid)[self.alarm_field()], NOW,
-                         "the guard is recorded with the alarm")
-
-    def test_screen_unknown_refusal_class_alarms(self):
-        mid = "<wa-screen@node.helm>"
-        receipt = self.stalled(mid, "screen-unknown", streak=3, age=20,
-                               wake_error="Claude local authority returned status unknown")
-        sent, mail_send, alert = self.channels()
-        raise_alarm = self.consumer(self.watcher, "raise_wake_alarm", "the watcher")
-        self.assertTrue(raise_alarm(SEAT, DELIVERY_RECORD, mid, receipt, NOW,
-                                    seat_idle=True, mail_send=mail_send, alert=alert),
-                        "a screen-unknown refusal is a refusal class of its own")
-        self.assertIn("screen-unknown", str(sent["alert"][0][2].get("reasons", "")))
-
-    def test_not_admitted_refusal_class_alarms(self):
-        mid = "<wa-nadm@node.helm>"
-        receipt = self.stalled(mid, "not-admitted", streak=3, age=20,
-                               wake_error="Prompt prompt not admitted: busy")
-        sent, mail_send, alert = self.channels()
-        raise_alarm = self.consumer(self.watcher, "raise_wake_alarm", "the watcher")
-        self.assertTrue(raise_alarm(SEAT, DELIVERY_RECORD, mid, receipt, NOW,
-                                    seat_idle=True, mail_send=mail_send, alert=alert),
-                        "a not-admitted refusal is a refusal class of its own")
-        self.assertIn("not-admitted", str(sent["alert"][0][2].get("reasons", "")))
+    def test_stall_log_names_the_message_and_the_refusal_class(self):
+        for reason in ("busy", "screen-unknown", "not-admitted"):
+            mid = f"<wa-{reason}@node.helm>"
+            receipt = self.stalled(mid, reason, streak=3, age=45)
+            with self.subTest(reason=reason), contextlib.redirect_stderr(io.StringIO()) as log:
+                self.assertTrue(self.watcher.raise_wake_alarm(SEAT, mid, receipt, NOW, seat_idle=True))
+                self.assertIn(f"seat={SEAT} id={mid}", log.getvalue())
+                self.assertIn(reason, log.getvalue())
+                self.assertEqual(self.read(mid)[self.alarm_field()], NOW)
 
     def test_age_arm_alarms_without_an_idle_reading(self):
         mid = "<wa-age@node.helm>"
         receipt = self.stalled(mid, "busy", streak=1, age=self.alarm_bound() + 1)
-        sent, mail_send, alert = self.channels()
         raise_alarm = self.consumer(self.watcher, "raise_wake_alarm", "the watcher")
-        self.assertTrue(raise_alarm(SEAT, DELIVERY_RECORD, mid, receipt, NOW,
-                                    seat_idle=False, mail_send=mail_send, alert=alert),
+        self.assertTrue(raise_alarm(SEAT, mid, receipt, NOW,
+                                    seat_idle=False),
                         "ten minutes from the first offer alarms even if the seat reads busy")
-        self.assertEqual(len(sent["mail"]), 1)
 
     def test_nothing_inside_the_bound_and_no_guard_is_written(self):
         mid = "<wa-calm@node.helm>"
         receipt = self.stalled(mid, "busy", streak=1, age=60)
-        sent, mail_send, alert = self.channels()
         raise_alarm = self.consumer(self.watcher, "raise_wake_alarm", "the watcher")
-        self.assertFalse(raise_alarm(SEAT, DELIVERY_RECORD, mid, receipt, NOW,
-                                     seat_idle=False, mail_send=mail_send, alert=alert))
-        self.assertEqual(sent, {"mail": [], "alert": []})
+        self.assertFalse(raise_alarm(SEAT, mid, receipt, NOW,
+                                     seat_idle=False))
         self.assertNotIn(self.alarm_field(), self.read(mid))
 
     def test_delivered_or_terminally_handled_mail_never_alarms(self):
@@ -1779,96 +1529,25 @@ class WakeStallAlarmTest(WakeFixture):
         self.assertFalse(due(handled, NOW, seat_idle=True),
                          "a terminal handling state is not a stall")
 
-    def test_the_alarm_mail_goes_to_the_coordinator_not_the_stalled_seat(self):
-        receipt = self.stalled("<wa-to@node.helm>", "busy", streak=3, age=45)
-        record = dict(DELIVERY_RECORD, mailbox="consorts/builder")
-        with mock.patch.object(self.watcher.MAILCORTEX, "deliver") as deliver:
-            self.assertTrue(self.watcher.send_alarm_mail(
-                SEAT, record, "<wa-to@node.helm>", receipt, NOW))
-        self.assertEqual(deliver.call_args.args[0].to, "auryn@kikin.helm",
-                         "a stalled seat cannot be told by mail that it is stalled")
-
     def test_exactly_one_alarm_per_message(self):
         mid = "<wa-once@node.helm>"
         receipt = self.stalled(mid, "busy", streak=3, age=45)
-        sent, mail_send, alert = self.channels()
         raise_alarm = self.consumer(self.watcher, "raise_wake_alarm", "the watcher")
-        self.assertTrue(raise_alarm(SEAT, DELIVERY_RECORD, mid, receipt, NOW,
-                                    seat_idle=True, mail_send=mail_send, alert=alert))
-        self.assertFalse(raise_alarm(SEAT, DELIVERY_RECORD, mid, self.read(mid), NOW + 60,
-                                     seat_idle=True, mail_send=mail_send, alert=alert),
+        self.assertTrue(raise_alarm(SEAT, mid, receipt, NOW,
+                                    seat_idle=True))
+        self.assertFalse(raise_alarm(SEAT, mid, self.read(mid), NOW + 60,
+                                     seat_idle=True),
                          "a guarded receipt never alarms again")
-        self.assertEqual(len(sent["mail"]), 1)
-        self.assertEqual(len(sent["alert"]), 1)
         self.assertEqual(self.in_new(), 1, "the alarm moves no mail")
         self.assertEqual(self.read(mid)["wake_state"], "queued",
                          "and changes no wake state: retrying never stops")
 
-    def test_a_refused_alarm_is_retried_not_silenced(self):
-        mid = "<wa-retry@node.helm>"
-        receipt = self.stalled(mid, "busy", streak=3, age=45)
-        raise_alarm = self.consumer(self.watcher, "raise_wake_alarm", "the watcher")
-        self.assertFalse(raise_alarm(SEAT, DELIVERY_RECORD, mid, receipt, NOW,
-                                     seat_idle=True,
-                                     mail_send=lambda *a: False,
-                                     alert=lambda *a: False),
-                         "neither channel accepting means nobody was alarmed")
-        self.assertNotIn(self.alarm_field(), self.read(mid),
-                         "so the next scan retries the alarm")
-        sent, mail_send, alert = self.channels()
-        self.assertTrue(raise_alarm(SEAT, DELIVERY_RECORD, mid, self.read(mid), NOW + 2,
-                                    seat_idle=True, mail_send=mail_send, alert=alert))
-        self.assertEqual(self.read(mid)[self.alarm_field()], NOW + 2)
-
-    def test_operator_alert_outcome_must_be_delivered(self):
-        alert_fn = self.consumer(self.watcher, "operator_wake_alert", "the watcher")
-
-        class FakeAlertModule:
-            def __init__(self, outcome, routed=True):
-                self.outcome = outcome
-                self.routed = routed
-                self.calls = []
-
-            def route(self):
-                return ("token", "chat") if self.routed else None
-
-            def messages(self, label, event, fields, channel, session):
-                return "marked", "plain"
-
-            def send(self, target, text, ledger, label, event, plain=None):
-                self.calls.append((target, text, label, event))
-                return self.outcome
-
-        import pathlib
-        ledger = pathlib.Path(self.home / "alerts.jsonl")
-        none_module = FakeAlertModule(None)
-        self.assertFalse(alert_fn(SEAT, "mailcortex-wake-stalled", {"seat": SEAT},
-                                  alert_module=none_module, ledger=ledger),
-                         "send() returning None is a swallowed failure, not a delivery: "
-                         "the alarm must be retried, never recorded as delivered")
-        self.assertEqual(len(none_module.calls), 1, "route() then send(), once")
-        delivered_module = FakeAlertModule("delivered")
-        self.assertTrue(alert_fn(SEAT, "mailcortex-wake-stalled", {"seat": SEAT},
-                                 alert_module=delivered_module, ledger=ledger),
-                        "the newer send() returns 'delivered' on success")
-        rejected_module = FakeAlertModule("rejected")
-        self.assertFalse(alert_fn(SEAT, "mailcortex-wake-stalled", {"seat": SEAT},
-                                  alert_module=rejected_module, ledger=ledger),
-                         "an explicit refusal is not a delivered alarm and is retried")
-        unrouted = FakeAlertModule(None, routed=False)
-        self.assertTrue(alert_fn(SEAT, "mailcortex-wake-stalled", {"seat": SEAT},
-                                 alert_module=unrouted, ledger=ledger),
-                        "no route on this host: the mail channel carries the alarm and the "
-                        "guard may still be written, with the gap on stderr")
-        self.assertEqual(len(unrouted.calls), 0, "route() is consulted before send()")
-
     def test_delivered_after_alarm_is_noted_exactly_once(self):
         mid = "<wa-note@node.helm>"
         self.stalled(mid, "busy", streak=3, age=45)
-        sent, mail_send, alert = self.channels()
         raise_alarm = self.consumer(self.watcher, "raise_wake_alarm", "the watcher")
-        raise_alarm(SEAT, DELIVERY_RECORD, mid, self.read(mid), NOW,
-                    seat_idle=True, mail_send=mail_send, alert=alert)
+        raise_alarm(SEAT, mid, self.read(mid), NOW,
+                    seat_idle=True)
         note_fields = self.consumer(self.watcher, "delivered_after_alarm_fields", "the watcher")
         old = self.read(mid)
         fields = note_fields(old, NOW + 120)
@@ -1889,17 +1568,11 @@ class WakeStallAlarmTest(WakeFixture):
         mid = "<wa-scan@node.helm>"
         receipt = self.stalled(mid, "busy", streak=3, age=45,
                                wake_defer_until=NOW + 3600, wake_deferred=True)
-        sent, mail_send, alert = self.channels()
         self.consumer(self.watcher, "raise_wake_alarm", "the watcher")
         self.consumer(self.watcher, "maybe_raise_wake_alarm", "the watcher")
         transport = FakeTransport()
-        with mock.patch.object(self.watcher, "send_alarm_mail", side_effect=mail_send), \
-                mock.patch.object(self.watcher, "operator_wake_alert", side_effect=alert), \
-                contextlib.redirect_stderr(io.StringIO()):
+        with contextlib.redirect_stderr(io.StringIO()) as log:
             self.watcher.scan_seats({"seats": {SEAT: dict(DELIVERY_RECORD)}}, transport, NOW)
-        self.assertEqual(sent["mail"], [(SEAT, mid)],
-                         "one scan mails the coordinator about the stalled wake")
-        self.assertEqual(len(sent["alert"]), 1)
         self.assertEqual(self.read(mid)[self.alarm_field()], NOW, "guarded in the scan")
         self.assertEqual(transport.prompts, [],
                          "the cool-off still holds: the wake is not offered inside its window")
@@ -1956,24 +1629,7 @@ class WakeStallAlarmTest(WakeFixture):
 
 
 class WakeStallAlarmReviewTest(WakeFixture):
-    """2026-12-12 Codex review of the wake-stall alarm: five findings, one test each.
-
-    F1 a partially delivered alarm must resend only the failed channel; F2 an
-    operator_alert send() outcome of None/"rejected"/"failed:..." is not a
-    delivered alarm (and send() itself must return its outcome); F3 the
-    PromptNotAdmittedError path must record first-offer/streak so the bound can
-    fire through the real refusal path; F4 an alarm and a delivery in the SAME
-    scan must still write the one 'delivered after alarm' note; F5 the
-    WAKE_ALARMS_PER_SCAN budget is per watcher scan, not per seat.  Every channel
-    is stubbed or mocked: nothing mails, pages, or touches a live route, mailbox,
-    receipt or registry outside the temp HOME.
-    """
-
-    def mail_field(self) -> str:
-        return getattr(self.watcher, "WAKE_ALARM_MAIL_FIELD", "wake_alarm_mail_at")
-
-    def alert_field(self) -> str:
-        return getattr(self.watcher, "WAKE_ALARM_ALERT_FIELD", "wake_alarm_alert_at")
+    """Regression tests for refusal tracking, logging bounds, and legacy notices."""
 
     def alarm_field(self) -> str:
         value = getattr(self.watcher, "WAKE_ALARM_FIELD", None)
@@ -2000,141 +1656,15 @@ class WakeStallAlarmReviewTest(WakeFixture):
         self.receipt(mid, wake_state=wake_state, **fields)
         return self.read(mid)
 
-    def channels(self):
-        sent = {"mail": [], "alert": []}
-
-        def mail_send(seat, record, mid, receipt, now):
-            sent["mail"].append((seat, mid))
-            return True
-
-        def alert(label, event, fields):
-            sent["alert"].append((label, event, dict(fields)))
-            return True
-
-        return sent, mail_send, alert
-
-    def test_f1_partial_delivery_resends_only_the_failed_channel(self):
-        mid = "<rev-partial@node.helm>"
-        receipt = self.stalled(mid, "busy", streak=3, age=45)
-        raise_alarm = self.consumer(self.watcher, "raise_wake_alarm", "the watcher")
-        sent = {"mail": [], "alert": []}
-
-        def mail_ok(seat, record, m, r, now):
-            sent["mail"].append(m)
-            return True
-
-        def alert_refused(label, event, fields):
-            sent["alert"].append(label)
-            return False
-
-        self.assertFalse(raise_alarm(SEAT, DELIVERY_RECORD, mid, receipt, NOW,
-                                      seat_idle=True, mail_send=mail_ok, alert=alert_refused),
-                         "one channel refusing means the alarm is not raised yet")
-        after = self.read(mid)
-        self.assertIn(self.mail_field(), after,
-                      "the channel that accepted is recorded per-channel")
-        self.assertNotIn(self.alarm_field(), after,
-                         "but the once-per-message guard waits for both channels")
-
-        def alert_ok(label, event, fields):
-            sent["alert"].append(label)
-            return True
-
-        self.assertTrue(raise_alarm(SEAT, DELIVERY_RECORD, mid, self.read(mid), NOW + 5,
-                                   seat_idle=True, mail_send=mail_ok, alert=alert_ok),
-                        "the retry completes the alarm once the second channel accepts")
-        self.assertEqual(sent["mail"], [mid],
-                         "the channel that already accepted is never resent")
-        self.assertEqual(sent["alert"], [SEAT, SEAT], "only the failed channel is retried")
-        self.assertEqual(self.read(mid)[self.alarm_field()], NOW + 5,
-                         "the guard lands once both channels have accepted")
-        self.assertFalse(raise_alarm(SEAT, DELIVERY_RECORD, mid, self.read(mid), NOW + 10,
-                                      seat_idle=True, mail_send=mail_ok, alert=alert_ok),
-                         "and the message never alarms again")
-        self.assertEqual(sent["mail"], [mid])
-        self.assertEqual(len(sent["alert"]), 2)
-
-    def test_f2_operator_alert_send_failure_is_not_delivered(self):
-        alert_fn = self.consumer(self.watcher, "operator_wake_alert", "the watcher")
-
-        class FakeAlertModule:
-            def __init__(self, outcome):
-                self.outcome = outcome
-                self.calls = 0
-
-            def route(self):
-                return ("token", "chat")
-
-            def messages(self, label, event, fields, channel, session):
-                return "marked", "plain"
-
-            def send(self, target, text, ledger, label, event, plain=None):
-                self.calls += 1
-                return self.outcome
-
-        import pathlib
-        ledger = pathlib.Path(self.home / "alerts.jsonl")
-        for refused in (None, "rejected", "failed:URLError"):
-            module = FakeAlertModule(refused)
-            self.assertFalse(alert_fn(SEAT, "mailcortex-wake-stalled", {"seat": SEAT},
-                                      alert_module=module, ledger=ledger),
-                             f"send() returning {refused!r} is not a delivered alarm: "
-                             "the next scan must retry it")
-            self.assertEqual(module.calls, 1)
-        delivered = FakeAlertModule("delivered")
-        self.assertTrue(alert_fn(SEAT, "mailcortex-wake-stalled", {"seat": SEAT},
-                                 alert_module=delivered, ledger=ledger),
-                        "only an explicit 'delivered' counts as delivered")
-
-    def test_f2_operator_alert_send_returns_its_outcome(self):
-        path = ROOT / "all/.local/lib/dotcortex/operator_alert.py"
-        self.assertTrue(path.is_file(), "operator_alert.py is tangled in the lib beside the watcher")
-        loader = importlib.machinery.SourceFileLoader(f"operator_alert_review_{id(self)}",
-                                                       str(path))
-        spec = importlib.util.spec_from_loader(loader.name, loader)
-        module = importlib.util.module_from_spec(spec)
-        loader.exec_module(module)
-        ledger = self.home / "alerts.jsonl"
-
-        class OkResponse:
-            status = 200
-
-            def read(self):
-                return b'{"ok": true}'
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return False
-
-        with mock.patch.object(module.urllib.request, "urlopen", return_value=OkResponse()):
-            outcome = module.send(("token", "chat"), "text", ledger, SEAT,
-                                  "mailcortex-wake-stalled", "plain")
-        self.assertEqual(outcome, "delivered",
-                         "send() must return its outcome so a failure is never read as success")
-        with mock.patch.object(module.urllib.request, "urlopen",
-                               side_effect=OSError("dead route")):
-            outcome = module.send(("token", "chat"), "text", ledger, SEAT,
-                                  "mailcortex-wake-stalled", "plain")
-        self.assertTrue(str(outcome).startswith("failed:"),
-                        "a transport failure is reported as failed:..., not swallowed into None")
-
     def test_f3_prompt_not_admitted_refusals_reach_the_alarm_bound(self):
         mid = "<rev-nadm@node.helm>"
         self.deliver(mid, "new", seen=False)
         transport = FakeTransport(self.watcher.PromptNotAdmittedError("busy"))
-        sent, mail_send, alert = self.channels()
-        with mock.patch.object(self.watcher, "send_alarm_mail", side_effect=mail_send), \
-                mock.patch.object(self.watcher, "operator_wake_alert", side_effect=alert), \
-                contextlib.redirect_stderr(io.StringIO()):
+        with contextlib.redirect_stderr(io.StringIO()) as log:
             for step in range(4):
                 self.watcher.scan_seats({"seats": {SEAT: dict(DELIVERY_RECORD)}}, transport,
                                         NOW + 60 * step)
                 self.watcher.clear_failure(SEAT)  # each refusal backs the seat off; reset it
-        self.assertEqual(sent["mail"], [(SEAT, mid)],
-                         "repeated prompt-admission refusals alarm through the streak arm")
-        self.assertEqual(len(sent["alert"]), 1)
         receipt = self.read(mid)
         self.assertEqual(receipt.get("wake_first_offer_at"), NOW,
                          "the refusal path records the first offer once and never resets it")
@@ -2144,11 +1674,8 @@ class WakeStallAlarmReviewTest(WakeFixture):
     def test_f4_alarm_and_delivery_in_one_scan_still_notes_the_delivery(self):
         mid = "<rev-same@node.helm>"
         self.stalled(mid, "busy", streak=3, age=45)
-        sent, mail_send, alert = self.channels()
         transport = FakeTransport()
-        with mock.patch.object(self.watcher, "send_alarm_mail", side_effect=mail_send), \
-                mock.patch.object(self.watcher, "operator_wake_alert", side_effect=alert), \
-                contextlib.redirect_stderr(io.StringIO()):
+        with contextlib.redirect_stderr(io.StringIO()) as log:
             self.watcher.scan_seats({"seats": {SEAT: dict(DELIVERY_RECORD)}}, transport, NOW)
         receipt = self.read(mid)
         self.assertEqual(receipt[self.alarm_field()], NOW, "the stall alarm fired in this scan")
@@ -2175,15 +1702,10 @@ class WakeStallAlarmReviewTest(WakeFixture):
                 wake_last_refusal_reason="busy", wake_refusal_reasons=["busy"],
                 wake_updated_at=NOW - 30)
             seats[seat] = record
-        sent, mail_send, alert = self.channels()
         transport = FakeTransport()
-        with mock.patch.object(self.watcher, "send_alarm_mail", side_effect=mail_send), \
-                mock.patch.object(self.watcher, "operator_wake_alert", side_effect=alert), \
-                contextlib.redirect_stderr(io.StringIO()):
+        with contextlib.redirect_stderr(io.StringIO()) as log:
             self.watcher.scan_once({"seats": seats}, transport, NOW)
-        self.assertEqual(len(sent["mail"]), per_scan,
-                         "one watcher pass over many seats raises at most "
-                         "WAKE_ALARMS_PER_SCAN stall alarms in total, not one budget per seat")
+        self.assertEqual(log.getvalue().count("wake undelivered for"), per_scan)
 
     def alarm_notice_mail(self, mid: str) -> Path:
         path = self.mailbox / "new" / f"1_notice_{mid.strip('<>').split('@')[0]}.kikin-kushi"
@@ -2206,14 +1728,9 @@ class WakeStallAlarmReviewTest(WakeFixture):
                    wake_first_offer_at=NOW - 45, wake_refusal_streak=3,
                    wake_last_refusal_reason="busy", wake_refusal_reasons=["busy"],
                    wake_updated_at=NOW - 30)
-        sent, mail_send, alert = self.channels()
         transport = FakeTransport()
-        with mock.patch.object(self.watcher, "send_alarm_mail", side_effect=mail_send), \
-                mock.patch.object(self.watcher, "operator_wake_alert", side_effect=alert), \
-                contextlib.redirect_stderr(io.StringIO()):
+        with contextlib.redirect_stderr(io.StringIO()) as log:
             self.watcher.scan_seats({"seats": {SEAT: dict(DELIVERY_RECORD)}}, transport, NOW)
-        self.assertEqual(sent, {"mail": [], "alert": []},
-                         "an alarm notice never raises a stall alarm about itself")
         self.assertEqual(transport.prompts, [], "and is never woken")
         receipt = self.read(mid)
         self.assertEqual(receipt.get("reason"), "alarm_notice")
@@ -2248,6 +1765,326 @@ class WakeStallAlarmReviewTest(WakeFixture):
         receipt = self.read(mid)
         self.assertEqual(receipt.get("reason"), "alarm_notice")
         self.assertEqual(receipt.get("wake_state"), "observed")
+
+
+class DurableReceiptTest(WakeFixture):
+    def test_reconciled_turn_preserves_a_disposition_from_that_wake(self):
+        target = "agent:seat:telegram:dm:fixture"
+        record = dict(DELIVERY_RECORD, transport="hermes", hermes_target={"session_key": target})
+        for offset in (-1, 0, 1):
+            with self.subTest(disposition_offset=offset):
+                mid = f"<gateway-defer-{offset}@node.helm>"
+                folder = "cur" if offset > 0 else "new"
+                path = self.deliver(mid, folder=folder, seen=folder == "cur")
+                started = NOW - 60
+                attempt = {"transport": "hermes", "target": target,
+                           "request_id": "a" * 32, "attempted_at": started}
+                if offset == 0:
+                    attempt.pop("attempted_at")  # Legacy singleton attempt.
+                delivered = started + 2 if offset > 0 else started
+                self.receipt(mid, wake_state="injected", delivered_at=delivered, wake_updated_at=delivered,
+                             completion_attempts=[attempt])
+                adapter = self.watcher.HermesAdapter()
+
+                def completed(_record, _attempt):
+                    with mock.patch.object(self.mailcortex.time, "time", return_value=started + offset):
+                        self.mailcortex.write_handling_receipt(SEAT, mid, "handling_deferred")
+                    return True
+
+                with mock.patch.object(adapter, "completed", side_effect=completed):
+                    self.watcher.reconcile_wake_completions(SEAT, record, self.mailbox, adapter, NOW)
+                if offset < 0:
+                    self.assertEqual(self.read(mid)["handling_state"], "handling_turn_completed")
+                    self.assertFalse(path.exists())
+                    continue
+                receipt = self.read(mid)
+                self.assertEqual(receipt["handling_state"], "handling_deferred")
+                self.assertEqual(receipt["handling_updated_at"], started + offset)
+                self.assertTrue(path.is_file())
+                transport = FakeTransport()
+                transport.completed = mock.Mock(return_value=False)
+                self.assertEqual(self.watcher.scan_seats({"seats": {SEAT: record}}, transport,
+                                                        now=receipt["wake_defer_until"] - 1), 0)
+                transport.deliver = mock.Mock()
+                reoffer_at = receipt["wake_defer_until"]
+                if folder == "cur":
+                    reoffer_at += self.watcher.REQUEUE_MAX_AGE_SECONDS
+                self.assertEqual(self.watcher.scan_seats({"seats": {SEAT: record}}, transport,
+                                                        now=reoffer_at), 1)
+                transport.deliver.assert_called_once()
+                attempts = self.read(mid)["completion_attempts"]
+                self.assertEqual(len(attempts), 1)
+                self.assertEqual(attempts[0]["attempted_at"], reoffer_at)
+                transport.completed.return_value = True
+                self.watcher.reconcile_wake_completions(SEAT, record, self.mailbox, transport,
+                                                        reoffer_at + 1)
+                self.assertEqual(self.read(mid)["handling_state"], "handling_turn_completed")
+
+    def test_synchronous_deferral_preserves_mail_and_queues_another_offer(self):
+        mid = "<ductor-deferred@node.helm>"
+        path = self.deliver(mid, folder="new", seen=False)
+        transport = FakeTransport()
+        record = dict(DELIVERY_RECORD, transport="ductor")
+
+        def deliver(*args):
+            with mock.patch.object(self.mailcortex.time, "time", return_value=NOW + 1):
+                self.mailcortex.write_handling_receipt(SEAT, mid, "handling_deferred")
+            return True
+
+        transport.deliver = mock.Mock(side_effect=deliver)
+        self.assertEqual(self.watcher.scan_seats({"seats": {SEAT: record}}, transport, now=NOW), 1)
+        self.assertEqual(self.read(mid)["handling_state"], "handling_deferred")
+        self.assertEqual(self.read(mid)["wake_state"], "queued")
+        self.assertTrue(path.is_file())
+
+    def test_exact_gateway_completion_closes_even_at_the_retry_ceiling(self):
+        mid = "<gateway-done@node.helm>"
+        path = self.deliver(mid, folder="new", seen=False)
+        target = "agent:seat:telegram:dm:fixture"
+        record = dict(DELIVERY_RECORD, transport="hermes", hermes_target={"session_key": target})
+        attempt = "a" * 32
+        self.receipt(mid, wake_state="injected", delivered_at=NOW - 1000,
+                     reinject_attempts=2, completion_attempts=[{
+                         "transport": "hermes", "target": target,
+                         "request_id": attempt}])
+        adapter = self.watcher.HermesAdapter()
+        with mock.patch.object(adapter, "_request", return_value=(200, {
+                "protocol": adapter.PROTOCOL, "session_key": target,
+                "request_id": attempt, "status": "completed"})), \
+                mock.patch.object(adapter, "deliver") as deliver, \
+                mock.patch.object(self.watcher, "herald_notify", return_value=False):
+            self.watcher.scan_once({"seats": {SEAT: record}}, adapter, now=NOW)
+            self.watcher.scan_once({"seats": {SEAT: record}}, adapter, now=NOW + 2000)
+        deliver.assert_not_called()
+        self.assertEqual(self.read(mid)["handling_state"], "handling_turn_completed")
+        self.assertEqual(self.read(mid)["completion_evidence"]["request_id"], attempt)
+        self.assertFalse(path.exists())
+        self.assertTrue((self.mailbox / "cur" / (path.name + "S")).is_file())
+
+    def test_completion_is_rechecked_before_a_due_retry(self):
+        mid = "<completed-at-retry@node.helm>"
+        self.deliver(mid, folder="new", seen=False)
+        target = "agent:seat:telegram:dm:fixture"
+        record = dict(DELIVERY_RECORD, transport="hermes", hermes_target={"session_key": target})
+        attempt = "a" * 32
+        self.receipt(mid, wake_state="injected", delivered_at=NOW - 1000,
+                     reinject_attempts=2, completion_checked_at=NOW - 1,
+                     completion_attempts=[{"transport": "hermes", "target": target,
+                                           "request_id": attempt}])
+        adapter = self.watcher.HermesAdapter()
+        with mock.patch.object(adapter, "completed", return_value=True) as completed, \
+                mock.patch.object(self.watcher, "operator_wake_alert") as alert:
+            self.watcher.scan_once({"seats": {SEAT: record}}, adapter, now=NOW)
+        completed.assert_called_once()
+        self.assertEqual(self.read(mid)["handling_state"], "handling_turn_completed")
+        alert.assert_not_called()
+
+    def test_gateway_admission_and_other_turns_do_not_close_mail(self):
+        target = "agent:seat:telegram:dm:fixture"
+        record = dict(DELIVERY_RECORD, transport="hermes", hermes_target={"session_key": target})
+        adapter = self.watcher.HermesAdapter()
+        attempt = {"target": target, "request_id": "a" * 32}
+        identity = {"protocol": adapter.PROTOCOL, "session_key": target, "request_id": "a" * 32}
+        for change in ({"status": "accepted"}, {"request_id": "b" * 32}, {"session_key": "other"}):
+            payload = {**identity, "status": "completed", **change}
+            with self.subTest(change=change), mock.patch.object(adapter, "_request", return_value=(200, payload)):
+                self.assertFalse(adapter.completed(record, attempt))
+
+    def test_ductor_result_closes_only_its_completed_delivery(self):
+        for response in (True, None):
+            mid = f"<ductor-{response}@node.helm>"
+            path = self.deliver(mid, folder="new", seen=False)
+            record = dict(DELIVERY_RECORD, transport="ductor")
+            transport = FakeTransport()
+            transport.deliver = mock.Mock(return_value=response)
+            self.watcher.scan_once({"seats": {SEAT: record}}, transport, now=NOW)
+            if response is True:
+                self.assertEqual(self.read(mid)["handling_state"], "handling_turn_completed")
+                self.assertFalse(path.exists())
+            else:
+                self.assertIsNone(self.read(mid)["handling_state"])
+                self.assertTrue(path.exists())
+
+    def test_opencode_needs_a_successful_child_of_the_exact_wake(self):
+        adapter = self.watcher.OpenCodeAdapter()
+        subject = "Message-ID: <fixture@node.helm>\nMailCortex wake reference: exact"
+        target = "fixture-session"
+        correlation = self.watcher.hashlib.sha256(subject.encode()).hexdigest()
+        attempt = {"target": target, "request_id": correlation}
+        incoming = {"info": {"role": "user", "sessionID": target, "id": "exact-wake"},
+                    "parts": [{"type": "text", "text": subject}]}
+        response = {"role": "assistant", "sessionID": target, "parentID": "exact-wake",
+                    "finish": "stop", "time": {"completed": NOW}}
+        with mock.patch.object(adapter, "_bound_session"), mock.patch.object(adapter, "_messages") as rows:
+            for changed, expected in (({"parentID": "unrelated"}, False),
+                                      ({"finish": "tool-calls"}, False),
+                                      ({"error": {"name": "aborted"}}, False), ({}, True)):
+                rows.return_value = [incoming, {"info": {**response, **changed}}]
+                self.assertIs(adapter.completed({"opencode_session": target}, attempt), expected)
+
+    def test_claude_transcript_needs_end_turn_in_the_exact_wakes_chain(self):
+        target = {"session_id": "fixture-session"}
+        prompt = "[mailcortex-wake] Message-ID: <claude@node.helm> | Wake reference: exact"
+        correlation = self.watcher.hashlib.sha256(prompt.encode()).hexdigest()
+        transcript = self.home / "fixture-session.jsonl"
+        user = {"type": "user", "sessionId": target["session_id"], "uuid": "exact",
+                "message": {"role": "user", "content": prompt}}
+        assistant = {"type": "assistant", "sessionId": target["session_id"], "uuid": "reply",
+                     "parentUuid": "exact", "message": {"role": "assistant", "stop_reason": "end_turn"}}
+        for changes, expected in (({"parentUuid": "unrelated"}, False),
+                                  ({"message": {"role": "assistant", "stop_reason": "tool_use"}}, False),
+                                  ({"isApiErrorMessage": True}, False), ({}, True)):
+            with self.subTest(changes=changes):
+                transcript.write_text(json.dumps(user) + "\n" + json.dumps({**assistant, **changes}) + "\n")
+                self.assertIs(self.watcher.claude_transcript_completed(
+                    transcript, target["session_id"], correlation), expected)
+
+    def test_all_shell_wake_prompts_include_the_close_command(self):
+        path = self.deliver("<hints@node.helm>", folder="new", seen=False)
+        # Poll and native peer store do not construct a wake prompt. Gemma's
+        # MailCortex ingress has host tools gated by its Telegram contract.
+        for transport in sorted(self.watcher.TRANSPORTS - {"poll", "agent-peer-native", "gemma-pi"}):
+            with self.subTest(transport=transport):
+                record = dict(DELIVERY_RECORD, transport=transport)
+                selector = "<Message-ID>" if transport == "claude-ssh" else "<hints@node.helm>"
+                self.assertIn(f"mailcortex receipt {SEAT} '{selector}' handling_completed",
+                              self.watcher.wake_prompt(record, path))
+
+    def test_wake_lost_is_batched_and_rate_limited_across_scans(self):
+        record = dict(DELIVERY_RECORD)
+        ids = ["<lost-a@node.helm>", "<lost-b@node.helm>", "<lost-c@node.helm>"]
+        for mid in ids:
+            self.deliver(mid, folder="new", seen=False)
+            self.receipt(mid, wake_state="injected", delivered_at=NOW - 1000,
+                         reinject_attempts=2)
+        registry = {"seats": {SEAT: record}}
+        with mock.patch.object(self.watcher, "operator_wake_alert", return_value=True) as alert, \
+                mock.patch.object(self.watcher, "herald_notify", return_value=False):
+            self.watcher.scan_once(registry, FakeTransport(), now=NOW)
+            self.assertEqual(alert.call_count, 1)
+            self.assertEqual(alert.call_args.args[2]["count"], 3)
+            self.assertTrue(all(self.read(mid)["wake_state"] == "wake_lost" for mid in ids))
+            later = "<lost-later@node.helm>"
+            self.deliver(later, folder="new", seen=False)
+            self.receipt(later, wake_state="injected", delivered_at=NOW - 1000,
+                         reinject_attempts=2)
+            self.watcher.scan_once(registry, FakeTransport(), now=NOW + 1)
+            self.assertEqual(alert.call_count, 1)
+            self.watcher.scan_once(registry, FakeTransport(), now=NOW + 3600)
+            self.assertEqual(alert.call_count, 2)
+            self.assertEqual(alert.call_args.args[2]["count"], 1)
+
+    def test_failed_digest_stays_pending_and_success_uses_one_existing_route_send(self):
+        from types import SimpleNamespace
+
+        mid = "<already-lost@node.helm>"
+        self.deliver(mid, folder="new", seen=False)
+        self.receipt(mid, wake_state="wake_lost", wake_updated_at=NOW - 1000)
+        send = mock.Mock(side_effect=["rejected", "delivered"])
+        route = mock.Mock(return_value=("fixture-token", "fixture-chat"))
+        module = SimpleNamespace(route=route, send=send, escape=lambda text: text,
+                                 ledger_path=lambda: self.home / "ledger")
+        registry = {"seats": {SEAT: dict(DELIVERY_RECORD)}}
+        interval = self.watcher.WAKE_LOST_ALERT_INTERVAL
+        with mock.patch.object(self.watcher, "load_operator_alert", return_value=module):
+            self.watcher.scan_once(registry, FakeTransport(), now=NOW)
+            self.watcher.scan_once(registry, FakeTransport(), now=NOW + interval - 1)
+            self.assertEqual(send.call_count, 1)
+            self.assertNotIn(self.watcher.WAKE_LOST_ALERT_FIELD, self.read(mid))
+            self.watcher.scan_once(registry, FakeTransport(), now=NOW + interval)
+            self.watcher.scan_once(registry, FakeTransport(), now=NOW + interval * 2)
+        self.assertEqual(send.call_count, 2)
+        self.assertIn(f"{SEAT} {mid}", send.call_args.args[1])
+        self.assertEqual(len(send.call_args.args), 5, "no unformatted Telegram retry")
+        self.assertEqual(self.read(mid)[self.watcher.WAKE_LOST_ALERT_FIELD], NOW + interval)
+        self.assertEqual(self.read(mid)["wake_state"], "wake_lost")
+        self.assertIsNone(self.read(mid).get("handling_state"))
+        self.assertEqual((self.in_new(), self.in_cur()), (1, 0))
+
+    def test_busy_defer_cap_uses_the_same_rate_limited_digest_as_wake_lost(self):
+        from types import SimpleNamespace
+
+        lost = "<lost-first@node.helm>"
+        capped = "<busy-at-cap@node.helm>"
+        legacy = "<busy-already-logged@node.helm>"
+        self.deliver(lost, folder="new", seen=False)
+        self.receipt(lost, wake_state="wake_lost", wake_updated_at=NOW - 1000)
+        send = mock.Mock(side_effect=["delivered", "rejected", "delivered"])
+        module = SimpleNamespace(route=lambda: ("fixture-token", "fixture-chat"), send=send,
+                                 escape=lambda text: text, ledger_path=lambda: self.home / "ledger")
+        registry = {"seats": {SEAT: DELIVERY_RECORD}}
+        transport = FakeTransport()
+        transport.resolve_idle_pane = mock.Mock(return_value=None)
+        interval = self.watcher.WAKE_LOST_ALERT_INTERVAL
+        with mock.patch.object(self.watcher, "load_operator_alert", return_value=module):
+            self.watcher.scan_once(registry, transport, now=NOW)
+            self.deliver(capped, folder="new", seen=False)
+            self.receipt(capped, reason="busy", wake_offers=self.watcher.MAX_WAKE_OFFERS - 1,
+                         wake_attempts=self.watcher.REQUEUE_MAX_ATTEMPTS)
+            self.deliver(legacy, folder="new", seen=False)
+            self.receipt(legacy, reason="busy_deferred", defer_cycles=self.watcher.MAX_DEFER_CYCLES,
+                         wake_defer_until=NOW + interval * 4, defer_cap_alarm_at=NOW - 1)
+            self.watcher.scan_once(registry, transport, now=NOW + 1)
+            self.assertEqual(self.read(capped)["wake_offers"], self.watcher.MAX_WAKE_OFFERS)
+            self.assertEqual(send.call_count, 1)
+            lost_later = "<lost-later@node.helm>"
+            self.deliver(lost_later, folder="new", seen=False)
+            self.receipt(lost_later, wake_state="wake_lost", wake_updated_at=NOW + 1)
+            self.watcher.scan_once(registry, transport, now=NOW + interval)
+            self.assertEqual(send.call_count, 2)
+            for mid in (capped, legacy, lost_later):
+                self.assertIn(mid, send.call_args.args[1])
+            self.assertIn("defer cap", send.call_args.args[1].lower())
+            self.watcher.scan_once(registry, transport, now=NOW + interval * 2 - 1)
+            self.assertEqual(send.call_count, 2)
+            self.watcher.scan_once(registry, transport, now=NOW + interval * 2)
+            self.assertEqual(send.call_count, 3)
+            for mid in (capped, legacy, lost_later):
+                self.assertIn(mid, send.call_args.args[1])
+            self.watcher.scan_once(registry, transport, now=NOW + interval * 3)
+        self.assertEqual(send.call_count, 3)
+        for mid in (capped, legacy):
+            self.assertEqual(self.read(mid)["wake_state"], "queued")
+            self.assertIsNone(self.read(mid)["handling_state"])
+        self.assertEqual((self.in_new(), self.in_cur()), (4, 0))
+
+    def test_undelivered_alarm_is_logged_without_mail_or_page(self):
+        mid = "<stall-log@node.helm>"
+        self.deliver(mid, folder="new", seen=False)
+        self.receipt(mid, wake_state="queued", wake_first_offer_at=NOW - 1800,
+                     wake_defer_until=NOW + 100)
+        with mock.patch.object(self.mailcortex, "deliver") as deliver, \
+                mock.patch.object(self.watcher, "operator_wake_alert", return_value=True) as alert, \
+                contextlib.redirect_stderr(io.StringIO()) as log:
+            self.watcher.scan_once({"seats": {SEAT: DELIVERY_RECORD}}, FakeTransport(), now=NOW)
+        self.assertIn("wake undelivered for", log.getvalue())
+        deliver.assert_not_called()
+        alert.assert_not_called()
+
+    def test_stale_delivery_and_refusal_cap_are_logged_without_herald(self):
+        mid = "<stale-delivery@node.helm>"
+        path = self.deliver(mid, folder="new", seen=False)
+        old = NOW - 7 * 3600
+        os.utime(path, (old, old))
+        registry = {"seats": {SEAT: dict(DELIVERY_RECORD)}}
+        self.receipt(mid, wake_state="observed", wake_updated_at=old)
+        with mock.patch.object(self.watcher, "herald_notify", return_value=True) as herald, \
+                contextlib.redirect_stderr(io.StringIO()) as log:
+            self.watcher.check_stale_lanes(registry, NOW, notify=herald)
+            self.watcher.raise_defer_cap_alarm(SEAT, DELIVERY_RECORD, mid,
+                                              self.read(mid), 2, NOW,
+                                              offers=self.watcher.MAX_WAKE_OFFERS)
+        herald.assert_not_called()
+        self.assertIn(mid, log.getvalue())
+
+    def test_legacy_alarm_mail_does_not_count_toward_backlog(self):
+        human = "<human-mail@node.helm>"
+        alarm = self.deliver("<watcher-alarm@node.helm>", folder="new", seen=False)
+        alarm.write_text(alarm.read_text().replace("Subject: fixture",
+                                                   "Subject: [mailcortex-alarm] seat stalled"))
+        self.deliver(human, folder="new", seen=False)
+        self.assertEqual([mid for mid, _ in self.watcher.backlog_candidates(SEAT, self.mailbox)],
+                         [human])
 
 
 if __name__ == "__main__":

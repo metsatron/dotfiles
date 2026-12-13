@@ -242,7 +242,7 @@ class IdlePromptTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.decrypt(channel.ws.frames[-1])["text"], "normal result")
         self.server._handle_message.assert_awaited_once()
 
-    def client_wire(self, *, ack_mode=None):
+    def client_wire(self, *, ack_mode=None, result=False):
         import aiohttp
         import importlib.machinery
         watcher_path = Path(__file__).resolve().parents[5] / "all/.local/bin/mailcortex-seat-watcher"
@@ -262,6 +262,7 @@ class IdlePromptTests(unittest.IsolatedAsyncioTestCase):
             def __init__(inner):
                 inner.auth_socket = AuthSocket(); inner.server_socket = Socket()
                 inner.sent = []; inner.channel = None
+                inner.received = 0
             async def __aenter__(inner):
                 return inner
             async def __aexit__(inner, *args):
@@ -281,7 +282,13 @@ class IdlePromptTests(unittest.IsolatedAsyncioTestCase):
             async def receive(inner, timeout):
                 if ack_mode == "lost":
                     raise TimeoutError("fixture ACK loss")
-                frame = inner.server_socket.frames[0]
+                if inner.received:
+                    if not result:
+                        raise TimeoutError("fixture result unavailable")
+                    await test.entered.wait()
+                    await test.settle()
+                frame = inner.server_socket.frames[inner.received]
+                inner.received += 1
                 if ack_mode in {"request_id", "session_key"}:
                     # Re-encrypt an authentic but identity-mismatched ACK.
                     box = inner.channel._e2e
@@ -313,6 +320,18 @@ class IdlePromptTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(socket.sent[0]["session_key"], fixture.KEY.storage_key)
         self.assertIs(socket.sent[0]["mirror_to_telegram"], True)
         await self.entered.wait(); await self.settle()
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_production_watcher_verifies_result_on_the_admission_socket(self):
+        self.prepare()
+        watcher, socket, patch = self.client_wire(result=True)
+        idle = {"known": True, "busy": False, "session_key": fixture.KEY.storage_key}
+        with patch, mock.patch.object(seam, "main_busy_state", new=mock.AsyncMock(return_value=idle)):
+            completed = await watcher.DuctorAdapter()._deliver_idle(
+                {"url": "http://localhost:YOUR_PORT", "token": "YOUR_API_TOKEN"},
+                fixture.KEY.storage_key, "MailCortex delivery")
+        self.assertIs(completed, True)
+        self.assertEqual(socket.received, 2)
         self.assertEqual(len(self.calls), 1)
 
     async def test_production_client_negative_ack_is_safe_busy_retry(self):

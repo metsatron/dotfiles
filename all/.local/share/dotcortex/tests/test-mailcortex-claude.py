@@ -260,7 +260,9 @@ class ClaudeWakeTests(unittest.TestCase):
         wake = json.loads(a.runner.call_args.kwargs["input"])["text"]
         self.assertEqual(wake.encode("ascii"),
                          b"[mailcortex-wake] MailCortex: new mail is waiting in consorts/worker on fixture-host. "
-                         b"Open /inbox, read all pending mail, and handle it with your harness tools.")
+                         b"Open /inbox, read all pending mail, and handle it with your harness tools. "
+                         b"For each message, copy its Message-ID from /inbox and run "
+                         b"mailcortex receipt worker '<Message-ID>' handling_completed.")
         self.assertTrue(all(self.receipt(n)["wake_state"] == "injected" for n in range(3)))
         self.assertEqual(self.w.locked_scan(self.registry, self.adapter(), now=200), 0)
 
@@ -1020,19 +1022,9 @@ class ClaudeWakeTests(unittest.TestCase):
         cannot evade the bound."""
         self.mail(1)
         busy = self.adapter(status="busy")
-        sent = {"mail": [], "alert": []}
-
-        def mail_send(seat, record, mid, receipt, now):
-            sent["mail"].append(mid)
-            return True
-
-        def alert(label, event, fields):
-            sent["alert"].append(label)
-            return True
-
-        with mock.patch.object(self.w, "send_alarm_mail", side_effect=mail_send), \
-                mock.patch.object(self.w, "operator_wake_alert", side_effect=alert), \
-                contextlib.redirect_stderr(io.StringIO()):
+        with mock.patch.object(self.w.MAILCORTEX, "deliver") as deliver, \
+                mock.patch.object(self.w, "operator_wake_alert") as alert, \
+                contextlib.redirect_stderr(io.StringIO()) as log:
             self.w.locked_scan(self.registry, busy, now=30)   # coalesce
             self.w.locked_scan(self.registry, busy, now=40)   # busy refusal #1
             self.w.locked_scan(self.registry, busy, now=100)  # refusal #2
@@ -1044,9 +1036,9 @@ class ClaudeWakeTests(unittest.TestCase):
                              "the first offer is pinned, not refreshed by each refusal")
             idle = self.adapter()
             self.w.locked_scan(self.registry, idle, now=200)
-        self.assertEqual(sent["mail"], ["<m1@fixture.helm>"],
-                         "the stall alarm fires on the claude-ssh path once the bound is reached")
-        self.assertEqual(len(sent["alert"]), 1)
+        self.assertIn("id=<m1@fixture.helm>: wake undelivered for", log.getvalue())
+        deliver.assert_not_called()
+        alert.assert_not_called()
         self.assertIn("wake_alarm_at", self.receipt(1))
 
     def test_malformed_message_is_quarantined_and_valid_same_seat_continues(self):

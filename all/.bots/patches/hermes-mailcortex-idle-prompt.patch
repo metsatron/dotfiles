@@ -1,20 +1,21 @@
 diff --git a/gateway/platforms/api_server.py b/gateway/platforms/api_server.py
-index 6195403c90..c61d9df085 100644
 --- a/gateway/platforms/api_server.py
 +++ b/gateway/platforms/api_server.py
-@@ -1760,6 +1760,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
+@@ -1760,6 +1760,9 @@
              ("GET", "/v1/artifacts/download/{artifact_id}", self._handle_artifact_download),
              ("GET", "/v1/skills", self._handle_skills),
              ("GET", "/v1/toolsets", self._handle_toolsets),
 +            ("POST", "/api/gateway/idle-prompt/status", self._handle_gateway_idle_prompt_status),
 +            ("POST", "/api/gateway/idle-prompt", self._handle_gateway_idle_prompt),
++            ("POST", "/api/gateway/idle-prompt/completion", self._handle_gateway_idle_prompt_completion),
              ("GET", "/api/sessions", self._handle_list_sessions),
              ("POST", "/api/sessions", self._handle_create_session),
              ("GET", "/api/sessions/{session_id}", self._handle_get_session),
-@@ -3025,6 +3027,82 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
+@@ -3024,6 +3027,101 @@
+         payload["has_system_prompt"] = bool(session.get("system_prompt"))
          payload["has_model_config"] = bool(session.get("model_config"))
          return payload
- 
++
 +    _GATEWAY_IDLE_PROMPT_PROTOCOL = "hermes.gateway_idle_prompt.v1"
 +
 +    @classmethod
@@ -82,7 +83,7 @@ index 6195403c90..c61d9df085 100644
 +                session_key=session_key, request_id=request_id,
 +                status="invalid", http_status=400)
 +        runner = self.gateway_runner
-+        outcome = (await runner.admit_gateway_idle_prompt(session_key, body["text"])
++        outcome = (await runner.admit_gateway_idle_prompt(session_key, body["text"], request_id)
 +                   if runner is not None else "unavailable")
 +        http_status = {"accepted": 202, "busy": 409, "unavailable": 503}.get(outcome, 503)
 +        if outcome not in {"accepted", "busy", "unavailable"}:
@@ -91,14 +92,31 @@ index 6195403c90..c61d9df085 100644
 +            session_key=session_key, request_id=request_id,
 +            status=outcome, http_status=http_status)
 +
++    @_require_auth
++    async def _handle_gateway_idle_prompt_completion(self, request: "web.Request") -> "web.Response":
++        from gateway.mailcortex_completion import completed
++        from hermes_constants import get_routing_process_hermes_home
++
++        body, error = await self._read_json_body(request)
++        session_key = body.get("session_key")
++        request_id = body.get("request_id")
++        if (error is not None or set(body) != {"protocol", "request_id", "session_key"}
++                or body.get("protocol") != self._GATEWAY_IDLE_PROMPT_PROTOCOL
++                or not isinstance(request_id, str) or not re.fullmatch(r"[0-9a-f]{32}", request_id)
++                or not self._valid_gateway_session_key(session_key)):
++            return self._gateway_idle_prompt_response(
++                session_key=session_key, status="invalid", http_status=400)
++        done = await asyncio.to_thread(completed, get_routing_process_hermes_home(),
++                                       session_key, request_id)
++        return self._gateway_idle_prompt_response(
++            session_key=session_key, request_id=request_id, status="completed" if done else "unknown")
+ 
      @staticmethod
      def _message_response(message: Dict[str, Any]) -> Dict[str, Any]:
-         message = _project_client_message(message)
 diff --git a/gateway/platforms/base.py b/gateway/platforms/base.py
-index b403617076..f63e12084c 100644
 --- a/gateway/platforms/base.py
 +++ b/gateway/platforms/base.py
-@@ -1943,6 +1943,9 @@ class BasePlatformAdapter(ABC):
+@@ -1943,6 +1943,9 @@
          self._pending_text_batches: Dict[str, MessageEvent] = {}
          self._pending_text_batch_tasks: Dict[str, asyncio.Task] = {}
          self._session_tasks: Dict[str, asyncio.Task] = {}
@@ -108,7 +126,7 @@ index b403617076..f63e12084c 100644
          # Busy-text policy is a per-profile config decision the runner installs after construction
          # (``_wire_adapter_handlers``); a constructor-time process-env read would freeze the launch
          # profile's values into every profile's adapter under multiplexing (#116893). Defaults here
-@@ -3867,6 +3870,44 @@ class BasePlatformAdapter(ABC):
+@@ -3867,6 +3870,44 @@
      # ── Session task + guard ownership helpers: paired with the _session_tasks owner map so
      # reconciliation is deterministic across completion, /stop /new /reset, and stale-lock heal.
  
@@ -153,7 +171,7 @@ index b403617076..f63e12084c 100644
      def _release_session_guard(self, session_key: str, *, guard: Optional[asyncio.Event] = None) -> None:
          """Release the session guard; with ``guard`` given, only if the entry is still that exact
          Event (an old task's unwind must not clear the guard a reset-like command swapped in)."""
-@@ -4007,24 +4048,33 @@ class BasePlatformAdapter(ABC):
+@@ -4007,24 +4048,33 @@
          if self._drop_unresolved(event):
              return
          expected_session_key = str((event.metadata or {}).get("gateway_session_key") or "").strip()
@@ -205,7 +223,7 @@ index b403617076..f63e12084c 100644
  
      async def _handle_message_while_active(self, event: MessageEvent, session_key: str) -> None:
          """Route a message that arrived while ``session_key`` is busy: bypass
-@@ -4727,7 +4777,8 @@ class BasePlatformAdapter(ABC):
+@@ -4727,7 +4777,8 @@
          for state in self._text_debounce_store().values():
              state.cancel_timer()
          for bucket in (self._background_tasks, self._expected_cancelled_tasks, self._session_tasks,
@@ -216,10 +234,9 @@ index b403617076..f63e12084c 100644
              bucket.clear()
  
 diff --git a/gateway/run_inbound.py b/gateway/run_inbound.py
-index 626d7806ad..b440159226 100644
 --- a/gateway/run_inbound.py
 +++ b/gateway/run_inbound.py
-@@ -1842,6 +1842,85 @@ class GatewayInboundMixin:
+@@ -1842,6 +1842,89 @@
  
          clear_published_gateway_message_host(self)
  
@@ -279,7 +296,9 @@ index 626d7806ad..b440159226 100644
 +        entry, _source, adapter = target
 +        return "busy" if self._gateway_idle_prompt_busy(session_key, entry, adapter) else "idle"
 +
-+    async def admit_gateway_idle_prompt(self, session_key: str, content: str) -> str:
++    async def admit_gateway_idle_prompt(
++        self, session_key: str, content: str, request_id: str | None = None,
++    ) -> str:
 +        """Atomically claim an idle platform adapter and schedule its routed reply."""
 +        target = await self._gateway_idle_prompt_target(session_key)
 +        if target is None:
@@ -296,6 +315,8 @@ index 626d7806ad..b440159226 100644
 +                "gateway_session_strict": True,
 +            },
 +        )
++        if request_id is not None:
++            event.metadata["mailcortex_request_id"] = request_id
 +        # BasePlatformAdapter installs its per-session guard synchronously before
 +        # its first suspension when gateway_session_key is explicit. No other
 +        # gateway coroutine can enter between the busy decision and that claim.
@@ -305,11 +326,48 @@ index 626d7806ad..b440159226 100644
      def _schedule_plugin_message_injection(
          self, *, session_key: str, content: str, plugin_id: str
      ) -> bool:
+diff --git a/gateway/run_turn.py b/gateway/run_turn.py
+--- a/gateway/run_turn.py
++++ b/gateway/run_turn.py
+@@ -2208,6 +2208,8 @@
+                     **reply_expected_metadata(event.reply_expected), **diagnostic_metadata(event)},
+                 message_type=event.message_type,
+                 scheduled_heartbeat=bool(getattr(event, "_heartbeat_session_id", None)),
++                **({"mailcortex_request_id": event.metadata.get("mailcortex_request_id")}
++                   if event.internal and event.metadata and "mailcortex_request_id" in event.metadata else {}),
+             )
+             _turn_seconds = time.monotonic() - _turn_started_monotonic
+ 
+@@ -4235,6 +4237,7 @@
+         reply_expected: Optional[bool] = None,
+         scheduled_heartbeat: bool = False,
+         title_user_message: Optional[str] = None,
++        mailcortex_request_id: Optional[str] = None,
+     ) -> Dict[str, Any]:
+         """Run the agent; returns the full run_conversation result dict.
+ 
+@@ -4309,6 +4312,17 @@
+                 response["_notification_reply_muted"] = turn_ctx.mute_notification_reply
+             self._run_agent_evict_on_fallback(turn_ctx)
+ 
++            # This result belongs to the original input. The queue drain can
++            # return a different turn's result, so persist the proof before it.
++            if mailcortex_request_id and self._is_session_run_current(session_key, run_generation):
++                from gateway.mailcortex_completion import record_completion
++                from hermes_constants import get_routing_process_hermes_home
++                try:
++                    await asyncio.to_thread(record_completion, get_routing_process_hermes_home(),
++                                            session_key, mailcortex_request_id, response)
++                except Exception:
++                    logger.warning("Could not record MailCortex turn completion", exc_info=True)
++
+             # Interrupted OR queued message (/queue)?
+             result = turn_ctx.result_holder[0]
+             adapter = self._delivery_adapter_for(source)
 diff --git a/plugins/platforms/telegram/adapter.py b/plugins/platforms/telegram/adapter.py
-index 019fd69d1a..392c39de34 100644
 --- a/plugins/platforms/telegram/adapter.py
 +++ b/plugins/platforms/telegram/adapter.py
-@@ -6696,6 +6696,15 @@ class TelegramAdapter(BasePlatformAdapter):
+@@ -6696,6 +6696,15 @@
              prior_task.cancel()
          self._pending_photo_batch_tasks[batch_key] = asyncio.create_task(self._flush_photo_batch(batch_key))
  
@@ -325,3 +383,43 @@ index 019fd69d1a..392c39de34 100644
      async def _route_photo_event(self, msg, event: MessageEvent) -> None:
          """Album items debounce on media_group_id; singles go through the photo burst batcher."""
          if self._drop_unresolved(event):  # identity FIRST: the batch lane is derived from it
+diff --git a/gateway/mailcortex_completion.py b/gateway/mailcortex_completion.py
+new file mode 100644
+--- /dev/null
++++ b/gateway/mailcortex_completion.py
+@@ -0,0 +1,35 @@
++"""Durable completion evidence for authenticated MailCortex wake requests."""
++
++from contextlib import closing
++from pathlib import Path
++import sqlite3
++import time
++
++
++def record_completion(home, session_key, request_id, result):
++    if (not isinstance(result, dict) or result.get("completed") is not True
++            or any(result.get(key) for key in ("failed", "interrupted", "error"))):
++        return
++    directory = Path(home) / "mailcortex"
++    directory.mkdir(mode=0o700, exist_ok=True)
++    with closing(sqlite3.connect(directory / "completed.sqlite3")) as db, db:
++        db.execute("""CREATE TABLE IF NOT EXISTS completed_wakes (
++            session_key TEXT NOT NULL, request_id TEXT NOT NULL, completed_at REAL NOT NULL,
++            PRIMARY KEY (session_key, request_id))""")
++        now = time.time()
++        db.execute("DELETE FROM completed_wakes WHERE completed_at < ?", (now - 30 * 86400,))
++        db.execute("INSERT OR IGNORE INTO completed_wakes VALUES (?, ?, ?)",
++                   (session_key, request_id, now))
++
++
++def completed(home, session_key, request_id):
++    path = Path(home) / "mailcortex/completed.sqlite3"
++    if not path.is_file():
++        return False
++    try:
++        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
++            return db.execute(
++                "SELECT 1 FROM completed_wakes WHERE session_key = ? AND request_id = ?",
++                (session_key, request_id)).fetchone() is not None
++    except sqlite3.OperationalError:
++        return False

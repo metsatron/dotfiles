@@ -20,7 +20,43 @@ SOURCE_FILES = (
     "gateway/platforms/api_server.py",
     "gateway/platforms/base.py",
     "plugins/platforms/telegram/adapter.py",
+    "gateway/run_turn.py",
 )
+
+
+class HermesTurnCompletionTest(unittest.TestCase):
+    def test_exact_completed_turn_survives_reopen_and_rejects_other_turns(self):
+        source = os.environ.get("HERMES_AGENT_SOURCE")
+        if not source:
+            self.skipTest("set HERMES_AGENT_SOURCE to the reviewed Hermes checkout")
+        with tempfile.TemporaryDirectory() as directory:
+            site = Path(directory)
+            for relative in SOURCE_FILES:
+                destination = site / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(Path(source) / relative, destination)
+            applied = subprocess.run(["patch", "--batch", "--fuzz=0", "-d", directory,
+                                      "-p1", "-i", str(PATCH)], capture_output=True, text=True)
+            self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
+            from runpy import run_path
+            ledger = run_path(str(site / "gateway/mailcortex_completion.py"))
+            record = ledger["record_completion"]
+            completed = ledger["completed"]
+            request = "a" * 32
+            for result in ({"completed": False}, {"completed": True, "interrupted": True},
+                           {"completed": True, "failed": True}):
+                record(site, "seat-a", request, result)
+                self.assertFalse(completed(site, "seat-a", request))
+            record(site, "seat-a", request, {"completed": True, "final_response": "NO_REPLY"})
+            self.assertTrue(completed(site, "seat-a", request))
+            self.assertFalse(completed(site, "seat-b", request))
+            self.assertFalse(completed(site, "seat-a", "b" * 32))
+            turn_code = (site / "gateway/run_turn.py").read_text()
+            self.assertLess(turn_code.index("await asyncio.to_thread(record_completion,"),
+                            turn_code.index("pending_event, pending = await self._run_agent_drain_pending"))
+            api_code = (site / SOURCE_FILES[1]).read_text()
+            self.assertIn('@_require_auth\n    async def _handle_gateway_idle_prompt_completion',
+                          api_code)
 
 
 class FakeMessageEvent:
@@ -52,7 +88,7 @@ class HermesIdlePromptSeamTest(unittest.IsolatedAsyncioTestCase):
             raise AssertionError(applied.stdout + applied.stderr)
         compiled = subprocess.run(
             [sys.executable, "-m", "py_compile",
-             *(str(cls.site / relative) for relative in SOURCE_FILES)],
+             *(str(cls.site / relative) for relative in (*SOURCE_FILES, "gateway/mailcortex_completion.py"))],
             text=True, capture_output=True, check=False,
         )
         if compiled.returncode:

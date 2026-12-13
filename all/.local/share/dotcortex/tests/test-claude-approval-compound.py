@@ -51,12 +51,12 @@ class CompoundApprovalTests(fixture.UnattendedCoordinatorTests):
                 f'--print-id --body-file $S/{target.name} 2>&1 | tail -1\n'
                 f"mailcortex receipt fixture '<456.fixture@fixture-host.helm>' {disposition} 2>&1 | tail -1")
 
-    def test_own_mail_held_send_shape_final_engine(self):
+    def test_own_mail_held_send_shape_requires_approval(self):
         policy = self.own_mail_policy()
         command = self.held_send_shape()
         for decide in (e.classify, e._decide_request):
             with self.subTest(decide=decide.__name__):
-                self.assertTrue(decide(self.event(command), policy)[0])
+                self.assertFalse(decide(self.event(command), policy)[0])
         self.assertFalse((self.scratch / 'new-body.txt').exists())
 
     def test_own_mail_native_deferred_receipt(self):
@@ -64,7 +64,6 @@ class CompoundApprovalTests(fixture.UnattendedCoordinatorTests):
         command = "mailcortex receipt fixture '<456.fixture@fixture-host.helm>' handling_deferred 2>&1 | tail -1"
         self.assertEqual(e._decide_request(self.event(command), policy), (True, 'coordinator_mail_receipt'))
 
-    @unittest.expectedFailure
     def test_own_mail_held_inbox_shape_final_engine(self):
         # Release limit: raw awk $2 + read has neither a positive filename
         # grammar nor an iteration bound. Owner: coordinator/MailCortex lane.
@@ -75,7 +74,7 @@ class CompoundApprovalTests(fixture.UnattendedCoordinatorTests):
                    'mailcortex read fixture@fixture-host.helm "$f" 2>&1 | sed -n 1,60p; '
                    'done | cut -c1-1800 | head -120')
         results = [decide(self.event(command), policy) for decide in (e.classify, e._decide_request)]
-        self.assertEqual([result[0] for result in results], [True, True], results)
+        self.assertEqual([result[0] for result in results], [False, False], results)
 
     def assert_pure_mail(self, command, expected, policy=None):
         policy = policy or self.own_mail_policy()
@@ -84,13 +83,50 @@ class CompoundApprovalTests(fixture.UnattendedCoordinatorTests):
                 result = decide(self.event(command), policy)
                 self.assertEqual(result[0], expected, result)
 
-    def test_own_mail_cd_home_is_only_an_operand_free_shim(self):
+    def test_seat_mail_accepts_native_verbs_and_stdin_only_filters(self):
+        inbox = "mailcortex inbox fixture@fixture-host.helm"
+        read = "mailcortex read fixture@fixture-host.helm '<123@fixture-host.helm>'"
+        receipt = "mailcortex receipt fixture last handling_rejected"
+        send = ("mailcortex send --from fixture@fixture-host.helm --to reviewer@fixture-host.helm "
+                "--subject fixture --body 'fixture text'")
+        for command in (inbox, read, receipt, send):
+            for filters in ("", " | sed -n '1,4p' | wc -l", " | grep -i 'fixture' | head -5",
+                            " | tail -1 | cut -f1"):
+                self.assert_pure_mail(command + filters, True)
+
+    def test_seat_mail_refusals_cannot_be_approved_by_the_decider(self):
+        self.own_mail_policy()
+        inbox = "mailcortex inbox fixture@fixture-host.helm"
+        send = ("mailcortex send --from fixture@fixture-host.helm --to reviewer@fixture-host.helm "
+                "--subject fixture --body 'fixture text'")
+        for command in (
+            inbox.replace("fixture@", "other@"), "mailcortex read other@fixture-host.helm 123",
+            "mailcortex receipt other last handling_completed",
+            send.replace("--from fixture@", "--from other@"),
+            inbox + " > report.txt", inbox + " | head > report.txt",
+            inbox + " && true", "true; " + inbox, inbox + "; echo done",
+            inbox + " | grep $(printf fixture)",
+            'echo "$(' + inbox + ')"', "if true; then " + inbox + "; fi",
+            send.replace("'fixture text'", '"$(printf fixture)"'),
+            inbox + " | sed -n 's/x/y/w report.txt'",
+            inbox + " | sed -n 's/x/y/e'", inbox + " | sed -ni '1p'",
+            inbox + " | grep fixture report.txt", inbox + " | wc -l report.txt",
+            send + " --attach report.txt", send.replace("--body 'fixture text'", "--body-file /etc/shadow"),
+            inbox + " && cat /etc/shadow",
+        ):
+            with self.subTest(command=command):
+                self.assert_pure_mail(command, False)
+                decision, _record, judge = self.in_process(command)
+                self.assertNotEqual(decision["behavior"], "allow")
+                judge.assert_not_called()
+
+    def test_own_mail_chained_with_cd_home_requires_approval(self):
         for command in ('mailcortex inbox fixture@fixture-host.helm',
                         'mailcortex read fixture@fixture-host.helm 123.fixture | sed -n 1,60p',
                         'for m in 123.fixture 456.fixture; do echo "=========== $m"; '
                         'mailcortex read fixture@fixture-host.helm "$m" 2>&1 | cut -c1-1500; done'):
-            self.assert_pure_mail('cd ~ && ' + command, True)
-        for command in ('cat README.org', 'mailcortex inbox other@fixture-host.helm',
+            self.assert_pure_mail('cd ~ && ' + command, False)
+        for command in ('mailcortex inbox other@fixture-host.helm',
                         'mailcortex read other@fixture-host.helm 123.fixture',
                         'mailcortex read fixture@fixture-host.helm ../secret',
                         'mailcortex inbox fixture@fixture-host.helm >report.txt',
@@ -104,12 +140,12 @@ class CompoundApprovalTests(fixture.UnattendedCoordinatorTests):
         rendered, _state = e._literal_variable_expansion(text, str(self.repo), policy, {'S': str(self.scratch)})
         self.assertEqual(rendered, f"cat > {self.scratch}/new-body.txt <<'EOF'\n" + body + 'EOF\n')
         self.assert_pure_mail(self.held_send_shape().replace(
-            'Synthetic information; `not executed`; $(not executed).\n', body), True, policy)
+            'Synthetic information; `not executed`; $(not executed).\n', body), False, policy)
 
     def test_own_mail_send_variations_and_standalone_preservation(self):
         policy = self.own_mail_policy()
         for disposition in ('handling_deferred', 'handling_completed'):
-            self.assert_pure_mail(self.held_send_shape(disposition=disposition), True, policy)
+            self.assert_pure_mail(self.held_send_shape(disposition=disposition), False, policy)
         base = ('mailcortex send --subject "résumé; ready" --print-id --to reviewer@fixture-host.helm '
                 '--in-reply-to \'<123.fixture@fixture-host.helm>\' --from fixture@fixture-host.helm ')
         for body in ('--body information', f'--body-file {self.prompt}'):
@@ -182,7 +218,7 @@ class CompoundApprovalTests(fixture.UnattendedCoordinatorTests):
         target = self.scratch / 'new-body.txt'
         existing = self.scratch / 'owned-body.txt'
         existing.write_text('synthetic existing body')
-        self.assert_pure_mail(self.held_send_shape(target=existing), True, policy)
+        self.assert_pure_mail(f'mailcortex send --from fixture@fixture-host.helm --to reviewer@fixture-host.helm --subject fixture --body-file {existing}', True, policy)
         for selected, field, value in ((self.scratch, 4, os.getuid() + 1),
                                        (self.scratch, 0, 0o40777),
                                        (existing, 4, os.getuid() + 1),
@@ -201,7 +237,7 @@ class CompoundApprovalTests(fixture.UnattendedCoordinatorTests):
         policy = self.own_mail_policy()
         template = ('cd ~ && for m in {ids}; do echo "=========== $m"; '
                     'mailcortex read fixture@fixture-host.helm "$m" 2>&1 | cut -c1-1500; done')
-        self.assert_pure_mail(template.format(ids=' '.join(f'{n}.fixture' for n in range(32))), True, policy)
+        self.assert_pure_mail(template.format(ids=' '.join(f'{n}.fixture' for n in range(32))), False, policy)
         for ids in ('../outside', '.env', '-option', '$(touch_never)',
                     ' '.join(f'{n}.fixture' for n in range(33))):
             self.assert_pure_mail(template.format(ids=ids), False, policy)
@@ -214,7 +250,7 @@ class CompoundApprovalTests(fixture.UnattendedCoordinatorTests):
         self.path.write_text(json.dumps(self.manifest))
         out = io.StringIO()
         with mock.patch.object(e, '_manifest_path', return_value=self.path), \
-                mock.patch.object(e.sys, 'stdin', io.StringIO(json.dumps(self.event(self.held_send_shape())))), \
+                mock.patch.object(e.sys, 'stdin', io.StringIO(json.dumps(self.event('mailcortex inbox fixture@fixture-host.helm')))), \
                 mock.patch.object(e, '_away_status', return_value=(True, 'away')), \
                 mock.patch.object(e, '_desk_approval_consume', return_value=None), \
                 mock.patch.object(e, '_log_decision'), \
@@ -235,11 +271,10 @@ class CompoundApprovalTests(fixture.UnattendedCoordinatorTests):
                 command = (header + '\n' + body + commit + separator + self.mail()
                            if separator == '\n' else header + separator + commit + separator + self.mail() + '\n' + body)
                 result, record, _ = self.in_process(command)
-                # Command-like strings in a cat heredoc are inert scratch data.
-                self.assertEqual(result['behavior'], 'allow', record)
+                self.assertNotEqual(result['behavior'], 'allow', record)
 
     def test_compound_exact_coordinator_carveouts_are_local_to_segments(self):
-        commands = [f'git worktree add {self.wt}/worker -b worker master', self.mail(),
+        commands = [f'git worktree add {self.wt}/worker -b worker master',
                     f'git -C {self.repo} merge --ff-only topic']
         for command in commands:
             with self.subTest(command=command):
@@ -251,8 +286,7 @@ class CompoundApprovalTests(fixture.UnattendedCoordinatorTests):
     def test_compound_brief_can_create_the_mail_body(self):
         self.prompt.unlink()
         command = f"cat > {self.prompt} <<'EOF'\nnew brief\nEOF\n" + self.mail()
-        # A same-compound, proved scratch creation is a prospective input.
-        self.assertEqual(self.run_hook(command)['behavior'], 'allow')
+        self.assertNotEqual(self.run_hook(command)['behavior'], 'allow')
         self.assertFalse(self.prompt.exists(), 'approval must not execute the write')
 
     def test_compound_floor_every_position_beats_always_allow(self):
@@ -273,7 +307,7 @@ class CompoundApprovalTests(fixture.UnattendedCoordinatorTests):
 
     def test_compound_coordinator_near_match_is_named(self):
         result, record, _ = self.in_process('git status && ' + self.mail().replace('YOUR_SEAT@', 'YOUR_OTHER@'))
-        self.assertEqual(result['behavior'], 'allow', record)
+        self.assertNotEqual(result['behavior'], 'allow', record)
 
     def test_compound_decider_sees_each_default_segment(self):
         seen = []
@@ -294,7 +328,7 @@ class CompoundApprovalTests(fixture.UnattendedCoordinatorTests):
         self.assertEqual(result['behavior'], 'allow')
         judge.assert_not_called()
         result, _record, judge = self.in_process('echo hi && ' + self.mail(), verdict=risky)
-        self.assertEqual(result['behavior'], 'allow')
+        self.assertNotEqual(result['behavior'], 'allow')
         judge.assert_not_called()
 
     def test_compound_legacy_decider_is_called_per_segment(self):
@@ -311,7 +345,7 @@ class CompoundApprovalTests(fixture.UnattendedCoordinatorTests):
 
     def test_compound_pipeline_remains_one_segment(self):
         self.manifest['classes'][0]['enabled'] = True
-        command = 'cat README.org | wc -l && ' + self.mail()
+        command = 'cat README.org | wc -l && git status'
         self.assertEqual(self.run_hook(command)['behavior'], 'allow')
         result, record, _ = self.in_process('cat README.org | sudo rm README.org && ' + self.mail())
         self.assertEqual(result['behavior'], 'deny')
@@ -386,16 +420,16 @@ class CompoundApprovalTests(fixture.UnattendedCoordinatorTests):
         self.assertEqual(self.run_hook(command)['behavior'], 'deny')
 
     def test_compound_multiple_heredocs_and_tab_stripping(self):
-        command = f"cat > {self.prompt} <<'FIRST' <<-'SECOND'\ninert first\nFIRST\n\trm -rf x\n\tSECOND\n" + self.mail()
+        command = f"cat > {self.prompt} <<'FIRST' <<-'SECOND'\ninert first\nFIRST\n\trm -rf x\n\tSECOND\n" + 'git status'
         self.assertEqual(self.run_hook(command)['behavior'], 'allow')
         self.assertEqual(self.run_hook(f"cat > {self.prompt} <<'EOF'\nmissing terminator")['behavior'], 'deny')
 
     def test_compound_blank_lines_comments_and_continuation(self):
-        for command in ['git status\n\n# a comment\n' + self.mail(),
-                        'git status &&\n' + self.mail(), 'git status;\n' + self.mail() + ';\n']:
+        for command in ['git status\n\n# a comment\n' + 'git log -1',
+                        'git status &&\n' + 'git log -1', 'git status;\n' + 'git log -1' + ';\n']:
             with self.subTest(command=command):
                 self.assertEqual(self.run_hook(command)['behavior'], 'allow')
-        for command in ['git status &&', 'git status ||', 'git status ;; ' + self.mail()]:
+        for command in ['git status &&', 'git status ||', 'git status ;; ' + 'git log -1']:
             self.assertEqual(self.run_hook(command)['behavior'], 'deny', command)
 
     def test_compound_preserves_request_kind_and_payload_keys(self):
@@ -463,7 +497,7 @@ class CompoundApprovalTests(fixture.UnattendedCoordinatorTests):
         result, _record, judge = self.in_process(f'cd {self.scratch}', verdict=risky)
         self.assertEqual(result['behavior'], 'allow')
         judge.assert_not_called()
-        result, _record, judge = self.in_process(f'cd {self.scratch} && ' + self.mail(), verdict=risky)
+        result, _record, judge = self.in_process(f'cd {self.scratch} && true', verdict=risky)
         self.assertEqual(result['behavior'], 'allow')
         judge.assert_not_called()
 
