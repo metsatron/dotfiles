@@ -1,0 +1,76 @@
+--- a/nanobot/config/schema.py
++++ b/nanobot/config/schema.py
+@@ -206,6 +206,11 @@
+     extra_query: dict[str, str] | None = None  # Extra query params (e.g. api-version for Azure-style gateways)
+     proxy: str | None = None  # Explicit HTTP proxy; image downloads trust its DNS and egress
+     thinking_style: str | None = None  # Thinking/reasoning style for custom providers
++    # Optional image-capable model id on the same provider. When the primary
++    # model rejects a request that carries image content with a non-transient
++    # error, the retry layer reruns that request once with this model before
++    # falling back to the text-only strip path.
++    vision_model: str | None = None
+ 
+     # Valid values mirror the keys of _THINKING_STYLE_MAP in
+     # nanobot/providers/openai_compat_provider.py. Kept duplicated here to
+--- a/nanobot/providers/factory.py
++++ b/nanobot/providers/factory.py
+@@ -239,6 +239,7 @@
+             api_type=p.api_type if p and provider_name == "openai" else "auto",
+             extra_query=p.extra_query if p else None,
+             proxy=p.proxy if p else None,
++            vision_model=p.vision_model if p else None,
+             provider_name=provider_name,
+         )
+ 
+--- a/nanobot/providers/openai_compat_provider.py
++++ b/nanobot/providers/openai_compat_provider.py
+@@ -526,10 +526,14 @@
+         api_type: str = "auto",
+         extra_query: dict[str, str] | None = None,
+         proxy: str | None = None,
++        vision_model: str | None = None,
+         provider_name: str = "openai",
+     ):
+         super().__init__(api_key, api_base, provider_name=provider_name)
+         self.default_model = default_model
++        # Image-capable model for the base retry hook; None disables the
++        # vision reroute and keeps the legacy strip-only behaviour.
++        self.vision_model = vision_model or None
+         self.extra_headers = extra_headers or {}
+         self._spec = spec
+         self._extra_body = dict(extra_body or {})
+--- a/nanobot/providers/base.py
++++ b/nanobot/providers/base.py
+@@ -1808,6 +1808,32 @@
+                 identical_error_count = 1 if error_key else 0
+ 
+             if not self.is_transient_response(response):
++                # A provider whose primary model is text-only rejects image
++                # content with a non-transient error. If the config names an
++                # image-capable model on the same provider, rerun the request
++                # once with it (images intact) before the strip path degrades
++                # the turn to text-only placeholders.
++                vision_model = getattr(self, "vision_model", None)
++                if (vision_model
++                        and kw.get("model") != vision_model
++                        and self._contains_image_content(kw["messages"])):
++                    logger.warning(
++                        "Non-transient LLM error with image content, "
++                        "retrying with vision model {}",
++                        vision_model,
++                    )
++                    vision_kw = dict(kw)
++                    vision_kw["model"] = vision_model
++                    vision_result = await call(**vision_kw)
++                    if vision_result.finish_reason != "error":
++                        await _finish_retry_status("recovered", vision_result)
++                        return vision_result
++                    logger.warning(
++                        "Vision model {} failed with image content, "
++                        "falling back to text-only strip: {}",
++                        vision_model,
++                        (vision_result.content or "")[:200].lower(),
++                    )
+                 stripped = self._strip_image_content(kw["messages"])
+                 provider_context = kw.get("provider_context")
+                 stripped_context: ProviderCallContext | None = None

@@ -2821,6 +2821,7 @@ patches = [Path(os.environ.get(key, str(patch_root / name))).expanduser() for ke
     ("NANOBOT_MISTRAL_PATCH", "nanobot-mistral-compat.patch"),
     ("NANOBOT_MODEL_PICKER_PATCH", "nanobot-model-picker.patch"),
     ("NANOBOT_REPLY_SUPPRESSION_PATCH", "nanobot-reply-suppression.patch"),
+    ("NANOBOT_VISION_PATCH", "nanobot-vision-retry.patch"),
 )]
 seam = Path(os.environ.get("NANOBOT_SEARCH_ISOLATION", str(patch_root / "nanobot-search-isolation.py"))).expanduser()
 stamp = venv / ".dotcortex-runtime-patches.sha256"
@@ -3762,3 +3763,221 @@ if __name__=='__main__':
     unittest.main()
 #+END_SRC
 
+
+* Nanobot vision model retry
+
+A provider whose primary model is text-only rejects image content with a
+non-transient error, and the legacy retry answer stripped the images and
+re-asked the same blind model. Providers can now declare an image-capable
+=visionModel= on the same credentials. The retry layer reruns the failed
+request once with that model, images intact, before the text-only strip
+path degrades the turn. The strip path stays as the last resort with its
+honest marker; a provider without =visionModel= keeps the legacy behaviour
+byte-for-byte.
+
+#+BEGIN_SRC diff :tangle all/.bots/patches/nanobot-vision-retry.patch :comments no
+--- a/nanobot/config/schema.py
++++ b/nanobot/config/schema.py
+@@ -206,6 +206,11 @@
+     extra_query: dict[str, str] | None = None  # Extra query params (e.g. api-version for Azure-style gateways)
+     proxy: str | None = None  # Explicit HTTP proxy; image downloads trust its DNS and egress
+     thinking_style: str | None = None  # Thinking/reasoning style for custom providers
++    # Optional image-capable model id on the same provider. When the primary
++    # model rejects a request that carries image content with a non-transient
++    # error, the retry layer reruns that request once with this model before
++    # falling back to the text-only strip path.
++    vision_model: str | None = None
+ 
+     # Valid values mirror the keys of _THINKING_STYLE_MAP in
+     # nanobot/providers/openai_compat_provider.py. Kept duplicated here to
+--- a/nanobot/providers/factory.py
++++ b/nanobot/providers/factory.py
+@@ -239,6 +239,7 @@
+             api_type=p.api_type if p and provider_name == "openai" else "auto",
+             extra_query=p.extra_query if p else None,
+             proxy=p.proxy if p else None,
++            vision_model=p.vision_model if p else None,
+             provider_name=provider_name,
+         )
+ 
+--- a/nanobot/providers/openai_compat_provider.py
++++ b/nanobot/providers/openai_compat_provider.py
+@@ -526,10 +526,14 @@
+         api_type: str = "auto",
+         extra_query: dict[str, str] | None = None,
+         proxy: str | None = None,
++        vision_model: str | None = None,
+         provider_name: str = "openai",
+     ):
+         super().__init__(api_key, api_base, provider_name=provider_name)
+         self.default_model = default_model
++        # Image-capable model for the base retry hook; None disables the
++        # vision reroute and keeps the legacy strip-only behaviour.
++        self.vision_model = vision_model or None
+         self.extra_headers = extra_headers or {}
+         self._spec = spec
+         self._extra_body = dict(extra_body or {})
+--- a/nanobot/providers/base.py
++++ b/nanobot/providers/base.py
+@@ -1808,6 +1808,32 @@
+                 identical_error_count = 1 if error_key else 0
+ 
+             if not self.is_transient_response(response):
++                # A provider whose primary model is text-only rejects image
++                # content with a non-transient error. If the config names an
++                # image-capable model on the same provider, rerun the request
++                # once with it (images intact) before the strip path degrades
++                # the turn to text-only placeholders.
++                vision_model = getattr(self, "vision_model", None)
++                if (vision_model
++                        and kw.get("model") != vision_model
++                        and self._contains_image_content(kw["messages"])):
++                    logger.warning(
++                        "Non-transient LLM error with image content, "
++                        "retrying with vision model {}",
++                        vision_model,
++                    )
++                    vision_kw = dict(kw)
++                    vision_kw["model"] = vision_model
++                    vision_result = await call(**vision_kw)
++                    if vision_result.finish_reason != "error":
++                        await _finish_retry_status("recovered", vision_result)
++                        return vision_result
++                    logger.warning(
++                        "Vision model {} failed with image content, "
++                        "falling back to text-only strip: {}",
++                        vision_model,
++                        (vision_result.content or "")[:200].lower(),
++                    )
+                 stripped = self._strip_image_content(kw["messages"])
+                 provider_context = kw.get("provider_context")
+                 stripped_context: ProviderCallContext | None = None
+#+END_SRC
+
+The offline regression covers the reroute itself: vision retry fires with
+images intact, the strip path stays unchanged for providers without a
+vision model, a failing vision model falls through to the strip path, an
+already-vision request does not reroute, and image-free requests never
+reroute. The schema and factory checks pin the camelCase spelling and the
+threading into =OpenAICompatProvider=.
+
+#+BEGIN_SRC python :tangle all/.local/share/dotcortex/tests/test-nanobot-vision-retry.py :comments no
+"""Offline regressions for the vision model reroute in the retry layer."""
+import asyncio
+import unittest
+
+from nanobot.config.schema import ProviderConfig
+from nanobot.providers.base import LLMProvider, LLMResponse
+
+
+class StubProvider(LLMProvider):
+    def __init__(self, vision_model, script):
+        self.vision_model = vision_model
+        self.script = script
+        self.calls = []
+
+    async def _call(self, **kw):
+        self.calls.append(kw.get("model"))
+        return self.script.pop(0)
+
+    def is_transient_response(self, response):
+        return False
+
+    async def chat(self, *args, **kwargs):
+        raise NotImplementedError
+
+    def get_default_model(self):
+        return "stub"
+
+
+def err():
+    return LLMResponse(content="upstream 400 invalid_request", finish_reason="error")
+
+
+def ok(content):
+    return LLMResponse(content=content, finish_reason="stop")
+
+
+def img_messages():
+    # Fresh list per test: the strip path mutates the original messages by
+    # design, so a shared fixture would leak state between cases.
+    return [{"role": "user", "content": [
+        {"type": "text", "text": "what is this?"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+    ]}]
+
+
+async def run(provider, messages, model=None):
+    return await provider._run_with_retry(
+        provider._call,
+        dict(messages=messages, model=model),
+        messages,
+        retry_mode="standard",
+        on_retry_wait=None,
+        on_retry_exhausted=None,
+        on_retry_status=None,
+    )
+
+
+class VisionRetryTests(unittest.TestCase):
+    def run_async(self, coro):
+        return asyncio.run(coro)
+
+    def test_vision_reroute_answers_with_images_intact(self):
+        msgs = img_messages()
+        provider = StubProvider("vision-x", [err(), ok("seen by vision")])
+        result = self.run_async(run(provider, msgs, model="text-only-m"))
+        self.assertEqual(result.finish_reason, "stop")
+        self.assertEqual(result.content, "seen by vision")
+        self.assertEqual(provider.calls, ["text-only-m", "vision-x"])
+        self.assertEqual(msgs[0]["content"][1]["type"], "image_url")
+
+    def test_no_vision_model_keeps_legacy_strip_path(self):
+        msgs = img_messages()
+        provider = StubProvider(None, [err(), ok("stripped retry")])
+        result = self.run_async(run(provider, msgs, model="text-only-m"))
+        self.assertEqual(result.content, "stripped retry")
+        self.assertEqual(provider.calls, ["text-only-m", "text-only-m"])
+        self.assertNotEqual(msgs[0]["content"][1]["type"], "image_url")
+
+    def test_failing_vision_model_falls_through_to_strip(self):
+        msgs = img_messages()
+        provider = StubProvider("vision-x", [err(), err(), ok("stripped retry")])
+        result = self.run_async(run(provider, msgs, model="text-only-m"))
+        self.assertEqual(result.content, "stripped retry")
+        self.assertEqual(provider.calls, ["text-only-m", "vision-x", "text-only-m"])
+
+    def test_already_vision_request_does_not_reroute(self):
+        msgs = img_messages()
+        provider = StubProvider("vision-x", [err(), ok("stripped retry")])
+        result = self.run_async(run(provider, msgs, model="vision-x"))
+        self.assertEqual(result.content, "stripped retry")
+        self.assertEqual(provider.calls, ["vision-x", "vision-x"])
+
+    def test_image_free_request_never_reroutes(self):
+        provider = StubProvider("vision-x", [err()])
+        result = self.run_async(
+            run(provider, [{"role": "user", "content": "plain"}], model="text-only-m"))
+        self.assertEqual(result.finish_reason, "error")
+        self.assertEqual(provider.calls, ["text-only-m"])
+
+    def test_schema_accepts_camel_case_vision_model(self):
+        config = ProviderConfig.model_validate({"visionModel": "deepseek-v4.1-flash"})
+        self.assertEqual(config.vision_model, "deepseek-v4.1-flash")
+        self.assertIsNone(ProviderConfig.model_validate({}).vision_model)
+
+    def test_factory_threads_vision_model_into_compat_provider(self):
+        import inspect
+        from nanobot.providers.factory import _make_provider_core
+        source = inspect.getsource(_make_provider_core)
+        self.assertIn("vision_model=p.vision_model if p else None", source)
+        from nanobot.providers.openai_compat_provider import OpenAICompatProvider
+        provider = OpenAICompatProvider(api_key="k", default_model="m", vision_model="vm")
+        self.assertEqual(provider.vision_model, "vm")
+        self.assertIsNone(
+            OpenAICompatProvider(api_key="k", default_model="m").vision_model)
+
+
+if __name__ == "__main__":
+    unittest.main()
+#+END_SRC
