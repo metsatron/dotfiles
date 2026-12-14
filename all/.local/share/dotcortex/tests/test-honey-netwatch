@@ -1,0 +1,66 @@
+#!/bin/sh
+set -eu
+src=$(cd "$(dirname "$0")/../honey-netwatch" && pwd)
+t=$(mktemp -d)
+trap 'rm -rf "$t"' EXIT
+mkdir -p "$t/bin" "$t/sys/class/net/eth0/device" "$t/drv/atlantic"
+ln -s "$t/drv/atlantic" "$t/sys/class/net/eth0/device/driver"
+fake() { printf '#!/bin/sh\n%s\n' "$2" >"$t/bin/$1"; chmod +x "$t/bin/$1"; }
+fake ip 'case "$*" in *"route show"*) echo "default via gateway.test dev eth0";; "neigh show"*) cat "$T/neigh";; "neigh del"*) :;; *) echo "ip $*" >>"$T/acts";; esac'
+fake ping 'exit $(cat "$T/ping")'
+fake dmesg 'cat "$T/kmsg"'
+fake modinfo 'exit 0'
+fake rmmod 'echo "rmmod $*" >>"$T/acts"'
+fake modprobe 'echo "modprobe $*" >>"$T/acts"'
+fake nmcli 'case "$*" in *"device show"*) echo "Wired connection 2";; *) echo "nmcli $*" >>"$T/acts";; esac'
+echo boot-a >"$t/boot_id"
+printf '[    1.000000] first line\n' >"$t/kmsg"
+clock=1000
+run() {
+    clock=$((clock + ${2:-60})); echo "$clock.5 0" >"$t/uptime"
+    T=$t NW_PATH="$t/bin:/usr/bin:/bin" NW_CONF="$t/none" NW_STATE="$t/state" NW_LOG="$t/log" \
+        NW_KLOG="$t/klog" NW_BOOT_ID="$t/boot_id" NW_UPTIME="$t/uptime" NW_SYS="$t/sys" \
+        NW_PAUSE=0 NW_SAFE=0 NW_ACT="$1" sh "$src/honey-netwatch"
+}
+fail() { echo "FAIL: $*" >&2; cat "$t/log" >&2; exit 1; }
+up() { echo 0 >"$t/ping"; echo "gateway.test lladdr aa REACHABLE" >"$t/neigh"; }
+down() { echo 1 >"$t/ping"; echo "gateway.test  FAILED" >"$t/neigh"; }
+minutes() { n=0; while [ $n -lt "$1" ]; do run "$2"; n=$((n+1)); done; }
+: >"$t/acts"
+
+up; run 1
+[ ! -s "$t/acts" ] || fail "acted on a healthy network"
+printf '[    2.000000] second line\n' >>"$t/kmsg"; run 1
+[ "$(wc -l <"$t/klog/boot-current.log")" = 2 ] || fail "kernel log not appended once each"
+[ "$(stat -c %a "$t/klog/boot-current.log")" = 640 ] || fail "kernel log is readable by others"
+: >"$t/kmsg"; run 1
+[ "$(wc -l <"$t/klog/boot-current.log")" = 2 ] || fail "kernel log lost after the ring emptied"
+
+down; echo "gateway.test lladdr aa REACHABLE" >"$t/neigh"; minutes 12 1
+[ ! -s "$t/acts" ] || fail "acted although the router answers at hardware level"
+down; echo 2 >"$t/ping"; minutes 12 1
+[ ! -s "$t/acts" ] || fail "acted on probe errors"
+
+down; minutes 5 1
+[ ! -s "$t/acts" ] || fail "acted before five minutes of silence"
+run 1; sleep 1
+grep -q '^ip link set eth0 down' "$t/acts" && grep -q '^ip link set eth0 up' "$t/acts" || fail "no restart at 5"
+grep -q '^nmcli connection up id Wired connection 2 ifname eth0' "$t/acts" || fail "wrong profile"
+! grep -q rmmod "$t/acts" || fail "reloaded too early"
+minutes 5 1; sleep 1
+grep -q '^rmmod atlantic' "$t/acts" && grep -q '^modprobe atlantic' "$t/acts" || fail "no reload at 10"
+lines=$(wc -l <"$t/acts"); minutes 15 1
+[ "$(wc -l <"$t/acts")" = "$lines" ] || fail "acted again inside the quiet period"
+! grep -q 'device connect' "$t/acts" || fail "used device connect"
+
+up; run 1; : >"$t/acts"; down
+minutes 4 1; run 1 600; minutes 3 1
+[ ! -s "$t/acts" ] || fail "separate outages added up"
+
+up; run 1; down; minutes 12 0
+[ ! -s "$t/acts" ] || fail "observe mode acted"
+grep -q 'observe only: would reload' "$t/log" || fail "observe mode silent"
+
+echo boot-b >"$t/boot_id"; up; run 0
+ls "$t"/klog/previous-*.log >/dev/null 2>&1 || fail "previous boot log not kept"
+echo PASS

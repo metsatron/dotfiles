@@ -1,0 +1,265 @@
+#+TITLE: honey-netwatch: keep Honey's kernel log and revive a stalled network
+#+DESCRIPTION: A root cron on Honey keeps the kernel log across boots and, after five silent minutes, restarts the wired link; after ten it reloads the driver. Installed observe-only; arming needs the operator's word.
+#+AUTHOR: Auryn (draft), Honey Badger (review and umask), for Mètsàtron's DotCortex
+#+LANGUAGE: en
+#+PROPERTY: header-args :mkdirp yes :results silent
+
+* Why
+On 2026-12-13 the Beelink (Honey) stopped receiving anything from 04:29 while the OS kept running and the link stayed up, until it was power-cycled at 10:25. The network card is an Aquantia AQC113 (=atlantic=). No kernel log survived the reboot. Operator ruling R-0229 approved two things only: keep the kernel log, and restart the network when the router stays silent for five minutes. It never reboots the machine.
+
+* Behaviour
+Cron runs the script every minute as root.
+
+- New kernel messages are appended to =/var/log/honey-kernel/boot-current.log= and flushed with its folder. After a reboot the previous boot's log is kept (the last ten); a log over 20 MB is rolled.
+- A minute counts as silent only if the gateway and an outside address give no reply on =eth0= *and* the gateway does not answer at the hardware (neighbour) level. A probe that errors counts as unknown, not silent.
+- Silence is measured in real time. A gap of more than 150 seconds between checks, or any healthy or unknown check, starts again.
+- After 5 minutes the link is restarted; after 10 the driver is reloaded. Both repeat every 30 minutes while the silence lasts.
+- Before touching anything, a detached safety process is started that reloads the driver and raises the link a minute later, whatever happens to the script. NetworkManager is only ever asked to bring up the profile that was working.
+- =NW_ACT=0= (the installed default) only logs what it would do.
+
+* Watchdog
+#+BEGIN_SRC sh :tangle all/.local/share/dotcortex/honey-netwatch/honey-netwatch :shebang "#!/bin/sh"
+set -u
+PATH=${NW_PATH:-/usr/sbin:/usr/bin:/sbin:/bin}
+export PATH
+# Kernel logs and state are for root only.
+umask 027
+CONF=${NW_CONF:-/etc/default/honey-netwatch}
+[ -r "$CONF" ] && . "$CONF"
+STATE=${NW_STATE:-/var/lib/honey-netwatch}
+LOG=${NW_LOG:-/var/log/honey-netwatch.log}
+KLOG=${NW_KLOG:-/var/log/honey-kernel}
+BOOT_ID=${NW_BOOT_ID:-/proc/sys/kernel/random/boot_id}
+UPTIME=${NW_UPTIME:-/proc/uptime}
+IFACE=${NW_IFACE:-eth0}
+OUTSIDE=${NW_OUTSIDE:-1.1.1.1}
+ACT=${NW_ACT:-0}
+
+mkdir -p "$STATE" "$KLOG" || exit 1
+exec 9>"$STATE/lock"
+flock -n 9 || exit 0
+
+# Logging must never decide whether a restore command runs.
+say() { { echo "$(date '+%F %T') $*" >>"$LOG"; } 2>/dev/null || :; }
+now=$(cut -d. -f1 "$UPTIME")
+
+boot=$(cat "$BOOT_ID")
+if [ -f "$STATE/boot" ] && [ "$(cat "$STATE/boot")" != "$boot" ]; then
+    if [ -f "$KLOG/boot-current.log" ]; then
+        mv "$KLOG/boot-current.log" "$KLOG/previous-$(date '+%Y%m%d-%H%M%S').log"
+    fi
+    ls -1t "$KLOG"/previous-*.log 2>/dev/null | tail -n +11 | xargs -r rm -f
+    rm -f "$STATE/kts" "$STATE/silent"
+fi
+echo "$boot" >"$STATE/boot"
+
+since=$(cat "$STATE/kts" 2>/dev/null || echo -1)
+if dmesg >"$STATE/dmesg" 2>/dev/null; then
+    awk -v since="$since" '{ t=$0; sub(/^\[ */, "", t); sub(/\].*/, "", t); if (t + 0 > since + 0) print }' \
+        "$STATE/dmesg" >"$STATE/new"
+    if [ -s "$STATE/new" ]; then
+        [ "$(cat "$KLOG/boot-current.log" 2>/dev/null | wc -c)" -lt 20000000 ] ||
+            mv "$KLOG/boot-current.log" "$KLOG/previous-$(date '+%Y%m%d-%H%M%S').log"
+        if cat "$STATE/new" >>"$KLOG/boot-current.log" && sync "$KLOG/boot-current.log" "$KLOG"; then
+            tail -n 1 "$STATE/new" | sed 's/^\[ *//; s/\].*//' >"$STATE/kts"
+        else
+            say "could not save the kernel log"
+        fi
+    fi
+fi
+
+healthy() {
+    rm -f "$STATE/silent"
+    exit 0
+}
+
+# A stalled card can lose its DHCP route, so remember the last good gateway.
+gw=$(ip -4 route show default dev "$IFACE" 2>/dev/null | awk '{print $3; exit}')
+[ -n "$gw" ] || gw=$(cat "$STATE/gateway" 2>/dev/null || :)
+[ -n "$gw" ] || healthy
+
+ip neigh del "$gw" dev "$IFACE" >/dev/null 2>&1 || :
+for target in "$gw" "$OUTSIDE"; do
+    ping -I "$IFACE" -c 3 -W 2 "$target" >/dev/null 2>&1
+    rc=$?
+    if [ "$rc" = 0 ]; then
+        [ ! -f "$STATE/silent" ] || say "network answers again"
+        echo "$gw" >"$STATE/gateway"
+        name=$(nmcli -g GENERAL.CONNECTION device show "$IFACE" 2>/dev/null || :)
+        [ -z "$name" ] || echo "$name" >"$STATE/profile"
+        d=$(readlink -f "${NW_SYS:-/sys}/class/net/$IFACE/device/driver" 2>/dev/null || :)
+        [ ! -d "$d" ] || basename "$d" >"$STATE/driver"
+        healthy
+    fi
+    # 1 is "no reply"; anything else is a probe error and proves nothing.
+    [ "$rc" = 1 ] || healthy
+done
+# A router that still answers at the hardware level means the card works.
+case $(ip neigh show "$gw" dev "$IFACE" 2>/dev/null) in
+    *REACHABLE*|*DELAY*|*PROBE*|*STALE*|*PERMANENT*) healthy ;;
+esac
+
+first=$now last=$now stage=0 acted=0
+[ -f "$STATE/silent" ] && read -r first last stage acted <"$STATE/silent"
+if [ $((now - last)) -gt 150 ]; then
+    first=$now stage=0 acted=0
+fi
+quiet=$((now - first))
+say "router $gw and $OUTSIDE silent for ${quiet}s"
+
+step=
+if [ "$stage" = 0 ] && [ "$quiet" -ge 300 ] && { [ "$acted" = 0 ] || [ $((now - acted)) -ge 1500 ]; }; then
+    step=restart stage=1 acted=$now
+elif [ "$stage" = 1 ] && [ $((now - acted)) -ge 300 ]; then
+    step=reload stage=0
+fi
+echo "$first $now $stage $acted" >"$STATE/silent"
+[ -n "$step" ] || exit 0
+
+driver=$(cat "$STATE/driver" 2>/dev/null || :)
+profile=$(cat "$STATE/profile" 2>/dev/null || :)
+if [ "$ACT" != 1 ]; then
+    say "observe only: would $step $IFACE (driver ${driver:-unknown}, profile ${profile:-unknown})"
+    exit 0
+fi
+
+# Reload only a real module that this one interface uses.
+if [ "$step" = reload ]; then
+    users=0
+    for d in "${NW_SYS:-/sys}"/class/net/*/device/driver; do
+        [ "$(basename "$(readlink -f "$d")")" != "$driver" ] || users=$((users + 1))
+    done
+    if [ -z "$driver" ] || [ "$users" -gt 1 ] || ! modinfo "$driver" >/dev/null 2>&1; then
+        step=restart
+    fi
+fi
+
+# Independent restore: survives this script dying between down and up.
+setsid sh -c 'sleep "$1"; [ -z "$2" ] || modprobe "$2"; ip link set "$3" up; [ -z "$4" ] || nmcli connection up id "$4" ifname "$3"' \
+    restore "${NW_SAFE:-60}" "$driver" "$IFACE" "$profile" 9>&- >/dev/null 2>&1 </dev/null &
+
+if [ "$step" = restart ]; then
+    say "restarting $IFACE"
+    ip link set "$IFACE" down >/dev/null 2>&1
+    sleep "${NW_PAUSE:-3}"
+else
+    say "reloading driver $driver"
+    rmmod "$driver" >/dev/null 2>&1 || say "rmmod $driver failed"
+    sleep "${NW_PAUSE:-3}"
+    modprobe "$driver" >/dev/null 2>&1 || say "modprobe $driver failed; the safety restore will retry"
+    sleep "${NW_PAUSE:-3}"
+fi
+ip link set "$IFACE" up >/dev/null 2>&1 || say "could not raise $IFACE"
+[ -z "$profile" ] || nmcli connection up id "$profile" ifname "$IFACE" >/dev/null 2>&1 || say "could not bring up $profile"
+#+END_SRC
+
+* Schedule
+#+BEGIN_SRC text :tangle all/.local/share/dotcortex/honey-netwatch/honey-netwatch.cron
+# honey-netwatch (DotCortex honey-netwatch.org, R-0229)
+,* * * * * root /usr/local/sbin/honey-netwatch
+#+END_SRC
+
+* Install
+Dry-run by default. =--apply= installs in observe-only mode and keeps an existing setting; =--arm= turns the actions on; =--remove= takes the schedule and script away and keeps the logs.
+
+#+BEGIN_SRC sh :tangle all/.local/share/dotcortex/honey-netwatch/honey-netwatch-apply :shebang "#!/bin/sh"
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+mode=${1:-}
+root=${NW_ROOT:-}
+bin=$root/usr/local/sbin/honey-netwatch
+cron=$root/etc/cron.d/honey-netwatch
+conf=$root/etc/default/honey-netwatch
+case $mode in
+    --apply)
+        install -D -m 0755 "$here/honey-netwatch" "$bin"
+        install -D -m 0644 "$here/honey-netwatch.cron" "$cron"
+        [ -f "$conf" ] || { mkdir -p "$(dirname "$conf")"; echo "NW_ACT=0" >"$conf"; }
+        echo "installed; $(cat "$conf")" ;;
+    --arm)
+        [ -f "$bin" ] || { echo "not installed" >&2; exit 1; }
+        { grep -v '^NW_ACT=' "$conf" 2>/dev/null || :; echo "NW_ACT=1"; } >"$conf.new"
+        mv "$conf.new" "$conf"
+        rm -f "$root/var/lib/honey-netwatch/silent"
+        echo "armed" ;;
+    --remove)
+        rm -f "$cron" "$bin"
+        [ ! -f "$conf" ] || sed -i 's/^NW_ACT=.*/NW_ACT=0/' "$conf"
+        echo "removed" ;;
+    ""|--dry-run)
+        echo "would install $bin, $cron and $conf (observe only)" ;;
+    *)
+        echo "usage: honey-netwatch-apply [--dry-run|--apply|--arm|--remove]" >&2; exit 2 ;;
+esac
+#+END_SRC
+
+* Test
+Runs the script against fake system commands in a throwaway folder.
+
+#+BEGIN_SRC sh :tangle all/.local/share/dotcortex/tests/test-honey-netwatch :shebang "#!/bin/sh"
+set -eu
+src=$(cd "$(dirname "$0")/../honey-netwatch" && pwd)
+t=$(mktemp -d)
+trap 'rm -rf "$t"' EXIT
+mkdir -p "$t/bin" "$t/sys/class/net/eth0/device" "$t/drv/atlantic"
+ln -s "$t/drv/atlantic" "$t/sys/class/net/eth0/device/driver"
+fake() { printf '#!/bin/sh\n%s\n' "$2" >"$t/bin/$1"; chmod +x "$t/bin/$1"; }
+fake ip 'case "$*" in *"route show"*) echo "default via gateway.test dev eth0";; "neigh show"*) cat "$T/neigh";; "neigh del"*) :;; *) echo "ip $*" >>"$T/acts";; esac'
+fake ping 'exit $(cat "$T/ping")'
+fake dmesg 'cat "$T/kmsg"'
+fake modinfo 'exit 0'
+fake rmmod 'echo "rmmod $*" >>"$T/acts"'
+fake modprobe 'echo "modprobe $*" >>"$T/acts"'
+fake nmcli 'case "$*" in *"device show"*) echo "Wired connection 2";; *) echo "nmcli $*" >>"$T/acts";; esac'
+echo boot-a >"$t/boot_id"
+printf '[    1.000000] first line\n' >"$t/kmsg"
+clock=1000
+run() {
+    clock=$((clock + ${2:-60})); echo "$clock.5 0" >"$t/uptime"
+    T=$t NW_PATH="$t/bin:/usr/bin:/bin" NW_CONF="$t/none" NW_STATE="$t/state" NW_LOG="$t/log" \
+        NW_KLOG="$t/klog" NW_BOOT_ID="$t/boot_id" NW_UPTIME="$t/uptime" NW_SYS="$t/sys" \
+        NW_PAUSE=0 NW_SAFE=0 NW_ACT="$1" sh "$src/honey-netwatch"
+}
+fail() { echo "FAIL: $*" >&2; cat "$t/log" >&2; exit 1; }
+up() { echo 0 >"$t/ping"; echo "gateway.test lladdr aa REACHABLE" >"$t/neigh"; }
+down() { echo 1 >"$t/ping"; echo "gateway.test  FAILED" >"$t/neigh"; }
+minutes() { n=0; while [ $n -lt "$1" ]; do run "$2"; n=$((n+1)); done; }
+: >"$t/acts"
+
+up; run 1
+[ ! -s "$t/acts" ] || fail "acted on a healthy network"
+printf '[    2.000000] second line\n' >>"$t/kmsg"; run 1
+[ "$(wc -l <"$t/klog/boot-current.log")" = 2 ] || fail "kernel log not appended once each"
+[ "$(stat -c %a "$t/klog/boot-current.log")" = 640 ] || fail "kernel log is readable by others"
+: >"$t/kmsg"; run 1
+[ "$(wc -l <"$t/klog/boot-current.log")" = 2 ] || fail "kernel log lost after the ring emptied"
+
+down; echo "gateway.test lladdr aa REACHABLE" >"$t/neigh"; minutes 12 1
+[ ! -s "$t/acts" ] || fail "acted although the router answers at hardware level"
+down; echo 2 >"$t/ping"; minutes 12 1
+[ ! -s "$t/acts" ] || fail "acted on probe errors"
+
+down; minutes 5 1
+[ ! -s "$t/acts" ] || fail "acted before five minutes of silence"
+run 1; sleep 1
+grep -q '^ip link set eth0 down' "$t/acts" && grep -q '^ip link set eth0 up' "$t/acts" || fail "no restart at 5"
+grep -q '^nmcli connection up id Wired connection 2 ifname eth0' "$t/acts" || fail "wrong profile"
+! grep -q rmmod "$t/acts" || fail "reloaded too early"
+minutes 5 1; sleep 1
+grep -q '^rmmod atlantic' "$t/acts" && grep -q '^modprobe atlantic' "$t/acts" || fail "no reload at 10"
+lines=$(wc -l <"$t/acts"); minutes 15 1
+[ "$(wc -l <"$t/acts")" = "$lines" ] || fail "acted again inside the quiet period"
+! grep -q 'device connect' "$t/acts" || fail "used device connect"
+
+up; run 1; : >"$t/acts"; down
+minutes 4 1; run 1 600; minutes 3 1
+[ ! -s "$t/acts" ] || fail "separate outages added up"
+
+up; run 1; down; minutes 12 0
+[ ! -s "$t/acts" ] || fail "observe mode acted"
+grep -q 'observe only: would reload' "$t/log" || fail "observe mode silent"
+
+echo boot-b >"$t/boot_id"; up; run 0
+ls "$t"/klog/previous-*.log >/dev/null 2>&1 || fail "previous boot log not kept"
+echo PASS
+#+END_SRC
