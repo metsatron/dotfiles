@@ -1,0 +1,133 @@
+#!/bin/sh
+set -u
+PATH=${NW_PATH:-/usr/sbin:/usr/bin:/sbin:/bin}
+export PATH
+# Kernel logs and state are for root only.
+umask 027
+CONF=${NW_CONF:-/etc/default/honey-netwatch}
+[ -r "$CONF" ] && . "$CONF"
+STATE=${NW_STATE:-/var/lib/honey-netwatch}
+LOG=${NW_LOG:-/var/log/honey-netwatch.log}
+KLOG=${NW_KLOG:-/var/log/honey-kernel}
+BOOT_ID=${NW_BOOT_ID:-/proc/sys/kernel/random/boot_id}
+UPTIME=${NW_UPTIME:-/proc/uptime}
+IFACE=${NW_IFACE:-eth0}
+OUTSIDE=${NW_OUTSIDE:-1.1.1.1}
+ACT=${NW_ACT:-0}
+
+mkdir -p "$STATE" "$KLOG" || exit 1
+exec 9>"$STATE/lock"
+flock -n 9 || exit 0
+
+# Logging must never decide whether a restore command runs.
+say() { { echo "$(date '+%F %T') $*" >>"$LOG"; } 2>/dev/null || :; }
+now=$(cut -d. -f1 "$UPTIME")
+
+boot=$(cat "$BOOT_ID")
+if [ -f "$STATE/boot" ] && [ "$(cat "$STATE/boot")" != "$boot" ]; then
+    if [ -f "$KLOG/boot-current.log" ]; then
+        mv "$KLOG/boot-current.log" "$KLOG/previous-$(date '+%Y%m%d-%H%M%S').log"
+    fi
+    ls -1t "$KLOG"/previous-*.log 2>/dev/null | tail -n +11 | xargs -r rm -f
+    rm -f "$STATE/kts" "$STATE/silent"
+fi
+echo "$boot" >"$STATE/boot"
+
+since=$(cat "$STATE/kts" 2>/dev/null || echo -1)
+if dmesg >"$STATE/dmesg" 2>/dev/null; then
+    awk -v since="$since" '{ t=$0; sub(/^\[ */, "", t); sub(/\].*/, "", t); if (t + 0 > since + 0) print }' \
+        "$STATE/dmesg" >"$STATE/new"
+    if [ -s "$STATE/new" ]; then
+        [ "$(cat "$KLOG/boot-current.log" 2>/dev/null | wc -c)" -lt 20000000 ] ||
+            mv "$KLOG/boot-current.log" "$KLOG/previous-$(date '+%Y%m%d-%H%M%S').log"
+        if cat "$STATE/new" >>"$KLOG/boot-current.log" && sync "$KLOG/boot-current.log" "$KLOG"; then
+            tail -n 1 "$STATE/new" | sed 's/^\[ *//; s/\].*//' >"$STATE/kts"
+        else
+            say "could not save the kernel log"
+        fi
+    fi
+fi
+
+healthy() {
+    rm -f "$STATE/silent"
+    exit 0
+}
+
+# A stalled card can lose its DHCP route, so remember the last good gateway.
+gw=$(ip -4 route show default dev "$IFACE" 2>/dev/null | awk '{print $3; exit}')
+[ -n "$gw" ] || gw=$(cat "$STATE/gateway" 2>/dev/null || :)
+[ -n "$gw" ] || healthy
+
+ip neigh del "$gw" dev "$IFACE" >/dev/null 2>&1 || :
+for target in "$gw" "$OUTSIDE"; do
+    ping -I "$IFACE" -c 3 -W 2 "$target" >/dev/null 2>&1
+    rc=$?
+    if [ "$rc" = 0 ]; then
+        [ ! -f "$STATE/silent" ] || say "network answers again"
+        echo "$gw" >"$STATE/gateway"
+        name=$(nmcli -g GENERAL.CONNECTION device show "$IFACE" 2>/dev/null || :)
+        [ -z "$name" ] || echo "$name" >"$STATE/profile"
+        d=$(readlink -f "${NW_SYS:-/sys}/class/net/$IFACE/device/driver" 2>/dev/null || :)
+        [ ! -d "$d" ] || basename "$d" >"$STATE/driver"
+        healthy
+    fi
+    # 1 is "no reply"; anything else is a probe error and proves nothing.
+    [ "$rc" = 1 ] || healthy
+done
+# A router that still answers at the hardware level means the card works.
+case $(ip neigh show "$gw" dev "$IFACE" 2>/dev/null) in
+    *REACHABLE*|*DELAY*|*PROBE*|*STALE*|*PERMANENT*) healthy ;;
+esac
+
+first=$now last=$now stage=0 acted=0
+[ -f "$STATE/silent" ] && read -r first last stage acted <"$STATE/silent"
+if [ $((now - last)) -gt 150 ]; then
+    first=$now stage=0 acted=0
+fi
+quiet=$((now - first))
+say "router $gw and $OUTSIDE silent for ${quiet}s"
+
+step=
+if [ "$stage" = 0 ] && [ "$quiet" -ge 300 ] && { [ "$acted" = 0 ] || [ $((now - acted)) -ge 1500 ]; }; then
+    step=restart stage=1 acted=$now
+elif [ "$stage" = 1 ] && [ $((now - acted)) -ge 300 ]; then
+    step=reload stage=0
+fi
+echo "$first $now $stage $acted" >"$STATE/silent"
+[ -n "$step" ] || exit 0
+
+driver=$(cat "$STATE/driver" 2>/dev/null || :)
+profile=$(cat "$STATE/profile" 2>/dev/null || :)
+if [ "$ACT" != 1 ]; then
+    say "observe only: would $step $IFACE (driver ${driver:-unknown}, profile ${profile:-unknown})"
+    exit 0
+fi
+
+# Reload only a real module that this one interface uses.
+if [ "$step" = reload ]; then
+    users=0
+    for d in "${NW_SYS:-/sys}"/class/net/*/device/driver; do
+        [ "$(basename "$(readlink -f "$d")")" != "$driver" ] || users=$((users + 1))
+    done
+    if [ -z "$driver" ] || [ "$users" -gt 1 ] || ! modinfo "$driver" >/dev/null 2>&1; then
+        step=restart
+    fi
+fi
+
+# Independent restore: survives this script dying between down and up.
+setsid sh -c 'sleep "$1"; [ -z "$2" ] || modprobe "$2"; ip link set "$3" up; [ -z "$4" ] || nmcli connection up id "$4" ifname "$3"' \
+    restore "${NW_SAFE:-60}" "$driver" "$IFACE" "$profile" 9>&- >/dev/null 2>&1 </dev/null &
+
+if [ "$step" = restart ]; then
+    say "restarting $IFACE"
+    ip link set "$IFACE" down >/dev/null 2>&1
+    sleep "${NW_PAUSE:-3}"
+else
+    say "reloading driver $driver"
+    rmmod "$driver" >/dev/null 2>&1 || say "rmmod $driver failed"
+    sleep "${NW_PAUSE:-3}"
+    modprobe "$driver" >/dev/null 2>&1 || say "modprobe $driver failed; the safety restore will retry"
+    sleep "${NW_PAUSE:-3}"
+fi
+ip link set "$IFACE" up >/dev/null 2>&1 || say "could not raise $IFACE"
+[ -z "$profile" ] || nmcli connection up id "$profile" ifname "$IFACE" >/dev/null 2>&1 || say "could not bring up $profile"
