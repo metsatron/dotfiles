@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import tempfile
+import types
 import unittest
 from unittest import mock
 from email.message import EmailMessage
@@ -403,11 +404,40 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual(len(admissions), 1)
         prompt = admissions[0]["text"]
         self.assertEqual(len(prompt.splitlines()), 1)
-        self.assertLessEqual(len(prompt), 1024)
+        self.assertLessEqual(len(prompt), 400)
         self.assertIn("Sender: sender@node.helm", prompt)
         self.assertIn("Subject: wake", prompt)
         self.assertIn(f"Message-ID: {mid}", prompt)
         self.assertEqual(self.receipt(mid)["wake_state"], "injected")
+
+    def test_claude_local_wake_passes_the_real_supervisor_text_check(self):
+        # A fake admission seam cannot see the supervisor's limit: ask the real validator.
+        seam = load_module(WATCHER.with_name("mailcortex_claude.py"), "mailcortex_claude_contract")
+        owner = types.SimpleNamespace(channel="claude-" + "a" * 32)
+        record = {"transport": "claude-local", "mailbox": "consorts/reader", "host": "node"}
+        cases = {
+            "short": ("<1@n.helm>", "sender@node.helm", "wake"),
+            "ordinary": ("<179720808074.2397.108061417773884017@kikin.helm>",
+                         "claudeificus@kikin.helm", "Review request: " + "long subject " * 20),
+            "extreme": ("<" + "m" * 250 + "@node.helm>", "s" * 200 + "@node.helm", "x" * 300),
+        }
+        for label, (mid, sender, subject) in cases.items():
+            with self.subTest(label):
+                path = Path(self.id().rsplit(".", 1)[-1] + label)
+                with tempfile.TemporaryDirectory() as scratch:
+                    path = Path(scratch) / "mail"
+                    path.write_text(f"From: {sender}\nMessage-ID: {mid}\nSubject: {subject}\n\nbody\n")
+                    prompt = self.watcher.wake_prompt(record, path, wake_reference="f" * 32)
+                request = {"kind": "control", "channel": owner.channel, "protocol": seam.PROTOCOL,
+                           "request_id": "b" * 32, "owner": {}, "command": "mailcortex-admit", "text": prompt,
+                           "target": {"tmux_socket": "/tmp/tmux-1/default", "tmux_session": "Reader",
+                                      "runtime_dir": "/run/user/1"}}
+                # "invalid" is the supervisor refusing the text; "unavailable" means it got past it.
+                self.assertEqual(seam.owner_control(owner, request, None)["status"], "unavailable",
+                                 len(prompt))
+                self.assertIn(f"Message-ID: {mid}", prompt)
+                if label != "extreme":
+                    self.assertIn("mailcortex receipt reader '<Message-ID>' handling_completed", prompt)
 
     def test_claude_local_mid_turn_is_queued_without_admission(self):
         mid = "<local-busy@node.helm>"
