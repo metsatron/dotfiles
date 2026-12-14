@@ -387,6 +387,18 @@ class DeskApprovalGateTests(unittest.TestCase):
         self.write_card()
         self.assert_no_card_deny(decision)
 
+    def test_input_too_long_for_the_relay_to_match_keeps_the_card_live(self):
+        # Claude truncates a long preview, the plugin cannot key it, so a sent card never gets a marker.
+        self.setup_card_proof()
+        event = self.event()
+        event['tool_input']['command'] += ' ' + 'x' * 4000
+        self.assertEqual(self.run_hook(event), {'behavior': 'ask'})
+        self.assertEqual(self.queue_items()[0]['status'], 'held')
+
+    def test_card_wait_outlasts_the_plugins_hold_before_it_sends(self):
+        # The plugin may sit on a card for its 10 s gate window before Telegram is even asked.
+        self.assertGreaterEqual(e.CARD_PROOF_WAIT_SECONDS, 10 + 12)
+
     def test_card_timestamp_breaks_tie_when_the_last_poll_wakes_after_deadline(self):
         self.setup_card_proof()
         started_ms = time.time_ns() // 1_000_000
