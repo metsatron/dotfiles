@@ -8469,6 +8469,73 @@ def control_main(argv: list[str]) -> int:
     return 0 if response.get("ok") else 1
 
 
+
+def claude_profile_root():
+    import pathlib
+    root = pathlib.Path.home() / ".local/state/helmcortex/claude-accounts"
+    if root.is_symlink() or (root.exists() and
+            (not root.is_dir() or root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077)):
+        raise ValueError("unsafe Claude profile directory")
+    return root
+
+
+def claude_profile(root, name):
+    import re
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,39}", name):
+        raise ValueError("invalid profile name")
+    path = root / name
+    if path.is_symlink() or (path.exists() and
+            (not path.is_dir() or path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077)):
+        raise ValueError("unsafe Claude profile")
+    return path
+
+
+def selected_claude(root):
+    marker = root / ".active"
+    if marker.is_symlink():
+        raise ValueError("unsafe Claude profile marker")
+    name = marker.read_text().strip() if marker.exists() else "default"
+    if name != "default" and not claude_profile(root, name).is_dir():
+        raise ValueError("missing Claude profile")
+    return name
+
+
+def claude_profile_env(env):
+    if any(env.get(key) for key in (
+            "CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_FD",
+            "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+            "ANTHROPIC_BASE_URL")):
+        raise ValueError("conflicting Claude environment override")
+
+def bind_claude_profile():
+    """Keep a shared lease through supervisor exit, including compaction restarts."""
+    import fcntl, hashlib, json
+    try:
+        root = claude_profile_root()
+        if not root.exists():
+            return None
+        lock = os.fdopen(os.open(root / ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), "r+")
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        name = selected_claude(root)
+        if name != "default":
+            claude_profile_env(os.environ)
+            directory = root / name
+            if not (directory / ".ready").is_file():
+                raise ValueError()
+            account_file = directory / ".claude.json"
+            account = json.loads(account_file.read_text())["oauthAccount"]
+            identity = account.get("organizationUuid") or account.get("accountUuid") or account.get("userID")
+            if not isinstance(identity, str) or not identity:
+                raise ValueError()
+            os.environ["CLAUDE_CONFIG_DIR"] = str(directory)
+            os.environ["CLAUDE_WARM_PRESERVATION_ACCOUNT_FILE"] = str(account_file)
+            os.environ["CLAUDE_WARM_PRESERVATION_ACCOUNT_HASH"] = "sha256:" + hashlib.sha256(identity.encode()).hexdigest()
+        return lock
+    except (OSError, ValueError, KeyError, AttributeError, TypeError) as exc:
+        raise RuntimeError("Claude profile unavailable or conflicting, refusing launch") from exc
+
+
 def main(argv: list[str]) -> int:
     """Launch Claude or dispatch a control command."""
     if argv and argv[0] == "--control":
@@ -8519,6 +8586,7 @@ def main(argv: list[str]) -> int:
         print("Use claude-warmctl for per-session state and controls.")
         return 0
     try:
+        profile_lock = bind_claude_profile()
         supervisor = Supervisor(argv, resolve_claude())
         return supervisor.run()
     except (OSError, RuntimeError) as error:
