@@ -483,41 +483,24 @@ class ClaudeWakeTests(unittest.TestCase):
         w = self.fake_warm(); w.now = lambda: clock[0]
         return o, w
 
-    def hold_factory(self, owner, text):
-        return dict(self.request(), text=text)
-
-    def test_hold_notice_text_is_bounded_ascii_and_names_only_a_queue_id(self):
-        for queue_id, label in (("8cff4170a00bcf12e8fff170", "8cff4170a00bcf12e8fff170"), (None, "unrecorded"),
-                                ("x; rm -rf /", "unrecorded"), ("A" * 24, "unrecorded"), ("f" * 65, "unrecorded")):
-            with self.subTest(queue_id=queue_id):
-                text = self.c.hold_notice_text(queue_id)
-                self.assertIn("as " + label + ".", text)
-                self.assertNotIn("rm -rf", text)
-                self.assertLessEqual(len(text), 400)
-                self.assertTrue(all(32 <= ord(ch) <= 126 for ch in text))
-                self.assertIn("not Metsatron", text)
-                self.assertIn("Do not retry it", text)
-
-    def test_hold_denied_turn_ends_and_the_notice_is_admitted_exactly_once(self):
-        clock = [100.0]; o, w = self.hold_owner(clock)
-        self.c.hold_notice_record(o, "8cff4170a00bcf12e8fff170", w)
-        text = self.c.hold_notice_text("8cff4170a00bcf12e8fff170")
-        with mock.patch.object(self.c, "owner_matches", return_value=True), \
+    def test_hold_timeout_never_starts_a_model_turn(self):
+        clock = [100.0]
+        o, w = self.hold_owner(clock)
+        with mock.patch.object(self.c, "owner_control") as admit, \
              mock.patch.object(self.c, "pending_terminal", return_value=False):
-            # The settle window lets the interrupted turn finish redrawing.
-            self.assertIsNone(self.c.hold_notice_tick(o, w, self.hold_factory))
-            self.assertEqual(o.status, "active")
+            for queue in ("8cff4170a00bcf12e8fff170", "deadbeef", None, "invalid"):
+                self.c.hold_notice_record(o, queue, w)
+                self.assertIsNone(self.c.hold_notice_tick(o, w))
+                clock[0] += 4
+                self.assertEqual(self.c.hold_notice_tick(o, w), "local")
+                self.assertEqual(o.mailcortex_hold_idle_at, 104.0)
+                self.assertIsNone(o.mailcortex_hold_notice)
+                self.assertIsNone(self.c.hold_notice_tick(o, w))
+                clock[0] += 610
+            admit.assert_not_called()
             w.write_all.assert_not_called()
-            clock[0] = 104.0
-            self.assertEqual(self.c.hold_notice_tick(o, w, self.hold_factory), "accepted")
-            self.assertEqual(o.mailcortex_hold_idle_at, 104.0)
-            self.assertEqual([call.args[1] for call in w.write_all.call_args_list], [text.encode("ascii"), b"\r"])
-            self.assertIsNone(o.mailcortex_hold_notice)
-            clock[0] = 200.0
-            self.assertIsNone(self.c.hold_notice_tick(o, w, self.hold_factory))
-        self.assertEqual(len(w.write_all.call_args_list), 2)
-        o._guard_log.assert_any_call("hold-denied-turn-ended")
-        o._guard_log.assert_any_call("hold-notice-delivered", status="accepted")
+        o._guard_log.assert_any_call("hold-notice-local", queued=True)
+        o._guard_log.assert_any_call("hold-notice-local", queued=False)
 
     def test_hold_denied_turn_end_marks_the_turn_ended_on_the_owner(self):
         # Round 7 (Telegram 11235): the hold-denied turn end fires no Stop, so
@@ -535,7 +518,7 @@ class ClaudeWakeTests(unittest.TestCase):
         clock[0] = 104.0
         with mock.patch.object(self.c, "owner_matches", return_value=True), \
              mock.patch.object(self.c, "pending_terminal", return_value=False):
-            self.assertEqual(self.c.hold_notice_tick(o, w, self.hold_factory), "accepted")
+            self.assertEqual(self.c.hold_notice_tick(o, w), "local")
         self.assertEqual(marked, ["hold-denied"])
         self.assertEqual(o.mailcortex_hold_idle_at, 104.0)
         o._guard_log.assert_any_call("hold-denied-turn-ended")
@@ -546,7 +529,7 @@ class ClaudeWakeTests(unittest.TestCase):
         with mock.patch.object(self.c, "owner_matches", return_value=True), \
              mock.patch.object(self.c, "pending_terminal", return_value=False), \
              mock.patch.object(self.c, "owner_control", return_value={"status": "busy"}):
-            self.assertEqual(self.c.hold_notice_tick(o2, w2, self.hold_factory), "busy")
+            self.assertEqual(self.c.hold_notice_tick(o2, w2), "local")
         self.assertEqual(o2.status, "idle")
         self.assertEqual(o2.mailcortex_hold_idle_at, 104.0)
         o2._guard_log.assert_any_call("hold-denied-turn-ended")
@@ -583,7 +566,7 @@ class ClaudeWakeTests(unittest.TestCase):
                 elif case == "expired": clock[0] = 100.0 + self.c.HOLD_NOTICE_WINDOW_SECONDS + 1
                 with mock.patch.object(self.c, "owner_matches", return_value=True), \
                      mock.patch.object(self.c, "pending_terminal", return_value=pending):
-                    self.assertEqual(self.c.hold_notice_tick(o, w, self.hold_factory), expected)
+                    self.assertEqual(self.c.hold_notice_tick(o, w), expected)
                 self.assertEqual(o.status, status)
                 self.assertIsNone(o.mailcortex_hold_idle_at)
                 w.write_all.assert_not_called()
@@ -591,17 +574,6 @@ class ClaudeWakeTests(unittest.TestCase):
                     self.assertIsNone(o.mailcortex_hold_notice)
                 else:
                     self.assertIsNotNone(o.mailcortex_hold_notice)
-
-    def test_hold_notice_without_owner_identity_is_dropped_not_guessed(self):
-        clock = [100.0]; o, w = self.hold_owner(clock)
-        self.c.hold_notice_record(o, None, w)
-        clock[0] = 104.0
-        def no_identity(owner, text):
-            raise OSError("no controlling terminal")
-        with mock.patch.object(self.c, "pending_terminal", return_value=False):
-            self.assertEqual(self.c.hold_notice_tick(o, w, no_identity), "no-owner-identity")
-        w.write_all.assert_not_called()
-        self.assertIsNone(o.mailcortex_hold_notice)
 
     def test_captured_uncleared_box_is_unknown_without_retyping(self):
         o = self.fake_owner(); w = self.fake_warm()
