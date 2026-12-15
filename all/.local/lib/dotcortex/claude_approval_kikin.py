@@ -6677,7 +6677,7 @@ def _telegram_attachment_policy(event, manifest, bind=False):
     return False, 'true_floor'
 
 
-TELEGRAM_CUSTODY_SHA256 = 'ac01201ca68af97d46fb533ec7ae4f391cae18ae8d50c7223ca28e9cb5d2f402'
+TELEGRAM_CUSTODY_SHA256 = 'f6793f64bb06a47bf9c8f516b4acf40d1359bb35a48723381fd8b4ccb75244a3'
 
 
 def classify(event, manifest):

@@ -144,6 +144,7 @@ from tool arguments. Restart/expiry/identity uncertainty fails closed.
 import base64
 import fcntl
 import hashlib
+import errno
 import json
 import os
 from pathlib import Path
@@ -155,6 +156,12 @@ import time
 
 LIMIT = 20 * 1024 * 1024
 TTL = 900
+# How long owner() waits for the native claude path to reappear while a Claude
+# Code update swaps the npm package. The installing plugin kills this helper
+# after its own execFileSync timeout, so keep the two together.
+CLAUDE_WAIT = 15.0
+CLAUDE_WAIT_MAX = 60.0
+CLAUDE_WAIT_ENV = 'DOTCORTEX_CUSTODY_CLAUDE_WAIT'
 ID = re.compile(r'[A-Za-z0-9_-]{1,256}\Z')
 DOWNLOAD = 'mcp__plugin_telegram_telegram__download_attachment'
 READ = 'mcp__plugin_telegram_telegram__read_attachment'
@@ -171,9 +178,47 @@ def identity(pid):
     boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
     return {'pid': pid, 'start': fields[19], 'boot': boot}, int(fields[1])
 
-def owner():
+def claude_wait():
+    # Seconds only. The wait is clamped and never reaches the identity check.
+    try:
+        seconds = float(os.environ.get(CLAUDE_WAIT_ENV, ''))
+    except ValueError:
+        return CLAUDE_WAIT
+    return seconds if 0 <= seconds <= CLAUDE_WAIT_MAX else CLAUDE_WAIT
+
+def native_stat(expected, wait=None, clock=time.monotonic, sleep=time.sleep):
+    """stat() the native claude path, riding out a Claude Code update window.
+
+    npm replaces the package directory and then rewrites bin/claude, so for a
+    few seconds the symlink dangles and stat() raises FileNotFoundError (15 Dec
+    2026: a read_attachment failed that way). Only that error is retried, on a
+    short bounded backoff, and the path is resolved afresh each time. The
+    result is only a stat of whatever the path points at when the wait ends;
+    owner() still demands the exact inode (or npm layout) match on it. A
+    wait that runs out fails closed with the same FileNotFoundError."""
+    budget = claude_wait() if wait is None else wait
+    start, delay, tries = clock(), 0.1, 0
+    while True:
+        try:
+            found = expected.stat()
+        except FileNotFoundError:
+            elapsed = clock() - start
+            if elapsed >= budget:
+                raise FileNotFoundError(errno.ENOENT,
+                    'claude binary missing during update, retried %.1f s' % elapsed,
+                    str(expected)) from None
+            tries += 1
+            sleep(min(delay, budget - elapsed))
+            delay = min(delay * 2, 1.0)
+            continue
+        if tries:
+            print('attachment custody: claude binary was missing during update; '
+                  'found again after %d retries, %.1f s' % (tries, clock() - start), file=sys.stderr)
+        return found
+
+def owner(wait=None, clock=time.monotonic, sleep=time.sleep):
     expected = Path.home() / '.npm-global/bin/claude'
-    expected_stat = expected.stat()
+    expected_stat = native_stat(expected, wait, clock, sleep)
     # A Claude Code auto-update swaps the package dir under live seats: their
     # exe becomes '<root>/.claude-code-XXXX/bin/claude.exe (deleted)' and no
     # longer shares the new binary's inode. Match that exact npm layout too, or
@@ -307,10 +352,12 @@ def begin(state, nonce):
 
 def with_record(action):
     reg = registry()
-    lock = locked(reg)
-    proof = None
+    lock = proof = None
     try:
+        # Resolve the owner before taking the registry lock: waiting out a Claude
+        # update must never hold up every other custody caller behind the lock.
         o = owner()
+        lock = locked(reg)
         index = reg.read(key(o))
         require(index['owner'] == o and alive(index['plugin']))
         proof = generation(index['state'], index['nonce'])
@@ -323,7 +370,8 @@ def with_record(action):
     finally:
         if proof:
             proof.close()
-        os.close(lock)
+        if lock is not None:
+            os.close(lock)
         reg.close()
 
 # Stored names: the suffix is chosen only from the file's own bytes (image_suffix).
@@ -506,7 +554,7 @@ if __name__ == '__main__':
     "receipt_ttl_seconds": 900,
     "receipts": 128
   },
-  "custody_sha256": "ac01201ca68af97d46fb533ec7ae4f391cae18ae8d50c7223ca28e9cb5d2f402",
+  "custody_sha256": "f6793f64bb06a47bf9c8f516b4acf40d1359bb35a48723381fd8b4ccb75244a3",
   "upstream_metadata": {
     ".mcp.json": "0ee637b9a76aa35b3b9eb9a76b4b8fb036bc61651711e1af72badedde5e3c875",
     "package.json": "5e8b32eab6f4e168524204955a9458158401bc1c369816076b1a8dc9f9727c72"
@@ -1844,8 +1892,11 @@ void (async () => {
 No plugin import, bot startup, credentials, real file IDs or network.
 """
 import base64
+import contextlib
+import errno
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -2284,6 +2335,123 @@ class CustodyTests(unittest.TestCase):
         actual=self.c.owner()
         self.assertNotEqual(actual,{'pid':1,'start':'0'})
         self.assertFalse(self.decision(self.event({'file_id':'UnknownSynthetic','owner':actual}))[0])
+
+class NativeUpdateWindowTests(unittest.TestCase):
+    """A Claude Code update leaves the native path dangling for a few seconds.
+
+    owner() waits that out on a bounded backoff and only then runs the same
+    identity check as before. A wait never accepts an unverified binary, never
+    skips the check, and never retries a mismatch. Clock and sleep are injected,
+    so none of these tests really waits."""
+    @classmethod
+    def setUpClass(cls):
+        spec=importlib.util.spec_from_file_location('update_window_custody',ASSETS/'custody.py')
+        cls.c=importlib.util.module_from_spec(spec);spec.loader.exec_module(cls.c)
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory(prefix='custody-update-')
+        self.addCleanup(tmp.cleanup)
+        self.home=Path(tmp.name)
+        env=mock.patch.dict(os.environ,{'HOME':str(self.home)});env.start();self.addCleanup(env.stop)
+        os.environ.pop(self.c.CLAUDE_WAIT_ENV,None)
+        self.link=self.home/'.npm-global/bin/claude'
+        self.link.parent.mkdir(parents=True)
+        self.now=0.0;self.sleeps=[];self.on_sleep=None
+    def clock(self):
+        return self.now
+    def sleep(self,seconds):
+        self.sleeps.append(seconds);self.now+=seconds
+        if self.on_sleep:self.on_sleep(len(self.sleeps))
+    def point_at(self,target):
+        if self.link.is_symlink():self.link.unlink()
+        self.link.symlink_to(target)
+    def owner(self,wait=None):
+        err=io.StringIO()
+        with contextlib.redirect_stderr(err):
+            try:return self.c.owner(wait,self.clock,self.sleep),err.getvalue()
+            finally:self.logged=err.getvalue()
+    # This test process IS the native claude of the fixture HOME (see launch()).
+    own_exe=staticmethod(lambda:os.path.realpath('/proc/self/exe'))
+
+    def test_missing_for_two_tries_then_present_is_accepted(self):
+        self.point_at(self.home/'not-yet-installed')
+        def appear(n):
+            if n==2:self.point_at(self.own_exe())
+        self.on_sleep=appear
+        item,log=self.owner()
+        self.assertEqual(item['pid'],os.getpid())
+        self.assertEqual(len(self.sleeps),2)
+        lines=log.splitlines()
+        self.assertEqual(len(lines),1,log) # exactly one line when it retried
+        self.assertIn('claude binary was missing during update',lines[0])
+        self.assertIn('2 retries',lines[0])
+    def test_present_first_time_never_sleeps_or_logs(self):
+        self.point_at(self.own_exe())
+        item,log=self.owner()
+        self.assertEqual(item['pid'],os.getpid())
+        self.assertEqual((self.sleeps,log),([],''))
+    def test_never_appears_fails_closed_after_the_bound_with_clear_message(self):
+        self.point_at(self.home/'never')
+        with self.assertRaises(FileNotFoundError) as caught:
+            self.owner(wait=15.0)
+        self.assertEqual(caught.exception.errno,errno.ENOENT)
+        self.assertIn('claude binary missing during update, retried 15.0 s',str(caught.exception))
+        self.assertAlmostEqual(sum(self.sleeps),15.0)
+        self.assertEqual(self.now,15.0)
+        self.assertLessEqual(max(self.sleeps),1.0)
+        self.assertLess(len(self.sleeps),30)
+    def test_zero_wait_is_the_old_single_attempt(self):
+        with self.assertRaises(FileNotFoundError) as caught:
+            self.owner(wait=0)
+        self.assertEqual(self.sleeps,[])
+        self.assertIn('retried 0.0 s',str(caught.exception))
+    def test_wrong_identity_present_fails_at_once_without_retry(self):
+        self.point_at('/usr/bin/true')
+        with self.assertRaises(ValueError) as caught:
+            self.owner()
+        self.assertRegex(str(caught.exception),'attachment custody refused|no native Claude owner') # the ancestry walk's refusal
+        self.assertEqual(self.sleeps,[])
+    def test_binary_swapped_to_a_different_one_during_the_window_is_refused(self):
+        self.point_at(self.home/'not-yet-installed')
+        self.on_sleep=lambda n:self.point_at('/usr/bin/true') if n==1 else None
+        with self.assertRaises(ValueError) as caught:
+            self.owner()
+        self.assertRegex(str(caught.exception),'attachment custody refused|no native Claude owner') # the ancestry walk's refusal
+        self.assertEqual(len(self.sleeps),1) # waited for the path, never for identity
+    def test_only_a_missing_path_is_retried(self):
+        (self.home/'.npm-global/bin').rmdir()
+        (self.home/'.npm-global/bin').write_text('a file where the directory belongs')
+        with self.assertRaises(NotADirectoryError):
+            self.owner()
+        self.assertEqual(self.sleeps,[])
+    def test_wait_from_environment_is_clamped(self):
+        for value,want in (('2.5',2.5),('0',0.0),(' 7 ',7.0),('',15.0),('x',15.0),('-1',15.0),('61',15.0),('nan',15.0),('inf',15.0)):
+            with mock.patch.dict(os.environ,{self.c.CLAUDE_WAIT_ENV:value}):
+                self.assertEqual(self.c.claude_wait(),want,value)
+        self.assertEqual(self.c.claude_wait(),15.0)
+        self.point_at(self.home/'never')
+        with mock.patch.dict(os.environ,{self.c.CLAUDE_WAIT_ENV:'3'}),self.assertRaises(FileNotFoundError):
+            self.owner()
+        self.assertAlmostEqual(sum(self.sleeps),3.0)
+    def test_helper_cli_fails_closed_with_the_same_error_and_message(self):
+        self.point_at(self.home/'never')
+        p=subprocess.run([sys.executable,str(ASSETS/'custody.py'),'begin'],input=json.dumps({'state':str(self.home),'nonce':'a'*32}),
+            env={**os.environ,self.c.CLAUDE_WAIT_ENV:'0.3'},text=True,capture_output=True)
+        self.assertEqual(p.returncode,1)
+        self.assertEqual(p.stdout,'')
+        self.assertIn('attachment custody refused: FileNotFoundError:',p.stderr)
+        self.assertIn('claude binary missing during update, retried 0.',p.stderr)
+    def test_registry_lock_is_never_held_while_waiting_for_the_owner(self):
+        order=[]
+        class Reg:
+            def close(self):order.append('close')
+        def owner():
+            order.append('owner');raise FileNotFoundError(errno.ENOENT,'synthetic')
+        def locked(reg):
+            order.append('lock');return os.open('/dev/null',os.O_RDONLY)
+        with mock.patch.object(self.c,'registry',lambda create=False:Reg()),mock.patch.object(self.c,'owner',owner),\
+             mock.patch.object(self.c,'locked',locked),self.assertRaises(FileNotFoundError):
+            self.c.with_record(lambda index,record:(True,False))
+        self.assertEqual(order,['owner','close'])
 
 class ApplierTests(unittest.TestCase):
     def test_optimization_never_overrides_unknown_drift(self):

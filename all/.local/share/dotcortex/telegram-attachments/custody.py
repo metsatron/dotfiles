@@ -7,6 +7,7 @@ from tool arguments. Restart/expiry/identity uncertainty fails closed.
 import base64
 import fcntl
 import hashlib
+import errno
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,12 @@ import time
 
 LIMIT = 20 * 1024 * 1024
 TTL = 900
+# How long owner() waits for the native claude path to reappear while a Claude
+# Code update swaps the npm package. The installing plugin kills this helper
+# after its own execFileSync timeout, so keep the two together.
+CLAUDE_WAIT = 15.0
+CLAUDE_WAIT_MAX = 60.0
+CLAUDE_WAIT_ENV = 'DOTCORTEX_CUSTODY_CLAUDE_WAIT'
 ID = re.compile(r'[A-Za-z0-9_-]{1,256}\Z')
 DOWNLOAD = 'mcp__plugin_telegram_telegram__download_attachment'
 READ = 'mcp__plugin_telegram_telegram__read_attachment'
@@ -34,9 +41,47 @@ def identity(pid):
     boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
     return {'pid': pid, 'start': fields[19], 'boot': boot}, int(fields[1])
 
-def owner():
+def claude_wait():
+    # Seconds only. The wait is clamped and never reaches the identity check.
+    try:
+        seconds = float(os.environ.get(CLAUDE_WAIT_ENV, ''))
+    except ValueError:
+        return CLAUDE_WAIT
+    return seconds if 0 <= seconds <= CLAUDE_WAIT_MAX else CLAUDE_WAIT
+
+def native_stat(expected, wait=None, clock=time.monotonic, sleep=time.sleep):
+    """stat() the native claude path, riding out a Claude Code update window.
+
+    npm replaces the package directory and then rewrites bin/claude, so for a
+    few seconds the symlink dangles and stat() raises FileNotFoundError (15 Dec
+    2026: a read_attachment failed that way). Only that error is retried, on a
+    short bounded backoff, and the path is resolved afresh each time. The
+    result is only a stat of whatever the path points at when the wait ends;
+    owner() still demands the exact inode (or npm layout) match on it. A
+    wait that runs out fails closed with the same FileNotFoundError."""
+    budget = claude_wait() if wait is None else wait
+    start, delay, tries = clock(), 0.1, 0
+    while True:
+        try:
+            found = expected.stat()
+        except FileNotFoundError:
+            elapsed = clock() - start
+            if elapsed >= budget:
+                raise FileNotFoundError(errno.ENOENT,
+                    'claude binary missing during update, retried %.1f s' % elapsed,
+                    str(expected)) from None
+            tries += 1
+            sleep(min(delay, budget - elapsed))
+            delay = min(delay * 2, 1.0)
+            continue
+        if tries:
+            print('attachment custody: claude binary was missing during update; '
+                  'found again after %d retries, %.1f s' % (tries, clock() - start), file=sys.stderr)
+        return found
+
+def owner(wait=None, clock=time.monotonic, sleep=time.sleep):
     expected = Path.home() / '.npm-global/bin/claude'
-    expected_stat = expected.stat()
+    expected_stat = native_stat(expected, wait, clock, sleep)
     # A Claude Code auto-update swaps the package dir under live seats: their
     # exe becomes '<root>/.claude-code-XXXX/bin/claude.exe (deleted)' and no
     # longer shares the new binary's inode. Match that exact npm layout too, or
@@ -170,10 +215,12 @@ def begin(state, nonce):
 
 def with_record(action):
     reg = registry()
-    lock = locked(reg)
-    proof = None
+    lock = proof = None
     try:
+        # Resolve the owner before taking the registry lock: waiting out a Claude
+        # update must never hold up every other custody caller behind the lock.
         o = owner()
+        lock = locked(reg)
         index = reg.read(key(o))
         require(index['owner'] == o and alive(index['plugin']))
         proof = generation(index['state'], index['nonce'])
@@ -186,7 +233,8 @@ def with_record(action):
     finally:
         if proof:
             proof.close()
-        os.close(lock)
+        if lock is not None:
+            os.close(lock)
         reg.close()
 
 # Stored names: the suffix is chosen only from the file's own bytes (image_suffix).
