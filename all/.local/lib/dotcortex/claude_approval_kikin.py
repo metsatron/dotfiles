@@ -7667,6 +7667,30 @@ def _vr_next_seq(gate, prefix):
     return top + 1
 
 
+def _vr_alias_keys(tool_name, tool_input, key):
+    """Keys the plugin may compute for this input when it is not the raw one.
+
+    Claude collapses runs of spaces in a command before it hands the preview to the Telegram
+    plugin, and the plugin keys that preview. Heredoc bodies and indented scripts therefore
+    got a different key on each side (Kikin 2026-12-15, 315 of 318 historical Bash requests
+    fit the collapse): the plugin never saw this engine's record, held the card for its whole
+    gate window, and the hook then looked for a marker under the raw key and refused a request
+    whose card had been delivered."""
+    if not isinstance(tool_input, dict) or not isinstance(tool_input.get('command'), str):
+        return []
+    command, aliases = tool_input['command'], []
+    for collapsed in (re.sub(r' {2,}', ' ', command), re.sub(r'[ \t]+', ' ', command)):
+        if collapsed == command:
+            continue
+        try:
+            _, alias = verdict_key(tool_name, {**tool_input, 'command': collapsed})
+        except VerdictRefuse:
+            continue
+        if alias != key and alias not in aliases:
+            aliases.append(alias)
+    return aliases
+
+
 def _write_verdict_record(event, manifest, decision, reason):
     """Publish the decision and return a successfully published defer's key."""
     try:
@@ -7683,7 +7707,6 @@ def _write_verdict_record(event, manifest, decision, reason):
             _, key = verdict_key(event.get('tool_name'), tool_input)
         except VerdictRefuse:
             return
-        prefix = key[:32]
         context = {}
         description = tool_input.get('description') if isinstance(tool_input, dict) else None
         if isinstance(description, str) and description.strip():
@@ -7691,29 +7714,41 @@ def _write_verdict_record(event, manifest, decision, reason):
         if isinstance(event.get('cwd'), str) and event['cwd']:
             context['cwd'] = event['cwd'][:300]
         _vr_prune(gate)
-        seq = _vr_next_seq(gate, prefix)
-        for _ in range(64):
-            record = {
-                'schema': VERDICT_SCHEMA, 'key': key, 'tool_name': event['tool_name'][:64], 'decision': decision, 'seq': seq,
-                'ts': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z'),
-                'session_id': str(event.get('session_id') or '')[:64],
-                'reason': ' '.join(str(reason).split())[:200],
-            }
-            if context:
-                record['context'] = context
-            final = gate / (prefix + '.' + str(seq) + '.json')
-            temp = gate / ('.' + final.name + '.' + os.urandom(6).hex() + '.tmp')
-            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            with os.fdopen(fd, 'w') as handle:
-                handle.write(json.dumps(record, separators=(',', ':'), ensure_ascii=True))
+
+        def publish(record_key):
+            prefix = record_key[:32]
+            seq = _vr_next_seq(gate, prefix)
+            for _ in range(64):
+                record = {
+                    'schema': VERDICT_SCHEMA, 'key': record_key, 'tool_name': event['tool_name'][:64], 'decision': decision, 'seq': seq,
+                    'ts': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z'),
+                    'session_id': str(event.get('session_id') or '')[:64],
+                    'reason': ' '.join(str(reason).split())[:200],
+                }
+                if context:
+                    record['context'] = context
+                final = gate / (prefix + '.' + str(seq) + '.json')
+                temp = gate / ('.' + final.name + '.' + os.urandom(6).hex() + '.tmp')
+                fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd, 'w') as handle:
+                    handle.write(json.dumps(record, separators=(',', ':'), ensure_ascii=True))
+                try:
+                    os.link(temp, final)  # publishes without ever overwriting a record that another hook process just wrote
+                    return True
+                except FileExistsError:
+                    seq += 1  # another hook process took this number; the next one is free or taken in turn
+                    continue
+                finally:
+                    os.unlink(temp)
+            return False
+
+        published = publish(key)
+        for alias in _vr_alias_keys(event.get('tool_name'), tool_input, key):
             try:
-                os.link(temp, final)  # publishes without ever overwriting a record that another hook process just wrote
-                return key if decision == 'defer' else None
-            except FileExistsError:
-                seq += 1  # another hook process took this number; the next one is free or taken in turn
-                continue
-            finally:
-                os.unlink(temp)
+                publish(alias)  # best effort: the plugin may key the collapsed preview, never the raw input
+            except Exception:
+                pass
+        return key if decision == 'defer' and published else None
     except Exception:
         pass
 
@@ -7771,8 +7806,50 @@ def _enter_card_wait():
     return fd >= 3 and os.write(fd, b'1') == 1
 
 
-def _card_proof_missing(key, started_ms):
-    """True only after a capable relay's delivery window expires without proof."""
+def _card_proof_unclaimed(directory, gate_prefixes, started_ms, now_ms):
+    """A card that left after this hook started whose key no gate record claims.
+
+    The plugin names the marker by the key it computed. If Claude changes how it previews an
+    input again, no key this engine can derive will match, but the card is still on Telegram
+    with live buttons. Such a card must not be refused. A card another request's record claims
+    is never taken for this one, and neither is a marker under this request's own keys that fails the
+    timing check above. Taking a stranger's card keeps the native prompt, which is the
+    safe side; refusing a delivered card is the harm."""
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return False
+    for name in names:
+        match = re.fullmatch(r'([0-9a-f]{32})\.card\.json', name)
+        if not match or match.group(1) in gate_prefixes:
+            continue
+        try:
+            marker = _card_proof_read(directory, name, 'card')
+        except (OSError, ValueError):
+            continue
+        key = marker.get('key') if marker else None
+        if (isinstance(key, str) and key[:32] == match.group(1)
+                and started_ms <= marker['ts_ms'] <= now_ms + 2000):
+            return True
+    return False
+
+
+def _gate_prefixes():
+    """First 32 hex of every key that has a record in the gate folder (any request, any state)."""
+    try:
+        state = _vr_state_dir()
+        names = os.listdir(state / 'gate') if state is not None else []
+    except OSError:
+        return set()
+    return {m.group(1) for m in (re.fullmatch(r'([0-9a-f]{32})\.\d+\.json(?:\.consumed)?', n) for n in names) if m}
+
+
+def _card_proof_missing(key, started_ms, alias_keys=()):
+    """True only after a capable relay's delivery window expires without proof.
+
+    Proof is a marker under the raw key, under a key the plugin may compute instead (alias_keys),
+    or a recent marker no gate record claims. _card_proof_missing.how says which."""
+    _card_proof_missing.how = None
     try:
         state = _vr_state_dir()
         if state is None:
@@ -7786,16 +7863,21 @@ def _card_proof_missing(key, started_ms):
         try:
             if not _card_proof_capable(directory) or not _enter_card_wait():
                 return False
-            name = key[:32] + '.card.json'
+            keys = [(key, 'exact')] + [(alias, 'alias') for alias in alias_keys]
             deadline = time.monotonic() + CARD_PROOF_WAIT_SECONDS
             deadline_ns = time.time_ns() + int(CARD_PROOF_WAIT_SECONDS * 1_000_000_000)
             while True:
-                marker = _card_proof_read(directory, name, 'card')
                 remaining = deadline - time.monotonic()
-                if marker and marker.get('key') == key and marker['ts_ms'] >= started_ms:
-                    # A final poll may wake late even when delivery was in time.
-                    if remaining > 0 or marker['ts_ms'] * 1_000_000 <= deadline_ns:
-                        return False
+                for candidate, how in keys:
+                    marker = _card_proof_read(directory, candidate[:32] + '.card.json', 'card')
+                    if marker and marker.get('key') == candidate and marker['ts_ms'] >= started_ms:
+                        # A final poll may wake late even when delivery was in time.
+                        if remaining > 0 or marker['ts_ms'] * 1_000_000 <= deadline_ns:
+                            _card_proof_missing.how = how
+                            return False
+                if _card_proof_unclaimed(directory, _gate_prefixes() | {k[:32] for k, _ in keys}, started_ms, time.time_ns() // 1_000_000):
+                    _card_proof_missing.how = 'unclaimed'
+                    return False
                 if remaining <= 0:
                     return _card_proof_capable(directory)
                 time.sleep(min(0.05, remaining))
@@ -7969,7 +8051,7 @@ def main():
         card_missing = False
         if (started_ms > 0 and key and item_id and event.get('hook_event_name') == 'PermissionRequest'
                 and len(json.dumps(event.get('tool_input'), ensure_ascii=False)) <= CARD_PROOF_KEYABLE_CHARS
-                and _card_proof_missing(key, started_ms)):
+                and _card_proof_missing(key, started_ms, _vr_alias_keys(event.get('tool_name'), event.get('tool_input'), key))):
             try:
                 if hold_nonce:
                     card_missing = _finish_hold(item_id, hold_nonce, 'unavailable')
@@ -7984,6 +8066,8 @@ def main():
             message = f'No Telegram card could be delivered. Filed on the Desk as {item_id}. Do not retry it. Carry on with other work.'
             sys.stdout.write(json.dumps(_deny_output(message), separators=(',', ':')) + '\n')
             away_reason, hold_status, hold_nonce = 'hold_unavailable', 'unavailable', None
+        if getattr(_card_proof_missing, 'how', None):
+            _log_decision.extras['card_proof'] = _card_proof_missing.how
         _log_decision.extras.update(decision='deny' if card_missing else 'ask', away_reason=away_reason,
                                     morning_queued=item_id is not None, queue_id=item_id,
                                     hold_status=hold_status, hold_nonce=hold_nonce,

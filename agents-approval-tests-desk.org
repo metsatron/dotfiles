@@ -20,6 +20,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import tempfile
@@ -431,6 +432,92 @@ class DeskApprovalGateTests(unittest.TestCase):
         self.assert_no_card_deny(self.run_hook(self.event_with_card))
         held, = (item for item in self.queue_items() if item['status'] == 'held')
         self.assertEqual((held['id'], held['hold_nonce']), (earlier['id'], earlier['hold_nonce']))
+
+    def indented_event(self):
+        # A heredoc body: Claude collapses these runs of spaces before the plugin keys the card.
+        return self.event('cat > /tmp/probe.sh <<EOF\n  first indented line\n    deeper line\nEOF\nbash /tmp/probe.sh')
+
+    def plugin_key(self, event):
+        """What the plugin keys: the preview Claude sent, runs of spaces in the command collapsed (Kikin 2026-12-15)."""
+        shown = dict(event['tool_input'], command=re.sub(r' {2,}', ' ', event['tool_input']['command']))
+        return e.verdict_key('Bash', shown)[1]
+
+    def test_card_keyed_by_claudes_collapsed_preview_is_proof(self):
+        # 2026-12-15: items 838ea9b7 and e891f29a were refused although their cards reached Telegram.
+        # The plugin keyed the collapsed preview, the hook keyed the raw input, so the plugin never saw
+        # the defer record (card held for its whole 10 s window) and the hook never found the marker.
+        self.setup_card_proof()
+        event = self.indented_event()
+        raw_key, plugin_key = e.verdict_key('Bash', event['tool_input'])[1], self.plugin_key(event)
+        self.assertNotEqual(raw_key, plugin_key)
+        def deliver():
+            record = self.state / 'gate' / (plugin_key[:32] + '.1.json')
+            deadline = time.monotonic() + 1.5
+            while not record.is_file() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            if not record.is_file():
+                return 'plugin saw no record under its own key'
+            self.assertEqual(json.loads(record.read_text())['key'], plugin_key)
+            self.write_proof(self.proof / (plugin_key[:32] + '.card.json'), schema=1, kind='card', key=plugin_key)
+            return 'delivered'
+
+        with ThreadPoolExecutor(max_workers=1) as plugin, mock.patch.object(e, 'CARD_PROOF_WAIT_SECONDS', 2.0):
+            sent = plugin.submit(deliver)
+            decision = self.run_hook(event)
+            self.assertEqual(sent.result(), 'delivered')
+        self.assertEqual(decision, {'behavior': 'ask'})
+        self.assertEqual(self.queue_items()[0]['status'], 'held')
+        self.assertEqual(self.ledger()['card_proof'], 'alias')
+
+    def test_marker_under_the_plugins_key_is_proof_without_waiting_for_a_record(self):
+        self.setup_card_proof()
+        event = self.indented_event()
+        key = self.plugin_key(event)
+        self.write_proof(self.proof / (key[:32] + '.card.json'), schema=1, kind='card', key=key,
+                         ts_ms=time.time_ns() // 1_000_000 + 60_000)
+        self.assertEqual(self.run_hook(event), {'behavior': 'ask'})
+
+    def test_every_record_kind_is_published_under_the_plugins_key_too(self):
+        self.setup_card_proof()
+        event = self.indented_event()
+        raw_key, plugin_key = e.verdict_key('Bash', event['tool_input'])[1], self.plugin_key(event)
+        for decision in ('allow', 'defer', 'deny'):
+            with self.subTest(decision=decision):
+                e._write_verdict_record(event, self.manifest, decision, 'synthetic')
+                for key in (raw_key, plugin_key):
+                    records = sorted((self.state / 'gate').glob(key[:32] + '.*.json'))
+                    self.assertTrue(records, (decision, key[:8]))
+                    self.assertEqual({json.loads(r.read_text())['key'] for r in records}, {key})
+                    self.assertEqual(json.loads(records[-1].read_text())['decision'], decision)
+        # Input with nothing to collapse keeps exactly one record.
+        plain = self.event()
+        e._write_verdict_record(plain, self.manifest, 'defer', 'synthetic')
+        self.assertEqual(len(list((self.state / 'gate').glob(e.verdict_key('Bash', plain['tool_input'])[1][:32] + '.*.json'))), 1)
+
+    def test_card_marker_no_request_claims_is_proof_whatever_its_key(self):
+        # Defence against the next change in how Claude previews an input: a card that left after this
+        # hook started, whose key no gate record claims, must never be refused.
+        self.setup_card_proof()
+        key = 'ab' * 32
+        self.write_proof(self.proof / (key[:32] + '.card.json'), schema=1, kind='card', key=key,
+                         ts_ms=time.time_ns() // 1_000_000 + 500)  # sent just after the hook started
+        self.assertEqual(self.run_hook(self.event_with_card), {'behavior': 'ask'})
+        self.assertEqual(self.ledger()['card_proof'], 'unclaimed')
+
+    def test_card_marker_claimed_by_another_request_is_not_proof(self):
+        self.setup_card_proof()
+        other = self.event('some-other-command')
+        other_key = e.verdict_key('Bash', other['tool_input'])[1]
+        e._write_verdict_record(other, self.manifest, 'defer', 'synthetic')
+        self.write_proof(self.proof / (other_key[:32] + '.card.json'), schema=1, kind='card', key=other_key)
+        self.assert_no_card_deny(self.run_hook(self.event_with_card))
+
+    def test_stale_unclaimed_marker_is_not_proof(self):
+        self.setup_card_proof()
+        key = 'cd' * 32
+        self.write_proof(self.proof / (key[:32] + '.card.json'), schema=1, kind='card', key=key,
+                         ts_ms=time.time_ns() // 1_000_000 - 60_000)
+        self.assert_no_card_deny(self.run_hook(self.event_with_card))
 
     def test_dead_pid_keeps_native_ask(self):
         self.setup_card_proof()
