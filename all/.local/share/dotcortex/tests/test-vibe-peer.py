@@ -357,6 +357,38 @@ class VibePeerTests(unittest.TestCase):
         )
         self.assertEqual(first["capture_limit_bytes"], 4194304)
 
+    def test_helmastra_requires_managed_handback(self):
+        result = self.run_cli("start", "--identity", "ha-test", "--task", "ha-sample",
+                              "--cwd", str(self.checkout), "--model", "glm-5-3",
+                              "--prompt", "sample")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("managed peer-start", result.stderr + result.stdout)
+
+    def test_generation_evidence(self):
+        import hashlib
+        read = runpy.run_path(str(CLI))["session_inventory"]
+        d = self.home / "logs/session/unified" / SESSION_ID
+        g = "0000000000000001"
+        root = d / "generations" / g
+        root.mkdir(parents=True)
+        def put(path, data):
+            raw = json.dumps(data).encode()
+            path.write_bytes(raw + b"\n")
+            return hashlib.sha256(raw).hexdigest()
+        put(d / "meta.json", {"session_id": SESSION_ID})
+        state = root / "runtime-state.json"
+        h = put(state, {"session_metadata": {"active_model": "glm-5-3"}})
+        m = put(root / "manifest.json", {"generation": g, "session_id": SESSION_ID,
+                                        "runtime_state": {"sha256": h}})
+        pointer = {"generation": g, "session_id": SESSION_ID, "manifest_sha256": m}
+        put(d / "CURRENT", pointer)
+        self.assertEqual(read(self.home)[SESSION_ID]["_active_model"], "glm-5-3")
+        put(d / "CURRENT", dict(pointer, session_id="wrong"))
+        self.assertIsNone(read(self.home)[SESSION_ID]["_active_model"])
+        put(d / "CURRENT", pointer)
+        put(state, {"session_metadata": {"active_model": "other"}})
+        self.assertIsNone(read(self.home)[SESSION_ID]["_active_model"])
+
     def test_silent_native_model_fallback_fails_the_receipt(self):
         result = self.base_start(
             "--capture", extra_env={"FAKE_VIBE_MODEL": "mistral-medium-3.5-other"}
