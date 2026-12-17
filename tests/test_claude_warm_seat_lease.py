@@ -41,6 +41,7 @@ class TestClaudeWarmSeatLease(unittest.TestCase):
             os.chmod(root, 0o700)
             self._enroll_profile(root, "gillean", "org-gillean-111")
             self._enroll_profile(root, "backup", "org-backup-222")
+            (root / "seats").mkdir(mode=0o700)
             (root / "seats" / "auryn").mkdir(mode=0o700, parents=True)
             (root / "seats" / "fable").mkdir(mode=0o700, parents=True)
             (root / "seats" / "auryn" / ".active").write_text("gillean")
@@ -73,6 +74,7 @@ class TestClaudeWarmSeatLease(unittest.TestCase):
             root.mkdir(mode=0o700, parents=True)
             os.chmod(root, 0o700)
             self._enroll_profile(root, "gillean", "org-gillean-111")
+            (root / "seats").mkdir(mode=0o700)
             (root / "seats" / "auryn").mkdir(mode=0o700, parents=True)
             (root / "seats" / "fable").mkdir(mode=0o700, parents=True)
             (root / "seats" / "auryn" / ".active").write_text("gillean")
@@ -121,6 +123,10 @@ class TestClaudeWarmSeatLease(unittest.TestCase):
     def test_org_to_tangle_parity(self):
         org_text = ORG_FILE.read_text()
         tangled_text = CLAUDE_WARM.read_text()
-        for sym in ("def claude_seat_name(", "def claude_seat_dir(", "def selected_claude(root, seat=None):", "def bind_claude_profile(seat=None):"):
-            self.assertIn(sym, org_text)
-            self.assertIn(sym, tangled_text)
+        self.assertEqual(org_text.split("def claude_seat_name(", 1)[1].split("#+END_SRC", 1)[0].strip(),
+                         tangled_text.split("def claude_seat_name(", 1)[1].strip())
+
+    def test_launcher_labels(self):
+        for label, seat in (("Opus", "claudeificus"), ("Auryn", "auryn"),
+                            ("honey-opus-bot", "bunta"), ("Haiku", "haiku")):
+            self.assertEqual(CW.claude_seat_name({"CLAUDE_WARM_HERDR_AGENT": label}), seat)
