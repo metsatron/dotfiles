@@ -58,7 +58,7 @@ class TestFileBrowserCaddySkin(unittest.TestCase):
         assert "patch_sha=0f1a967082f903b7d539f4a8ae64b943c6649b7608663bb6c8242891832350f2" in builder
         # Public DotCortex repo hygiene: no hardcoded fleet tailnet hostnames in patch.
         patch_text = SKIN_PATCH.read_text(encoding="utf-8")
-        assert "tailnet-name.ts.net" not in patch_text, (
+        assert not re.search(r"(?<!example)\.ts\.net", patch_text), (
             "caddy-skin.patch must not hardcode tailnet hostnames; origins come from config only"
         )
 
