@@ -130,3 +130,66 @@ class TestClaudeWarmSeatLease(unittest.TestCase):
         for label, seat in (("Opus", "claudeificus"), ("Auryn", "auryn"),
                             ("honey-opus-bot", "bunta"), ("Haiku", "haiku")):
             self.assertEqual(CW.claude_seat_name({"CLAUDE_WARM_HERDR_AGENT": label}), seat)
+
+    def test_startup_switch_is_scoped_to_exact_first_resume(self):
+        from contextlib import nullcontext
+        sid = "11111111-2222-3333-4444-555555555555"
+        s = object.__new__(CW.Supervisor)
+        for method in ("_note_lifecycle_event", "_load_preservation", "_record_last_session",
+                       "_set_transcript", "_restore_startup_main_idle", "_load_latest_compaction_baseline",
+                       "_register_herdr", "_guard_log", "_confirm_offline_success", "_write_state",
+                       "_record_transcript_activity", "_mailcortex_refresh_screen", "_main_idle_deadline",
+                       "_idle_anchor", "_capture_main_idle_checkpoint"):
+            setattr(s, method, mock.Mock(return_value=None))
+        s.channel = "test"
+        s.transcript_path = Path(sid + ".jsonl")
+        s.hold_timer = s.dialog_timer = s.last_normal_stop = s.last_local_input = None
+        s.transcript_activity_at = None
+        s.compacting = s.recovery_pending = s.recovery_awaiting = s.dirty = False
+        s.startup_idle_restored = s.usage_limit_turn_pending = s.mailcortex_input_dirty = False
+        s.transcript_partial = False
+        s.lifecycle_health = "wired"
+        s.last_state_transition = "supervisor-started"
+        s.screen_classifier = mock.Mock()
+        s.screen_classifier.prompt_input_state.return_value = "empty"
+        s.screen_state = "idle"
+        s._pty_still_owned = lambda: True
+        s._hold_input_pending = s.transcript_gate_active = s._restart_human_input_pending = lambda: False
+        event = dict(kind="event", channel="test", event="session-start", session_id=sid)
+        for argv in ([], ["--resume", "other"], ["--resume", sid, "-r", sid], ["--resume", sid]):
+            s.session_id = None
+            s.argv = argv
+            self.assertTrue(s._handle_event(event)["ok"])
+            self.assertEqual(s._startup_switch_candidate(), argv == ["--resume", sid])
+        s.mailcortex_admission_lock = nullcontext()
+        s._mailcortex_barrier = nullcontext
+        s._restart_source_identity = lambda: ("source", 1)
+        s.restart_exit_reservation = None
+        msg = dict(kind="control", channel="test", command="restart-prepare",
+                   protocol="claude.owner.resume-switch.v1", expected_epoch=0,
+                   expected_session_id=sid, expected_supervisor_pid=os.getpid())
+        with mock.patch.object(CW, "transcript_has_open_tool_use", return_value=False):
+            self.assertEqual(s._restart_exit_guard(), "main-not-idle")
+            prepared = s._handle_control(msg)
+            self.assertTrue(prepared["ok"], prepared)
+            self.assertEqual(s.status, "starting")
+            self.assertEqual(s.completed_turn_epoch, 0)
+            s.turn_open = True
+            result = s._handle_control(dict(msg, command="restart-exit", token=prepared["token"]))
+            self.assertEqual(result["error"], "startup-resume-not-quiet")
+            s.turn_open = False
+            s.master_fd = 999
+            s.pid = 555
+            s._exit_via_pty = mock.Mock(return_value={})
+            s._child_has_exited = lambda: True
+            with mock.patch.object(CW, "write_all") as write:
+                prepared = s._handle_control(msg)
+                result = s._handle_control(dict(msg, command="restart-exit", token=prepared["token"]))
+                self.assertTrue(result["exited"])
+                write.assert_called_once_with(999, b"/exit\r")
+            s.screen_classifier.prompt_input_state.return_value = "nonempty"
+            self.assertEqual(s._restart_exit_guard(True), "prompt-not-empty-idle")
+            s._restart_human_input_pending = lambda: True
+            self.assertEqual(s._restart_exit_guard(True), "startup-resume-not-quiet")
+            s._handle_event(event)
+            self.assertFalse(s._startup_switch_candidate())

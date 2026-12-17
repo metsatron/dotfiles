@@ -3417,6 +3417,7 @@ class Supervisor:
 
     def __init__(self, argv: list[str], executable: str):
         self.argv = argv
+        self.initial_resume_session = None
         self.startup_idle_boundary = None
         self.startup_idle_restored = False
         self.main_idle_checkpoint = None
@@ -7060,7 +7061,14 @@ class Supervisor:
                 self.transcript_gate_blocked_at = None
                 self.last_transcript_classification = None
             self._set_transcript(message.get("transcript_path"))
+            self.initial_resume_session = None
             if first_session:
+                args = getattr(self, "argv", [])
+                resumes = [args[i+1] if i+1 < len(args) else None
+                           for i, arg in enumerate(args) if arg in ("--resume", "-r")]
+                resumes.extend(arg.split("=", 1)[1] for arg in args if arg.startswith("--resume="))
+                if resumes == [session_id]:
+                    self.initial_resume_session = session_id
                 self._restore_startup_main_idle()
             if new_session:
                 self._load_latest_compaction_baseline(require_recent=False)
@@ -7409,10 +7417,26 @@ class Supervisor:
         except OSError:
             pass
 
-    def _restart_exit_guard(self) -> str | None:
+    def _startup_switch_candidate(self) -> bool:
+        """A named resume before first input, never a synthetic Stop or idle epoch."""
+        return bool(self.status == "starting" and self.session_id
+                    and getattr(self, "initial_resume_session", None) == self.session_id
+                    and self.transcript_path and self.transcript_path.stem == self.session_id
+                    and self.completed_turn_epoch == 0 and self.last_normal_stop is None
+                    and self.last_state_transition == "supervisor-started"
+                    and not self.dirty and not self.turn_open and not self.compacting
+                    and not self.recovery_pending and not self.recovery_awaiting
+                    and not self.usage_limit_turn_pending and not self.activity_only_active
+                    and self.last_local_input is None and self.transcript_activity_at is None
+                    and self.lifecycle_health == "wired")
+
+    def _restart_exit_guard(self, startup_switch=False) -> str | None:
         self._record_transcript_activity()
         self._mailcortex_refresh_screen()
-        if (self.status != "idle" or self.turn_open or self.compacting
+        if startup_switch:
+            if not self._startup_switch_candidate() or self._restart_human_input_pending():
+                return "startup-resume-not-quiet"
+        elif (self.status != "idle" or self.turn_open or self.compacting
                 or self.recovery_pending or self.recovery_awaiting
                 or self.lifecycle_health != "wired"):
             return "main-not-idle"
@@ -7443,7 +7467,8 @@ class Supervisor:
 
     def _request_restart_exit(self, message: dict) -> dict:
         """Fixed native exit through an owned, two-phase idle capability."""
-        protocol = "claude.owner.restart.v1"
+        startup = message.get("protocol") == "claude.owner.resume-switch.v1"
+        protocol = "claude.owner.resume-switch.v1" if startup else "claude.owner.restart.v1"
         expected = {"kind", "channel", "command", "protocol", "expected_session_id",
                     "expected_supervisor_pid", "expected_epoch"}
         exiting = message.get("command") == "restart-exit"
@@ -7469,7 +7494,7 @@ class Supervisor:
                 return dict(reply, error="restart-token-invalid")
             try:
                 with self._mailcortex_barrier():
-                    reason = self._restart_exit_guard()
+                    reason = self._restart_exit_guard(True) if startup else self._restart_exit_guard()
                     if reason or not identity_matches():
                         self.restart_exit_reservation = None
                         return dict(reply, error=reason or "restart-owner-mismatch")
@@ -7481,7 +7506,7 @@ class Supervisor:
                         if self.dirty and self.main_idle_checkpoint is None:
                             return dict(reply, error="restart-idle-evidence-missing")
                         token = uuid.uuid4().hex
-                        self.restart_exit_reservation = dict(token=token, expires=monotonic()+30,
+                        self.restart_exit_reservation = dict(protocol=protocol, token=token, expires=monotonic()+30,
                             source=source, session=self.session_id, epoch=self.completed_turn_epoch,
                             anchor=self._idle_anchor())
                         return dict(reply, ok=True, token=token,
@@ -7489,7 +7514,7 @@ class Supervisor:
                     # An old token never authorizes a newer turn or a changed
                     # source, even if the prompt looks idle again.
                     self.restart_exit_reservation = None
-                    if (reservation["source"] != source or reservation["session"] != self.session_id
+                    if (reservation.get("protocol") != protocol or reservation["source"] != source or reservation["session"] != self.session_id
                             or reservation["epoch"] != self.completed_turn_epoch
                             or reservation["anchor"] != self._idle_anchor()):
                         return dict(reply, error="restart-source-or-epoch-changed")
@@ -7500,6 +7525,8 @@ class Supervisor:
                     if (monotonic() >= reservation["expires"] or not identity_matches()
                             or not secrets.compare_digest(message["token"], reservation["token"])):
                         return dict(reply, error="restart-token-invalid")
+                    if startup and self._restart_human_input_pending():
+                        return dict(reply, error="restart-human-input-arrived")
                     write_all(self.master_fd, b"/exit\r")
                 report = self._exit_via_pty(self.pid, exit_already_sent=True, guarded_restart=True)
                 if self._restart_human_input_pending():
@@ -7528,7 +7555,9 @@ class Supervisor:
         if command == "preserve":
             return self._request_preservation(message)
         if command == "state":
-            return {"ok": True, "state": self.state()}
+            state = self.state()
+            state["startup_switch_candidate"] = self._startup_switch_candidate()
+            return {"ok": True, "state": state}
         if command == "enable":
             self.enabled = True
             self.arm()
