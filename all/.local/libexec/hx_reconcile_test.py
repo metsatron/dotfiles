@@ -410,6 +410,54 @@ os.execv("/bin/sh",["sh","-c",sys.argv[-1]])
             "complete": True, "pending": [], "receipts": [],
             "skipped_acknowledged": 1})
 
+    def test_telegram_voice_prep_runs_before_snapshot_and_fails_loud(self):
+        self.assertEqual(
+            rc.classify(["--heal-transcripts"], rc.TELEGRAM_PROTOCOL),
+            ("client-fanout-reconcile", "heal-local"),
+        )
+        voice_export = self.caller / "Downloads/ChatExport_voice"
+        (voice_export / "voice_messages").mkdir(parents=True)
+        (voice_export / "messages.html").write_text(
+            '<div class="page_header"><div class="text bold">Voice chat</div></div>'
+        )
+        (voice_export / "voice_messages/audio_1.ogg").write_bytes(b"OggSfake")
+
+        scripts = self.base / "fake_scripts"
+        scripts.mkdir()
+        concat = scripts / "telegram_voice_concat.py"
+        concat.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys; from pathlib import Path\n"
+            "vd = Path(sys.argv[1]) / 'voice_merged'; vd.mkdir(exist_ok=True)\n"
+            "(vd / 'clip.m4a').write_bytes(b'M4A')\n"
+        )
+        concat.chmod(0o755)
+        transcribe = scripts / "telegram_voice_transcribe.py"
+        transcribe.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, sys; from pathlib import Path\n"
+            "code = int(os.environ.get('FAKE_TRANSCRIBE_EXIT', '0'))\n"
+            "vd = Path(sys.argv[1]) / 'voice_merged'\n"
+            "if code in (0, 4):\n"
+            "    (vd / 'clip.transcript.md').write_text('---\\nwhisper_quality: clean\\n---\\n\\nhello\\n')\n"
+            "raise SystemExit(code)\n"
+        )
+        transcribe.chmod(0o755)
+
+        self.env["HX_TELEGRAM_VOICE_SCRIPTS_DIR"] = str(scripts)
+        self.env["FAKE_TRANSCRIBE_EXIT"] = "1"
+        failed = self.run_router([str(voice_export)], tool="telegram-export-pipeline", local=self.reporter)
+        self.assertEqual(failed.returncode, 1)
+        self.assertFalse((self.base / "ssh.json").exists())
+
+        self.env["FAKE_TRANSCRIBE_EXIT"] = "0"
+        ok = self.run_router([str(voice_export)], tool="telegram-export-pipeline", local=self.reporter)
+        self.assertEqual(ok.returncode, 37, ok.stderr)
+        out = json.loads(ok.stdout)
+        paths = {f["path"] for f in out["manifest"]["exports"][0]["files"]}
+        self.assertIn("voice_merged/clip.m4a", paths)
+        self.assertIn("voice_merged/clip.transcript.md", paths)
+
     def test_receiver_rejects_bad_frame_before_application(self):
         payload = {"protocol": rc.PROTOCOL, "tool": "dotcortex-export", "tool_dir": "FORGE/bin",
                    "argv": ["--source-only"], "caller_pwd": str(self.caller), "router_stack": "dotcortex-export"}
