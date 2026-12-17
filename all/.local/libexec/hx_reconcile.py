@@ -16,6 +16,13 @@ PROTOCOL = "dotcortex-root-org-v1"
 ADMISSION = "dotcortex-operational-root-org-v1"
 TELEGRAM_PROTOCOL = "telegram-export-snapshot-v2"
 TELEGRAM_ADMISSION = "telegram-export-tree-v2"
+TELEGRAM_VOICE_DIRS = (
+    "voice_messages",
+    "round_video_messages",
+    "audio_files",
+    "video_files",
+    "voice_merged",
+)
 MAGIC = b"HXRC\x00\x01\n"
 MAX_FILES = 4096
 MAX_FILE = 8 * 1024 * 1024
@@ -96,6 +103,8 @@ def classify(argv, protocol=PROTOCOL):
             return "hub", None
         if argv == ["--list"]:
             return "client-fanout-reconcile", "list-local"
+        if argv and argv[0] == "--heal-transcripts":
+            return "client-fanout-reconcile", "heal-local"
         if argv and argv[0] == "hub-finalize":
             return "hub", None
         require(not any(arg.startswith("--") for arg in argv),
@@ -296,11 +305,58 @@ def telegram_tree(path):
     return title, files
 
 
+def telegram_has_voice_media(path):
+    if not os.path.isfile(os.path.join(path, "messages.html")):
+        return False
+    for dirname in TELEGRAM_VOICE_DIRS:
+        candidate = os.path.join(path, dirname)
+        if not os.path.isdir(candidate) or os.path.islink(candidate):
+            continue
+        with os.scandir(candidate) as entries:
+            if any(True for _ in entries):
+                return True
+    return False
+
+
+def prepare_telegram_voice(path):
+    if not telegram_has_voice_media(path):
+        return
+    scripts_dir = os.environ.get(
+        "HX_TELEGRAM_VOICE_SCRIPTS_DIR",
+        os.path.expanduser("~/HelmCortex/FORGE/scripts"),
+    )
+    concat_script = os.path.join(scripts_dir, "telegram_voice_concat.py")
+    transcribe_script = os.path.join(scripts_dir, "telegram_voice_transcribe.py")
+    require(
+        os.path.isfile(concat_script) and os.access(concat_script, os.X_OK),
+        f"telegram_voice_concat.py missing or not executable at {concat_script}",
+        127,
+    )
+    require(
+        os.path.isfile(transcribe_script) and os.access(transcribe_script, os.X_OK),
+        f"telegram_voice_transcribe.py missing or not executable at {transcribe_script}",
+        127,
+    )
+    concat = subprocess.run([concat_script, path], check=False)
+    require(
+        concat.returncode == 0,
+        f"telegram_voice_concat.py failed ({concat.returncode}) for {path}",
+        concat.returncode if concat.returncode > 0 else 1,
+    )
+    transcribe = subprocess.run([transcribe_script, path], check=False)
+    require(
+        transcribe.returncode in (0, 4),
+        f"telegram_voice_transcribe.py failed ({transcribe.returncode}) for {path}",
+        transcribe.returncode if transcribe.returncode > 0 else 1,
+    )
+
+
 def telegram_snapshot(selected, cwd):
     exports = []
     contents = []
     total = 0
     for path in telegram_export_paths(selected, cwd):
+        prepare_telegram_voice(path)
         title, files = telegram_tree(path)
         records = []
         digest = hashlib.sha256()
@@ -582,6 +638,19 @@ def dispatch(transport, tool, argv, root, local_real, tool_dir, stack, protocol,
         for path in telegram_export_paths(None, caller):
             print(f"{os.path.basename(path)}\t{path}")
         return 0
+    if protocol == TELEGRAM_PROTOCOL and root == "heal-local":
+        scripts_dir = os.environ.get(
+            "HX_TELEGRAM_VOICE_SCRIPTS_DIR",
+            os.path.expanduser("~/HelmCortex/FORGE/scripts"),
+        )
+        heal_script = os.path.join(scripts_dir, "telegram_heal_transcripts.py")
+        require(
+            os.path.isfile(heal_script) and os.access(heal_script, os.X_OK),
+            f"telegram_heal_transcripts.py missing or not executable at {heal_script}",
+            127,
+        )
+        result = subprocess.run([heal_script, *argv[1:]], check=False)
+        return result.returncode if result.returncode >= 0 else 128 - result.returncode
     alias = transport.get("hub_ssh_alias")
     require(isinstance(alias, str) and alias and not alias.startswith("-"), "invalid hub alias", 78)
     options = transport.get("ssh_options", {})
