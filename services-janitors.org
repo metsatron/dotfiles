@@ -440,3 +440,250 @@ if [ "$DRY" -eq 1 ]; then printf '%s\n' "$proposed"; exit 0; fi
 printf '%s\n' "$proposed" | "$CRON_BIN" -
 echo "$TAG: installed the hourly lane-janitor DRY-RUN block"
 #+END_SRC
+
+* Compaction archive janitor
+
+Moves idle session directories from =~/.local/state/dotcortex/compaction= to
+=/srv/scratch/compaction-archive= after verifying an =rsync= copy, leaving a
+symlink at the old path so =claude-compact-index= reads transparently. Also
+prunes stale user-owned =/tmp/wake-reconcile-*= directories.
+
+#+BEGIN_SRC python :tangle all/.local/bin/compaction-archive-janitor :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
+"""Compaction archive janitor: move idle compaction sessions to /srv/scratch and prune stale /tmp/wake-reconcile-*."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+def _is_mountpoint(path: Path) -> bool:
+    if os.path.ismount(str(path)):
+        return True
+    res = subprocess.run(["mountpoint", "-q", str(path)], check=False)
+    return res.returncode == 0
+
+
+def _dir_max_mtime(root: Path) -> float:
+    latest = root.stat().st_mtime
+    for dirpath, _dirnames, filenames in os.walk(root):
+        dp = Path(dirpath)
+        try:
+            latest = max(latest, dp.stat().st_mtime)
+        except OSError:
+            pass
+        for name in filenames:
+            try:
+                latest = max(latest, (dp / name).stat().st_mtime)
+            except OSError:
+                pass
+    return latest
+
+
+def _dir_is_open(root: Path) -> bool:
+    prefix = str(root.resolve()) + os.sep
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return False
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        fd_dir = entry / "fd"
+        try:
+            for fd in fd_dir.iterdir():
+                try:
+                    target = os.readlink(fd)
+                except OSError:
+                    continue
+                if target == str(root.resolve()) or target.startswith(prefix):
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def _tree_manifest(root: Path) -> dict[str, str]:
+    manifest: dict[str, str] = {}
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for name in sorted(filenames):
+            fp = Path(dirpath) / name
+            rel = str(fp.relative_to(root))
+            h = hashlib.sha256()
+            with fp.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    h.update(chunk)
+            manifest[rel] = h.hexdigest()
+    return manifest
+
+
+def _dir_bytes(root: Path) -> int:
+    total = 0
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for name in filenames:
+            try:
+                total += (Path(dirpath) / name).stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def move_session(session_dir: Path, dest_root: Path, *, dry_run: bool = False) -> tuple[bool, str]:
+    dest = dest_root / session_dir.name
+    if session_dir.is_symlink():
+        return False, f"skip symlink {session_dir.name}"
+    if _dir_is_open(session_dir):
+        return False, f"skip open {session_dir.name}"
+    size = _dir_bytes(session_dir)
+    if dry_run:
+        return True, f"dry-run move {session_dir.name} bytes={size} dest={dest}"
+
+    dest_root.mkdir(parents=True, exist_ok=True)
+    res = subprocess.run(
+        ["rsync", "-a", "--checksum", str(session_dir) + "/", str(dest) + "/"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        return False, f"error rsync {session_dir.name}: {res.stderr.strip()}"
+
+    src_manifest = _tree_manifest(session_dir)
+    dst_manifest = _tree_manifest(dest)
+    if src_manifest != dst_manifest:
+        return False, f"error verify-mismatch {session_dir.name}: keeping source untouched"
+
+    staging = session_dir.with_name(f".{session_dir.name}.janitor-old-{os.getpid()}")
+    os.rename(session_dir, staging)
+    try:
+        os.symlink(str(dest), str(session_dir))
+        if not session_dir.is_symlink() or session_dir.resolve() != dest.resolve():
+            raise OSError("symlink verification failed")
+    except Exception as exc:
+        if session_dir.is_symlink():
+            session_dir.unlink()
+        os.rename(staging, session_dir)
+        return False, f"error swap {session_dir.name}: {exc}"
+
+    shutil.rmtree(staging)
+    return True, f"moved {session_dir.name} bytes={size} dest={dest}"
+
+
+def prune_tmp_wake_reconcile(tmp_dir: Path, *, max_age_seconds: float, dry_run: bool = False) -> list[str]:
+    logs: list[str] = []
+    now = time.time()
+    uid = os.getuid()
+    if not tmp_dir.is_dir():
+        return logs
+    for entry in sorted(tmp_dir.glob("wake-reconcile-*")):
+        try:
+            st = entry.lstat()
+        except OSError:
+            continue
+        if st.st_uid != uid or entry.is_symlink() or not entry.is_dir():
+            continue
+        if now - st.st_mtime < max_age_seconds:
+            continue
+        if dry_run:
+            logs.append(f"dry-run prune-tmp {entry}")
+        else:
+            shutil.rmtree(entry, ignore_errors=True)
+            logs.append(f"pruned-tmp {entry}")
+    return logs
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Archive idle compaction session directories to /srv/scratch with symlink preservation."
+    )
+    parser.add_argument("--src", default="~/.local/state/dotcortex/compaction", help="Source compaction state dir")
+    parser.add_argument("--dest", default="/srv/scratch/compaction-archive", help="Destination archive dir")
+    parser.add_argument("--mount-check", default="/srv/scratch", help="Path that must be a mounted filesystem")
+    parser.add_argument("--idle-days", type=float, default=3.0, help="Idle threshold in days (default: 3)")
+    parser.add_argument("--dry-run", action="store_true", help="Report planned moves without modifying disk")
+    parser.add_argument("--prune-tmp", action="store_true", help="Also prune stale user-owned /tmp/wake-reconcile-*")
+    parser.add_argument("--tmp-dir", default="/tmp", help="Temporary directory for --prune-tmp")
+    parser.add_argument("--allow-unmounted-for-test", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+
+    mount_path = Path(args.mount_check).expanduser()
+    if not args.allow_unmounted_for_test and not _is_mountpoint(mount_path):
+        print(f"compaction-archive-janitor: REFUSED: {mount_path} is not mounted", file=sys.stderr)
+        return 2
+
+    src_root = Path(args.src).expanduser()
+    dest_root = Path(args.dest).expanduser()
+    cutoff = time.time() - (args.idle_days * 86400.0)
+    rc = 0
+
+    if src_root.is_dir():
+        for entry in sorted(src_root.iterdir()):
+            if entry.is_symlink() or not entry.is_dir() or entry.name.startswith("."):
+                continue
+            if _dir_max_mtime(entry) > cutoff:
+                continue
+            ok, msg = move_session(entry, dest_root, dry_run=args.dry_run)
+            print(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} {msg}")
+            if not ok and msg.startswith("error "):
+                rc = 1
+
+    if args.prune_tmp:
+        for line in prune_tmp_wake_reconcile(Path(args.tmp_dir), max_age_seconds=86400.0, dry_run=args.dry_run):
+            print(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} {line}")
+
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+#+END_SRC
+
+#+BEGIN_SRC bash :tangle all/.local/bin/compaction-archive-janitor-cron-apply :shebang "#!/usr/bin/env bash" :tangle-mode (identity #o755)
+set -euo pipefail
+TAG="compaction-archive-janitor-cron-apply"
+BEGIN="# BEGIN DOTCORTEX COMPACTION-ARCHIVE-JANITOR"
+END="# END DOTCORTEX COMPACTION-ARCHIVE-JANITOR"
+CRON_BIN="${CRON_BIN:-crontab}"
+DRY=0
+REMOVE=0
+
+usage() {
+  cat <<'EOF'
+Usage: compaction-archive-janitor-cron-apply [--dry-run] [--remove] [-h|--help]
+Install or remove the daily user crontab entry for compaction-archive-janitor.
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    --dry-run) DRY=1; shift ;;
+    --remove)  REMOVE=1; shift ;;
+    *) echo "$TAG: unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+existing=$("$CRON_BIN" -l 2>/dev/null || true)
+stripped=$(printf '%s\n' "$existing" | awk -v b="$BEGIN" -v e="$END" '$0==b{skip=1;next} $0==e{skip=0;next} !skip{print}')
+
+if [ "$REMOVE" -eq 1 ]; then
+  if [ "$DRY" -eq 1 ]; then printf '%s\n' "$stripped"; exit 0; fi
+  printf '%s\n' "$stripped" | "$CRON_BIN" -
+  echo "$TAG: removed managed block"
+  exit 0
+fi
+
+block="$BEGIN
+20 4 * * * \"\$HOME/.local/bin/compaction-archive-janitor\" --prune-tmp >> \"\${XDG_STATE_HOME:-\$HOME/.local/state}/dotcortex/compaction-archive-janitor.log\" 2>&1
+$END"
+
+proposed=$(printf '%s\n%s\n' "$stripped" "$block" | sed -e '/^$/d')
+if [ "$DRY" -eq 1 ]; then printf '%s\n' "$proposed"; exit 0; fi
+printf '%s\n' "$proposed" | "$CRON_BIN" -
+echo "$TAG: installed daily compaction-archive-janitor block"
+#+END_SRC
