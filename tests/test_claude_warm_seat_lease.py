@@ -25,6 +25,14 @@ CW = _load_claude_warm()
 
 
 class TestClaudeWarmSeatLease(unittest.TestCase):
+    def test_account_choice_requires_title_and_actions(self):
+        screen = mock.Mock()
+        screen._visible_text.return_value = "This session belongs to another account"
+        self.assertFalse(CW.ClaudeScreenClassifier.account_choice_pending(screen))
+        screen._visible_text.return_value += "\nExit Claude Code\nChange login"
+        self.assertTrue(CW.ClaudeScreenClassifier.account_choice_pending(screen))
+
+
     def _enroll_profile(self, root: Path, name: str, org_uuid: str) -> Path:
         p = root / name
         p.mkdir(mode=0o700, parents=True, exist_ok=True)

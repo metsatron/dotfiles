@@ -78,6 +78,18 @@ class HermesRecoveryJournalTests(unittest.TestCase):
                                                  "fixture", self.when, 1000)
         return events, calls
 
+    def test_warm_relaunch_serializes_only_target(self):
+        directory = self.root / ".local/state/helmcortex/claude-accounts"
+        directory.mkdir(mode=0o700, parents=True)
+        (directory / "seats").mkdir(mode=0o700)
+        (directory / "seats/auryn").mkdir(mode=0o700)
+        with patch.object(Path, "home", return_value=self.root):
+            with self.w.claim_warm_relaunch("warm-auryn"):
+                self.assertIsNone(self.w.claim_warm_relaunch("warm-fable"))
+                with self.assertRaises(BlockingIOError):
+                    self.w.claim_warm_relaunch("warm-auryn")
+            self.w.claim_warm_relaunch("warm-auryn").close()
+
     def test_only_owned_journal_names_fence_and_resolved_phases_release(self):
         directory = self.root / "revivals"
         directory.mkdir()
@@ -161,7 +173,7 @@ class WatchdogTests(unittest.TestCase):
              "--boot-lock", str(self.root / "boot.lock"), "--spool", str(self.root / "spool"),
              "--pid-dir", str(self.root / "pids"), "--backoff", backoff,
              "--warm-file", str(self.root / "warm"), "--nurse", str(self.nurse), "--tmux", str(self.tmux), *extra],
-            env=dict(os.environ, FAKE_ROOT=str(self.root), XDG_STATE_HOME=str(self.root / "xdg-state"),
+            env=dict(os.environ, HOME=str(self.root), FAKE_ROOT=str(self.root), XDG_STATE_HOME=str(self.root / "xdg-state"),
                      XDG_RUNTIME_DIR=str(self.root / "xdg-runtime")), text=True, capture_output=True, timeout=30,
         )
 
@@ -416,7 +428,7 @@ class WatchdogTests(unittest.TestCase):
             [str(WATCHDOG), "request", "--requester-pid", str(self.dead_pid()),
              "--state-dir", str(self.root / "state"), "--warm-file", str(self.root / "warm"),
              "--nurse", str(self.nurse)],
-            env=dict(os.environ, FAKE_ROOT=str(self.root), XDG_STATE_HOME=str(self.root / "xdg-state"),
+            env=dict(os.environ, HOME=str(self.root), FAKE_ROOT=str(self.root), XDG_STATE_HOME=str(self.root / "xdg-state"),
                      XDG_RUNTIME_DIR=str(self.root / "xdg-runtime"), CLAUDE_WARM_HERDR_AGENT="Fable"),
             text=True, capture_output=True, timeout=30,
         )
@@ -572,6 +584,22 @@ class WatchdogTests(unittest.TestCase):
         self.set_warm({"Fable": "field", "Opus": "field", "Haiku": "field"})
         self.run_watchdog()
         self.assertEqual([e["kind"] for e in self.events()], ["down", "recovered"])
+
+    def test_switch_guard_defers_watchdog_without_spending_attempt(self):
+        import fcntl
+        (self.root / "warm").write_text("Fable\n")
+        self.set_warm({"Fable": "down"})
+        root = self.root / ".local/state/helmcortex/claude-accounts"
+        root.mkdir(mode=0o700, parents=True)
+        (root / "seats").mkdir(mode=0o700)
+        seat = root / "seats/fable"
+        seat.mkdir(mode=0o700)
+        with (seat / ".switch").open("w") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            self.run_watchdog("--max-attempts", "1")
+            self.assertEqual(self.revives(), [])
+        self.run_watchdog("--max-attempts", "1")
+        self.assertEqual(self.revives(), ["fable"])
 
     def test_warm_operator_stop_marker_is_respected(self) -> None:
         (self.root / "warm").write_text("Opus\n")
