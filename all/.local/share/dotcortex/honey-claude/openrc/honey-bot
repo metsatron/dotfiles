@@ -21,8 +21,19 @@ bot_cwd="${bot_home}/honey-work/${bot}"
 resume="${resume:-}"
 bot_lane="${honey_claude_checkout}/all/.local/share/dotcortex/honey-claude"
 bot_launcher="${bot_lane}/bin/${RC_SVCNAME}"
-bot_log="/var/log/${RC_SVCNAME}.log"
-xdg="/run/${RC_SVCNAME}"
+# The host paths; only the tests set these.
+: "${honey_run_root:=/run}"
+: "${honey_log_dir:=/var/log}"
+: "${honey_confd:=/etc/conf.d}"
+# Seconds: to see the supervisor appear, then for it to stay up, and to let it stop by itself.
+: "${honey_up_wait:=30}"
+: "${honey_up_hold:=8}"
+: "${honey_stop_wait:=15}"
+bot_log="${honey_log_dir}/${RC_SVCNAME}.log"
+xdg="${honey_run_root}/${RC_SVCNAME}"
+bot_state="${bot_home}/.claude/channels/telegram-${bot}"
+# One-shot resume: a session id in this file is used by the next start only.
+resume_once="${honey_confd}/${RC_SVCNAME}.resume-once"
 bot_pidfile="${xdg}/${RC_SVCNAME}.pid"
 bot_path_add="${bot_home}/.local/bin:${bot_home}/.npm-global/bin:${bot_home}/.guix-extra-profiles/agent/agent/bin"
 
@@ -61,31 +72,118 @@ bot_pid() {
     echo "${pid}"
 }
 
+# The processes of THIS seat only: the bot user's, carrying this seat's TELEGRAM_STATE_DIR, and running the
+# supervisor, claude or the plugin server. Never by process group, session or shared terminal server: all the
+# bots share one tmux server and one of its resource groups.
+seat_pids() {
+    local proc
+    for proc in /proc/[0-9]*; do
+        [ "$(stat -c %U "${proc}" 2>/dev/null)" = "${bot_user}" ] || continue
+        tr '\0' '\n' 2>/dev/null < "${proc}/environ" | grep -qxF "TELEGRAM_STATE_DIR=${bot_state}" || continue
+        tr '\0' '\n' 2>/dev/null < "${proc}/cmdline" | head -n 2 | sed 's#.*/##' |
+            grep -qxE 'claude-warm|mailcortex-claude-warm|claude|claude\.exe|bun' || continue
+        grep -q '^State:[[:space:]]*Z' "${proc}/status" 2>/dev/null && continue
+        echo "${proc#/proc/}"
+    done
+}
+
+# wait_seat_gone <seconds>
+wait_seat_gone() {
+    local left=$(($1 * 2))
+    while [ -n "$(seat_pids)" ]; do
+        [ "${left}" -gt 0 ] || return 1
+        sleep 0.5
+        left=$((left - 1))
+    done
+}
+
+# True when no token lock in this seat's runtime directory is held.
+seat_lock_free() {
+    su -l "${bot_user}" -c "for f in '${xdg}'/claude-idle-compaction/telegram-token-*.launch.lock; do
+        [ ! -f \"\$f\" ] || flock -n \"\$f\" true || exit 1; done"
+}
+
+end_seat() {
+    local pid
+    pid="$(bot_pid)"
+    if [ -n "${pid}" ]; then
+        # The supervisor forwards this to claude and waits for it.
+        kill -TERM "${pid}" 2>/dev/null
+        wait_seat_gone "${honey_stop_wait}"
+    fi
+    for pid in $(seat_pids); do kill -TERM "${pid}" 2>/dev/null; done
+    wait_seat_gone 3
+    for pid in $(seat_pids); do kill -KILL "${pid}" 2>/dev/null; done
+    wait_seat_gone 3
+    rm -f "${bot_pidfile}"
+    su -l "${bot_user}" -c "tmux kill-session -t '=${bot_session}'" 2>/dev/null
+    [ -z "$(seat_pids)" ] && seat_lock_free
+}
+
+# The supervisor appears, and the same one is still there honey_up_hold seconds later.
+seat_stays_up() {
+    local left=$((honey_up_wait * 2)) first
+    until first="$(bot_pid)"; do
+        su -l "${bot_user}" -c "tmux has-session -t '=${bot_session}'" 2>/dev/null || return 1
+        [ "${left}" -gt 0 ] || return 1
+        sleep 0.5
+        left=$((left - 1))
+    done
+    sleep "${honey_up_hold}"
+    [ "$(bot_pid)" = "${first}" ]
+}
+
 start() {
-    local bot_args="--telegram"
+    local bot_args="--telegram" running transcript
+    running="$(seat_pids | tr '\n' ' ')"
+    if [ -n "${running}" ]; then
+        eerror "a ${RC_SVCNAME} process is still running (pid ${running}); stop it first"
+        return 1
+    fi
+    if [ -f "${resume_once}" ]; then
+        resume="$(tr -d '[:space:]' < "${resume_once}")"
+        # Used up now, whatever happens next: a one-shot pin must not survive into a later boot.
+        mv -f "${resume_once}" "${resume_once}.used"
+        einfo "resume-once: ${resume} (kept as ${resume_once}.used)"
+        if ! printf '%s' "${resume}" | grep -Eq '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'; then
+            eerror "resume-once does not hold a session id (UUID): ${resume}"
+            return 1
+        fi
+    elif [ -n "${resume}" ]; then
+        ewarn "resume=${resume} comes from conf.d and applies to every start; for one start use ${resume_once}"
+    fi
+    if [ -n "${resume}" ]; then
+        transcript="${bot_home}/.claude/projects/$(printf '%s' "${bot_cwd}" | sed 's/[^A-Za-z0-9]/-/g')/${resume}.jsonl"
+        if [ ! -f "${transcript}" ]; then
+            eerror "cannot resume ${resume}: no transcript at ${transcript}"
+            return 1
+        fi
+    fi
     [ -n "${resume}" ] && bot_args="${bot_args} --resume ${resume}"
+    rm -f "${bot_pidfile}"
     ebegin "Starting ${description} (tmux: ${bot_session})"
+    # new-session and pipe-pane go to tmux in ONE call, so the log has the launcher's first byte even when it
+    # exits at once; the pane also records how it exited.
     su -l "${bot_user}" -c "export XDG_RUNTIME_DIR='${xdg}' PATH=\"\${PATH}:${bot_path_add}\"; \
         tmux new-session -d -s '${bot_session}' -c '${bot_cwd}' \
         -e XDG_RUNTIME_DIR='${xdg}' -e PATH=\"\${PATH}\" \
-        'exec ${bot_launcher} ${bot_args}' \
-        && tmux pipe-pane -o -t '${bot_session}' 'cat >> ${bot_log}'"
-    eend $? "Failed to start ${RC_SVCNAME}"
+        '${bot_launcher} ${bot_args}; rc=\$?; echo \"${RC_SVCNAME}: launcher exited \$rc\"' \
+        \; pipe-pane -o -t '${bot_session}' 'cat >> ${bot_log}'" &&
+        seat_stays_up
+    if [ $? -ne 0 ]; then
+        end_seat
+        eend 1 "${RC_SVCNAME} did not stay up; the launcher's own words are in ${bot_log}"
+        return 1
+    fi
+    eend 0
 }
 
 stop() {
-    local pid i=0
     ebegin "Stopping ${description}"
-    pid="$(bot_pid)"
-    if [ -n "${pid}" ]; then
-        kill -TERM "${pid}" 2>/dev/null
-        while kill -0 "${pid}" 2>/dev/null && [ $i -lt 10 ]; do
-            sleep 1; i=$((i+1))
-        done
-        kill -0 "${pid}" 2>/dev/null && kill -KILL "${pid}" 2>/dev/null
+    if ! end_seat; then
+        eend 1 "${RC_SVCNAME}: a process or the token lock of this seat is still held (pids: $(seat_pids | tr '\n' ' '))"
+        return 1
     fi
-    rm -f "${bot_pidfile}"
-    su -l "${bot_user}" -c "tmux kill-session -t '${bot_session}'" 2>/dev/null
     eend 0
 }
 

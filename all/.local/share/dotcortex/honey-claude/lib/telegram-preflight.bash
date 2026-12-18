@@ -74,9 +74,13 @@ honey_telegram_preflight() {
 
     # One getUpdates consumer per token: hold a per-token lock across the exec.
     runtime_root="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/claude-idle-compaction"
-    mkdir -p "$runtime_root"
     lock_path="$runtime_root/telegram-token-${token_fingerprint}.launch.lock"
-    exec 9>"$lock_path"
+    # A lock file that cannot be opened is a missing runtime directory, never a second owner (2026-12-10:
+    # /run/user/<uid> did not exist, flock failed on a bad descriptor and the refusal blamed another session).
+    if ! { mkdir -p "$runtime_root" && exec 9>"$lock_path"; } 2>/dev/null; then
+        printf '%s\n' "$wrapper_name: Telegram launch refused: no usable runtime directory (cannot create $lock_path)" >&2
+        return 1
+    fi
     if ! flock -n 9; then
         printf '%s\n' "$wrapper_name: Telegram launch refused: another session owns this bot token" >&2
         return 1

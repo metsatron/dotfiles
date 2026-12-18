@@ -100,6 +100,18 @@ honey_claude_launch() {
     # mailcortex-remote never falls back to a shared key on the shared account.
     export MAILCORTEX_TAILNET_TOKEN_FILE="$HOME/.config/mailcortex/tailnet-token-$bot"
 
+    # One runtime directory per seat, whoever launches it: the service's /run/honey-<bot>. A caller with none, an
+    # unusable one, or another seat's, is moved to this seat's own, so the token lock and the pid file are where
+    # the service looks for them.
+    local run_root="${HONEY_RUN_ROOT:-/run}"
+    local seat_run="$run_root/$name"
+    if [[ -d "$seat_run" && -w "$seat_run" ]]; then
+        if [[ -z "${XDG_RUNTIME_DIR:-}" || ! -d "${XDG_RUNTIME_DIR:-}" || ! -w "${XDG_RUNTIME_DIR:-}" ||
+              ( "${XDG_RUNTIME_DIR:-}" == "$run_root"/honey-* && "${XDG_RUNTIME_DIR:-}" != "$seat_run" ) ]]; then
+            export XDG_RUNTIME_DIR="$seat_run"
+        fi
+    fi
+
     if [[ "$telegram" -eq 1 ]]; then
         # R-0115/R-0117: each bot's approvals carry its own seat. The three bots
         # share one Unix account, and the shared settings file named Bunta's
