@@ -83,6 +83,7 @@ class WakeFixture(unittest.TestCase):
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+        shutil.rmtree(self.home, ignore_errors=True)
 
     # -- fixture helpers -------------------------------------------------
     def deliver(self, mid: str, folder: str = "cur", seen: bool = True) -> Path:
