@@ -1659,6 +1659,54 @@ class RealContextCalibrationTests(unittest.TestCase):
         self.assertFalse(unmeasured["fixed_overhead_measured"])
 
 
+class ReloadUsageReceiptTests(unittest.TestCase):
+    def test_reload_archives_old_usage_without_changing_messages_or_graph(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rows = chain_rows(length=4)
+            receipt = {"input_tokens": 975580, "output_tokens": 12,
+                       "cache_read_input_tokens": 888000}
+            rows[-1]["message"]["usage"] = receipt
+            rows[-1]["message"]["content"].append(
+                {"type": "thinking", "thinking": "retained", "signature": "unchanged"})
+            path = root / "source.jsonl"
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            original = path.read_bytes()
+            installed = oc.install_as_session(path, root, str(uuid.uuid4()))
+            loaded = oc.load_records(installed)
+            self.assertNotIn("usage", loaded[-1]["message"])
+            self.assertEqual(loaded[-1]["_offline_compaction_usage"], receipt)
+            self.assertEqual(loaded[-1]["message"]["content"], rows[-1]["message"]["content"])
+            self.assertEqual(oc.parent_chain(loaded), oc.parent_chain(rows))
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(installed.stat().st_mode & 0o777, 0o600)
+
+    def test_late_tail_receipt_is_archived_before_reload_and_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "derived.jsonl"
+            rows = chain_rows(length=4)
+            rows[-1]["message"]["usage"] = {"input_tokens": 990000}
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            oc.archive_session_usage(path)
+            first = path.read_bytes()
+            self.assertEqual(oc.load_records(path)[-1]["_offline_compaction_usage"],
+                             {"input_tokens": 990000})
+            oc.archive_session_usage(path)
+            self.assertEqual(path.read_bytes(), first)
+
+    def test_receipt_collision_refuses_without_rewriting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "derived.jsonl"
+            rows = chain_rows(length=2)
+            rows[-1]["message"]["usage"] = {"input_tokens": 990000}
+            rows[-1]["_offline_compaction_usage"] = {"input_tokens": 20}
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            before = path.read_bytes()
+            with self.assertRaises(ValueError):
+                oc.archive_session_usage(path)
+            self.assertEqual(path.read_bytes(), before)
+
+
 class AppendedTailTests(unittest.TestCase):
     """R-0070 (round 15): a pass finishes over records APPENDED mid-pass.
 

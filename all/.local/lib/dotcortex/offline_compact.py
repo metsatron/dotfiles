@@ -69,6 +69,7 @@ import math
 import os
 import re
 import sqlite3
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -4803,11 +4804,63 @@ def rewrite_session_id(records: list[dict], session_id: str) -> list[dict]:
     return records
 
 
+def _archive_reload_usage(records: list[dict]) -> int:
+    """Keep historical receipts without restoring them as the new input meter.
+
+    No values are invented: original usage objects move intact to an archive
+    field on the same record. Content, signatures and graph edges stay intact.
+    A conflicting archive refuses the derived copy rather than losing evidence.
+    """
+    changed = 0
+    for record in records:
+        message = record.get("message")
+        if not isinstance(message, dict) or "usage" not in message:
+            continue
+        receipt = message["usage"]
+        if ("_offline_compaction_usage" in record
+                and record["_offline_compaction_usage"] != receipt):
+            raise ValueError("conflicting archived usage receipt")
+        record["_offline_compaction_usage"] = message.pop("usage")
+        changed += 1
+    return changed
+
+
+def archive_session_usage(derived: Path) -> int:
+    """Finalize an unlaunched derived copy AFTER all late tails were adopted.
+
+    Never call this on the live source. Existing source/archive accounting is
+    untouched; a repeated finalization without new receipts does not write.
+    """
+    derived = Path(derived)
+    if derived.is_symlink() or not derived.is_file():
+        raise ValueError("usage finalization requires a regular derived file")
+    records = load_records(derived)
+    changed = _archive_reload_usage(records)
+    if not changed:
+        return 0
+    fd, name = tempfile.mkstemp(prefix="." + derived.stem + ".usage-", dir=derived.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            for record in records:
+                handle.write(json.dumps(record) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, derived)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+    return changed
+
+
 def install_as_session(compacted: Path, project_dir: Path, session_id: str) -> Path:
     """Install a compacted copy as a new session file in the project slug dir.
 
-    Records keep their uuid/parentUuid; only ``sessionId`` is rewritten so the
-    CLI resumes the copy under the new id.  The file is 0600 and installed
+    Records keep their uuid/parentUuid and content. Historical usage receipts
+    move intact to ``_offline_compaction_usage`` so the CLI does not restore
+    the old full-context meter. ``sessionId`` is rewritten for the new id.
+    The file is 0600 and installed
     atomically; an existing session file is never overwritten.
     """
     if not isinstance(session_id, str) or not UUID4_RE.fullmatch(session_id):
@@ -4820,7 +4873,9 @@ def install_as_session(compacted: Path, project_dir: Path, session_id: str) -> P
     if target.exists():
         raise FileExistsError("refusing to overwrite an existing session: {}".format(target))
 
-    records = rewrite_session_id(load_records(compacted), session_id)
+    records = load_records(compacted)
+    _archive_reload_usage(records)
+    records = rewrite_session_id(records, session_id)
     temporary = project_dir / ".{}.jsonl.tmp".format(session_id)
     fd = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
