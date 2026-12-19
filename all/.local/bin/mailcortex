@@ -8,6 +8,7 @@ import errno
 import fcntl
 import hashlib
 import json
+import math
 import mimetypes
 import os
 import re
@@ -18,6 +19,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 import uuid
@@ -1229,10 +1231,36 @@ CONSORT_GATE_ENV = "MAILCORTEX_CONSORT_GATE"
 CONSORT_GATE_LOG_NAME = "consort-gate.log"
 # The lint runs in its own session so a timeout can kill the whole process
 # group; MAILCORTEX_CONSORT_LINT_TIMEOUT overrides the 20 s default (tests).
-CONSORT_LINT_TIMEOUT_SECONDS = float(os.environ.get("MAILCORTEX_CONSORT_LINT_TIMEOUT", "20"))
+
+
+def _consort_lint_timeout() -> float:
+    """MAILCORTEX_CONSORT_LINT_TIMEOUT clamped to 1..60 s (round two, N2).
+
+    Anything unparsable, infinite or NaN falls back to the 20 s default
+    instead of crashing every mailcortex command ('abc' used to raise at
+    import, 'inf'/'nan' inside communicate) or silently disabling the lint
+    ('0' used to time out instantly and fail open on every mail).
+    """
+    raw = os.environ.get("MAILCORTEX_CONSORT_LINT_TIMEOUT", "20")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return 20.0
+    if not math.isfinite(value):
+        return 20.0
+    return min(60.0, max(1.0, value))
+
+
+CONSORT_LINT_TIMEOUT_SECONDS = _consort_lint_timeout()
 # A mail whose text is larger than this is REFUSED, not skipped: a body too big
-# to lint in time must not sail past the gate unjudged (review 2026-12-19, item 5).
-CONSORT_LINT_MAX_TEXT_BYTES = 8 * 1024 * 1024
+# to lint in time must not sail past the gate unjudged. Calibrated to about
+# 1 MiB - the lint costs roughly 6.6 s per 1.1 MB of one-sentence lines, so a
+# larger body can blow the 20 s budget (round two, B1).
+CONSORT_LINT_MAX_TEXT_BYTES = 1024 * 1024
+# A lint timeout on a mail above this size is REFUSED, not sent unjudged:
+# size must not be able to stall the gate into failing open (B1). A small mail
+# that times out is a wedged lint, not an evasion, so it still sends loudly.
+CONSORT_LINT_TIMEOUT_REFUSE_BYTES = 256 * 1024
 CONSORT_LINT_FALLBACKS = ("~/.local/hx/bin/consort-voice", "~/HelmCortex/FORGE/bin/consort-voice")
 
 
@@ -1296,24 +1324,33 @@ def _judging_copy(subject: str, body: str) -> tuple[str, list[int]]:
     """The text the lint judges: the RFC 2047-decoded subject and body, quote
     lines blanked line-by-line, each remaining line NFKC-normalised with Cf/Cc
     stripped, and wrapped lines of one paragraph joined into single lines.
+    A line is joined onto the previous one only when the previous line has no
+    final sentence punctuation AND the continuation starts with a lowercase
+    letter - a capitalised or bulleted line is a new item, not a wrap, and
+    joining it refused ordinary lists and status lines (round two, N1).
     Returns the judged text and a map from judged line number (1-based) to the
     original line number (original line 1 is the subject). The mail that is
-    actually sent is never touched - this copy exists only for the lint."""
+    actually sent is never touched - this copy exists only for the lint.
+
+    The buffer is built as a list and joined once per paragraph: a body of
+    many lines without final punctuation stays linear instead of growing the
+    joined string by quadratic re-allocation (round two, B2).
+    """
     raw_lines = [_decode_rfc2047_subject(subject)] + body.splitlines()
     judged: list[str] = []
     line_map: list[int] = []
-    buffer = ""
+    parts: list[str] = []
     buffer_line = 0
-    previous: str | None = None
 
     def flush() -> None:
-        nonlocal buffer, buffer_line
-        if buffer:
-            judged.append(buffer)
+        nonlocal parts, buffer_line
+        if parts:
+            judged.append(" ".join(parts))
             line_map.append(buffer_line)
-        buffer = ""
+        parts = []
         buffer_line = 0
 
+    previous: str | None = None
     for index, line in enumerate(raw_lines):
         original = index + 1
         if _is_consort_quote_line(line, previous):
@@ -1329,21 +1366,55 @@ def _judging_copy(subject: str, body: str) -> tuple[str, list[int]]:
             if index == 1:
                 # the subject is its own paragraph: never joined with the body
                 flush()
-            if buffer and not buffer.endswith((".", "!", "?")):
-                buffer += " " + normalised
+            if (parts and not parts[-1].endswith((".", "!", "?"))
+                    and normalised[:1].islower()):
+                parts.append(normalised)
             else:
                 flush()
-                buffer = normalised
+                parts = [normalised]
                 buffer_line = original
         previous = line
     flush()
     return "\n".join(judged) + "\n", line_map
 
 
-def _run_consort_lint(command: str, path: str) -> tuple[int | None, str, str, bool]:
+def _judging_copy_bounded(subject: str, body: str, budget: float) -> tuple[str, list[int]]:
+    """_judging_copy inside the gate's time budget (round two, B2): the copy is
+    built in a daemon worker thread with the budget as its deadline, so a
+    pathological body cannot stall the gate past the budget before the lint
+    even starts. When the budget is blown the send is REFUSED - the sender is
+    told to split the mail or use an attachment - never sent unjudged."""
+    outcome: list = []
+    failure: list = []
+
+    def worker() -> None:
+        try:
+            outcome.append(_judging_copy(subject, body))
+        except BaseException as exc:  # re-raised on the caller's thread below
+            failure.append(exc)
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    thread.join(timeout=max(budget, 0.001))
+    if thread.is_alive():
+        raise MailCortexError(
+            "consort reference gate rejected send: the mail text is too large to "
+            f"judge within the gate's {budget:g}s budget; split the mail into "
+            "smaller messages or use an attachment (attachments are not linted)")
+    if failure:
+        raise failure[0]
+    return outcome[0]
+
+
+def _run_consort_lint(command: str, path: str, timeout: float | None = None) -> tuple[int | None, str, str, bool]:
     """Run the lint with stdin closed in its own session (start_new_session), so
     a timeout can kill the whole process group, grandchildren included. Returns
-    (rc, stdout, stderr, timed_out); rc is None when the lint could not start."""
+    (rc, stdout, stderr, timed_out); rc is None when the lint could not start.
+    timeout defaults to CONSORT_LINT_TIMEOUT_SECONDS; the caller passes the
+    budget still remaining after the judging copy ran, so the whole gate -
+    judging copy plus lint - stays inside one budget (round two, B2)."""
+    if timeout is None:
+        timeout = CONSORT_LINT_TIMEOUT_SECONDS
     try:
         proc = subprocess.Popen(
             [command, "check-text", path],
@@ -1352,7 +1423,7 @@ def _run_consort_lint(command: str, path: str) -> tuple[int | None, str, str, bo
     except OSError as exc:
         return None, "", str(exc), False
     try:
-        out, err = proc.communicate(timeout=CONSORT_LINT_TIMEOUT_SECONDS)
+        out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -1386,8 +1457,13 @@ def _enforce_consort_references(subject: str, body: str, sender: str = "") -> No
     Every non-clean outcome (off switch used, lint missing, crash, timeout,
     fault, oversize refusal) is logged as one line - time, sender, outcome, rc -
     in consort-gate.log under the mailcortex state dir (item 2). A mail whose
-    text exceeds CONSORT_LINT_MAX_TEXT_BYTES is refused, never silently skipped,
-    so size cannot dodge the gate (item 5). Off switch for one send:
+    text exceeds CONSORT_LINT_MAX_TEXT_BYTES (~1 MiB) is refused, never
+    silently skipped, so size cannot dodge the gate; and a lint timeout on a
+    mail above CONSORT_LINT_TIMEOUT_REFUSE_BYTES is refused too, telling the
+    sender to split the mail or use an attachment, so size cannot stall the
+    gate into failing open either (round two, B1). The judging copy runs
+    inside the same time budget as the lint, with the lint getting whatever
+    budget remains (B2). Off switch for one send:
     MAILCORTEX_CONSORT_GATE=off (documented here on purpose; the refusal text
     deliberately does not mention it, and any use is logged).
     """
@@ -1400,24 +1476,42 @@ def _enforce_consort_references(subject: str, body: str, sender: str = "") -> No
         print("mailcortex: consort lint not found; sending without the consort check", file=sys.stderr)
         return
     text = f"{subject}\n{body}"
-    if len(text.encode("utf-8", "replace")) > CONSORT_LINT_MAX_TEXT_BYTES:
+    text_bytes = len(text.encode("utf-8", "replace"))
+    if text_bytes > CONSORT_LINT_MAX_TEXT_BYTES:
         _log_consort_gate(sender, "oversize-refused", "-")
         raise MailCortexError(
             "consort reference gate rejected send: the mail text is over "
             f"{CONSORT_LINT_MAX_TEXT_BYTES} bytes and too large to lint in time; "
-            "send a shorter body (attachments are not linted)")
-    judged, line_map = _judging_copy(subject, body)
+            "split the mail into smaller messages or use an attachment "
+            "(attachments are not linted)")
+    budget = CONSORT_LINT_TIMEOUT_SECONDS
+    started = time.monotonic()
+    judged, line_map = _judging_copy_bounded(subject, body, budget)
+    remaining = budget - (time.monotonic() - started)
     tmp = tempfile.mkdtemp(prefix="mailcortex-consort-")
     path = os.path.join(tmp, "mail")
     try:
         with open(path, "w", encoding="utf-8") as handle:
             handle.write(judged)
-        rc, out, err, timed_out = _run_consort_lint(command, path)
+        if remaining > 0:
+            rc, out, err, timed_out = _run_consort_lint(command, path, timeout=remaining)
+        else:
+            # the judging copy already ate the whole budget: treat as a timeout
+            rc, out, err, timed_out = None, "", "", True
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     if timed_out:
+        if text_bytes > CONSORT_LINT_TIMEOUT_REFUSE_BYTES:
+            # size must not stall the gate into failing open: a big mail whose
+            # lint cannot finish in budget is refused, not sent unjudged (B1)
+            _log_consort_gate(sender, "lint-timeout-refused", rc)
+            raise MailCortexError(
+                "consort reference gate rejected send: the consort lint did not "
+                f"finish within {budget:g}s on a {text_bytes}-byte mail; split the "
+                "mail into smaller messages or use an attachment "
+                "(attachments are not linted)")
         _log_consort_gate(sender, "lint-timeout", rc)
-        print(f"mailcortex: consort lint timed out after {CONSORT_LINT_TIMEOUT_SECONDS:g}s "
+        print(f"mailcortex: consort lint timed out after {budget:g}s "
               "(process group killed); sending without the consort check", file=sys.stderr)
         return
     if rc is None:
