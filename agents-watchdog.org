@@ -251,6 +251,32 @@ def tmux_server_running(tmux: str) -> bool | None:
     return None
 
 
+def claim_warm_relaunch(agent):
+    """Share Nurse Joy's per-seat switch lock through the entire revive."""
+    if not agent.startswith("warm-"):
+        return None
+    seat = agent[5:]
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,39}", seat):
+        return None
+    directory = Path.home() / ".local/state/helmcortex/claude-accounts"
+    for part in ("", "seats", seat):
+        directory = directory / part
+        if directory.is_symlink():
+            raise OSError("unsafe account path")
+        if not directory.exists():
+            return None
+        info = directory.stat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise OSError("unsafe profile permissions")
+    lock = os.fdopen(os.open(directory / ".switch", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "r+")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock.close()
+        raise
+    return lock
+
+
 def warm_verdicts(nurse: str, names: list[str], timeout: int, tmux: str | None = None) -> dict[str, str]:
     """Map each warm session to up, down, or unknown from nurse-joy's own verdict; anything unreadable is unknown."""
     verdicts = {name: "unknown" for name in names}
@@ -1291,12 +1317,17 @@ def process_requests(args: argparse.Namespace, host: str, state: dict, when: dt.
                     continue
         if args.dry_run:
             continue
-        path.unlink(missing_ok=True)
-        revive[agent] = int(now)
-        marker = Path(args.intent_dir) / agent
+        try:
+            switch_guard = claim_warm_relaunch(agent)
+        except OSError:
+            # Keep the request queued. Revalidate the generation next pass.
+            continue
         force_escalated = False
         code_staleness = "not-applicable"
+        marker = Path(args.intent_dir) / agent
         try:
+            path.unlink(missing_ok=True)
+            revive[agent] = int(now)
             if warm_target:
                 session_id = request.get("resume_session")
                 if not isinstance(session_id, str) or not re.fullmatch(r"[A-Fa-f0-9-]{16,64}", session_id):
@@ -1327,6 +1358,9 @@ def process_requests(args: argparse.Namespace, host: str, state: dict, when: dt.
                 detail = (started.stdout or "").strip()[-300:]
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             ok, detail = False, type(exc).__name__
+        finally:
+            if switch_guard is not None:
+                switch_guard.close()
         if ok and not warm_target:
             probe = run_manager(args.manager, ["status"], 60)
             ok = classify(agent, probe.stdout) == "up"
@@ -1466,6 +1500,14 @@ def main(argv: list[str]) -> int:
         if args.dry_run:
             outcomes[agent] = "would-relaunch"
             continue
+        try:
+            switch_guard = claim_warm_relaunch(agent)
+        except BlockingIOError:
+            outcomes[agent] = "switch-in-progress"
+            continue
+        except OSError:
+            outcomes[agent] = "switch-lock-unavailable"
+            continue
         entry["attempts"] = attempts + 1
         entry["last_attempt"] = int(now)
         try:
@@ -1478,6 +1520,9 @@ def main(argv: list[str]) -> int:
         except (OSError, subprocess.SubprocessError) as exc:
             outcomes[agent] = "relaunch-failed"
             entry["last_result"] = type(exc).__name__
+        finally:
+            if switch_guard is not None:
+                switch_guard.close()
 
     agents_state_out = {name: value for name, value in agents_state.items() if name in supervised or value}
     if not args.dry_run:
@@ -2203,6 +2248,18 @@ class HermesRecoveryJournalTests(unittest.TestCase):
                                                  "fixture", self.when, 1000)
         return events, calls
 
+    def test_warm_relaunch_serializes_only_target(self):
+        directory = self.root / ".local/state/helmcortex/claude-accounts"
+        directory.mkdir(mode=0o700, parents=True)
+        (directory / "seats").mkdir(mode=0o700)
+        (directory / "seats/auryn").mkdir(mode=0o700)
+        with patch.object(Path, "home", return_value=self.root):
+            with self.w.claim_warm_relaunch("warm-auryn"):
+                self.assertIsNone(self.w.claim_warm_relaunch("warm-fable"))
+                with self.assertRaises(BlockingIOError):
+                    self.w.claim_warm_relaunch("warm-auryn")
+            self.w.claim_warm_relaunch("warm-auryn").close()
+
     def test_only_owned_journal_names_fence_and_resolved_phases_release(self):
         directory = self.root / "revivals"
         directory.mkdir()
@@ -2286,7 +2343,7 @@ class WatchdogTests(unittest.TestCase):
              "--boot-lock", str(self.root / "boot.lock"), "--spool", str(self.root / "spool"),
              "--pid-dir", str(self.root / "pids"), "--backoff", backoff,
              "--warm-file", str(self.root / "warm"), "--nurse", str(self.nurse), "--tmux", str(self.tmux), *extra],
-            env=dict(os.environ, FAKE_ROOT=str(self.root), XDG_STATE_HOME=str(self.root / "xdg-state"),
+            env=dict(os.environ, HOME=str(self.root), FAKE_ROOT=str(self.root), XDG_STATE_HOME=str(self.root / "xdg-state"),
                      XDG_RUNTIME_DIR=str(self.root / "xdg-runtime")), text=True, capture_output=True, timeout=30,
         )
 
@@ -2541,7 +2598,7 @@ class WatchdogTests(unittest.TestCase):
             [str(WATCHDOG), "request", "--requester-pid", str(self.dead_pid()),
              "--state-dir", str(self.root / "state"), "--warm-file", str(self.root / "warm"),
              "--nurse", str(self.nurse)],
-            env=dict(os.environ, FAKE_ROOT=str(self.root), XDG_STATE_HOME=str(self.root / "xdg-state"),
+            env=dict(os.environ, HOME=str(self.root), FAKE_ROOT=str(self.root), XDG_STATE_HOME=str(self.root / "xdg-state"),
                      XDG_RUNTIME_DIR=str(self.root / "xdg-runtime"), CLAUDE_WARM_HERDR_AGENT="Fable"),
             text=True, capture_output=True, timeout=30,
         )
@@ -2697,6 +2754,22 @@ class WatchdogTests(unittest.TestCase):
         self.set_warm({"Fable": "field", "Opus": "field", "Haiku": "field"})
         self.run_watchdog()
         self.assertEqual([e["kind"] for e in self.events()], ["down", "recovered"])
+
+    def test_switch_guard_defers_watchdog_without_spending_attempt(self):
+        import fcntl
+        (self.root / "warm").write_text("Fable\n")
+        self.set_warm({"Fable": "down"})
+        root = self.root / ".local/state/helmcortex/claude-accounts"
+        root.mkdir(mode=0o700, parents=True)
+        (root / "seats").mkdir(mode=0o700)
+        seat = root / "seats/fable"
+        seat.mkdir(mode=0o700)
+        with (seat / ".switch").open("w") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            self.run_watchdog("--max-attempts", "1")
+            self.assertEqual(self.revives(), [])
+        self.run_watchdog("--max-attempts", "1")
+        self.assertEqual(self.revives(), ["fable"])
 
     def test_warm_operator_stop_marker_is_respected(self) -> None:
         (self.root / "warm").write_text("Opus\n")

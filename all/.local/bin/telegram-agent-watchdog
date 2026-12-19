@@ -185,6 +185,32 @@ def tmux_server_running(tmux: str) -> bool | None:
     return None
 
 
+def claim_warm_relaunch(agent):
+    """Share Nurse Joy's per-seat switch lock through the entire revive."""
+    if not agent.startswith("warm-"):
+        return None
+    seat = agent[5:]
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,39}", seat):
+        return None
+    directory = Path.home() / ".local/state/helmcortex/claude-accounts"
+    for part in ("", "seats", seat):
+        directory = directory / part
+        if directory.is_symlink():
+            raise OSError("unsafe account path")
+        if not directory.exists():
+            return None
+        info = directory.stat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise OSError("unsafe profile permissions")
+    lock = os.fdopen(os.open(directory / ".switch", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "r+")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock.close()
+        raise
+    return lock
+
+
 def warm_verdicts(nurse: str, names: list[str], timeout: int, tmux: str | None = None) -> dict[str, str]:
     """Map each warm session to up, down, or unknown from nurse-joy's own verdict; anything unreadable is unknown."""
     verdicts = {name: "unknown" for name in names}
@@ -1225,12 +1251,17 @@ def process_requests(args: argparse.Namespace, host: str, state: dict, when: dt.
                     continue
         if args.dry_run:
             continue
-        path.unlink(missing_ok=True)
-        revive[agent] = int(now)
-        marker = Path(args.intent_dir) / agent
+        try:
+            switch_guard = claim_warm_relaunch(agent)
+        except OSError:
+            # Keep the request queued. Revalidate the generation next pass.
+            continue
         force_escalated = False
         code_staleness = "not-applicable"
+        marker = Path(args.intent_dir) / agent
         try:
+            path.unlink(missing_ok=True)
+            revive[agent] = int(now)
             if warm_target:
                 session_id = request.get("resume_session")
                 if not isinstance(session_id, str) or not re.fullmatch(r"[A-Fa-f0-9-]{16,64}", session_id):
@@ -1261,6 +1292,9 @@ def process_requests(args: argparse.Namespace, host: str, state: dict, when: dt.
                 detail = (started.stdout or "").strip()[-300:]
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             ok, detail = False, type(exc).__name__
+        finally:
+            if switch_guard is not None:
+                switch_guard.close()
         if ok and not warm_target:
             probe = run_manager(args.manager, ["status"], 60)
             ok = classify(agent, probe.stdout) == "up"
@@ -1400,6 +1434,14 @@ def main(argv: list[str]) -> int:
         if args.dry_run:
             outcomes[agent] = "would-relaunch"
             continue
+        try:
+            switch_guard = claim_warm_relaunch(agent)
+        except BlockingIOError:
+            outcomes[agent] = "switch-in-progress"
+            continue
+        except OSError:
+            outcomes[agent] = "switch-lock-unavailable"
+            continue
         entry["attempts"] = attempts + 1
         entry["last_attempt"] = int(now)
         try:
@@ -1412,6 +1454,9 @@ def main(argv: list[str]) -> int:
         except (OSError, subprocess.SubprocessError) as exc:
             outcomes[agent] = "relaunch-failed"
             entry["last_result"] = type(exc).__name__
+        finally:
+            if switch_guard is not None:
+                switch_guard.close()
 
     agents_state_out = {name: value for name, value in agents_state.items() if name in supervised or value}
     if not args.dry_run:
