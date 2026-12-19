@@ -711,6 +711,148 @@ os.execv("/bin/sh",["sh","-c",sys.argv[-1]])
         return subprocess.run(self.command(argv, **kwargs), input=b"CALLER STDIN MUST SURVIVE\n",
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env, timeout=15)
 
+    def test_render_summary_complete_receipt(self):
+        result = {
+            "complete": True,
+            "dry_run": False,
+            "pending": [],
+            "receipts": [{
+                "contact": "Contact",
+                "conversation_id": "fixture/conversation",
+                "dest": "LOGS/Telegram/Personal/contact",
+                "snapshot_sha256": "0123456789abcdef",
+                "source_dir": "ChatExport_2026-12-20",
+                "source_host": "Workstation",
+                "type": "chat",
+            }],
+        }
+        self.assertEqual(rc.render_summary(result, ascii_only=False, color=False),
+                         "✓ COMPLETE · LIVE\n"
+                         "  ● Contact\n"
+                         "    dest   LOGS/Telegram/Personal/contact\n"
+                         "    source ChatExport_2026-12-20 @ Workstation\n"
+                         "    hash   0123456789ab\n")
+
+    def test_render_summary_empty_skipped_acknowledged(self):
+        result = {"complete": True, "dry_run": False, "pending": [],
+                  "receipts": [], "skipped_acknowledged": 0}
+        rendered = rc.render_summary(result, ascii_only=True, color=False)
+        self.assertIn("[OK] COMPLETE / LIVE", rendered)
+        self.assertIn("skipped acknowledged: 0", rendered)
+
+    def test_render_summary_pending_is_unmistakably_incomplete(self):
+        result = {"complete": False, "dry_run": False,
+                  "pending": ["ChatExport_pending"], "receipts": []}
+        rendered = rc.render_summary(result, ascii_only=False, color=False)
+        self.assertTrue(rendered.startswith("✗ INCOMPLETE · LIVE\n"))
+        self.assertIn("PENDING", rendered)
+        self.assertIn("ChatExport_pending", rendered)
+
+    def test_render_summary_dry_run(self):
+        result = {"complete": True, "dry_run": True, "pending": [], "receipts": []}
+        self.assertIn("DRY RUN", rc.render_summary(result, ascii_only=False, color=False))
+
+    def test_render_summary_strips_hostile_terminal_values(self):
+        result = {
+            "complete": True,
+            "dry_run": False,
+            "pending": [],
+            "receipts": [{
+                "contact": "\x1b[31mBad\nContact\x1b[0m",
+                "dest": "LOGS/\x1b[2Kbad\r\npath",
+                "source_dir": "ChatExport_fixture",
+                "source_host": "Workstation",
+                "snapshot_sha256": "0123456789abcdef",
+            }],
+        }
+        rendered = rc.render_summary(result, ascii_only=False, color=False)
+        self.assertNotIn("\x1b", rendered)
+        self.assertNotIn("Bad\nContact", rendered)
+        self.assertNotIn("\r", rendered)
+        self.assertIn("BadContact", rendered)
+        self.assertIn("LOGS/badpath", rendered)
+
+    def test_terminal_render_modes_and_telegram_flag_passthrough(self):
+        self.assertFalse(rc.pretty_requested([], isatty=False))
+        self.assertTrue(rc.pretty_requested(["--pretty"], isatty=False))
+        self.assertFalse(rc.pretty_requested(["--json"], isatty=True))
+        self.assertEqual(rc.classify(["--json", "export"], rc.TELEGRAM_PROTOCOL),
+                         ("client-fanout-reconcile", ["export"]))
+        self.assertEqual(rc.classify(["--pretty", "export"], rc.TELEGRAM_PROTOCOL),
+                         ("client-fanout-reconcile", ["export"]))
+
+    def test_non_tty_run_bounded_preserves_json_bytes(self):
+        raw = json.dumps({"complete": True, "dry_run": False, "pending": [],
+                          "receipts": [{"contact": "Contact"}]}, sort_keys=True).encode() + b"\n"
+        encoded = base64.b64encode(raw).decode()
+        code = ("import base64,sys; import hx_reconcile as rc; "
+                "producer='import base64,sys;sys.stdout.buffer.write(base64.b64decode(sys.argv[1]))'; "
+                "raise SystemExit(rc.run_bounded([sys.executable,'-c',producer,sys.argv[1]], b''))")
+        env = dict(self.env, PYTHONPATH=str(HERE))
+        result = subprocess.run([sys.executable, "-B", "-c", code, encoded],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, check=False)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, raw)
+        self.assertEqual(result.stderr, b"")
+
+    def test_pretty_run_bounded_renders_success_json(self):
+        raw = json.dumps({"complete": True, "dry_run": False, "pending": [],
+                          "receipts": [{"contact": "Contact", "dest": "LOGS/contact",
+                                        "source_dir": "ChatExport_fixture",
+                                        "source_host": "Workstation",
+                                        "snapshot_sha256": "0123456789abcdef"}]},
+                         sort_keys=True).encode() + b"\n"
+        encoded = base64.b64encode(raw).decode()
+        code = ("import base64,sys; import hx_reconcile as rc; "
+                "producer='import base64,sys;sys.stdout.buffer.write(base64.b64decode(sys.argv[1]))'; "
+                "raise SystemExit(rc.run_bounded([sys.executable,'-c',producer,sys.argv[1]], b'', "
+                "render_telegram=True))")
+        env = dict(self.env, PYTHONPATH=str(HERE), TERM="xterm")
+        env.pop("NO_COLOR", None)
+        env.pop("HX_ASCII", None)
+        result = subprocess.run([sys.executable, "-B", "-c", code, encoded],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, check=False)
+        self.assertEqual(result.returncode, 0)
+        self.assertTrue(result.stdout.startswith("✓ COMPLETE · LIVE\n".encode()))
+        self.assertIn(b"LOGS/contact", result.stdout)
+
+    def test_pretty_is_local_control_and_json_is_forwarded(self):
+        path = str(self.caller / "Downloads/Telegram Desktop/ChatExport_fixture")
+        seen = []
+
+        def fake_finalize(payload, stream, local_real=None, *, render_telegram=False):
+            seen.append((payload["argv"], render_telegram))
+            return 0
+
+        with mock.patch.object(rc, "telegram_snapshot", return_value=b"fixture-frame"), \
+                mock.patch.object(rc, "finalize", side_effect=fake_finalize):
+            self.assertEqual(rc.dispatch(
+                self.config["transport"], "telegram-export-pipeline", ["--pretty", path],
+                [path], self.telegram_reporter, "FORGE/bin", "telegram-export-pipeline",
+                rc.TELEGRAM_PROTOCOL, True, self.ssh), 0)
+            self.assertEqual(rc.dispatch(
+                self.config["transport"], "telegram-export-pipeline", ["--json", path],
+                [path], self.telegram_reporter, "FORGE/bin", "telegram-export-pipeline",
+                rc.TELEGRAM_PROTOCOL, True, self.ssh), 0)
+        self.assertEqual(seen, [([path], True), (["--json", path], False)])
+
+    def test_no_color_and_ascii_style_are_plain_ascii(self):
+        with mock.patch.dict(os.environ, {"NO_COLOR": "1", "TERM": "xterm"}, clear=False):
+            ascii_only, color = rc.terminal_style()
+        self.assertTrue(ascii_only)
+        self.assertFalse(color)
+        rendered = rc.render_summary(
+            {"complete": True, "dry_run": False, "pending": [], "receipts": []},
+            ascii_only=True, color=False)
+        self.assertTrue(rendered.isascii())
+        self.assertNotIn("\x1b", rendered)
+
+    def test_term_dumb_and_hx_ascii_disable_color_and_unicode(self):
+        with mock.patch.dict(os.environ, {"TERM": "dumb"}, clear=False):
+            self.assertEqual(rc.terminal_style(), (True, False))
+        with mock.patch.dict(os.environ, {"TERM": "xterm", "HX_ASCII": "1"}, clear=False):
+            self.assertEqual(rc.terminal_style(), (True, False))
+
     def decode(self, frame):
         return rc.decode_frame(io.BytesIO(frame))
 
