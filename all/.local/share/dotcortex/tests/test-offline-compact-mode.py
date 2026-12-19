@@ -1794,21 +1794,21 @@ class OfflineCompactModeTests(AlarmLeakGuard):
             if saved is not None:
                 os.environ["CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS"] = saved
 
-    def test_capacity_pressure_cannot_shorten_the_main_idle_wait(self):
-        """7 Dec directive: pressure is never permission to discard warm cache."""
+    def test_measured_capacity_pressure_at_stop_precedes_the_warm_cache_wait(self):
+        """20 Dec recovery: warm cache cannot postpone a finite context limit."""
         saved = os.environ.get("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS")
         os.environ["CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS"] = "500000"
         try:
-            harness = self.harness(mode="deterministic", tokens=900_000)
+            harness = self.harness(mode="deterministic", tokens=500_000)
             obj = harness.obj
             obj.current_context_window_tokens = 625_000
             obj.cache_idle_seconds = 3300  # warm
             obj.last_normal_stop = time.time() - 10
-            self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+            self.assertTrue(obj.attempt(command="/compact", purpose="compact"))
             trigger = obj.guard.find("offline-compact:trigger")[-1]
-            self.assertFalse(trigger["due"])
-            self.assertEqual(trigger["trigger"], "cache-warm")
-            self.assertEqual(harness.installed_sessions(), [])
+            self.assertTrue(trigger["due"])
+            self.assertEqual(trigger["trigger"], "size-trigger")
+            self.assertEqual(len(harness.installed_sessions()), 1)
             self.assertEqual(read_written(harness.read_fd), b"")
         finally:
             os.environ.pop("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS", None)
@@ -1816,7 +1816,7 @@ class OfflineCompactModeTests(AlarmLeakGuard):
                 os.environ["CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS"] = saved
 
     def test_size_trigger_off_keeps_the_warm_cache_not_due(self):
-        """D4b: unset trigger -> the same warm 900k seat stays not-due."""
+        """An unknown window stays unknown even when the old absolute knob is set."""
         saved = os.environ.pop("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS", None)
         try:
             harness = self.harness(mode="deterministic", tokens=900_000)
@@ -4016,6 +4016,31 @@ class AppendedTailDuringPassTests(AlarmLeakGuard):
         with transcript.open("a", encoding="utf-8") as handle:
             for row in self.tail_rows:
                 handle.write(json.dumps(row) + "\n")
+
+    def test_usage_receipt_appended_at_stop_is_archived_before_actual_launch(self):
+        original_stop = self.harness.obj._stop_child_for_relaunch
+        receipt = {"input_tokens": 999000, "cache_read_input_tokens": 900000}
+        appended = {}
+        def stop_with_final_receipt():
+            source = self.harness.transcript
+            rows = self.module.load_records(source)
+            row = {"type": "assistant", "uuid": str(uuid.uuid4()),
+                   "parentUuid": rows[-1]["uuid"], "sessionId": SESSION,
+                   "message": {"role": "assistant", "content": "final receipt", "usage": receipt}}
+            with source.open("a") as handle:
+                handle.write(json.dumps(row) + "\n")
+            appended.update(row)
+            return original_stop()
+        self.harness.obj._stop_child_for_relaunch = stop_with_final_receipt
+        self.assertTrue(self.harness.obj.attempt(command="/compact", purpose="compact"))
+        installed = self.harness.installed_sessions()[0]
+        final = self.module.load_records(installed)[-1]
+        self.assertEqual(final["uuid"], appended["uuid"])
+        self.assertEqual(final["_offline_compaction_usage"], receipt)
+        self.assertNotIn("usage", final["message"])
+        self.assertEqual(self.module.load_records(self.harness.transcript)[-1]["message"]["usage"], receipt)
+        events = self.harness.obj.guard.find("offline-compact:usage-archived")
+        self.assertEqual(events[-1]["late_receipts"], 1)
 
     def append_parallel_mail(self, transcript):
         parent = self.harness.rows[-1]["uuid"]

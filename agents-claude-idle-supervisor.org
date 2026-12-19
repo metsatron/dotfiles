@@ -19,6 +19,12 @@ scripts directly (hyphenated filenames are not unittest discovery modules).
 Real-history acceptance also requires two private =claude-context-recovery
 native-probe= runs before and after. Preserve the source and archive hashes.
 Native loaded bytes/messages are loader evidence, not provider token counts.
+At a safe Stop, measured context pressure at 80% of the reported window takes
+precedence over the warm-cache wait. Unknown capacity never supplies a guessed
+threshold. A new session archives historical usage receipts intact under
+=_offline_compaction_usage= and repeats that step after late-tail adoption;
+otherwise native resume restores the old full-window meter despite a short
+loaded conversation. Full source transcripts and indexed archives remain exact.
 The chars/4 reload ceiling remains an explicit estimate, not an exact tokenizer.
 Archive retrieval is available through the package executable =all/.local/bin/claude-compact-index= even before a new PATH projection.
 
@@ -5825,15 +5831,18 @@ class Supervisor:
         if not usage_limited:
             self.usage_limit_turn_pending = False
         if not manual:
-            # Direct operator requirement, 7 Dec: quota/capacity pressure may
-            # never invalidate a warm main session. Only real main idle counts.
+            # A warm cache postpones ordinary maintenance, not a measured
+            # context-capacity limit. The caller still requires a genuine Stop
+            # and checks running tools/turns before reaching this decision.
             idle_age = self._offline_idle_age()
             if idle_age is None:
                 return False, "cache-unmeasured"
             if idle_age < CACHE_WINDOW_COMPACT_SECONDS:
                 if usage_limited and getattr(self, "usage_limit_turn_pending", False):
                     return False, "usage-limit-turn-wait"
-                return False, "cache-warm"
+                settings = _compaction_settings_module()
+                if settings is None or not settings.size_due(self):
+                    return False, "cache-warm"
         if not usage_limited:
             self.usage_limit_turn_pending = False
         # Round 7: background activity does not make the seat active for the
@@ -6465,6 +6474,10 @@ class Supervisor:
         self.last_cancellation_reason = "offline-compaction-landed"
         self.last_injection_result = "requested"
         try:
+            # Late source writes can carry another pre-compaction usage receipt.
+            # Finalize only the stopped, derived copy before the CLI reads it.
+            archived_usage = module.archive_session_usage(installed)
+            self._guard_offline("usage-archived", late_receipts=archived_usage)
             self.launch()
         except Exception as error:
             self._guard_offline("failed", reason="relaunch-failed", detail=type(error).__name__)
@@ -10067,6 +10080,7 @@ import math
 import os
 import re
 import sqlite3
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14801,11 +14815,63 @@ def rewrite_session_id(records: list[dict], session_id: str) -> list[dict]:
     return records
 
 
+def _archive_reload_usage(records: list[dict]) -> int:
+    """Keep historical receipts without restoring them as the new input meter.
+
+    No values are invented: original usage objects move intact to an archive
+    field on the same record. Content, signatures and graph edges stay intact.
+    A conflicting archive refuses the derived copy rather than losing evidence.
+    """
+    changed = 0
+    for record in records:
+        message = record.get("message")
+        if not isinstance(message, dict) or "usage" not in message:
+            continue
+        receipt = message["usage"]
+        if ("_offline_compaction_usage" in record
+                and record["_offline_compaction_usage"] != receipt):
+            raise ValueError("conflicting archived usage receipt")
+        record["_offline_compaction_usage"] = message.pop("usage")
+        changed += 1
+    return changed
+
+
+def archive_session_usage(derived: Path) -> int:
+    """Finalize an unlaunched derived copy AFTER all late tails were adopted.
+
+    Never call this on the live source. Existing source/archive accounting is
+    untouched; a repeated finalization without new receipts does not write.
+    """
+    derived = Path(derived)
+    if derived.is_symlink() or not derived.is_file():
+        raise ValueError("usage finalization requires a regular derived file")
+    records = load_records(derived)
+    changed = _archive_reload_usage(records)
+    if not changed:
+        return 0
+    fd, name = tempfile.mkstemp(prefix="." + derived.stem + ".usage-", dir=derived.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            for record in records:
+                handle.write(json.dumps(record) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, derived)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+    return changed
+
+
 def install_as_session(compacted: Path, project_dir: Path, session_id: str) -> Path:
     """Install a compacted copy as a new session file in the project slug dir.
 
-    Records keep their uuid/parentUuid; only ``sessionId`` is rewritten so the
-    CLI resumes the copy under the new id.  The file is 0600 and installed
+    Records keep their uuid/parentUuid and content. Historical usage receipts
+    move intact to ``_offline_compaction_usage`` so the CLI does not restore
+    the old full-context meter. ``sessionId`` is rewritten for the new id.
+    The file is 0600 and installed
     atomically; an existing session file is never overwritten.
     """
     if not isinstance(session_id, str) or not UUID4_RE.fullmatch(session_id):
@@ -14818,7 +14884,9 @@ def install_as_session(compacted: Path, project_dir: Path, session_id: str) -> P
     if target.exists():
         raise FileExistsError("refusing to overwrite an existing session: {}".format(target))
 
-    records = rewrite_session_id(load_records(compacted), session_id)
+    records = load_records(compacted)
+    _archive_reload_usage(records)
+    records = rewrite_session_id(records, session_id)
     temporary = project_dir / ".{}.jsonl.tmp".format(session_id)
     fd = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
@@ -18858,21 +18926,21 @@ class OfflineCompactModeTests(AlarmLeakGuard):
             if saved is not None:
                 os.environ["CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS"] = saved
 
-    def test_capacity_pressure_cannot_shorten_the_main_idle_wait(self):
-        """7 Dec directive: pressure is never permission to discard warm cache."""
+    def test_measured_capacity_pressure_at_stop_precedes_the_warm_cache_wait(self):
+        """20 Dec recovery: warm cache cannot postpone a finite context limit."""
         saved = os.environ.get("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS")
         os.environ["CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS"] = "500000"
         try:
-            harness = self.harness(mode="deterministic", tokens=900_000)
+            harness = self.harness(mode="deterministic", tokens=500_000)
             obj = harness.obj
             obj.current_context_window_tokens = 625_000
             obj.cache_idle_seconds = 3300  # warm
             obj.last_normal_stop = time.time() - 10
-            self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+            self.assertTrue(obj.attempt(command="/compact", purpose="compact"))
             trigger = obj.guard.find("offline-compact:trigger")[-1]
-            self.assertFalse(trigger["due"])
-            self.assertEqual(trigger["trigger"], "cache-warm")
-            self.assertEqual(harness.installed_sessions(), [])
+            self.assertTrue(trigger["due"])
+            self.assertEqual(trigger["trigger"], "size-trigger")
+            self.assertEqual(len(harness.installed_sessions()), 1)
             self.assertEqual(read_written(harness.read_fd), b"")
         finally:
             os.environ.pop("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS", None)
@@ -18880,7 +18948,7 @@ class OfflineCompactModeTests(AlarmLeakGuard):
                 os.environ["CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS"] = saved
 
     def test_size_trigger_off_keeps_the_warm_cache_not_due(self):
-        """D4b: unset trigger -> the same warm 900k seat stays not-due."""
+        """An unknown window stays unknown even when the old absolute knob is set."""
         saved = os.environ.pop("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS", None)
         try:
             harness = self.harness(mode="deterministic", tokens=900_000)
@@ -21080,6 +21148,31 @@ class AppendedTailDuringPassTests(AlarmLeakGuard):
         with transcript.open("a", encoding="utf-8") as handle:
             for row in self.tail_rows:
                 handle.write(json.dumps(row) + "\n")
+
+    def test_usage_receipt_appended_at_stop_is_archived_before_actual_launch(self):
+        original_stop = self.harness.obj._stop_child_for_relaunch
+        receipt = {"input_tokens": 999000, "cache_read_input_tokens": 900000}
+        appended = {}
+        def stop_with_final_receipt():
+            source = self.harness.transcript
+            rows = self.module.load_records(source)
+            row = {"type": "assistant", "uuid": str(uuid.uuid4()),
+                   "parentUuid": rows[-1]["uuid"], "sessionId": SESSION,
+                   "message": {"role": "assistant", "content": "final receipt", "usage": receipt}}
+            with source.open("a") as handle:
+                handle.write(json.dumps(row) + "\n")
+            appended.update(row)
+            return original_stop()
+        self.harness.obj._stop_child_for_relaunch = stop_with_final_receipt
+        self.assertTrue(self.harness.obj.attempt(command="/compact", purpose="compact"))
+        installed = self.harness.installed_sessions()[0]
+        final = self.module.load_records(installed)[-1]
+        self.assertEqual(final["uuid"], appended["uuid"])
+        self.assertEqual(final["_offline_compaction_usage"], receipt)
+        self.assertNotIn("usage", final["message"])
+        self.assertEqual(self.module.load_records(self.harness.transcript)[-1]["message"]["usage"], receipt)
+        events = self.harness.obj.guard.find("offline-compact:usage-archived")
+        self.assertEqual(events[-1]["late_receipts"], 1)
 
     def append_parallel_mail(self, transcript):
         parent = self.harness.rows[-1]["uuid"]
