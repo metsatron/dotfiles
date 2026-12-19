@@ -102,6 +102,37 @@ class TestClaudeWarmSeatLease(unittest.TestCase):
             finally:
                 ex_lock.close()
 
+    def test_resume_lease_uses_target_while_switch_transaction_remains_locked(self):
+        # Nurse Joy retains .switch across operator exit and exact resume, but
+        # releases the launch .lock so this real binder can take its shared lease.
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            root = home / ".local/state/helmcortex/claude-accounts"
+            root.mkdir(mode=0o700, parents=True); root.chmod(0o700)
+            self._enroll_profile(root, "gillean", "fixture-old")
+            self._enroll_profile(root, "backup", "fixture-target")
+            seats = root / "seats"; seats.mkdir(mode=0o700)
+            seat = seats / "auryn"; seat.mkdir(mode=0o700)
+            marker = seat / ".active"; marker.write_text("backup")
+            with (seat / ".switch").open("w+") as transaction:
+                fcntl.flock(transaction, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with mock.patch.dict(os.environ, {"HOME":str(home), "CLAUDE_WARM_SEAT":"auryn"}, clear=True):
+                    lease = CW.bind_claude_profile()
+                    try:
+                        self.assertEqual(os.environ["CLAUDE_WARM_CLAUDE_PROFILE"], "backup")
+                        self.assertEqual(os.environ["CLAUDE_CONFIG_DIR"], str(root / "backup"))
+                        with (seat / ".lock").open("r+") as writer:
+                            with self.assertRaises(BlockingIOError):
+                                fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        with (seat / ".switch").open("r+") as second_switch:
+                            with self.assertRaises(BlockingIOError):
+                                fcntl.flock(second_switch, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        self.assertEqual(marker.read_text(), "backup")
+                    finally:
+                        lease.close()
+                with (seat / ".lock").open("r+") as writer:
+                    fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
     def test_legacy_host_wide_fallback_preserved(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             home = Path(tmp)
