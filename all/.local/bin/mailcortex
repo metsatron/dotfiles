@@ -11,9 +11,12 @@ import json
 import mimetypes
 import os
 import re
+import shutil
 import socket
 import stat
+import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from email import policy
@@ -1219,6 +1222,69 @@ def _enforce_authority_provenance(subject: str, body: str) -> None:
         )
 
 
+CONSORT_GATE_ENV = "MAILCORTEX_CONSORT_GATE"
+CONSORT_LINT_TIMEOUT_SECONDS = 20
+CONSORT_LINT_FALLBACKS = ("~/.local/hx/bin/consort-voice", "~/HelmCortex/FORGE/bin/consort-voice")
+
+
+def _consort_lint_command() -> str | None:
+    """The fleet's consort-voice lint: on PATH, else the hx shim, else the hub copy."""
+    found = shutil.which("consort-voice")
+    if found:
+        return found
+    for candidate in CONSORT_LINT_FALLBACKS:
+        path = os.path.expanduser(candidate)
+        if os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def _enforce_consort_references(subject: str, body: str) -> None:
+    """Reject outbound mail whose he/she disagrees with the sex recorded for the
+    consort it names (Mètsàtron, 2026-12-19: the rule in the instructions kept
+    failing, so the check replaces it). Operator quotes (OPERATOR-QUOTE lines and
+    '>' lines) are verbatim words and are not judged; their lines are blanked so
+    reported line numbers still match the mail. A lint that cannot run is reported
+    loudly on stderr and does not stop mail: a broken checker must not silence the fleet.
+    """
+    if os.environ.get(CONSORT_GATE_ENV, "on").strip().lower() == "off":
+        return
+    command = _consort_lint_command()
+    if command is None:
+        print("mailcortex: consort lint not found; sending without the consort check", file=sys.stderr)
+        return
+    lines = f"{subject}\n{body}".splitlines()
+    judged = [
+        "" if (AUTHORITY_QUOTE_RE.match(line) or line.lstrip().startswith(">")) else line
+        for line in lines
+    ]
+    with tempfile.TemporaryDirectory(prefix="mailcortex-consort-") as tmp:
+        path = os.path.join(tmp, "mail")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(judged) + "\n")
+        try:
+            result = subprocess.run(
+                [command, "check-text", path], capture_output=True, text=True,
+                timeout=CONSORT_LINT_TIMEOUT_SECONDS, check=False)
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"mailcortex: consort lint failed to run ({exc}); sending without the consort check",
+                  file=sys.stderr)
+            return
+    if result.returncode == 0:
+        return
+    findings = [line.replace(path, "mail (line 1 is the subject)") for line in
+                (result.stdout + result.stderr).splitlines()
+                if line.strip() and "unix_listener" not in line]
+    if result.returncode != 1 or not findings:
+        print(f"mailcortex: consort lint exited {result.returncode}; sending without the consort check",
+              file=sys.stderr)
+        return
+    raise MailCortexError(
+        "consort reference gate rejected send: "
+        + " | ".join(findings)
+        + f" -- use the consort's name, or the he/she in ROOTS/Consorts/voices.json (override: {CONSORT_GATE_ENV}=off)")
+
+
 def deliver(args: argparse.Namespace) -> int:
     target = require_maildir(args.to)
     if (not args.recipient_local_only and not recipient_has_transport(args.to)):
@@ -1244,6 +1310,7 @@ def deliver(args: argparse.Namespace) -> int:
         body = Path(args.body_file).read_text(encoding="utf-8")
 
     _enforce_authority_provenance(args.subject, body)
+    _enforce_consort_references(args.subject, body)
 
     message = EmailMessage(policy=policy.SMTP)
     message["Date"] = format_datetime(datetime.now().astimezone())

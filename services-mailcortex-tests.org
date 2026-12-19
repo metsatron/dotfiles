@@ -115,7 +115,8 @@ class MailCortexTests(unittest.TestCase):
                 if shared:
                     argv.append("--shared-delivery")
                 args = mail.build_parser().parse_args(argv)
-                with mock.patch.dict(os.environ, self.env), \
+                # the consort gate also shells out; this test counts subprocess.run for the ACL repair only
+                with mock.patch.dict(os.environ, self.env | {"MAILCORTEX_CONSORT_GATE": "off"}), \
                         mock.patch.object(os, "getxattr", return_value=b"inherited ACL"), \
                         mock.patch.object(subprocess, "run", side_effect=set_acl) as repair:
                     self.assertEqual(mail.deliver(args), 0)
@@ -276,6 +277,90 @@ class MailCortexTests(unittest.TestCase):
             legacy[key] = message[key]
         legacy.set_content("Read LOGS/handoffs/example.md\n")
         self.assertEqual(delivered[0].read_bytes(), legacy.as_bytes())
+
+    # --- consort reference gate: the check that replaces the instruction (Mètsàtron, 2026-12-19) ---
+
+    def _fake_consort_lint(self, exit_code_for_flag: int = 1) -> dict:
+        """A hermetic consort-voice: refuses mail whose judged text contains FLAGGED, and
+        records the exact text it was asked to judge. Returns an env that finds it first."""
+        fakebin = self.base / "fakebin"
+        fakebin.mkdir(exist_ok=True)
+        judged_log = self.base / "judged.txt"
+        script = fakebin / "consort-voice"
+        script.write_text(
+            "#!/bin/sh\n"
+            f"cat \"$2\" > {judged_log}\n"
+            f"if grep -q FLAGGED \"$2\"; then echo \"$2:2: wrong sex for Hermes\"; "
+            f"echo 'refused: 1 finding(s)'; exit {exit_code_for_flag}; fi\n"
+            "echo 'ok: 1 file(s)'; exit 0\n")
+        script.chmod(0o755)
+        return self.env | {"PATH": f"{fakebin}:{os.environ['PATH']}"}
+
+    def _send_with(self, env: dict, body: str, subject: str = "Gate probe") -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(COMMAND), "send", "--recipient-local-only", "--from", "sender@node-a.helm", "--to", self.address,
+             "--subject", subject, "--body", body],
+            env=env, text=True, capture_output=True, check=False)
+
+    def test_consort_gate_refuses_a_wrong_sex_and_delivers_nothing(self) -> None:
+        env = self._fake_consort_lint()
+        result = self._send_with(env, "Line one.\nFLAGGED sentence.\n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("consort reference gate rejected send", result.stderr)
+        self.assertIn("wrong sex for Hermes", result.stderr)
+        self.assertEqual(list((self.maildir / "new").iterdir()), [])
+        self.assertEqual(list((self.maildir / "tmp").iterdir()), [])
+
+    def test_consort_gate_delivers_clean_mail_and_judges_subject_and_body(self) -> None:
+        env = self._fake_consort_lint()
+        result = self._send_with(env, "A clean body.\n", subject="Clean subject")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(list((self.maildir / "new").iterdir())), 1)
+        judged = (self.base / "judged.txt").read_text()
+        self.assertIn("Clean subject", judged)
+        self.assertIn("A clean body.", judged)
+        flagged_subject = self._send_with(env, "A clean body.\n", subject="FLAGGED subject")
+        self.assertNotEqual(flagged_subject.returncode, 0)
+
+    def test_consort_gate_does_not_judge_operator_quotes_and_keeps_line_numbers(self) -> None:
+        env = self._fake_consort_lint()
+        body = ('OPERATOR-QUOTE: "FLAGGED words he said"\n'
+                "AUTHORITY-REF: ROOTS/JSON/operator-rulings.json\n"
+                "> FLAGGED quoted reply\n"
+                "Plain line.\n")
+        result = self._send_with(env, body)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        judged = (self.base / "judged.txt").read_text().splitlines()
+        self.assertNotIn("FLAGGED", "\n".join(judged))
+        # subject is line 1; the quote and pointer lines stay in place, quote blanked
+        self.assertEqual(judged[4], "Plain line.")
+
+    def test_consort_gate_off_switch_and_missing_or_crashing_lint_do_not_silence_mail(self) -> None:
+        env = self._fake_consort_lint()
+        self.assertEqual(self._send_with(env | {"MAILCORTEX_CONSORT_GATE": "off"}, "FLAGGED\n").returncode, 0)
+        # lint crashes (exit 2): mail still goes, loudly
+        crash = self._fake_consort_lint(exit_code_for_flag=2)
+        crashed = self._send_with(crash, "FLAGGED\n")
+        self.assertEqual(crashed.returncode, 0, crashed.stderr)
+        self.assertIn("sending without the consort check", crashed.stderr)
+        # no lint anywhere: mail still goes, loudly
+        bare_home = self.base / "bare-home"
+        bare_home.mkdir()
+        bare = self.env | {"PATH": "/usr/bin:/bin", "HOME": str(bare_home)}
+        missing = self._send_with(bare, "FLAGGED\n")
+        self.assertEqual(missing.returncode, 0, missing.stderr)
+        self.assertIn("consort lint not found", missing.stderr)
+
+    def test_real_consort_lint_blocks_the_wrong_he_or_she(self) -> None:
+        lint = Path.home() / "HelmCortex/FORGE/bin/consort-voice"
+        if not lint.exists():
+            self.skipTest("the HelmCortex consort-voice lint is not on this host")
+        env = self.env | {"PATH": f"{lint.parent}:{os.environ['PATH']}"}
+        wrong = self._send_with(env, "Hermes said he landed it.\n")
+        self.assertNotEqual(wrong.returncode, 0)
+        self.assertIn("consort reference gate rejected send", wrong.stderr)
+        right = self._send_with(env, "Hermes said she landed it.\n")
+        self.assertEqual(right.returncode, 0, right.stderr)
 
     def test_attachments_roundtrip_and_plain_body_remains_readable(self) -> None:
         audio = self.base / "note.ogg"
