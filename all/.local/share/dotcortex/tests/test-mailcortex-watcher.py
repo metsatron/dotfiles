@@ -1991,6 +1991,34 @@ class WatcherTests(unittest.TestCase):
         with self.assertRaisesRegex(self.watcher.WatcherError, "collision"):
             self.watcher.publish_reply("builder", mid, receipt)
 
+    def test_publish_reply_runs_the_consort_gate_and_a_refusal_keeps_and_flags_the_reply(self):
+        """Item 4 of the 2026-12-19 review: the seat-watcher's publish_reply is
+        model-generated mail and must pass the same consort gate as `send`. On
+        refusal the reply is kept on the receipt and flagged, never published."""
+        fakebin = self.base / "gatebin"
+        fakebin.mkdir()
+        (fakebin / "consort-voice").write_text(
+            "#!/bin/sh\n"
+            "if grep -q FLAGGED \"$2\"; then echo \"$2:2: wrong sex for the consort\"; exit 1; fi\n"
+            "exit 0\n")
+        (fakebin / "consort-voice").chmod(0o755)
+        os.environ["PATH"] = f"{fakebin}:{os.environ['PATH']}"
+        record, adapter = self.deep_fixture()
+        mid = "<gated@node.helm>"
+        self.mail(mid, "a")
+        self.assertEqual(self.watcher.locked_scan(self.registry, adapter, now=10), 1)
+        adapter.result = ("ready", "FLAGGED reply")
+        self.watcher.locked_scan(self.registry, adapter, now=11)
+        receipt = self.receipt(mid)
+        self.assertEqual(receipt["reply_state"], "refused")
+        self.assertEqual(receipt["reply_body"], "FLAGGED reply", "a refused reply must be kept, not dropped")
+        self.assertEqual(list((self.root / "consorts/sender/new").iterdir()), [],
+                         "a refused reply must not be published")
+        # a clean reply still publishes through the same path
+        receipt.update(reply_body="A clean reply.")
+        name = self.watcher.publish_reply("builder", mid, receipt)
+        self.assertTrue((self.root / "consorts/sender/new" / name).exists())
+
     def test_mailback_snapshot_paginates_to_turn_start_and_rejects_wrong_session(self):
         record, adapter = self.deep_fixture()
         cookie = self.base / "cookie"; cookie.write_text("test-cookie"); cookie.chmod(0o600)

@@ -18,6 +18,15 @@ ROOT = Path(__file__).resolve().parents[5]
 COMMAND = ROOT / "all/.local/bin/mailcortex"
 
 
+def _pid_dead(pid: int) -> bool:
+    """True when the pid no longer runs (gone, or reaped to a zombie)."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        return stat.rsplit(")", 1)[1].split()[0] == "Z"
+    except (OSError, IndexError):
+        return True
+
+
 class MailCortexTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
@@ -44,6 +53,7 @@ class MailCortexTests(unittest.TestCase):
             "MAILCORTEX_ROOT": str(self.root),
             "MAILCORTEX_SEAT_REGISTRY": str(self.registry),
             "MAILCORTEX_CODEX_USAGE_CACHE": str(self.usage_cache),
+            "MAILCORTEX_RUNTIME": str(self.base / "state"),
         }
         self.address = "reader@node-b.helm"
         self.maildir = self.root / "consorts/reader"
@@ -351,6 +361,190 @@ class MailCortexTests(unittest.TestCase):
         self.assertIn("consort reference gate rejected send", wrong.stderr)
         right = self._send_with(env, "Hermes said she landed it.\n")
         self.assertEqual(right.returncode, 0, right.stderr)
+
+    # --- consort gate review fixes (Honey Badger verdict 2026-12-19, items 1-3, 5-7) ---
+
+    def _recording_lint(self, *, exit_code: int = 0, finding: bool = False,
+                        message: str = "", sleep: float = 0.0, child: bool = False) -> dict:
+        """A hermetic consort-voice stand-in that records the judged text, the temp
+        dir and file it was handed, and its own pid (plus a child's pid when
+        child=True). With finding=True it prints a '<path>:<line>:' finding and
+        exits exit_code when a judged line holds both NAME and FLAGGED - line
+        judging on purpose, so wrapped/encoded/zero-width evasions show up as no
+        line holding both words. With message it prints a plain sys.exit-style
+        message (a lint fault: missing/invalid/unreadable/empty registry)."""
+        fakebin = self.base / f"fakebin-rec-{getattr(self, '_lint_seq', 0) + 1}"
+        self._lint_seq = getattr(self, "_lint_seq", 0) + 1
+        fakebin.mkdir(exist_ok=True)
+        script = fakebin / "consort-voice"
+        lines = [
+            "#!/usr/bin/env python3",
+            "import os, sys, time",
+            f"open({str(self.base / 'judged-rec.txt')!r}, 'w').write(open(sys.argv[2]).read())",
+            f"open({str(self.base / 'lintdir-rec.txt')!r}, 'w').write(os.path.dirname(sys.argv[2]))",
+            f"open({str(self.base / 'lintpid-rec.txt')!r}, 'w').write(str(os.getpid()))",
+        ]
+        if child:
+            lines.append("import subprocess")
+            lines.append(f"open({str(self.base / 'lintchild-rec.txt')!r}, 'w').write(str(subprocess.Popen(['sleep', '30']).pid))")
+        if sleep:
+            lines.append(f"time.sleep({sleep})")
+        if finding:
+            lines.append("for i, line in enumerate(open(sys.argv[2]).read().splitlines(), 1):")
+            lines.append("    if 'NAME' in line and 'FLAGGED' in line:")
+            lines.append("        print(f'{sys.argv[2]}:{i}: wrong sex for the consort')")
+            lines.append(f"        sys.exit({exit_code})")
+        if message:
+            lines.append(f"print({message!r}, file=sys.stderr)")
+            lines.append(f"sys.exit({exit_code})")
+        lines.append("print('ok: 1 file(s)')")
+        lines.append("sys.exit(0)")
+        script.write_text("\n".join(lines) + "\n")
+        script.chmod(0o755)
+        return self.env | {"PATH": f"{fakebin}:{os.environ['PATH']}"}
+
+    def _gate_log(self) -> str:
+        log = self.base / "state" / "consort-gate.log"
+        return log.read_text() if log.exists() else ""
+
+    def test_consort_gate_lint_fault_sends_loudly_and_is_logged(self) -> None:
+        # Item 1+2: exit 1 with a plain message (registry missing/invalid/unreadable/empty)
+        # is a lint FAULT, not findings: warn loudly, send, and log the outcome.
+        env = self._recording_lint(exit_code=1, message="consort-voice: cannot read registry /hub/voices.json: no such file")
+        result = self._send_with(env, "A perfectly clean body.\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("rejected send", result.stderr)
+        self.assertIn("sending without the consort check", result.stderr)
+        self.assertIn("cannot read registry", result.stderr)
+        self.assertEqual(len(list((self.maildir / "new").iterdir())), 1)
+        log = self._gate_log()
+        self.assertIn("lint-fault", log)
+        self.assertRegex(log, r"lint-fault\t1$")
+        self.assertIn("sender@node-a.helm", log)
+
+    def test_consort_gate_refusal_text_carries_no_override_hint(self) -> None:
+        # Item 3: the refusal must not tell the gated model how to defeat the gate.
+        env = self._recording_lint(exit_code=1, finding=True)
+        result = self._send_with(env, "NAME FLAGGED\n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("consort reference gate rejected send", result.stderr)
+        self.assertIn("wrong sex for the consort", result.stderr)
+        self.assertNotIn("MAILCORTEX_CONSORT_GATE", result.stderr)
+        self.assertNotIn("override", result.stderr.lower())
+
+    def test_consort_gate_off_switch_use_is_logged_and_skips_the_lint(self) -> None:
+        env = self._recording_lint(exit_code=1, finding=True)
+        result = self._send_with(env | {"MAILCORTEX_CONSORT_GATE": "off"}, "NAME FLAGGED\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.base / "judged-rec.txt").exists(), "the off switch must skip the lint entirely")
+        self.assertIn("\toff\t", self._gate_log())
+        self.assertIn("sender@node-a.helm", self._gate_log())
+
+    def test_consort_gate_unlisted_exit_code_warns_sends_and_logs(self) -> None:
+        # Item 5: an exit code other than 0 and 1 is a fault, not findings.
+        env = self._recording_lint(exit_code=3, finding=True)
+        result = self._send_with(env, "NAME FLAGGED\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("sending without the consort check", result.stderr)
+        self.assertNotIn("rejected send", result.stderr)
+        self.assertRegex(self._gate_log(), r"lint-fault\t3$")
+
+    def test_consort_gate_timeout_kills_the_whole_process_group_and_logs(self) -> None:
+        # Item 5: start_new_session + killpg on timeout, stdin=DEVNULL; the lint's
+        # grandchild must die with it, the send warns and goes, and it is logged.
+        env = (self._recording_lint(exit_code=1, finding=True, sleep=30.0, child=True)
+               | {"MAILCORTEX_CONSORT_LINT_TIMEOUT": "1"})
+        started = time.monotonic()
+        result = self._send_with(env, "clean body\n")
+        elapsed = time.monotonic() - started
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("timed out", result.stderr)
+        self.assertIn("sending without the consort check", result.stderr)
+        self.assertLess(elapsed, 15)
+        self.assertIn("lint-timeout", self._gate_log())
+        self.assertTrue(_pid_dead(int((self.base / "lintpid-rec.txt").read_text())), "the lint survived the timeout")
+        self.assertTrue(_pid_dead(int((self.base / "lintchild-rec.txt").read_text())),
+                       "the grandchild survived: no process-group kill")
+        self.assertFalse(Path((self.base / "lintdir-rec.txt").read_text()).exists(), "temp dir left behind")
+
+    def test_consort_gate_temp_dir_is_cleaned_on_success_finding_and_fault(self) -> None:
+        # Item 5: the mode-0700 mkdtemp holding the judged mail is removed on
+        # every path (clean, finding, fault).
+        for env, body, refused in (
+            (self._recording_lint(exit_code=0), "clean body\n", False),
+            (self._recording_lint(exit_code=1, finding=True), "NAME FLAGGED\n", True),
+            (self._recording_lint(exit_code=1, message="consort-voice: registry has no entries"), "clean body\n", False),
+        ):
+            result = self._send_with(env, body)
+            self.assertEqual(bool(result.returncode), refused, result.stderr)
+            self.assertFalse(Path((self.base / "lintdir-rec.txt").read_text()).exists(),
+                             "temp dir left behind after the lint ran")
+
+    def test_consort_gate_oversize_body_is_refused_not_skipped_and_is_logged(self) -> None:
+        # Item 5: a body too big to lint in time is REFUSED (never silently
+        # skipped), and the refusal is logged. Cap: CONSORT_LINT_MAX_TEXT_BYTES.
+        env = self._recording_lint(exit_code=0)
+        big = self.base / "big-body.txt"
+        big.write_text("x" * (8 * 1024 * 1024 + 1))
+        result = subprocess.run(
+            [str(COMMAND), "send", "--recipient-local-only", "--from", "sender@node-a.helm",
+             "--to", self.address, "--subject", "big", "--body-file", str(big)],
+            env=env, text=True, capture_output=True, check=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("rejected send", result.stderr)
+        self.assertIn("too large to lint", result.stderr)
+        self.assertEqual(list((self.maildir / "new").iterdir()), [])
+        self.assertFalse((self.base / "judged-rec.txt").exists(), "an oversize mail must not reach the lint")
+        self.assertIn("oversize", self._gate_log())
+
+    def test_consort_gate_judges_wrapped_zero_width_fullwidth_and_encoded_text(self) -> None:
+        # Item 6: the lint judges an NFKC-normalised copy with Cf/Cc stripped,
+        # wrapped lines joined, and the RFC 2047 subject decoded.
+        env = self._recording_lint(exit_code=1, finding=True)
+        wrapped = self._send_with(env, "NAME said\nFLAGGED here.\n")
+        self.assertNotEqual(wrapped.returncode, 0, "a sentence wrapped across two lines went unjudged")
+        self.assertIn("line 2", wrapped.stderr)
+        self.assertNotEqual(self._send_with(env, "NA\u200bME FLAGGED.\n").returncode, 0,
+                            "a zero-width character inside the name dodged the lint")
+        self.assertNotEqual(self._send_with(env, "ＮＡＭＥ FLAGGED.\n").returncode, 0,
+                            "fullwidth lookalikes dodged the lint")
+        encoded = "=?utf-8?q?=4E=41=4D=45=20=46=4C=41=47=47=45=44?="
+        self.assertNotEqual(self._send_with(env, "plain body.\n", subject=encoded).returncode, 0,
+                            "an RFC 2047 encoded subject dodged the lint")
+
+    def test_consort_gate_judging_copy_leaves_the_sent_mail_byte_for_byte_unchanged(self) -> None:
+        # Item 6: normalisation touches only the judging copy; the delivered mail
+        # keeps the original bytes/text.
+        env = self._recording_lint(exit_code=0)
+        body = "Ｈｅｌｌｏ wörld\u200b — clean prose.\nsecond line\n"
+        subject = "=?utf-8?q?=C3=9Cber=20w=C3=B6rld?="
+        result = self._send_with(env, body, subject=subject)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        delivered = self.maildir / "new" / result.stdout.strip()
+        message = BytesParser(policy=policy.default).parsebytes(delivered.read_bytes())
+        # policy.SMTP serialises with CRLF; the gate must not alter the text itself
+        self.assertEqual(message.get_content().replace("\r\n", "\n"), body)
+        self.assertEqual(str(message["Subject"]), "Über wörld")
+        judged = (self.base / "judged-rec.txt").read_text()
+        self.assertIn("Hello", judged, "the lint must see the NFKC-folded copy")
+        self.assertNotIn("Ｈｅｌｌｏ", judged)
+
+    def test_consort_gate_quote_line_never_hides_the_prose_around_it(self) -> None:
+        # Item 7: an OPERATOR-QUOTE line and its AUTHORITY-REF pointer are blanked
+        # as individual lines, so the wrapped prose after them is still judged.
+        env = self._recording_lint(exit_code=1, finding=True)
+        body = ('OPERATOR-QUOTE: "NAME FLAGGED verbatim words"\n'
+                "AUTHORITY-REF: ROOTS/JSON/operator-rulings.json\n"
+                "NAME said\n"
+                "FLAGGED prose.\n")
+        result = self._send_with(env, body)
+        self.assertNotEqual(result.returncode, 0, "the prose after the citation block went unjudged")
+        judged = (self.base / "judged-rec.txt").read_text().splitlines()
+        self.assertEqual(judged[1], "", "the OPERATOR-QUOTE line must be blanked")
+        self.assertEqual(judged[2], "", "the AUTHORITY-REF pointer of the quote block must be blanked")
+        self.assertNotIn("verbatim words", "\n".join(judged))
+        self.assertIn("NAME said FLAGGED prose.", "\n".join(judged),
+                      "the wrapped prose must be joined and judged, not hidden by the quote")
 
     def test_attachments_roundtrip_and_plain_body_remains_readable(self) -> None:
         audio = self.base / "note.ogg"
