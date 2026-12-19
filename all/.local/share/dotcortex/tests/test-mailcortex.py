@@ -697,28 +697,160 @@ class MailCortexTests(unittest.TestCase):
         self.assertFalse(marker.exists(),
                          "the lint must run with stdin closed (DEVNULL), not inherited from the sender")
 
-    def test_consort_gate_joins_wrapped_lines_only_when_the_continuation_starts_lowercase(self) -> None:
-        # N1: a capitalised or bulleted next line is a new item, not a wrap;
-        # joining it refused ordinary bullet lists and status lines.
+    def test_consort_gate_wrapped_continuations_join_regardless_of_case_except_bullets_and_name_rows(self) -> None:
+        # Round three (HB verdict r3, N1 regression): the lowercase-join test
+        # looked at the RAW first character of the continuation, so an indented,
+        # quote-led or capitalised wrap was no longer joined and was SENT with
+        # the wrong pronoun. Rule now: a continuation joins when the previous
+        # line does not end a sentence (. ! ? :, heading or bare marker), no
+        # matter its case, after stripping leading whitespace and opening
+        # quote/bracket characters - but a line starting with a bullet or a
+        # "Name:" row marker never joins, so the N1 false positives stay allowed.
         env = self._recording_lint(exit_code=1, finding=True)
+        # wraps that MUST be joined and therefore refused (the line holds both
+        # NAME and FLAGGED only after joining):
+        refused_bodies = (
+            "- NAME finished the branch and\n  then FLAGGED pushed it.\n",  # indented wrap
+            "NAME said\n\"FLAGGED landed it\"",                              # quote-led wrap
+            "NAME finished and\nFLAGGED pushed it.\n",                       # capitalised wrap
+            "NAME said\nit FLAGGED here.\n",                                 # lowercase control
+        )
+        for body in refused_bodies:
+            with self.subTest(body=body):
+                result = self._send_with(env, body)
+                self.assertNotEqual(result.returncode, 0,
+                                    f"a wrapped continuation must be joined and refused: {result.stderr}")
+                self.assertEqual(list((self.maildir / "new").iterdir()), [])
+                judged = (self.base / "judged-rec.txt").read_text()
+                self.assertIn("NAME", judged)
+                self.assertEqual(len([line for line in judged.splitlines() if line]), 2,
+                                 "subject plus one joined body line")
+        # lines that must NOT be joined, so each is judged alone and the mail
+        # is SENT (the N1 false-positive cases):
+        allowed_bodies = (
+            "- NAME landed the branch\n- The client FLAGGED ok.\n",   # bullet never joins
+            "NAME: landed\nGillean: FLAGGED approved.\n",             # "Name:" row never joins
+            "NAME landed.\nThe client FLAGGED it.\n",                 # previous line ends a sentence
+        )
         delivered = 0
-        for body in ("- NAME landed the branch\n- FLAGGED client said ok.\n",
-                     "Status of NAME\nThe client FLAGGED it.\n",
-                     "NAME: landed\nGillean FLAGGED it.\n"):
+        for body in allowed_bodies:
             with self.subTest(body=body):
                 result = self._send_with(env, body)
                 self.assertEqual(result.returncode, 0,
-                                 f"a new capitalised/bulleted line must not be joined and refused: {result.stderr}")
+                                 f"a bullet/row/sentence-ending line must not be joined and refused: {result.stderr}")
                 delivered += 1
                 self.assertEqual(len(list((self.maildir / "new").iterdir())), delivered)
                 judged = (self.base / "judged-rec.txt").read_text().splitlines()
                 self.assertEqual(len([line for line in judged if line]), 3,
                                  "subject plus two unjoined body lines")
-        # control: a lowercase continuation IS still joined and judged
-        wrapped = self._send_with(env, "NAME said\nit FLAGGED here.\n")
-        self.assertNotEqual(wrapped.returncode, 0, "a lowercase continuation must still be joined and judged")
-        self.assertIn("line 2", wrapped.stderr)
-        self.assertIn("NAME said it FLAGGED here.", (self.base / "judged-rec.txt").read_text())
+
+    def test_consort_gate_size_cap_is_exact_at_1048576_bytes(self) -> None:
+        # Round three (HB verdict r3, mutant guard): the 1 MiB cap is exact -
+        # exactly CONSORT_LINT_MAX_TEXT_BYTES (1048576) bytes of subject plus
+        # newline plus body is still judged, one byte more is refused. The gate
+        # counts f"{subject}\\n{body}", so with subject "cap" (3 bytes) the body
+        # file must hold 1048576 - 4 or 1048577 - 4 bytes.
+        env = self._recording_lint(exit_code=0)
+        exact = self.base / "cap-exact.txt"
+        exact.write_text("x" * (1048576 - 4), encoding="utf-8")
+        result = self._send_file_with(env, exact, subject="cap")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.base / "judged-rec.txt").exists(),
+                        "exactly 1048576 bytes must still reach the lint")
+        (self.base / "judged-rec.txt").unlink()
+        over = self.base / "cap-over.txt"
+        over.write_text("x" * (1048577 - 4), encoding="utf-8")
+        result = self._send_file_with(env, over, subject="cap")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("rejected send", result.stderr)
+        self.assertIn("too large to lint", result.stderr)
+        self.assertFalse((self.base / "judged-rec.txt").exists(),
+                         "1048577 bytes must not reach the lint")
+        self.assertEqual(len(list((self.maildir / "new").iterdir())), 1,
+                         "only the exactly-1-MiB mail was delivered")
+        self.assertIn("oversize", self._gate_log())
+
+    def test_consort_gate_size_cap_counts_bytes_not_characters(self) -> None:
+        # Round three (HB verdict r3, mutant guard): the cap counts BYTES, not
+        # characters - a multibyte body just under 1 MiB in characters but over
+        # in bytes is refused. 350000 euro signs are 350002 characters (under
+        # the cap) but 1050002 bytes (over it).
+        env = self._recording_lint(exit_code=0)
+        multibyte = self.base / "multibyte-over.txt"
+        multibyte.write_text("€" * 350000, encoding="utf-8")
+        self.assertLess(len("m\n" + "€" * 350000), 1048576,
+                        "the character count must be under the cap for this probe")
+        result = self._send_file_with(env, multibyte, subject="m")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("rejected send", result.stderr)
+        self.assertIn("too large to lint", result.stderr)
+        self.assertFalse((self.base / "judged-rec.txt").exists(),
+                         "over the cap in bytes must be refused even when under in characters")
+        self.assertIn("oversize", self._gate_log())
+        # control: the same character count of single-byte ASCII is judged
+        ascii_body = self.base / "ascii-same-chars.txt"
+        ascii_body.write_text("x" * 350000, encoding="utf-8")
+        result = self._send_file_with(env, ascii_body, subject="m")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.base / "judged-rec.txt").exists())
+
+    def test_consort_gate_timeout_refuse_threshold_is_exact_at_262144_bytes(self) -> None:
+        # Round three (HB verdict r3, mutant guard): a lint timeout refuses only
+        # ABOVE CONSORT_LINT_TIMEOUT_REFUSE_BYTES (262144) - exactly 262144 bytes
+        # of subject plus newline plus body still warns loudly and sends, one
+        # byte more is refused. With subject "t" (1 byte) the body file must
+        # hold 262144 - 2 or 262145 - 2 bytes.
+        env = (self._recording_lint(exit_code=1, finding=True, sleep=30.0)
+               | {"MAILCORTEX_CONSORT_LINT_TIMEOUT": "1"})
+        at = self.base / "timeout-at.txt"
+        at.write_text("x" * (262144 - 2), encoding="utf-8")
+        result = self._send_file_with(env, at, subject="t")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("sending without the consort check", result.stderr)
+        self.assertIn("lint-timeout", self._gate_log())
+        self.assertNotIn("lint-timeout-refused", self._gate_log(),
+                         "exactly 262144 bytes must not be timeout-refused")
+        over = self.base / "timeout-over.txt"
+        over.write_text("x" * (262145 - 2), encoding="utf-8")
+        result = self._send_file_with(env, over, subject="t")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("rejected send", result.stderr)
+        self.assertIn("split", result.stderr)
+        self.assertIn("lint-timeout-refused", self._gate_log())
+        self.assertEqual(len(list((self.maildir / "new").iterdir())), 1,
+                         "only the exactly-256-KiB timed-out mail was sent")
+
+    def test_consort_lint_gets_only_the_remaining_budget_after_the_judging_copy(self) -> None:
+        # Round three (HB verdict r3, mutant guard): the lint must be spawned
+        # with the budget still REMAINING after the judging copy ran, not the
+        # full budget - the whole gate (judging copy plus lint) stays inside one
+        # budget (round two, B2).
+        from unittest import mock
+        mail = self._load_mail("mailcortex_r3_budget_fixture")
+        fakebin = self.base / "fakebin-budget"
+        fakebin.mkdir(exist_ok=True)
+        script = fakebin / "consort-voice"
+        script.write_text("#!/bin/sh\nexit 0\n")
+        script.chmod(0o755)
+        recorded: list = []
+
+        def spy(command, path, timeout=None):
+            recorded.append(timeout)
+            return 0, "", "", False
+
+        env = self.env | {"PATH": f"{fakebin}:{os.environ['PATH']}"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(mail, "CONSORT_LINT_TIMEOUT_SECONDS", 3.0), \
+                mock.patch.object(mail, "_run_consort_lint", side_effect=spy), \
+                mock.patch.object(mail, "_judging_copy",
+                                  side_effect=lambda s, b: (time.sleep(1.5), ("x\n", [1]))[1]):
+            mail._enforce_consort_references("Subject", "body\n", sender="sender@node-a.helm")
+        self.assertEqual(len(recorded), 1, "the lint must run exactly once")
+        self.assertIsNotNone(recorded[0])
+        self.assertGreater(recorded[0], 0.5)
+        self.assertLess(recorded[0], 2.5,
+                        f"the lint must get the remaining budget (~1.5s of 3s after the judging copy), "
+                        f"not the full budget: got {recorded[0]}")
 
     def test_attachments_roundtrip_and_plain_body_remains_readable(self) -> None:
         audio = self.base / "note.ogg"
