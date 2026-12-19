@@ -42,6 +42,8 @@ EXCLUDED = frozenset({
 LOCAL_FS = frozenset({"ext2", "ext3", "ext4", "btrfs", "xfs", "zfs", "f2fs",
                       "tmpfs", "ramfs", "overlay", "ubifs"})
 TOOL_DIRS = frozenset({"FORGE/bin", "FORGE/VoxForge/bin", "FORGE/PixelForge/bin"})
+ANSI_ESCAPE = re.compile(r"\x1b(?:[@-_][0-?]*[ -/]*[@-~])")
+CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 class Refusal(Exception):
@@ -53,6 +55,95 @@ class Refusal(Exception):
 def require(condition, message, code=65):
     if not condition:
         raise Refusal(message, code)
+
+
+def _display_text(value, fallback="-"):
+    text = "" if value is None else str(value)
+    text = CONTROL_CHARS.sub("", ANSI_ESCAPE.sub("", text))
+    return text or fallback
+
+
+def terminal_style():
+    ascii_only = (os.environ.get("HX_ASCII") == "1"
+                  or "NO_COLOR" in os.environ
+                  or os.environ.get("TERM") == "dumb")
+    color = not ascii_only and sys.stdout.isatty()
+    return ascii_only, color
+
+
+def pretty_requested(argv, *, isatty=None):
+    if "--json" in argv:
+        return False
+    if "--pretty" in argv:
+        return True
+    return sys.stdout.isatty() if isatty is None else isatty
+
+
+def render_summary(result: dict, *, ascii_only: bool, color: bool) -> str:
+    pending = result.get("pending") or []
+    receipts = result.get("receipts") or []
+    complete = result.get("complete") is True and not pending
+    dry_run = result.get("dry_run") is True
+    if ascii_only:
+        glyph = "[OK]" if complete else "[FAIL]"
+        separator = "/"
+        receipt_marker = "-"
+        pending_marker = "!"
+    else:
+        glyph = "✓" if complete else "✗"
+        separator = "·"
+        receipt_marker = "●"
+        pending_marker = "⚠"
+    verdict = f"{glyph} {'COMPLETE' if complete else 'INCOMPLETE'} {separator} {'DRY RUN' if dry_run else 'LIVE'}"
+    if color and not ascii_only:
+        shade = "32" if complete else "31"
+        verdict = f"\033[{shade}m{verdict}\033[0m"
+    lines = [verdict]
+    for receipt in receipts:
+        if not isinstance(receipt, dict):
+            continue
+        contact = _display_text(receipt.get("contact"))
+        destination = _display_text(receipt.get("dest"))
+        source_dir = _display_text(receipt.get("source_dir"))
+        source_host = _display_text(receipt.get("source_host"))
+        snapshot = _display_text(receipt.get("snapshot_sha256"))[:12]
+        lines.extend((
+            f"  {receipt_marker} {contact}",
+            f"    dest   {destination}",
+            f"    source {source_dir} @ {source_host}",
+            f"    hash   {snapshot}",
+        ))
+    if pending:
+        lines.append(f"  {pending_marker} PENDING")
+        for item in pending:
+            if isinstance(item, dict):
+                item = (item.get("source_dir") or item.get("source_id")
+                        or item.get("path") or "pending item")
+            lines.append(f"    - {_display_text(item)}")
+    if "skipped_acknowledged" in result:
+        lines.append(f"  skipped acknowledged: {_display_text(result.get('skipped_acknowledged'))}")
+    return "\n".join(lines) + "\n"
+
+
+def _write_bytes(stream, data):
+    if not data:
+        return
+    binary = getattr(stream, "buffer", None)
+    if binary is not None:
+        binary.write(data)
+        binary.flush()
+    else:
+        stream.write(data.decode("utf-8", "surrogateescape"))
+        stream.flush()
+
+
+def emit_result(result, *, pretty):
+    if pretty:
+        ascii_only, color = terminal_style()
+        sys.stdout.write(render_summary(result, ascii_only=ascii_only, color=color))
+        sys.stdout.flush()
+    else:
+        print(json.dumps(result, sort_keys=True))
 
 
 def canonical(value):
@@ -99,17 +190,19 @@ def classify(argv, protocol=PROTOCOL):
     require(isinstance(argv, list) and all(isinstance(a, str) and "\x00" not in a for a in argv),
             "invalid argv", 2)
     if protocol == TELEGRAM_PROTOCOL:
-        if argv and argv[0] in {"--help", "-h", "--backfill", "--retrofit", "--bind-pending"}:
+        controls = {"--json", "--pretty"}
+        operational = [arg for arg in argv if arg not in controls]
+        if operational and operational[0] in {"--help", "-h", "--backfill", "--retrofit", "--bind-pending"}:
             return "hub", None
-        if argv == ["--list"]:
+        if operational == ["--list"]:
             return "client-fanout-reconcile", "list-local"
-        if argv and argv[0] == "--heal-transcripts":
+        if operational and operational[0] == "--heal-transcripts":
             return "client-fanout-reconcile", "heal-local"
-        if argv and argv[0] == "hub-finalize":
+        if operational and operational[0] == "hub-finalize":
             return "hub", None
-        require(not any(arg.startswith("--") for arg in argv),
+        require(not any(arg.startswith("--") for arg in operational),
                 "unsupported Telegram export argument", 2)
-        return "client-fanout-reconcile", list(argv) or None
+        return "client-fanout-reconcile", operational or None
     require(protocol == PROTOCOL, "unsupported snapshot protocol", 78)
     flags, root, finalize = set(), None, False
     index = 0
@@ -501,9 +594,26 @@ def envelope(payload):
     return base64.b64encode(data).decode("ascii")
 
 
-def run_bounded(argv, frame, **kwargs):
+def run_bounded(argv, frame, *, render_telegram=False, **kwargs):
     try:
-        result = subprocess.run(argv, input=frame, timeout=SECONDS, **kwargs)
+        if render_telegram:
+            result = subprocess.run(argv, input=frame, timeout=SECONDS,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs)
+            _write_bytes(sys.stderr, result.stderr)
+            if result.returncode == 0:
+                try:
+                    parsed = json.loads(result.stdout)
+                except (TypeError, UnicodeError, ValueError, RecursionError):
+                    _write_bytes(sys.stdout, result.stdout)
+                else:
+                    if isinstance(parsed, dict):
+                        emit_result(parsed, pretty=True)
+                    else:
+                        _write_bytes(sys.stdout, result.stdout)
+            else:
+                _write_bytes(sys.stdout, result.stdout)
+        else:
+            result = subprocess.run(argv, input=frame, timeout=SECONDS, **kwargs)
         return result.returncode if result.returncode >= 0 else 128 - result.returncode
     except subprocess.TimeoutExpired as exc:
         raise Refusal("reconcile deadline exceeded", 124) from exc
@@ -524,7 +634,7 @@ def hub_real(tool_dir, tool):
     return os.path.join(os.path.expanduser("~/HelmCortex"), tool_dir, tool)
 
 
-def finalize(payload, stream, local_real=None):
+def finalize(payload, stream, local_real=None, *, render_telegram=False):
     envelope(payload)
     _, _, frame = decode_frame(stream, payload["protocol"])
     env = os.environ.copy()
@@ -534,7 +644,8 @@ def finalize(payload, stream, local_real=None):
     real = local_real if local_real is not None else hub_real(payload["tool_dir"], payload["tool"])
     return run_bounded([real, "hub-finalize", "--snapshot-protocol", payload["protocol"],
                         "--", *payload["argv"]], frame,
-                       cwd=os.path.dirname(real), env=env)
+                       cwd=os.path.dirname(real), env=env,
+                       render_telegram=render_telegram and payload["protocol"] == TELEGRAM_PROTOCOL)
 
 
 def receive(encoded):
@@ -632,7 +743,11 @@ def query_known_sources(transport, payload, source_host, local_real, local, ssh)
     return decode_known_sources(result.stdout, source_host)
 
 
-def dispatch(transport, tool, argv, root, local_real, tool_dir, stack, protocol, local, ssh):
+def dispatch(transport, tool, argv, root, local_real, tool_dir, stack, protocol, local, ssh,
+             render_pretty=None):
+    if render_pretty is None:
+        render_pretty = pretty_requested(argv)
+    argv = [arg for arg in argv if arg != "--pretty"]
     caller = os.environ.get("HX_CALLER_PWD", os.getcwd())
     if protocol == TELEGRAM_PROTOCOL and root == "list-local":
         for path in telegram_export_paths(None, caller):
@@ -663,27 +778,30 @@ def dispatch(transport, tool, argv, root, local_real, tool_dir, stack, protocol,
     if protocol == TELEGRAM_PROTOCOL and root is None:
         paths = telegram_export_paths(None, caller)
         source_host = socket.gethostname()
+        query_payload = {**payload, "argv": []}
         known = query_known_sources(
-            transport, payload, source_host, local_real, local, ssh)
+            transport, query_payload, source_host, local_real, local, ssh)
         pending = [path for path in paths if os.path.basename(path) not in known]
         if not pending:
-            print(json.dumps({"complete": True, "pending": [], "receipts": [],
-                              "skipped_acknowledged": len(paths)}, sort_keys=True))
+            emit_result({"complete": True, "pending": [], "receipts": [],
+                         "skipped_acknowledged": len(paths)}, pretty=render_pretty)
             return 0
         status = 0
         for path in pending:
             code = dispatch(transport, tool, argv, [path], local_real, tool_dir,
-                            stack, protocol, local, ssh)
+                            stack, protocol, local, ssh, render_pretty=render_pretty)
             if code != 0 and status == 0:
                 status = code
         return status
     encoded = envelope(payload)
     frame = telegram_snapshot(root, caller) if protocol == TELEGRAM_PROTOCOL else snapshot(root, caller)
     if local:
-        return finalize(payload, io.BytesIO(frame), local_real=local_real)
+        return finalize(payload, io.BytesIO(frame), local_real=local_real,
+                        render_telegram=render_pretty)
     code = ('import os,sys;sys.dont_write_bytecode=True;'
             'sys.path.insert(0,os.path.expanduser("~/.local/libexec"));'
             'import hx_reconcile;hx_reconcile.receive(sys.argv[1])')
     command = "python3 -c " + shlex.quote(code) + " " + shlex.quote(encoded)
     ssh_options = [item for key, value in required.items() for item in ("-o", f"{key}={value}")]
-    return run_bounded([ssh, "-T", *ssh_options, alias, command], frame)
+    return run_bounded([ssh, "-T", *ssh_options, alias, command], frame,
+                       render_telegram=render_pretty)
