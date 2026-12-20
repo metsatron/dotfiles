@@ -13,6 +13,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -117,10 +118,14 @@ def queue_voice(text, chat):
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write(text)
-    subprocess.Popen([sys.executable, os.path.join(BASE, "bin", "honey_speak.py"),
-                      "--bot", BOT, "--chat", str(chat), "--text-file", path],
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+    child = subprocess.Popen([sys.executable, os.path.join(BASE, "bin", "honey_speak.py"),
+                              "--bot", BOT, "--chat", str(chat), "--text-file", path],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+    # Reap the speaker when it exits.  The watcher never wait()s, and an unreferenced
+    # Popen is only collected by the *next* Popen call, so the newest finished child
+    # stayed a zombie (one per watcher, for days) until another voice note was queued.
+    threading.Thread(target=child.wait, name="voice-reap", daemon=True).start()
 
 
 def main():

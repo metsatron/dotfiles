@@ -287,5 +287,80 @@ class PrivacyTests(unittest.TestCase):
             self.assertNotRegex(text, r"\d{6,}:[A-Za-z0-9_-]{30,}", path)
 
 
+class WatcherChildReapingTests(unittest.TestCase):
+    """Definitions-only watcher import and local stub speakers; reap every own child."""
+    def setUp(self):
+        from unittest import mock
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.children = []
+        self.addCleanup(self.reap_children)
+        with mock.patch.dict(os.environ, {"HOME": str(self.root)}):
+            spec = importlib.util.spec_from_file_location("watcher_reaping_fixture", WATCHER)
+            self.w = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(self.w)
+        self.w.BASE = str(self.root)
+        self.w.PENDING = str(self.root / "pending")
+        (self.root / "bin").mkdir()
+        (self.root / "bin/honey_speak.py").write_text(
+            "import os,time\nfrom pathlib import Path\ntime.sleep(0.05)\n"
+            "Path(__file__).with_name('done-%d' % os.getpid()).touch()\n")
+        self.seen = []
+        popen = self.w.subprocess.Popen
+        def spawn(argv, **kwargs):
+            self.seen.append((argv, kwargs))
+            child = popen(argv, **kwargs)
+            self.children.append(child)
+            return child
+        patcher = mock.patch.object(self.w.subprocess, "Popen", side_effect=spawn)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def reap_children(self):
+        for child in self.children:
+            try:
+                child.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                child.terminate()
+                child.wait(timeout=2)
+
+    def exited_state(self, pid):
+        try:
+            return Path("/proc/%d/stat" % pid).read_text().rsplit(")", 1)[1].split()[0]
+        except FileNotFoundError:
+            return None
+
+    def queue_and_finish(self, count):
+        for _ in range(count):
+            self.w.queue_voice("synthetic", 42)
+        deadline = time.monotonic() + 5
+        while len(list((self.root / "bin").glob("done-*"))) < count:
+            self.assertLess(time.monotonic(), deadline, "stub speakers did not finish")
+            time.sleep(0.01)
+        # Do not poll/wait Popen: that would conceal a missing production reaper.
+        time.sleep(0.2)
+
+    @unittest.skipUnless(Path("/proc/self/stat").exists(), "Linux process-state fixture")
+    def test_single_voice_child_reaped(self):
+        self.queue_and_finish(1)
+        self.assertIsNone(self.exited_state(self.children[0].pid))
+
+    @unittest.skipUnless(Path("/proc/self/stat").exists(), "Linux process-state fixture")
+    def test_latest_voice_child_reaped(self):
+        self.queue_and_finish(3)
+        self.assertEqual([self.exited_state(c.pid) for c in self.children], [None] * 3)
+
+    def test_voice_child_arguments_preserved(self):
+        self.w.queue_voice("synthetic", 42)
+        argv, kwargs = self.seen[0]
+        self.assertEqual(argv[2:6], ["--bot", self.w.BOT, "--chat", "42"])
+        self.assertTrue(kwargs["start_new_session"])
+        self.assertTrue(kwargs["close_fds"])
+        self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+        self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
+        self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
+
+
 if __name__ == "__main__":
     unittest.main()
