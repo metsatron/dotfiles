@@ -551,6 +551,12 @@ class NativeUpdateWindowTests(unittest.TestCase):
         self.assertEqual(p.stdout,'')
         self.assertIn('attachment custody refused: FileNotFoundError:',p.stderr)
         self.assertIn('claude binary missing during update, retried 0.',p.stderr)
+    def test_plugin_helper_timeout_outlasts_the_owner_wait(self):
+        # The patched plugin kills custody.py after its execFileSync timeout; a
+        # wait longer than that would be cut off silently, without the clear message.
+        found=re.search(r"execFileSync\('/usr/bin/python3'.*?timeout: (\d+)",(ASSETS/'0001-custody.patch').read_text(),re.S)
+        self.assertIsNotNone(found)
+        self.assertGreater(int(found.group(1)),self.c.CLAUDE_WAIT*1000+2000)
     def test_registry_lock_is_never_held_while_waiting_for_the_owner(self):
         order=[]
         class Reg:
