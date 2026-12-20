@@ -885,6 +885,484 @@ fi
 chmod +x ~/DotCortex/all/.local/bin/caddy-terminal-token
 #+END_SRC
 
+* GhostTTY and Neovim lanes (R-0294/R-0295/R-0311/R-0314)
+
+Second and third ttyd instances behind the SAME gate, on their OWN unix
+sockets: a GhostTTY-renderer shell lane and a Neovim lane that runs the
+Guix-managed nvim inside the GhostTTY renderer. The existing :7682 terminal
+lane is untouched — =caddy-terminal-serve=, =logseq-ttyd-index= and their
+patched index keep their contract byte for byte; nothing here edits them.
+
+#+BEGIN_EXAMPLE
+gate http://127.0.0.1:7680
+  /ghosttty/*   (session cookie) -> unix://…/caddy-terminal-ghostty/run/ghosttty.sock (ttyd, zsh)
+  /nvim/*       (session cookie) -> unix://…/caddy-nvim/run/nvim.sock                  (ttyd, nvim)
+#+END_EXAMPLE
+
+- Renderer: =ghostty-web@0.4.0= (app.org lane, sha256-pinned npm tarball) —
+  the Ghostty VT WASM terminal for the browser, MIT, zero runtime deps. The
+  ESM bundle is self-contained (the WASM rides inside it as a base64 data
+  URL), and ttyd =-I= serves exactly ONE file — so the index builder inlines
+  the bundle into the index it builds. No CDN, no second static route, no new
+  gate surface; the page needs nothing but the socket it was served from.
+- Transport is the SAME proven ttyd binary protocol (verified live against
+  unmodified ttyd 1.7.7, R-0294 §4): the =tty= subprotocol over binary
+  WebSocket frames — first frame ="{"+{"columns":C,"rows":R}= spawns the
+  PTY, ="0"+input= on =onData=, ="1"+cols,rows= on =onResize=, ="0"+output=
+  back into =term.write=. Shift+Enter keeps the same contract the Logseq
+  index patch established: a captured keydown sends ="0\n"= and swallows
+  the event.
+- No TCP port, ever: both launchers bind their own 0600 unix socket inside
+  a 0700 run dir (fix round 1 law), exactly like =caddy-terminal-serve=.
+  The =-w= cwd is validated before launch: absolute, an existing, real
+  (never a symlink), user-owned directory, passed to ttyd as ONE argv
+  element — no shell interpolation of any value, ever.
+- Supervision (planned follow-up unit — not yet wired into
+  =caddy-terminal-cron-apply= in this commit): will reuse
+  =caddy-terminal-supervise= via its existing
+  =CADDY_TERMINAL_SUPERVISE_LAUNCHER= / =CADDY_TERMINAL_SUPERVISE_LOCK=
+  parameterisation (one launcher + one lock file per lane).
+- Gate (planned follow-up unit — not yet added to the machine-local Caddyfile
+  or published on tailnet :7683 in this commit): will share the same
+  =authd.sock= =forward_auth= session check, add per-path =/ghosttty/ws= and
+  =/nvim/ws= Origin guards (the existing =/ws= guard only matches =:7682= and
+  =/ws=), keep the site-wide =frame-ancestors= CSP, and publish on tailnet
+  :7683 while leaving :7682 and its guards untouched. Because =matchers= run
+  before =handle_path= strips the prefix, the ghosttty/nvim pages served at
+  =/ghosttty/= and =/nvim/= derive =/ghosttty/ws= and =/nvim/ws= from
+  =location.pathname= (and also work served bare at =/=).
+
+** Index builder: ghosttty-ttyd-index
+
+Sibling of =logseq-ttyd-index= (logseq.org owns that one — never modify or
+fork its logic; this builder owns the GhostTTY lane only). Builds the custom
+ttyd index: the vendored =ghostty-web.js= bundle inlined into one module
+script, plus the binary-frame adapter and the Shift+Enter patch. The bundle's
+trailing =export { local as name, … }= statement is rewritten into a plain
+=const ghosttyWeb = { … }= so the same-module adapter can use it; if an
+upgrade changes the bundle shape, the builder fails LOUD and never serves a
+stale or broken index. The =-t= client options are NOT passed on this lane —
+the index owns its font settings (they only reach the stock index anyway).
+
+#+name: ghosttty-ttyd-index
+#+BEGIN_SRC bash :tangle all/.local/bin/ghosttty-ttyd-index :shebang "#!/usr/bin/env bash" :tangle-mode (identity #o755)
+# ghosttty-ttyd-index — builds the GhostTTY renderer ttyd index and prints its path.
+# ttyd -I serves exactly one file, so the vendored ghostty-web bundle is INLINED
+# (it is self-contained: the WASM rides inside it as a base64 data URL).
+set -euo pipefail
+
+TAG="ghosttty-ttyd-index"
+BUNDLE="${GHOSTTY_TTYD_BUNDLE:-$HOME/.local/share/ghostty-web/dist/ghostty-web.js}"
+CACHE_DIR="${GHOSTTY_TTYD_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/ghosttty-ttyd}"
+FONT_SIZE="${GHOSTTY_TTYD_FONT_SIZE:-16}"
+FONT_FAMILY="${GHOSTTY_TTYD_FONT_FAMILY:-SFMono Nerd Font, monospace}"
+# Adapter revision: bump to force rebuilds when the embedded adapter changes.
+ADAPTER_REV="r1"
+
+[ "$#" -eq 0 ] || { echo "$TAG: no arguments expected" >&2; exit 2; }
+[ -s "$BUNDLE" ] || { echo "$TAG: missing $BUNDLE (app.org ghostty-web lane; run loom app:apply)" >&2; exit 69; }
+case "$FONT_SIZE" in
+  ''|*[!0-9]*) echo "$TAG: refusing non-numeric font size: $FONT_SIZE" >&2; exit 2 ;;
+esac
+case "$FONT_FAMILY" in
+  *[[:cntrl:]]*) echo "$TAG: refusing font family with control characters" >&2; exit 2 ;;
+  *\'*) echo "$TAG: refusing font family with a quote" >&2; exit 2 ;;
+  *\"*) echo "$TAG: refusing font family with a quote" >&2; exit 2 ;;
+  *\\*) echo "$TAG: refusing font family with a backslash" >&2; exit 2 ;;
+  *\<*|*\>*) echo "$TAG: refusing font family with angle brackets" >&2; exit 2 ;;
+esac
+
+umask 077
+mkdir -p "$CACHE_DIR"
+chmod 700 "$CACHE_DIR"
+INDEX="$CACHE_DIR/index.html"
+STAMP="$CACHE_DIR/index.stamp"
+build_stamp="$(stat -c '%Y:%s' "$BUNDLE"):${FONT_SIZE}:${FONT_FAMILY}:${ADAPTER_REV}"
+if [ -s "$INDEX" ] && [ -f "$STAMP" ] && [ "$(cat "$STAMP" 2>/dev/null)" = "$build_stamp" ]; then
+  printf '%s\n' "$INDEX"
+  exit 0
+fi
+
+TMP="$CACHE_DIR/.index.tmp.$$"
+trap 'rm -f "$TMP"' EXIT
+python3 - "$BUNDLE" "$TMP" "$FONT_SIZE" "$FONT_FAMILY" <<'PY'
+import pathlib
+import re
+import sys
+
+bundle_path, out_path, font_size, font_family = sys.argv[1:5]
+js = pathlib.Path(bundle_path).read_text(encoding="utf-8")
+
+# The bundle is inlined into a <script type="module"> tag: a literal "</script"
+# (case-insensitive in HTML raw-text elements) or "<!--" inside it would break
+# out of the tag. Refuse loudly — never serve a page that truncates the renderer.
+if "</script" in js.lower() or "<!--" in js:
+    raise SystemExit("ghostty-web bundle contains script-tag-breaking text; refusing to inline")
+
+# The pinned ESM bundle ends with a single "export { local as name, ... };"
+# statement (vite build shape). Adapter code in the same module cannot read
+# exports, so the statement is rewritten into a plain object of the same
+# names. An upgrade that changes the shape fails HERE, not in the browser.
+match = re.search(r"export\s*\{([^}]*)\}\s*;?\s*$", js)
+if match is None:
+    raise SystemExit("ghostty-web bundle shape changed: no trailing export statement")
+pairs = []
+for item in match.group(1).split(","):
+    item = item.strip()
+    if not item:
+        continue
+    if " as " in item:
+        local, exported = [part.strip() for part in item.split(" as ", 1)]
+    else:
+        local = exported = item
+    pairs.append((exported, local))
+for required in ("init", "Terminal", "FitAddon"):
+    if required not in [exported for exported, _ in pairs]:
+        raise SystemExit("ghostty-web bundle does not export " + required + "; refusing")
+exports = ", ".join(exported + ": " + local for exported, local in pairs)
+js = js[:match.start()] + "const ghosttyWeb = { " + exports + " };\n"
+
+# ttyd binary-frame adapter (verified against unmodified ttyd 1.7.7, R-0294
+# §4). Client first sends "{"+JSON {columns, rows} — that frame spawns the PTY
+# — then "0"+input, "1"+cols,rows on resize; the server answers "0"+output,
+# "1"+title, "2"+prefs. Shift+Enter keeps the logseq-ttyd-index contract: a
+# captured keydown sends "0\n" and swallows the event. The ws URL derives
+# from the page's own path, so the same index serves /ghosttty/ and /nvim/
+# (the gate strips the prefix before ttyd) and a bare /.
+adapter = r'''
+const { init, Terminal, FitAddon } = ghosttyWeb;
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+const state = { shiftEnterCount: 0, lastShiftEnterAt: 0 };
+let ws = null;
+
+function sendFrame(text) {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(enc.encode(text));
+}
+
+function isShiftEnter(event) {
+  return event.shiftKey
+    && !event.ctrlKey
+    && !event.altKey
+    && !event.metaKey
+    && (event.key === "Enter" || event.code === "Enter" || event.code === "NumpadEnter");
+}
+
+document.addEventListener("keydown", (event) => {
+  if (!isShiftEnter(event)) return;
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  state.shiftEnterCount += 1;
+  state.lastShiftEnterAt = Date.now();
+  sendFrame("0\n");
+  event.preventDefault();
+  event.stopImmediatePropagation();
+}, true);
+window.__ghosttyShiftEnter = state;
+
+(async () => {
+  await init();
+  const term = new Terminal({ fontSize: __FONT_SIZE__, fontFamily: "__FONT_FAMILY__", cols: 80, rows: 24 });
+  const fit = new FitAddon();
+  term.loadAddon(fit);
+  term.open(document.getElementById("terminal"));
+  fit.fit();
+  window.addEventListener("resize", () => fit.fit());
+
+  term.onData((data) => sendFrame("0" + data));
+  term.onBinary((data) => {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      const buf = new Uint8Array(data.length + 1);
+      buf[0] = 0x30; // ttyd INPUT ('0') command prefix
+      for (let i = 0; i < data.length; i += 1) buf[i + 1] = data.charCodeAt(i) & 0xff;
+      ws.send(buf);
+    }
+  });
+  term.onResize(({ cols, rows }) => sendFrame("1" + cols + "," + rows));
+
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const base = location.pathname.replace(/\/+$/, "");
+  ws = new WebSocket(proto + "://" + location.host + base + "/ws", ["tty"]);
+  ws.binaryType = "arraybuffer";  // ttyd frames are BINARY websocket messages
+  ws.onopen = () => {
+    // First frame: JSON_DATA spawns the PTY at the renderer's size.
+    sendFrame(JSON.stringify({ columns: term.cols, rows: term.rows }));
+    sendFrame("1" + term.cols + "," + term.rows);
+  };
+  ws.onmessage = (event) => {
+    const data = dec.decode(event.data);
+    const type = data[0];
+    const body = data.slice(1);
+    if (type === "0") term.write(body);
+    else if (type === "1") document.title = body;
+    // "2" (client preferences) is ignored: this index owns its font settings.
+  };
+  ws.onclose = () => { document.title = "GhostTTY (disconnected)"; };
+})().catch((error) => {
+  document.getElementById("terminal").textContent = "GhostTTY failed to start: " + error;
+});
+'''.strip()
+adapter = adapter.replace("__FONT_SIZE__", font_size).replace("__FONT_FAMILY__", font_family)
+
+html = (
+    '<!doctype html>\n'
+    '<html lang="en">\n'
+    '<head>\n'
+    '<meta charset="utf-8">\n'
+    '<meta name="viewport" content="width=device-width,initial-scale=1">\n'
+    '<title>GhostTTY</title>\n'
+    '<style>html,body{margin:0;height:100%;background:#111}#terminal{width:100vw;height:100vh}</style>\n'
+    '</head>\n'
+    '<body><div id="terminal"></div>\n'
+    '<script type="module">\n'
+    '// ghostty-web bundle (npm ghostty-web@0.4.0, MIT), inlined by ghosttty-ttyd-index.\n'
+    + js
+    + '\n'
+    + adapter
+    + '\n</script>\n'
+    '</body>\n'
+    '</html>\n'
+)
+pathlib.Path(out_path).write_text(html, encoding="utf-8")
+PY
+
+mv "$TMP" "$INDEX"
+printf '%s\n' "$build_stamp" >"$STAMP"
+printf '%s\n' "$INDEX"
+#+END_SRC
+
+#+BEGIN_SRC sh
+chmod +x ~/DotCortex/all/.local/bin/ghosttty-ttyd-index
+#+END_SRC
+
+** Shell launcher: caddy-ghosttty-serve
+
+Foreground launcher mirroring =caddy-terminal-serve= (same supervisor
+contract: =--check= is the single liveness probe, 0 = live, 3 = down; never
+fork it). Same ttyd binary, same =-W -i= socket law — but its OWN socket
+=$HOME/.local/state/caddy-terminal-ghostty/run/ghostty.sock=, so the
+terminal lane and this lane live and die independently. The index is the
+GhostTTY one above; the command is a single =zsh= with a validated =-w= cwd.
+
+#+name: caddy-ghosttty-serve
+#+BEGIN_SRC bash :tangle all/.local/bin/caddy-ghosttty-serve :shebang "#!/usr/bin/env bash" :tangle-mode (identity #o755)
+# caddy-ghosttty-serve — foreground ttyd launcher for the GhostTTY shell lane.
+# Mirrors caddy-terminal-serve on its OWN unix socket; the existing :7682
+# terminal lane (caddy-terminal-serve + logseq-ttyd-index) is untouched.
+set -euo pipefail
+
+TAG="caddy-ghosttty-serve"
+TTYD_BIN="${CADDY_GHOSTTTY_TTYD:-$HOME/.local/bin/ttyd}"
+INDEX_TOOL="${CADDY_GHOSTTTY_INDEX:-$HOME/.local/bin/ghosttty-ttyd-index}"
+STATE_DIR="${CADDY_GHOSTTTY_STATE:-$HOME/.local/state/caddy-terminal-ghostty}"
+RUN_DIR="${CADDY_GHOSTTTY_RUN_DIR:-$STATE_DIR/run}"
+SOCKET="${CADDY_GHOSTTTY_SOCKET:-$RUN_DIR/ghosttty.sock}"
+# Single executable, no arguments (kept one word for the ttyd command line).
+# Tests override this to keep their scratch terminals inert.
+COMMAND="${CADDY_GHOSTTTY_COMMAND:-zsh}"
+CWD="${CADDY_GHOSTTTY_CWD:-$HOME}"
+CURL_BIN="${CADDY_GHOSTTTY_CURL:-curl}"
+
+[ -x "$TTYD_BIN" ] || { echo "$TAG: missing $TTYD_BIN" >&2; exit 69; }
+[ -x "$INDEX_TOOL" ] || { echo "$TAG: missing $INDEX_TOOL (tangle services-web-terminal.org and stow)" >&2; exit 69; }
+
+# This lane binds a unix socket and nothing else — no TCP port, ever. Refuse
+# any socket value that is not an absolute *.sock path: a ":" would read as
+# a host:port endpoint to a future edit, so the guard fails closed now.
+case "$SOCKET" in
+  /**.sock) ;;
+  *) echo "$TAG: refusing socket path that is not absolute *.sock: $SOCKET" >&2; exit 2 ;;
+esac
+case "$SOCKET" in
+  *:*) echo "$TAG: refusing socket path with ':' (this lane never binds TCP): $SOCKET" >&2; exit 2 ;;
+esac
+
+# -w cwd: the PTY child's working directory. Only an existing, user-owned,
+# real (never a symlink) absolute directory passes. The value goes to ttyd as
+# ONE argv element — no shell interpolation, ever.
+case "$CWD" in
+  /*) ;;
+  *) echo "$TAG: refusing relative cwd: $CWD" >&2; exit 2 ;;
+esac
+case "$CWD" in
+  *[[:cntrl:]]*) echo "$TAG: refusing cwd with control characters" >&2; exit 2 ;;
+esac
+[ -d "$CWD" ] || { echo "$TAG: refusing cwd that is not a directory: $CWD" >&2; exit 2; }
+[ -L "$CWD" ] && { echo "$TAG: refusing symlinked cwd: $CWD" >&2; exit 2; }
+[ -O "$CWD" ] || { echo "$TAG: refusing cwd not owned by $(id -un): $CWD" >&2; exit 2; }
+
+socket_alive() {
+  [ -S "$SOCKET" ] || return 1
+  "$CURL_BIN" -s --max-time 2 --unix-socket "$SOCKET" -o /dev/null http://localhost/ 2>/dev/null
+}
+
+if [ "${1:-}" = "--check" ]; then
+  [ "$#" -eq 1 ] || { echo "$TAG: --check takes no other arguments" >&2; exit 2; }
+  # Read-only probe for the supervisor: 0 = live, 3 = down.
+  socket_alive || exit 3
+  exit 0
+fi
+[ "$#" -eq 0 ] || { echo "Usage: $TAG [--check]" >&2; exit 2; }
+
+# umask 077: libwebsockets creates the socket as 0777 & ~umask, so it is
+# owner-only from birth; 0600 is forced below once it exists. The 0700 run
+# directory is the outer wall — no other local user can traverse to it.
+umask 077
+mkdir -p "$RUN_DIR"
+chmod 700 "$STATE_DIR" "$RUN_DIR"
+
+if socket_alive; then
+  echo "$TAG: socket already live: $SOCKET" >&2
+  exit 0
+fi
+# Stale socket file left by a dead ttyd blocks the fresh bind — remove it
+# only after the liveness probe failed (never a live listener's file).
+[ -S "$SOCKET" ] && rm -f "$SOCKET"
+
+TTYD_INDEX="$("$INDEX_TOOL")" || { echo "$TAG: index build failed" >&2; exit 1; }
+
+"$TTYD_BIN" -W -i "$SOCKET" -I "$TTYD_INDEX" -w "$CWD" "$COMMAND" &
+ttyd_pid=$!
+for _ in $(seq 1 50); do
+  [ -S "$SOCKET" ] && break
+  kill -0 "$ttyd_pid" 2>/dev/null || break
+  sleep 0.1
+done
+if [ -S "$SOCKET" ]; then
+  chmod 0600 "$SOCKET"
+  wait "$ttyd_pid"
+else
+  wait "$ttyd_pid" || true
+  echo "$TAG: ttyd exited without creating $SOCKET" >&2
+  exit 1
+fi
+#+END_SRC
+
+#+BEGIN_SRC sh
+chmod +x ~/DotCortex/all/.local/bin/caddy-ghosttty-serve
+#+END_SRC
+
+** Neovim launcher: caddy-ghosttty-nvim-serve
+
+Same mirror for the Neovim lane: its OWN socket
+=$HOME/.local/state/caddy-nvim/run/nvim.sock=, same GhostTTY index (the page
+derives its =/ws= path from where it is served, so one index serves both
+lanes). The command is the Guix-managed Neovim by FULL PATH — never a PATH
+lookup, never a shell line. =HOME= and =XDG_CONFIG_HOME= pass through
+untouched: nvim reads its DotCortex-managed config
+(=$HOME/.config/nvim=, a stow symlink) through them, so the launcher
+sanitises nothing.
+
+#+name: caddy-ghosttty-nvim-serve
+#+BEGIN_SRC bash :tangle all/.local/bin/caddy-ghosttty-nvim-serve :shebang "#!/usr/bin/env bash" :tangle-mode (identity #o755)
+# caddy-ghosttty-nvim-serve — foreground ttyd launcher for the Neovim lane.
+# Runs the Guix-managed nvim inside the GhostTTY renderer on its OWN unix
+# socket; the existing :7682 terminal lane is untouched.
+set -euo pipefail
+
+TAG="caddy-ghosttty-nvim-serve"
+TTYD_BIN="${CADDY_NVIM_TTYD:-$HOME/.local/bin/ttyd}"
+INDEX_TOOL="${CADDY_NVIM_INDEX:-$HOME/.local/bin/ghosttty-ttyd-index}"
+STATE_DIR="${CADDY_NVIM_STATE:-$HOME/.local/state/caddy-nvim}"
+RUN_DIR="${CADDY_NVIM_RUN_DIR:-$STATE_DIR/run}"
+SOCKET="${CADDY_NVIM_SOCKET:-$RUN_DIR/nvim.sock}"
+# Full path, no PATH lookup, no arguments: HOME and XDG_CONFIG_HOME pass
+# through untouched so nvim finds its DotCortex-managed config.
+NVIM_BIN="${CADDY_NVIM_BIN:-$HOME/.guix-extra-profiles/core/core/bin/nvim}"
+CWD="${CADDY_NVIM_CWD:-$HOME}"
+CURL_BIN="${CADDY_NVIM_CURL:-curl}"
+
+[ -x "$TTYD_BIN" ] || { echo "$TAG: missing $TTYD_BIN" >&2; exit 69; }
+[ -x "$INDEX_TOOL" ] || { echo "$TAG: missing $INDEX_TOOL (tangle services-web-terminal.org and stow)" >&2; exit 69; }
+case "$NVIM_BIN" in
+  /*) ;;
+  *) echo "$TAG: refusing relative nvim path: $NVIM_BIN" >&2; exit 2 ;;
+esac
+[ -x "$NVIM_BIN" ] || { echo "$TAG: missing $NVIM_BIN (package-guix.org core profile)" >&2; exit 69; }
+
+# This lane binds a unix socket and nothing else — no TCP port, ever. Refuse
+# any socket value that is not an absolute *.sock path: a ":" would read as
+# a host:port endpoint to a future edit, so the guard fails closed now.
+case "$SOCKET" in
+  /**.sock) ;;
+  *) echo "$TAG: refusing socket path that is not absolute *.sock: $SOCKET" >&2; exit 2 ;;
+esac
+case "$SOCKET" in
+  *:*) echo "$TAG: refusing socket path with ':' (this lane never binds TCP): $SOCKET" >&2; exit 2 ;;
+esac
+
+# -w cwd: the PTY child's working directory. Only an existing, user-owned,
+# real (never a symlink) absolute directory passes. The value goes to ttyd as
+# ONE argv element — no shell interpolation, ever.
+case "$CWD" in
+  /*) ;;
+  *) echo "$TAG: refusing relative cwd: $CWD" >&2; exit 2 ;;
+esac
+case "$CWD" in
+  *[[:cntrl:]]*) echo "$TAG: refusing cwd with control characters" >&2; exit 2 ;;
+esac
+[ -d "$CWD" ] || { echo "$TAG: refusing cwd that is not a directory: $CWD" >&2; exit 2; }
+[ -L "$CWD" ] && { echo "$TAG: refusing symlinked cwd: $CWD" >&2; exit 2; }
+[ -O "$CWD" ] || { echo "$TAG: refusing cwd not owned by $(id -un): $CWD" >&2; exit 2; }
+
+socket_alive() {
+  [ -S "$SOCKET" ] || return 1
+  "$CURL_BIN" -s --max-time 2 --unix-socket "$SOCKET" -o /dev/null http://localhost/ 2>/dev/null
+}
+
+if [ "${1:-}" = "--check" ]; then
+  [ "$#" -eq 1 ] || { echo "$TAG: --check takes no other arguments" >&2; exit 2; }
+  # Read-only probe for the supervisor: 0 = live, 3 = down.
+  socket_alive || exit 3
+  exit 0
+fi
+[ "$#" -eq 0 ] || { echo "Usage: $TAG [--check]" >&2; exit 2; }
+
+# umask 077: libwebsockets creates the socket as 0777 & ~umask, so it is
+# owner-only from birth; 0600 is forced below once it exists. The 0700 run
+# directory is the outer wall — no other local user can traverse to it.
+umask 077
+mkdir -p "$RUN_DIR"
+chmod 700 "$STATE_DIR" "$RUN_DIR"
+
+if socket_alive; then
+  echo "$TAG: socket already live: $SOCKET" >&2
+  exit 0
+fi
+# Stale socket file left by a dead ttyd blocks the fresh bind — remove it
+# only after the liveness probe failed (never a live listener's file).
+[ -S "$SOCKET" ] && rm -f "$SOCKET"
+
+TTYD_INDEX="$("$INDEX_TOOL")" || { echo "$TAG: index build failed" >&2; exit 1; }
+
+"$TTYD_BIN" -W -i "$SOCKET" -I "$TTYD_INDEX" -w "$CWD" "$NVIM_BIN" &
+ttyd_pid=$!
+for _ in $(seq 1 50); do
+  [ -S "$SOCKET" ] && break
+  kill -0 "$ttyd_pid" 2>/dev/null || break
+  sleep 0.1
+done
+if [ -S "$SOCKET" ]; then
+  chmod 0600 "$SOCKET"
+  wait "$ttyd_pid"
+else
+  wait "$ttyd_pid" || true
+  echo "$TAG: ttyd exited without creating $SOCKET" >&2
+  exit 1
+fi
+#+END_SRC
+
+#+BEGIN_SRC sh
+chmod +x ~/DotCortex/all/.local/bin/caddy-ghosttty-nvim-serve
+#+END_SRC
+
+** Supervision and cron
+
+No new supervisor: =caddy-terminal-supervise= is already parameterised
+(=CADDY_TERMINAL_SUPERVISE_LAUNCHER= + =CADDY_TERMINAL_SUPERVISE_LOCK=),
+so the ghosttty and nvim lanes run as two more instances of it, one flock
+each. =caddy-terminal-cron-apply= (below) gains the two pairs — the same
+=@reboot= + =*/2= contract as the terminal and authd pairs.
+
 * Gate site (machine-local Caddyfile, not in DotCortex)
 
 Decided ports: gate 7680 (loopback), tailnet 7682 (tailscale serve) — ttyd
