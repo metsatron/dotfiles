@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+# ghosttty-ttyd-index — builds the GhostTTY renderer ttyd index and prints its path.
+# ttyd -I serves exactly one file, so the vendored ghostty-web bundle is INLINED
+# (it is self-contained: the WASM rides inside it as a base64 data URL).
+set -euo pipefail
+
+TAG="ghosttty-ttyd-index"
+BUNDLE="${GHOSTTY_TTYD_BUNDLE:-$HOME/.local/share/ghostty-web/dist/ghostty-web.js}"
+CACHE_DIR="${GHOSTTY_TTYD_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/ghosttty-ttyd}"
+FONT_SIZE="${GHOSTTY_TTYD_FONT_SIZE:-16}"
+FONT_FAMILY="${GHOSTTY_TTYD_FONT_FAMILY:-SFMono Nerd Font, monospace}"
+# Adapter revision: bump to force rebuilds when the embedded adapter changes.
+ADAPTER_REV="r1"
+
+[ "$#" -eq 0 ] || { echo "$TAG: no arguments expected" >&2; exit 2; }
+[ -s "$BUNDLE" ] || { echo "$TAG: missing $BUNDLE (app.org ghostty-web lane; run loom app:apply)" >&2; exit 69; }
+case "$FONT_SIZE" in
+  ''|*[!0-9]*) echo "$TAG: refusing non-numeric font size: $FONT_SIZE" >&2; exit 2 ;;
+esac
+case "$FONT_FAMILY" in
+  *[[:cntrl:]]*) echo "$TAG: refusing font family with control characters" >&2; exit 2 ;;
+  *\'*) echo "$TAG: refusing font family with a quote" >&2; exit 2 ;;
+  *\"*) echo "$TAG: refusing font family with a quote" >&2; exit 2 ;;
+  *\\*) echo "$TAG: refusing font family with a backslash" >&2; exit 2 ;;
+esac
+
+umask 077
+mkdir -p "$CACHE_DIR"
+chmod 700 "$CACHE_DIR"
+INDEX="$CACHE_DIR/index.html"
+STAMP="$CACHE_DIR/index.stamp"
+build_stamp="$(stat -c '%Y:%s' "$BUNDLE"):${FONT_SIZE}:${FONT_FAMILY}:${ADAPTER_REV}"
+if [ -s "$INDEX" ] && [ -f "$STAMP" ] && [ "$(cat "$STAMP" 2>/dev/null)" = "$build_stamp" ]; then
+  printf '%s\n' "$INDEX"
+  exit 0
+fi
+
+TMP="$CACHE_DIR/.index.tmp.$$"
+trap 'rm -f "$TMP"' EXIT
+python3 - "$BUNDLE" "$TMP" "$FONT_SIZE" "$FONT_FAMILY" <<'PY'
+import pathlib
+import re
+import sys
+
+bundle_path, out_path, font_size, font_family = sys.argv[1:5]
+js = pathlib.Path(bundle_path).read_text(encoding="utf-8")
+
+# The bundle is inlined into a <script type="module"> tag: a literal "</script"
+# or "<!--" inside it would break out of the tag. Refuse loudly — never serve
+# a page that truncates the renderer.
+if "</script" in js or "<!--" in js:
+    raise SystemExit("ghostty-web bundle contains script-tag-breaking text; refusing to inline")
+
+# The pinned ESM bundle ends with a single "export { local as name, ... };"
+# statement (vite build shape). Adapter code in the same module cannot read
+# exports, so the statement is rewritten into a plain object of the same
+# names. An upgrade that changes the shape fails HERE, not in the browser.
+match = re.search(r"export\s*\{([^}]*)\}\s*;?\s*$", js)
+if match is None:
+    raise SystemExit("ghostty-web bundle shape changed: no trailing export statement")
+pairs = []
+for item in match.group(1).split(","):
+    item = item.strip()
+    if not item:
+        continue
+    if " as " in item:
+        local, exported = [part.strip() for part in item.split(" as ", 1)]
+    else:
+        local = exported = item
+    pairs.append((exported, local))
+for required in ("init", "Terminal", "FitAddon"):
+    if required not in [exported for exported, _ in pairs]:
+        raise SystemExit("ghostty-web bundle does not export " + required + "; refusing")
+exports = ", ".join(exported + ": " + local for exported, local in pairs)
+js = js[:match.start()] + "const ghosttyWeb = { " + exports + " };\n"
+
+# ttyd binary-frame adapter (verified against unmodified ttyd 1.7.7, R-0294
+# §4). Client first sends "{"+JSON {columns, rows} — that frame spawns the PTY
+# — then "0"+input, "1"+cols,rows on resize; the server answers "0"+output,
+# "1"+title, "2"+prefs. Shift+Enter keeps the logseq-ttyd-index contract: a
+# captured keydown sends "0\n" and swallows the event. The ws URL derives
+# from the page's own path, so the same index serves /ghosttty/ and /nvim/
+# (the gate strips the prefix before ttyd) and a bare /.
+adapter = r'''
+const { init, Terminal, FitAddon } = ghosttyWeb;
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+const state = { shiftEnterCount: 0, lastShiftEnterAt: 0 };
+let ws = null;
+
+function sendFrame(text) {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(enc.encode(text));
+}
+
+function isShiftEnter(event) {
+  return event.shiftKey
+    && !event.ctrlKey
+    && !event.altKey
+    && !event.metaKey
+    && (event.key === "Enter" || event.code === "Enter" || event.code === "NumpadEnter");
+}
+
+document.addEventListener("keydown", (event) => {
+  if (!isShiftEnter(event)) return;
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  state.shiftEnterCount += 1;
+  state.lastShiftEnterAt = Date.now();
+  sendFrame("0\n");
+  event.preventDefault();
+  event.stopImmediatePropagation();
+}, true);
+window.__ghosttyShiftEnter = state;
+
+(async () => {
+  await init();
+  const term = new Terminal({ fontSize: __FONT_SIZE__, fontFamily: "__FONT_FAMILY__", cols: 80, rows: 24 });
+  const fit = new FitAddon();
+  term.loadAddon(fit);
+  term.open(document.getElementById("terminal"));
+  fit.fit();
+  window.addEventListener("resize", () => fit.fit());
+
+  term.onData((data) => sendFrame("0" + data));
+  term.onBinary((data) => {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(Uint8Array.from(data, (char) => char.charCodeAt(0)));
+    }
+  });
+  term.onResize(({ cols, rows }) => sendFrame("1" + cols + "," + rows));
+
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const base = location.pathname.replace(/\/+$/, "");
+  ws = new WebSocket(proto + "://" + location.host + base + "/ws", ["tty"]);
+  ws.binaryType = "arraybuffer";  // ttyd frames are BINARY websocket messages
+  ws.onopen = () => {
+    // First frame: JSON_DATA spawns the PTY at the renderer's size.
+    sendFrame(JSON.stringify({ columns: term.cols, rows: term.rows }));
+    sendFrame("1" + term.cols + "," + term.rows);
+  };
+  ws.onmessage = (event) => {
+    const data = dec.decode(event.data);
+    const type = data[0];
+    const body = data.slice(1);
+    if (type === "0") term.write(body);
+    else if (type === "1") document.title = body;
+    // "2" (client preferences) is ignored: this index owns its font settings.
+  };
+  ws.onclose = () => { document.title = "GhostTTY (disconnected)"; };
+})().catch((error) => {
+  document.getElementById("terminal").textContent = "GhostTTY failed to start: " + error;
+});
+'''.strip()
+adapter = adapter.replace("__FONT_SIZE__", font_size).replace("__FONT_FAMILY__", font_family)
+
+html = (
+    '<!doctype html>\n'
+    '<html lang="en">\n'
+    '<head>\n'
+    '<meta charset="utf-8">\n'
+    '<meta name="viewport" content="width=device-width,initial-scale=1">\n'
+    '<title>GhostTTY</title>\n'
+    '<style>html,body{margin:0;height:100%;background:#111}#terminal{width:100vw;height:100vh}</style>\n'
+    '</head>\n'
+    '<body><div id="terminal"></div>\n'
+    '<script type="module">\n'
+    '// ghostty-web bundle (npm ghostty-web@0.4.0, MIT), inlined by ghosttty-ttyd-index.\n'
+    + js
+    + '\n'
+    + adapter
+    + '\n</script>\n'
+    '</body>\n'
+    '</html>\n'
+)
+pathlib.Path(out_path).write_text(html, encoding="utf-8")
+PY
+
+mv "$TMP" "$INDEX"
+printf '%s\n' "$build_stamp" >"$STAMP"
+printf '%s\n' "$INDEX"

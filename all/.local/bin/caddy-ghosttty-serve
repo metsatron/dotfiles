@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# caddy-ghosttty-serve — foreground ttyd launcher for the GhostTTY shell lane.
+# Mirrors caddy-terminal-serve on its OWN unix socket; the existing :7682
+# terminal lane (caddy-terminal-serve + logseq-ttyd-index) is untouched.
+set -euo pipefail
+
+TAG="caddy-ghosttty-serve"
+TTYD_BIN="${CADDY_GHOSTTTY_TTYD:-$HOME/.local/bin/ttyd}"
+INDEX_TOOL="${CADDY_GHOSTTTY_INDEX:-$HOME/.local/bin/ghosttty-ttyd-index}"
+STATE_DIR="${CADDY_GHOSTTTY_STATE:-$HOME/.local/state/caddy-terminal-ghostty}"
+RUN_DIR="${CADDY_GHOSTTTY_RUN_DIR:-$STATE_DIR/run}"
+SOCKET="${CADDY_GHOSTTTY_SOCKET:-$RUN_DIR/ghosttty.sock}"
+# Single executable, no arguments (kept one word for the ttyd command line).
+# Tests override this to keep their scratch terminals inert.
+COMMAND="${CADDY_GHOSTTTY_COMMAND:-zsh}"
+CWD="${CADDY_GHOSTTTY_CWD:-$HOME}"
+CURL_BIN="${CADDY_GHOSTTTY_CURL:-curl}"
+
+[ -x "$TTYD_BIN" ] || { echo "$TAG: missing $TTYD_BIN" >&2; exit 69; }
+[ -x "$INDEX_TOOL" ] || { echo "$TAG: missing $INDEX_TOOL (tangle services-web-terminal.org and stow)" >&2; exit 69; }
+
+# This lane binds a unix socket and nothing else — no TCP port, ever. Refuse
+# any socket value that is not an absolute *.sock path: a ":" would read as
+# a host:port endpoint to a future edit, so the guard fails closed now.
+case "$SOCKET" in
+  /**.sock) ;;
+  *) echo "$TAG: refusing socket path that is not absolute *.sock: $SOCKET" >&2; exit 2 ;;
+esac
+case "$SOCKET" in
+  *:*) echo "$TAG: refusing socket path with ':' (this lane never binds TCP): $SOCKET" >&2; exit 2 ;;
+esac
+
+# -w cwd: the PTY child's working directory. Only an existing, user-owned,
+# real (never a symlink) absolute directory passes. The value goes to ttyd as
+# ONE argv element — no shell interpolation, ever.
+case "$CWD" in
+  /*) ;;
+  *) echo "$TAG: refusing relative cwd: $CWD" >&2; exit 2 ;;
+esac
+case "$CWD" in
+  *[[:cntrl:]]*) echo "$TAG: refusing cwd with control characters" >&2; exit 2 ;;
+esac
+[ -d "$CWD" ] || { echo "$TAG: refusing cwd that is not a directory: $CWD" >&2; exit 2; }
+[ -L "$CWD" ] && { echo "$TAG: refusing symlinked cwd: $CWD" >&2; exit 2; }
+[ -O "$CWD" ] || { echo "$TAG: refusing cwd not owned by $(id -un): $CWD" >&2; exit 2; }
+
+socket_alive() {
+  [ -S "$SOCKET" ] || return 1
+  "$CURL_BIN" -s --max-time 2 --unix-socket "$SOCKET" -o /dev/null http://localhost/ 2>/dev/null
+}
+
+if [ "${1:-}" = "--check" ]; then
+  [ "$#" -eq 1 ] || { echo "$TAG: --check takes no other arguments" >&2; exit 2; }
+  # Read-only probe for the supervisor: 0 = live, 3 = down.
+  socket_alive || exit 3
+  exit 0
+fi
+[ "$#" -eq 0 ] || { echo "Usage: $TAG [--check]" >&2; exit 2; }
+
+# umask 077: libwebsockets creates the socket as 0777 & ~umask, so it is
+# owner-only from birth; 0600 is forced below once it exists. The 0700 run
+# directory is the outer wall — no other local user can traverse to it.
+umask 077
+mkdir -p "$RUN_DIR"
+chmod 700 "$STATE_DIR" "$RUN_DIR"
+
+if socket_alive; then
+  echo "$TAG: socket already live: $SOCKET" >&2
+  exit 0
+fi
+# Stale socket file left by a dead ttyd blocks the fresh bind — remove it
+# only after the liveness probe failed (never a live listener's file).
+[ -S "$SOCKET" ] && rm -f "$SOCKET"
+
+TTYD_INDEX="$("$INDEX_TOOL")" || { echo "$TAG: index build failed" >&2; exit 1; }
+
+"$TTYD_BIN" -W -i "$SOCKET" -I "$TTYD_INDEX" -w "$CWD" "$COMMAND" &
+ttyd_pid=$!
+for _ in $(seq 1 50); do
+  [ -S "$SOCKET" ] && break
+  kill -0 "$ttyd_pid" 2>/dev/null || break
+  sleep 0.1
+done
+if [ -S "$SOCKET" ]; then
+  chmod 0600 "$SOCKET"
+  wait "$ttyd_pid"
+else
+  wait "$ttyd_pid" || true
+  echo "$TAG: ttyd exited without creating $SOCKET" >&2
+  exit 1
+fi

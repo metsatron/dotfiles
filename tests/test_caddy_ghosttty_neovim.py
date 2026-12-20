@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Tests for the DotCortex GhostTTY + Neovim ttyd lane (R-0294 / R-0311)."""
+
+from __future__ import annotations
+
+import os
+import pathlib
+import stat
+import subprocess
+import tempfile
+import unittest
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+INDEX_SCRIPT = REPO_ROOT / "all/.local/bin/ghosttty-ttyd-index"
+GHOSTTTY_SERVE = REPO_ROOT / "all/.local/bin/caddy-ghosttty-serve"
+NVIM_SERVE = REPO_ROOT / "all/.local/bin/caddy-ghosttty-nvim-serve"
+APPS_SSV = REPO_ROOT / "all/.app/manifest/apps.ssv"
+APP_ORG = REPO_ROOT / "app.org"
+
+SAMPLE_BUNDLE = (
+    "async function init(){}\n"
+    "class Terminal{}\n"
+    "class FitAddon{}\n"
+    "export { init, Terminal, FitAddon };\n"
+)
+
+
+class GhostttyNeovimLaneTests(unittest.TestCase):
+    def test_bash_syntax_all_three_scripts(self) -> None:
+        for script in (INDEX_SCRIPT, GHOSTTTY_SERVE, NVIM_SERVE):
+            self.assertTrue(script.is_file(), f"missing {script}")
+            self.assertTrue(os.access(script, os.X_OK), f"not executable: {script}")
+            res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, f"bash -n failed for {script}: {res.stderr}")
+
+    def test_apps_manifest_pins_ghostty_web_sha256(self) -> None:
+        expected = (
+            "https://registry.npmjs.org/ghostty-web/-/ghostty-web-0.4.0.tgz",
+            "sha256=90bf473b6c7f43ab5e52ee98d8295e04fb1c6b07b928e9795489df1e8cb8802e",
+            "strip=1",
+        )
+        for path in (APPS_SSV, APP_ORG):
+            text = path.read_text(encoding="utf-8")
+            for needle in expected:
+                self.assertIn(needle, text, f"{needle} missing from {path}")
+
+    def test_index_builder_generates_and_caches_valid_html(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ghosttty-idx-") as tmp:
+            root = pathlib.Path(tmp)
+            bundle = root / "ghostty-web.js"
+            bundle.write_text(SAMPLE_BUNDLE, encoding="utf-8")
+            cache = root / "cache"
+            env = {
+                **os.environ,
+                "GHOSTTY_TTYD_BUNDLE": str(bundle),
+                "GHOSTTY_TTYD_CACHE": str(cache),
+                "GHOSTTY_TTYD_FONT_SIZE": "16",
+                "GHOSTTY_TTYD_FONT_FAMILY": "SFMono Nerd Font, monospace",
+            }
+            res1 = subprocess.run([str(INDEX_SCRIPT)], env=env, capture_output=True, text=True)
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            out_path = pathlib.Path(res1.stdout.strip())
+            self.assertTrue(out_path.is_file())
+            self.assertEqual(stat.S_IMODE(cache.stat().st_mode), 0o700)
+
+            html = out_path.read_text(encoding="utf-8")
+            self.assertIn("const ghosttyWeb = { init: init, Terminal: Terminal, FitAddon: FitAddon };", html)
+            self.assertIn('["tty"]', html)
+            self.assertIn('ws.binaryType = "arraybuffer"', html)
+            self.assertIn("JSON.stringify({ columns: term.cols, rows: term.rows })", html)
+            self.assertIn('sendFrame("0\\n")', html)
+
+            mtime1 = out_path.stat().st_mtime_ns
+            res2 = subprocess.run([str(INDEX_SCRIPT)], env=env, capture_output=True, text=True)
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertEqual(out_path.stat().st_mtime_ns, mtime1)
+
+    def test_index_builder_rejects_bad_inputs_and_script_breakout(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ghosttty-bad-") as tmp:
+            root = pathlib.Path(tmp)
+            bundle = root / "ghostty-web.js"
+            bundle.write_text(SAMPLE_BUNDLE, encoding="utf-8")
+            base_env = {
+                **os.environ,
+                "GHOSTTY_TTYD_BUNDLE": str(bundle),
+                "GHOSTTY_TTYD_CACHE": str(root / "cache"),
+            }
+            # Extra arg
+            self.assertEqual(
+                subprocess.run([str(INDEX_SCRIPT), "extra"], env=base_env, capture_output=True).returncode, 2
+            )
+            # Non-numeric font size
+            self.assertEqual(
+                subprocess.run([str(INDEX_SCRIPT)], env={**base_env, "GHOSTTY_TTYD_FONT_SIZE": "16px"}, capture_output=True).returncode, 2
+            )
+            # Quote in font family
+            self.assertEqual(
+                subprocess.run([str(INDEX_SCRIPT)], env={**base_env, "GHOSTTY_TTYD_FONT_FAMILY": 'bad"font'}, capture_output=True).returncode, 2
+            )
+            # </script breakout in bundle
+            bad_bundle = root / "bad.js"
+            bad_bundle.write_text(SAMPLE_BUNDLE + "// </script>\n", encoding="utf-8")
+            res = subprocess.run(
+                [str(INDEX_SCRIPT)],
+                env={**base_env, "GHOSTTY_TTYD_BUNDLE": str(bad_bundle)},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("refusing to inline", res.stderr)
+
+    def test_serve_scripts_reject_tcp_sockets_and_unsafe_cwd(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ghosttty-guard-") as tmp:
+            root = pathlib.Path(tmp)
+            fake_bin = root / "fake"
+            fake_bin.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            real_dir = root / "work"
+            real_dir.mkdir()
+            link_dir = root / "link"
+            link_dir.symlink_to(real_dir)
+
+            for script, prefix, extra_env in (
+                (GHOSTTTY_SERVE, "CADDY_GHOSTTTY", {}),
+                (NVIM_SERVE, "CADDY_NVIM", {"CADDY_NVIM_BIN": str(fake_bin)}),
+            ):
+                base_env = {
+                    **os.environ,
+                    f"{prefix}_TTYD": str(fake_bin),
+                    f"{prefix}_INDEX": str(fake_bin),
+                    f"{prefix}_STATE": str(root / "state"),
+                    f"{prefix}_RUN_DIR": str(root / "state/run"),
+                    f"{prefix}_SOCKET": str(root / "state/run/test.sock"),
+                    f"{prefix}_CWD": str(real_dir),
+                    **extra_env,
+                }
+                # TCP / non-sock refused
+                for bad_sock in ("127.0.0.1:7683", "relative.sock", str(root / "a:b.sock")):
+                    r = subprocess.run([str(script), "--check"], env={**base_env, f"{prefix}_SOCKET": bad_sock}, capture_output=True)
+                    self.assertEqual(r.returncode, 2, f"{script} should reject socket {bad_sock}")
+                # Relative, missing, and symlinked cwd refused
+                for bad_cwd in ("relative/dir", str(root / "missing"), str(link_dir)):
+                    r = subprocess.run([str(script), "--check"], env={**base_env, f"{prefix}_CWD": bad_cwd}, capture_output=True)
+                    self.assertEqual(r.returncode, 2, f"{script} should reject cwd {bad_cwd}")
+                # Valid config with absent socket -> --check exits 3 (down)
+                r = subprocess.run([str(script), "--check"], env=base_env, capture_output=True)
+                self.assertEqual(r.returncode, 3, f"{script} --check should exit 3 when down")
+
+            # Relative NVIM_BIN refused
+            r = subprocess.run(
+                [str(NVIM_SERVE), "--check"],
+                env={
+                    **os.environ,
+                    "CADDY_NVIM_TTYD": str(fake_bin),
+                    "CADDY_NVIM_INDEX": str(fake_bin),
+                    "CADDY_NVIM_BIN": "nvim",
+                    "CADDY_NVIM_SOCKET": str(root / "test.sock"),
+                    "CADDY_NVIM_CWD": str(real_dir),
+                },
+                capture_output=True,
+            )
+            self.assertEqual(r.returncode, 2)
+
+    def test_serve_scripts_create_0600_socket_and_pass_clean_argv(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ghosttty-run-") as tmp:
+            root = pathlib.Path(tmp)
+            real_dir = root / "work"
+            real_dir.mkdir()
+            fake_idx = root / "idx.sh"
+            fake_idx.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' '{root}/index.html'\n", encoding="utf-8")
+            fake_idx.chmod(0o755)
+            fake_nvim = root / "nvim"
+            fake_nvim.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            fake_nvim.chmod(0o755)
+
+            argv_log = root / "argv.txt"
+            fake_ttyd = root / "ttyd"
+            fake_ttyd.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, socket, sys, time\n"
+                f"open({str(argv_log)!r}, 'w').write('\\n'.join(sys.argv[1:]) + '\\n')\n"
+                "sock_path = sys.argv[sys.argv.index('-i') + 1]\n"
+                "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                "s.bind(sock_path)\n"
+                "os.chmod(sock_path, 0o666)\n"
+                "s.listen(1)\n"
+                "time.sleep(0.4)\n"
+                "s.close()\n",
+                encoding="utf-8",
+            )
+            fake_ttyd.chmod(0o755)
+
+            sock_path = root / "state/run/nvim.sock"
+            env = {
+                **os.environ,
+                "CADDY_NVIM_TTYD": str(fake_ttyd),
+                "CADDY_NVIM_INDEX": str(fake_idx),
+                "CADDY_NVIM_BIN": str(fake_nvim),
+                "CADDY_NVIM_STATE": str(root / "state"),
+                "CADDY_NVIM_RUN_DIR": str(root / "state/run"),
+                "CADDY_NVIM_SOCKET": str(sock_path),
+                "CADDY_NVIM_CWD": str(real_dir),
+            }
+            res = subprocess.run([str(NVIM_SERVE)], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(stat.S_IMODE((root / "state").stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((root / "state/run").stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(sock_path.stat().st_mode), 0o600)
+            argv = argv_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(argv, ["-W", "-i", str(sock_path), "-I", f"{root}/index.html", "-w", str(real_dir), str(fake_nvim)])
+
+
+if __name__ == "__main__":
+    unittest.main()
