@@ -741,6 +741,7 @@ class MailCortexTests(unittest.TestCase):
             "- NAME landed the branch\n- The client FLAGGED ok.\n",   # bullet never joins
             "NAME: landed\nGillean: FLAGGED approved.\n",             # "Name:" row never joins
             "NAME landed.\nThe client FLAGGED it.\n",                 # previous line ends a sentence
+            "Status of NAME\nThe client FLAGGED agreed.\n",            # plain heading never absorbs a capitalised line (r4)
         )
         delivered = 0
         for body in allowed_bodies:
@@ -753,6 +754,53 @@ class MailCortexTests(unittest.TestCase):
                 judged = (self.base / "judged-rec.txt").read_text().splitlines()
                 self.assertEqual(len([line for line in judged if line]), 3,
                                  "subject plus two unjoined body lines")
+
+    def test_consort_gate_heading_like_line_never_absorbs_a_capitalised_continuation(self) -> None:
+        # Round four (HB verdict r4 blocker): a short unpunctuated line that ends
+        # in an ordinary word is a heading or a label ("Status of Ecco"), and a
+        # capitalised next line ("The client said she agreed." - the pronoun
+        # refers to the client) must NOT join it: the parent SENT that mail.
+        # A capital-led continuation joins ONLY when the previous line does not
+        # end a sentence AND either ends with a continuation word, a comma or a
+        # semicolon, or is long enough to be a hard wrap (60+ characters).
+        env = self._recording_lint(exit_code=1, finding=True)
+        # heading-like previous lines: the capitalised continuation must NOT
+        # join, so each line is judged alone (NAME and FLAGGED never share a
+        # line) and the mail is SENT:
+        allowed_bodies = (
+            "Status of NAME\nThe client FLAGGED agreed.\n",            # the exact r4 control
+            "NAME " + "w" * 54 + "\nThe client FLAGGED agreed.\n",       # 59 chars: too short for a hard wrap
+        )
+        delivered = 0
+        for body in allowed_bodies:
+            with self.subTest(body=body):
+                result = self._send_with(env, body)
+                self.assertEqual(result.returncode, 0,
+                                 f"a heading-like line must not absorb a capitalised continuation: {result.stderr}")
+                delivered += 1
+                self.assertEqual(len(list((self.maildir / "new").iterdir())), delivered)
+                judged = (self.base / "judged-rec.txt").read_text().splitlines()
+                self.assertEqual(len([line for line in judged if line]), 3,
+                                 "subject plus two unjoined body lines")
+        # previous lines that cannot stand alone: the capitalised continuation
+        # MUST join, so the joined line holds both NAME and FLAGGED and the mail
+        # is REFUSED:
+        refused_bodies = (
+            "NAME finished the branch,\nFLAGGED pushed it.\n",        # comma ends the previous line
+            "NAME finished the branch;\nFLAGGED pushed it.\n",        # semicolon ends the previous line
+            "NAME " + "w" * 55 + "\nFLAGGED pushed it.\n",            # 60 chars: a hard wrap
+        )
+        for body in refused_bodies:
+            with self.subTest(body=body):
+                result = self._send_with(env, body)
+                self.assertNotEqual(result.returncode, 0,
+                                    f"a continuation after a comma/semicolon/long line must be joined and refused: {result.stderr}")
+                self.assertEqual(len(list((self.maildir / "new").iterdir())), delivered,
+                                 "a refused mail must deliver nothing")
+                judged = (self.base / "judged-rec.txt").read_text()
+                self.assertIn("NAME", judged)
+                self.assertEqual(len([line for line in judged.splitlines() if line]), 2,
+                                 "subject plus one joined body line")
 
     def test_consort_gate_size_cap_is_exact_at_1048576_bytes(self) -> None:
         # Round three (HB verdict r3, mutant guard): the 1 MiB cap is exact -
@@ -861,6 +909,51 @@ class MailCortexTests(unittest.TestCase):
         self.assertLess(recorded[0], 2.5,
                         f"the lint must get the remaining budget (~1.5s of 3s after the judging copy), "
                         f"not the full budget: got {recorded[0]}")
+
+    def test_consort_gate_actual_delivery_budget_exhaustion_refuses_and_is_logged(self) -> None:
+        # Round four (HB verdict r4 coverage gap): a REAL send through the gate
+        # whose judging copy eats most of the gate's 3 s budget (1 MB of
+        # joinable lines takes well over 1 s to judge), so the lint gets only the
+        # REMAINDER - and a lint that would finish inside the FULL budget
+        # (sleeps 2.8 s < 3 s) but not inside the remainder (~1.9 s). The mail
+        # must be REFUSED (never delivered) and the refusal logged; a mutant that
+        # hands the lint the full budget instead of the remainder lets the lint
+        # finish (exit 0) and SENDS the mail, failing this test.
+        env = (self._recording_lint(exit_code=0, sleep=2.8)
+               | {"MAILCORTEX_CONSORT_LINT_TIMEOUT": "3"})
+        body = self.base / "budget-exhaust.txt"
+        body.write_text("x\n" * 500000, encoding="utf-8")  # 1,000,000 bytes: under the 1 MiB cap, over 256 KiB
+        result = self._send_file_with(env, body, subject="budget")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("rejected send", result.stderr)
+        self.assertIn("split", result.stderr)
+        self.assertEqual(list((self.maildir / "new").iterdir()), [],
+                         "a budget-exhausted mail must not be delivered")
+        self.assertIn("refused", self._gate_log())
+
+    def test_consort_gate_judging_copy_blowing_the_whole_budget_refuses_and_is_logged(self) -> None:
+        # Round four: when the judging copy alone consumes the WHOLE budget the
+        # lint gets no remaining time at all - the send is REFUSED (never sent
+        # unjudged) and the refusal is logged like every other non-clean gate
+        # outcome (before this round it was not auditable in consort-gate.log).
+        from unittest import mock
+        mail = self._load_mail("mailcortex_r4_judging_fixture")
+        fakebin = self.base / "fakebin-r4"
+        fakebin.mkdir(exist_ok=True)
+        script = fakebin / "consort-voice"
+        script.write_text("#!/bin/sh\nexit 0\n")
+        script.chmod(0o755)
+        env = self.env | {"PATH": f"{fakebin}:{os.environ['PATH']}"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(mail, "CONSORT_LINT_TIMEOUT_SECONDS", 2.0), \
+                mock.patch.object(mail, "_judging_copy",
+                                  side_effect=lambda s, b: (time.sleep(5.0), ("x\n", [1]))[1]):
+            with self.assertRaises(mail.MailCortexError) as caught:
+                mail._enforce_consort_references("Subject", "body\n", sender="sender@node-a.helm")
+        self.assertIn("too large to judge", str(caught.exception))
+        self.assertIn("split", str(caught.exception))
+        self.assertIn("judging-budget-refused", self._gate_log(),
+                      "a judging-copy budget refusal must be logged in consort-gate.log")
 
     def test_attachments_roundtrip_and_plain_body_remains_readable(self) -> None:
         audio = self.base / "note.ogg"
