@@ -69,6 +69,7 @@ class GhostttyNeovimLaneTests(unittest.TestCase):
             self.assertIn('ws.binaryType = "arraybuffer"', html)
             self.assertIn("JSON.stringify({ columns: term.cols, rows: term.rows })", html)
             self.assertIn('sendFrame("0\\n")', html)
+            self.assertIn("buf[0] = 0x30;", html)
 
             mtime1 = out_path.stat().st_mtime_ns
             res2 = subprocess.run([str(INDEX_SCRIPT)], env=env, capture_output=True, text=True)
@@ -93,21 +94,25 @@ class GhostttyNeovimLaneTests(unittest.TestCase):
             self.assertEqual(
                 subprocess.run([str(INDEX_SCRIPT)], env={**base_env, "GHOSTTY_TTYD_FONT_SIZE": "16px"}, capture_output=True).returncode, 2
             )
-            # Quote in font family
-            self.assertEqual(
-                subprocess.run([str(INDEX_SCRIPT)], env={**base_env, "GHOSTTY_TTYD_FONT_FAMILY": 'bad"font'}, capture_output=True).returncode, 2
-            )
-            # </script breakout in bundle
-            bad_bundle = root / "bad.js"
-            bad_bundle.write_text(SAMPLE_BUNDLE + "// </script>\n", encoding="utf-8")
-            res = subprocess.run(
-                [str(INDEX_SCRIPT)],
-                env={**base_env, "GHOSTTY_TTYD_BUNDLE": str(bad_bundle)},
-                capture_output=True,
-                text=True,
-            )
-            self.assertNotEqual(res.returncode, 0)
-            self.assertIn("refusing to inline", res.stderr)
+            # Quote or angle brackets (script breakout) in font family
+            for bad_font in ('bad"font', "</script><script>alert(1)</script>"):
+                self.assertEqual(
+                    subprocess.run([str(INDEX_SCRIPT)], env={**base_env, "GHOSTTY_TTYD_FONT_FAMILY": bad_font}, capture_output=True).returncode,
+                    2,
+                    f"should reject font family {bad_font!r}",
+                )
+            # </script breakout in bundle (both lowercase and uppercase)
+            for tag in ("// </script>\n", "// </SCRIPT>\n"):
+                bad_bundle = root / ("bad_" + ("upper" if "SCRIPT" in tag else "lower") + ".js")
+                bad_bundle.write_text(SAMPLE_BUNDLE + tag, encoding="utf-8")
+                res = subprocess.run(
+                    [str(INDEX_SCRIPT)],
+                    env={**base_env, "GHOSTTY_TTYD_BUNDLE": str(bad_bundle)},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(res.returncode, 0, f"should reject {tag!r}")
+                self.assertIn("refusing to inline", res.stderr)
 
     def test_serve_scripts_reject_tcp_sockets_and_unsafe_cwd(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ghosttty-guard-") as tmp:
