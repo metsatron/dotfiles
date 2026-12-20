@@ -1040,6 +1040,97 @@ def check_fit(sid: str, tool: str, args: dict):
                   "is, make the identical call again; otherwise get back to their request.", reason="low_fit")
 
 
+# ----------------------------------------------------------------- copy_exact (2026-12-07)
+# Check a MailCortex --to address against known mailbox names when the call's literal argument
+# is cut short or differs from a known name. Display truncation alone is not evidence that the
+# actual argument was mistyped. Paths remain path_fixer's job. Names come from
+# `mailcortex-aura contacts` (mailbox names only, cached for a day). Pause once: an identical call
+# retried within 15 minutes goes through, so a mailbox newer than the cache is never walled off.
+CONTACTS = R.STATE_DIR / "mail-contacts.json"
+CONTACTS_TTL = 24 * 3600
+CONTACTS_CMD = "/home/gille/.local/bin/mailcortex-aura"
+TO_ARG = re.compile(r"""--to(?:\s+|=)\\?["']?([^\s"'\\]+)""")
+CUT = re.compile(r"(?:\.\.\.+|…)+$")
+
+
+def mail_contacts() -> set:
+    try:
+        d = json.loads(CONTACTS.read_text())
+        if time.time() - d.get("ts", 0) < CONTACTS_TTL and d.get("names"):
+            return set(d["names"])
+    except Exception:
+        pass
+    try:
+        import subprocess
+        text = subprocess.run([CONTACTS_CMD, "contacts"], capture_output=True, text=True, timeout=4).stdout
+        names = sorted({m.group(1).lower() for m in
+                        re.finditer(r"^\s+([A-Za-z0-9][\w.+-]*)@[\w.-]+\.helm\s*$", text, re.M)})
+        if names:
+            R.STATE_DIR.mkdir(parents=True, exist_ok=True)
+            CONTACTS.write_text(json.dumps({"ts": time.time(), "names": names}))
+            os.chmod(CONTACTS, 0o600)
+        return set(names)
+    except Exception:
+        return set()
+
+
+def address_problem(addr: str, names: set):
+    """None if addr is a real mailbox, else (reason, message)."""
+    import difflib
+    cut = bool(CUT.search(addr))
+    bare = CUT.sub("", addr)
+    local, at, dom = bare.partition("@")
+    name = local.lower().split("+")[-1]
+    prefix = local[:len(local) - len(name)]
+    dom_ok = dom.lower().endswith(".helm") and not dom.lower().startswith(".")
+    if not cut and at and dom_ok and name in names:
+        return None
+    domain = dom if dom_ok else "honey.helm"
+    if name in names:
+        cands = [name]
+    elif cut:
+        cands = [n for n in sorted(names) if name and n.startswith(name)]
+    else:
+        cands = difflib.get_close_matches(name, sorted(names), n=2, cutoff=0.75)
+    if len(cands) == 1:
+        full = f"{prefix}{cands[0]}@{domain}"
+        if cut:
+            return "cut", (f"The address {addr} is cut short: the dots were a shortened display, not part of it. "
+                           f"The full address is {full} . Put exactly that after --to and send again.")
+        return "near", (f"{addr} isn't a mailbox. The address is {full} . Put exactly that after --to and send "
+                        f"again. If {addr} really is right, run the same command again unchanged.")
+    return "unknown", (f"{addr} isn't a mailbox I know. Run `mailcortex-aura contacts` and copy the address "
+                       f"from its list. If {addr} really is right, run the same command again unchanged.")
+
+
+def check_addresses(sid: str, tool: str, args: dict):
+    """terminal / execute_code: pause a MailCortex send whose --to isn't a real mailbox (may block)."""
+    if tool not in ("terminal", "execute_code") or R.mode("copy_exact") == "off":
+        return
+    text = args.get("command") if tool == "terminal" else args.get("code")
+    if not isinstance(text, str) or "mailcortex" not in text or "--to" not in text:
+        return
+    hits = [a.strip() for m in TO_ARG.finditer(text) for a in m.group(1).split(",") if a.strip()]
+    if not hits:
+        return
+    names = mail_contacts()
+    if not names:
+        R.log("copy_exact", action="none", reason="no_contacts", tool=tool)
+        return
+    for addr in hits:
+        got = address_problem(addr, names)
+        if not got:
+            continue
+        reason, message = got
+        key = "copy_exact:" + hashlib.sha1((sid + "\0" + tool + "\0" + text).encode("utf-8", "ignore")).hexdigest()
+        if speed_bump(key):
+            R.log("copy_exact", action="let_through", reason=reason, tool=tool)
+            return
+        if R.mode("copy_exact") == "active":
+            R.mark_steer(sid, tool)     # steering, not a tool failure
+        block("copy_exact", message, reason=reason, tool=tool)
+
+
 def main():
     p = R.read_payload()
     if p.get("hook_event_name") not in (None, "pre_tool_call"):
@@ -1065,6 +1156,7 @@ def main():
         fixed_cmd = fix_terminal_paths(args.get("command") or "") if tool == "terminal" else None
         if fixed_cmd:
             args = dict(args, command=fixed_cmd)
+        check_addresses(p.get("session_id") or "", tool, args)   # may block
         lit_fix = check_literal_paths(p.get("session_id") or "", tool, args)   # may block
         if lit_fix:
             args = dict(args, **lit_fix)
