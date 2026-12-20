@@ -1654,6 +1654,11 @@ def completed_reply(records: list, request_id: str, *, turn_only: bool = False) 
 
 def publish_reply(seat: str, mid: str, receipt: dict) -> str:
     context = receipt["reply_context"]
+    # The same consort-reference gate as `mailcortex send`: a model-generated reply
+    # is outbound mail too. On refusal the reply is kept on the receipt and the
+    # caller flags it refused; it is never published unlinted (review 2026-12-19, item 4).
+    MAILCORTEX._enforce_consort_references("Re: " + context["subject"], receipt["reply_body"],
+                                           sender=context["sender"])
     target = MAILCORTEX.require_maildir(context["to"])
     for component in (MAILCORTEX.mail_root(), target.parent, target,
                       *(target / leaf for leaf in ("tmp", "new", "cur"))):
@@ -2608,7 +2613,7 @@ def reconcile_reply(seat: str, record: dict, adapter: object, now: float, path: 
     if context["session"] != record["deepseek_session"]:
         raise WatcherError("reply receipt session mismatch")
     state = receipt.get("reply_state")
-    if state in {"delivered", "failed"}:
+    if state in {"delivered", "failed", "refused"}:
         return False
     def save(**changes):
         def apply(current):
@@ -2647,7 +2652,20 @@ def reconcile_reply(seat: str, record: dict, adapter: object, now: float, path: 
     elif state != "ready":
         raise WatcherError("invalid mail-back receipt state")
     if state == "ready":
-        name = publish_reply(seat, mid, receipt)
+        try:
+            name = publish_reply(seat, mid, receipt)
+        except MAILCORTEX.MailCortexError as error:
+            # Consort gate refusal: keep the reply on the receipt and flag it
+            # refused with the gate's own reason, so the sender learns why; the
+            # reply is never published unlinted and never dropped. A content
+            # refusal is not a broken lane, so it must NOT bump_failure the
+            # seat into the 120 s doubling back-off (round two, N4) - only the
+            # diagnostic line is printed.
+            save(reply_state="refused", reply_reason=f"consort_gate: {error}",
+                 reply_error=diagnostic(error), reply_error_at=now)
+            print(f"mailcortex-seat-watcher: seat={seat} item={path.name}: {diagnostic(error)}",
+                  file=sys.stderr)
+            return False
         save(reply_state="delivered", reply_filename=name, reply_delivered_at=now, reply_error=None)
     return False
 

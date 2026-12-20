@@ -1991,6 +1991,123 @@ class WatcherTests(unittest.TestCase):
         with self.assertRaisesRegex(self.watcher.WatcherError, "collision"):
             self.watcher.publish_reply("builder", mid, receipt)
 
+    def test_publish_reply_runs_the_consort_gate_and_a_refusal_keeps_and_flags_the_reply(self):
+        """Item 4 of the 2026-12-19 review: the seat-watcher's publish_reply is
+        model-generated mail and must pass the same consort gate as `send`. On
+        refusal the reply is kept on the receipt and flagged, never published."""
+        fakebin = self.base / "gatebin"
+        fakebin.mkdir()
+        (fakebin / "consort-voice").write_text(
+            "#!/bin/sh\n"
+            "if grep -q FLAGGED \"$2\"; then echo \"$2:2: wrong sex for the consort\"; exit 1; fi\n"
+            "exit 0\n")
+        (fakebin / "consort-voice").chmod(0o755)
+        os.environ["PATH"] = f"{fakebin}:{os.environ['PATH']}"
+        record, adapter = self.deep_fixture()
+        mid = "<gated@node.helm>"
+        self.mail(mid, "a")
+        self.assertEqual(self.watcher.locked_scan(self.registry, adapter, now=10), 1)
+        adapter.result = ("ready", "FLAGGED reply")
+        self.watcher.locked_scan(self.registry, adapter, now=11)
+        receipt = self.receipt(mid)
+        self.assertEqual(receipt["reply_state"], "refused")
+        self.assertEqual(receipt["reply_body"], "FLAGGED reply", "a refused reply must be kept, not dropped")
+        self.assertEqual(list((self.root / "consorts/sender/new").iterdir()), [],
+                         "a refused reply must not be published")
+        # a clean reply still publishes through the same path
+        receipt.update(reply_body="A clean reply.")
+        name = self.watcher.publish_reply("builder", mid, receipt)
+        self.assertTrue((self.root / "consorts/sender/new" / name).exists())
+
+    def test_a_refused_watcher_reply_keeps_the_reason_and_does_not_bump_the_backoff(self):
+        """N4 (round two): a consort-gate refusal of a model reply is a content
+        refusal, not a broken lane - it must not bump_failure the seat into the
+        120 s doubling back-off, and the sender must still learn why from the
+        receipt and the diagnostic line."""
+        fakebin = self.base / "gatebin-n4"
+        fakebin.mkdir()
+        (fakebin / "consort-voice").write_text(
+            "#!/bin/sh\n"
+            "if grep -q FLAGGED \"$2\"; then echo \"$2:2: wrong sex for the consort\"; exit 1; fi\n"
+            "exit 0\n")
+        (fakebin / "consort-voice").chmod(0o755)
+        old_path = os.environ["PATH"]
+        os.environ["PATH"] = f"{fakebin}:{old_path}"
+        try:
+            record, adapter = self.deep_fixture()
+            mid = "<n4@node.helm>"
+            self.mail(mid, "a")
+            self.assertEqual(self.watcher.locked_scan(self.registry, adapter, now=10), 1)
+            adapter.result = ("ready", "FLAGGED reply")
+            with mock.patch("sys.stderr") as err:
+                self.watcher.locked_scan(self.registry, adapter, now=11)
+        finally:
+            os.environ["PATH"] = old_path
+        receipt = self.receipt(mid)
+        self.assertEqual(receipt["reply_state"], "refused")
+        self.assertEqual(receipt["reply_body"], "FLAGGED reply", "a refused reply must be kept, not dropped")
+        self.assertIn("consort_gate:", receipt["reply_reason"])
+        self.assertIn("wrong sex for the consort", receipt["reply_reason"],
+                      "the sender must learn why the reply was refused")
+        self.assertEqual(list((self.root / "consorts/sender/new").iterdir()), [],
+                         "a refused reply must not be published")
+        self.assertFalse(self.watcher.in_backoff("builder", now=12),
+                         "a content refusal must not bump_failure the lane into back-off")
+        backoff = self.watcher.backoff_path()
+        state = json.loads(backoff.read_text()) if backoff.exists() else {}
+        self.assertNotIn("builder", state)
+        self.assertEqual(self.watcher._FAILURE_MARKS.get("builder", 0), 0,
+                         "a content refusal must not record a failure mark")
+        self.assertTrue(any("wrong sex for the consort" in str(call) for call in err.write.call_args_list),
+                        "the refusal reason must still be printed, just without the back-off bump")
+
+    def test_a_refused_watcher_reply_is_terminal_and_rescans_make_no_new_lint_call(self):
+        """Round three (HB verdict r3, mutant guard): a consort-gate-refused reply
+        is terminal within a cycle - later rescans of the same receipt must not
+        call the consort lint again for it (and must not publish anything)."""
+        fakebin = self.base / "gatebin-term"
+        fakebin.mkdir()
+        count = self.base / "lint-calls.txt"
+        (fakebin / "consort-voice").write_text(
+            "#!/bin/sh\n"
+            f"echo call >> {count}\n"
+            "if grep -q FLAGGED \"$2\"; then echo \"$2:2: wrong sex for the consort\"; exit 1; fi\n"
+            "exit 0\n")
+        (fakebin / "consort-voice").chmod(0o755)
+        old_path = os.environ["PATH"]
+        os.environ["PATH"] = f"{fakebin}:{old_path}"
+        try:
+            record, adapter = self.deep_fixture()
+            mid = "<terminal-r3@node.helm>"
+            self.mail(mid, "a")
+            self.assertEqual(self.watcher.locked_scan(self.registry, adapter, now=10), 1)
+            adapter.result = ("ready", "FLAGGED reply")
+            self.watcher.locked_scan(self.registry, adapter, now=11)
+            receipt = self.receipt(mid)
+            self.assertEqual(receipt["reply_state"], "refused")
+            self.assertEqual(len(count.read_text().splitlines()), 1,
+                             "the first refusal must have called the lint exactly once")
+            for rescan in (12, 13, 14, 15):
+                self.watcher.locked_scan(self.registry, adapter, now=rescan)
+            receipt = self.receipt(mid)
+            self.assertEqual(receipt["reply_state"], "refused", "a refused reply stays refused")
+            self.assertEqual(receipt["reply_body"], "FLAGGED reply")
+            self.assertEqual(receipt.get("wake_state"), "injected",
+                             "a rescan must not requeue the refused reply's mail")
+            self.assertIsNone(receipt.get("reason"),
+                              "a rescan must not defer/requeue the refused reply")
+            self.assertIn("wrong sex for the consort", str(receipt.get("reply_error")),
+                          "the rescan must leave the gate's refusal reason untouched")
+            self.assertNotIn("invalid mail-back receipt state", str(receipt.get("reply_error")),
+                             "a rescan of a refused reply must not raise a receipt-state error")
+            self.assertEqual(list((self.root / "consorts/sender/new").iterdir()), [],
+                             "a refused reply must never be published")
+            calls = len(count.read_text().splitlines())
+            self.assertEqual(calls, 1,
+                             f"four rescans after a refusal made {calls - 1} new lint call(s); refused must be terminal")
+        finally:
+            os.environ["PATH"] = old_path
+
     def test_mailback_snapshot_paginates_to_turn_start_and_rejects_wrong_session(self):
         record, adapter = self.deep_fixture()
         cookie = self.base / "cookie"; cookie.write_text("test-cookie"); cookie.chmod(0o600)
