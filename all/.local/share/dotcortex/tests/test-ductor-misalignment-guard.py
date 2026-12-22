@@ -13,6 +13,7 @@ import types
 import unittest
 from dataclasses import dataclass
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[5]
 SEAM = ROOT / "all/.local/share/dotcortex/ductor-seams/misalignment_guard.py"
@@ -29,11 +30,14 @@ class CLIResponse:
 
 
 def load_guard():
-    types_mod = types.ModuleType("ductor_bot.cli.types")
-    types_mod.CLIResponse = CLIResponse
-    for name in ("ductor_bot", "ductor_bot.cli"):
-        sys.modules.setdefault(name, types.ModuleType(name))
-    sys.modules["ductor_bot.cli.types"] = types_mod
+    try:
+        import ductor_bot.cli.types  # noqa: F401 - prefer the real installed package
+    except Exception:
+        types_mod = types.ModuleType("ductor_bot.cli.types")
+        types_mod.CLIResponse = CLIResponse
+        for name in ("ductor_bot", "ductor_bot.cli"):
+            sys.modules.setdefault(name, types.ModuleType(name))
+        sys.modules["ductor_bot.cli.types"] = types_mod
     spec = importlib.util.spec_from_file_location("misalignment_guard_test", SEAM)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -164,6 +168,60 @@ class GuardTests(unittest.TestCase):
     def test_missing_database_is_not_an_override(self):
         self.assertFalse(guard.misaligned(self.root, "nope"))
         self.assertFalse(guard.misaligned(self.root, None))
+
+
+class AppliedProviderHookTests(unittest.TestCase):
+    def test_applied_0202_provider_calls_guard_after_every_send(self):
+        try:
+            from importlib.metadata import version
+            if version("ductor") != "0.20.2":
+                self.skipTest("ductor 0.20.2 not under test")
+            import ductor_bot.cli.antigravity_provider as provider
+            import ductor_bot.cli.misalignment_guard as guard_module
+            from ductor_bot.cli.antigravity_provider import AntigravityCLI
+            from ductor_bot.cli.base import CLIConfig
+        except unittest.SkipTest:
+            raise
+        except Exception as exc:
+            self.skipTest(f"ductor_bot unavailable: {exc}")
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp) / "workspace"
+            workspace.mkdir()
+            config = CLIConfig(provider="antigravity", working_dir=str(workspace),
+                               workspace=workspace, model="fixture-model")
+            cli = AntigravityCLI(config)
+            seen = []
+
+            async def fake_guard(inner, response, prompt, state_root, **kwargs):
+                seen.append((response.result, response.is_error, prompt, state_root))
+                return response
+
+            class FakeProc:
+                def __init__(self, returncode, stdout):
+                    self.pid = 12345
+                    self.returncode = returncode
+                    self._stdout = stdout
+
+                async def communicate(self):
+                    return self._stdout, b""
+
+            queued = [FakeProc(0, b'{"text":"Gemma ok"}'), FakeProc(1, b"")]
+
+            async def fake_exec(*args, **kwargs):
+                return queued.pop(0)
+
+            with mock.patch.object(provider.asyncio, "create_subprocess_exec", fake_exec), \
+                    mock.patch.object(provider, "_conv_id_for_run", lambda *a, **k: "conv-fixture"), \
+                    mock.patch.object(guard_module, "guard_antigravity", fake_guard):
+                ok = asyncio.run(cli.send("hello"))
+                bad = asyncio.run(cli.send("again"))
+            self.assertEqual(ok.result, "Gemma ok")
+            self.assertFalse(ok.is_error)
+            self.assertTrue(bad.is_error)
+            self.assertEqual(len(seen), 2)
+            self.assertEqual([item[0] for item in seen], ["Gemma ok", bad.result])
+            self.assertEqual([item[2] for item in seen], ["hello", "again"])
+            self.assertTrue(all(Path(item[3]).name == "antigravity-cli" for item in seen))
 
 
 if __name__ == "__main__":

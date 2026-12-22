@@ -205,7 +205,10 @@ class AppliedSeamTests(unittest.TestCase):
 
     def fresh_site(self, root):
         site = Path(root)
-        shutil.copytree(self.installed, site / "ductor_bot", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(self.installed, site / "ductor_bot",
+                        ignore=shutil.ignore_patterns("__pycache__", "*.orig", "*.rej"))
+        for info in sorted(self.installed.parent.glob("ductor-*.dist-info")):
+            shutil.copytree(info, site / info.name)
         for name in ("switch_capsule_core.patch",):  # a live package may already carry the seam
             command = ["patch", "-d", str(site), "-p1", "--fuzz=0", "--reverse", "--force", "-s"]
             patch = (SEAMS / name).read_bytes()
@@ -260,7 +263,8 @@ class AppliedSeamTests(unittest.TestCase):
             done = self.apply(site, "--only", "switch_capsule")
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
             after = self.snapshot(site)
-            changed = sorted(k for k in after if before.get(k) != after[k])
+            changed = sorted(k for k in after if before.get(k) != after[k]
+                             and not k.endswith((".orig", ".rej")))
             self.assertEqual(changed, ["ductor_bot/orchestrator/core.py", "ductor_bot/orchestrator/switch_capsule.py"])
             again = self.apply(site, "--only", "switch_capsule")
             self.assertIn("switch_capsule already applied", again.stdout)

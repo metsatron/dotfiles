@@ -22,6 +22,7 @@ import ductor_bot
 SEAMS = Path(__file__).resolve().parents[1] / "ductor-seams"
 APPLIER = SEAMS.parents[2] / "bin/ductor-seam-apply"
 INSTALLED = Path(ductor_bot.__file__).resolve().parent
+INSTALLED_SITE = INSTALLED.parent
 TEMP = tempfile.TemporaryDirectory(prefix="ductor-busy-test-")
 SITE = Path(TEMP.name)
 
@@ -31,8 +32,23 @@ def snapshot(root):
             for p in root.rglob("*") if p.is_file() and "__pycache__" not in p.parts}
 
 
+def copy_dist_info(source, target):
+    for info in sorted(Path(source).glob("ductor-*.dist-info")):
+        destination = Path(target) / info.name
+        if not destination.exists():
+            shutil.copytree(info, destination)
+
+
+def copy_site(source, target):
+    shutil.copytree(Path(source) / "ductor_bot", Path(target) / "ductor_bot",
+                    ignore=shutil.ignore_patterns("__pycache__", "*.orig", "*.rej"))
+    copy_dist_info(source, target)
+
+
 def pristine(site):
-    shutil.copytree(INSTALLED, site / "ductor_bot", ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(INSTALLED, site / "ductor_bot",
+                    ignore=shutil.ignore_patterns("__pycache__", "*.orig", "*.rej"))
+    copy_dist_info(INSTALLED_SITE, site)
     patch = SEAMS / "idle_compact_lifecycle.patch"
     command = ["patch", "-d", str(site), "-p1", "--fuzz=0", "--reverse", "--force", "-s"]
     dry = subprocess.run(command + ["--dry-run"], input=patch.read_bytes(), capture_output=True)
@@ -77,7 +93,8 @@ KEY = SessionKey(chat_id=1)  # synthetic fixture identity
 
 class BusyTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.session = SimpleNamespace(session_id="fixture-session", session_key=KEY)
+        self.session = SimpleNamespace(session_id="fixture-session", session_key=KEY,
+                                       transport="tg", chat_id=KEY.chat_id, topic_id=KEY.topic_id)
         self.sessions = SimpleNamespace(get_active=mock.AsyncMock(return_value=self.session))
         self.orch = SimpleNamespace(_sessions=self.sessions, _lock_pool=LockPool(),
                                     _process_registry=ProcessRegistry(),
@@ -142,7 +159,7 @@ class BusyTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.Event().wait()
             comp._compact_claude = wait
             task = asyncio.create_task(comp._compact_locked(self.session, IdleCompactSettings()))
-            await entered.wait()
+            await asyncio.wait_for(entered.wait(), 5)
             self.assertIn(KEY.storage_key, comp._compacting)
             state = await self.state()
             self.assertTrue(state["busy"])
@@ -160,13 +177,21 @@ class BusyTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(state["busy"])
                 self.assertFalse(state["known"])
 
-    async def test_unknown_or_wrong_session_is_busy(self):
-        for session in (None, SimpleNamespace(session_id="", session_key=KEY),
-                        SimpleNamespace(session_id="wrong", session_key=SessionKey(transport="mx", chat_id=1))):
+    async def test_missing_session_uses_live_signals_and_wrong_session_is_busy(self):
+        self.sessions.get_active.return_value = None
+        state = await self.state()
+        self.assertFalse(state["busy"])
+        self.assertTrue(state["known"])
+        for session in (
+            SimpleNamespace(session_id="wrong", session_key=KEY, transport="mx", chat_id=1, topic_id=None),
+            SimpleNamespace(session_id="wrong", session_key=KEY, transport="tg", chat_id=2, topic_id=None),
+            SimpleNamespace(session_id="wrong", session_key=KEY, transport="tg", chat_id=1, topic_id=7),
+        ):
             self.sessions.get_active.return_value = session
             state = await self.state()
             self.assertTrue(state["busy"])
             self.assertFalse(state["known"])
+            self.assertEqual(state["reasons"], ["session_key_mismatch"])
 
     async def test_busy_signal_after_session_lookup(self):
         async def lookup(key):
@@ -272,8 +297,7 @@ class ApplyTests(unittest.TestCase):
         for mirror, compact, stage in itertools.product((False, True), (False, True), range(3)):
             with self.subTest(mirror=mirror, compact=compact, stage=stage), tempfile.TemporaryDirectory() as root:
                 site = Path(root)
-                shutil.copytree(SITE / "ductor_bot", site / "ductor_bot",
-                                ignore=shutil.ignore_patterns("__pycache__"))
+                copy_site(SITE, site)
                 patches = []
                 if not mirror:
                     patches.append("idle_prompt_telegram.patch")
@@ -303,8 +327,7 @@ class ApplyTests(unittest.TestCase):
     def test_admission_drift_refuses_before_mutation_on_applied_series(self):
         with tempfile.TemporaryDirectory() as root:
             site = Path(root)
-            shutil.copytree(SITE / "ductor_bot", site / "ductor_bot",
-                            ignore=shutil.ignore_patterns("__pycache__"))
+            copy_site(SITE, site)
             target = site / "ductor_bot/api/server.py"
             needle = "        self._idle_message_handler = None"
             source = target.read_text()
@@ -316,6 +339,45 @@ class ApplyTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("upstream drift", result.stderr)
                 self.assertEqual(snapshot(site), before)
+
+    def test_wrong_or_unknown_version_refuses_without_mutation(self):
+        for version in ("0.20.1", None):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as root:
+                site = Path(root)
+                copy_site(SITE, site)
+                meta = next(site.glob("ductor-*.dist-info/METADATA"))
+                if version is None:
+                    meta.unlink()
+                    expected = "unknown"
+                else:
+                    meta.write_text(meta.read_text().replace(
+                        "\nVersion: 0.20.2\n", f"\nVersion: {version}\n", 1))
+                    expected = version
+                before = snapshot(site)
+                for args in ((), ("--check",)):
+                    result = apply(site, *args)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"installed ductor {expected}", result.stderr)
+                    self.assertIn("0.20.2", result.stderr)
+                    self.assertEqual(snapshot(site), before)
+
+    def test_all_six_modules_compile_and_import_on_applied_0202(self):
+        import py_compile
+        modules = [
+            "orchestrator/idle_compact.py", "api/busy_state.py", "api/idle_prompt.py",
+            "orchestrator/switch_capsule.py", "cli/misalignment_guard.py",
+            "cli/antigravity_rules.py",
+        ]
+        for rel in modules:
+            path = SITE / "ductor_bot" / rel
+            self.assertTrue(path.is_file(), rel)
+            py_compile.compile(str(path), doraise=True)
+            name = "fixture_" + rel.replace("/", "_").replace(".py", "")
+            spec = importlib.util.spec_from_file_location(name, path)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module
+            spec.loader.exec_module(module)
+            self.assertEqual(Path(module.__file__).resolve(), path.resolve())
 
     def test_forced_idle_mutant_fails_active_turn_test(self):
         env = dict(os.environ, DUCTOR_BUSY_MUTANT="1", PYTHONDONTWRITEBYTECODE="1")
