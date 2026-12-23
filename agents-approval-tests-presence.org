@@ -15,10 +15,12 @@ from pathlib import Path
 import selectors
 import shlex
 import subprocess
+import tempfile
 import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
+import zoneinfo
 
 HERE = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location('seat_fixture', HERE / 'test-claude-approval-unattended.py')
@@ -772,6 +774,83 @@ class WrapperAskProtocolTests(unittest.TestCase):
                     self.assertEqual(json.loads(text), output)
                     queue.assert_not_called()
                     self.assertEqual(process.call_count, 1)
+
+
+class ApprovalAwayNoticeTests(unittest.TestCase):
+    """A prompt closed by the time limit is told as absence, once, with the next message."""
+    SESSION = '11111111-2222-4333-8444-555555555555'
+    CHANNEL = 'claude-' + 'b' * 32
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.state = Path(folder.name) / 'state'
+        self.ledger = self.state / 'dotcortex/pty-hold-ledger.jsonl'
+        self.ledger.parent.mkdir(parents=True)
+        self.home = Path(folder.name)
+
+    def record(self, age, action='hold_timeout_denied', **fields):
+        value = {'ts': time.time() - age, 'action': action, 'session': self.SESSION, **fields}
+        with self.ledger.open('a') as stream:
+            stream.write(json.dumps(value, separators=(',', ':')) + '\n')
+        return value['ts']
+
+    def prompt(self, event='UserPromptSubmit', session=None, channel='', zone='UTC'):
+        env = {'HOME': str(self.home), 'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
+               'XDG_STATE_HOME': str(self.state), 'TZ': zone,
+               'SO_APPROVAL_KIKIN_MANIFEST': str(self.home / 'absent.json'), 'CLAUDE_IDLE_CHANNEL': channel}
+        run = subprocess.run([str(REPO / 'all/.local/bin/claude-hook-idle-event')], env=env, text=True,
+            input=json.dumps({'hook_event_name': event, 'session_id': session or self.SESSION, 'prompt': 'hello'}),
+            capture_output=True, timeout=SUBPROCESS_TIMEOUT)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        if not run.stdout.strip():
+            return None
+        output = json.loads(run.stdout)['hookSpecificOutput']
+        self.assertEqual(output['hookEventName'], 'UserPromptSubmit')
+        return output['additionalContext']
+
+    def test_timeout_is_told_once_with_its_time(self):
+        at = self.record(600)
+        text = self.prompt()
+        self.assertIn('APPROVAL TIMEOUT, NOT A REFUSAL', text)
+        self.assertIn(time.strftime('%H:%M', time.gmtime(at)), text)
+        self.assertIn("doesn't want to proceed", text)
+        self.assertIsNone(self.prompt())
+        self.record(5)
+        self.assertIn('NOT A REFUSAL', self.prompt())
+
+    def test_time_is_local_for_a_named_zone(self):
+        at = self.record(60)
+        local = dt.datetime.fromtimestamp(at, zoneinfo.ZoneInfo('Australia/Melbourne')).strftime('%H:%M')
+        self.assertIn('closed at ' + local, self.prompt(zone='Australia/Melbourne'))
+
+    def test_newest_of_several_timeouts_is_told(self):
+        self.record(7200)
+        newest = self.record(60)
+        self.assertIn(time.strftime('%H:%M', time.gmtime(newest)), self.prompt())
+        self.assertIsNone(self.prompt())
+
+    def test_channel_carries_it_over_a_new_session_id(self):
+        self.record(60, channel=self.CHANNEL)
+        other = '99999999-2222-4333-8444-555555555555'
+        self.assertIsNone(self.prompt(session=other))
+        self.assertIn('NOT A REFUSAL', self.prompt(session=other, channel=self.CHANNEL))
+
+    def test_silent_without_a_timeout_of_this_seat(self):
+        self.assertIsNone(self.prompt())
+        self.record(60, action='dialog_unknown')
+        self.record(60, session='99999999-2222-4333-8444-555555555555')
+        self.record(90000)
+        with self.ledger.open('a') as stream:
+            stream.write('"hold_timeout_denied" broken line\n')
+        self.assertIsNone(self.prompt())
+
+    def test_only_a_prompt_tells_it_and_a_bad_state_stays_silent(self):
+        self.record(60)
+        self.assertIsNone(self.prompt(event='Stop'))
+        self.assertIsNone(self.prompt(session='../../escape'))
+        (self.state / 'dotcortex/approval-away-told').write_text('a file, not a folder')
+        self.assertIsNone(self.prompt())
 
 
 if __name__ == '__main__':
