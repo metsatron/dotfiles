@@ -13,11 +13,40 @@ in [[file:services-fleet-alerts.org][services-fleet-alerts.org]] (the collector 
 duplicate detection. It is the missing cleaner: a deterministic, dry-run-first
 remover of clearly regenerable caches under =~/.npm= and =~/.cache= only.
 
-The cleaner never touches anything outside those two roots, refuses any path
-whose realpath escapes them (symlink escape), refuses any entry owned by
-another uid, and never touches =/tmp=, worktrees, git repositories, the Guix
-store, Flatpak, or containers. Guix and Flatpak are only reported, never
-removed. There is no sudo anywhere in the cleaner.
+The cache targets never touch anything outside those two roots, refuse any
+path whose realpath escapes them (symlink escape) and any entry owned by
+another uid. The routine targets added by R-0088 also act on =/tmp=, landed
+worktrees, dangling container images and old Guix generations, each under its
+own rule below. There is no sudo anywhere in the cleaner.
+
+*** When is a worktree in use? (R-0422)
+
+Folder dates and the files under =.git= say only that somebody /looked/:
+=git status= rewrites the index, and an editor or a search can create and
+remove a probe file. A tree counts as used by any of these, and by nothing
+else:
+
+- a file in it changed (any non-directory, ignored files included);
+- its HEAD moved (the last HEAD reflog entry, or the HEAD commit time);
+- a live process of this user is inside it;
+- it has an open PromptGolf builder (an entry for its branch in
+  =registry/worktree-map.json=).
+
+The janitor removes a tree only when it is clean, every commit is on master, it
+has no builder and no process, and it has not been used for a day. Work that is
+uncommitted or unlanded is never touched, however old. Until R-0422 such trees
+were moved to the scratch disk after 72 idle hours; that step is gone. When the
+builder map cannot be read, every tree is kept.
+
+*** Test leftovers in /tmp (R-0422)
+
+Test suites that are killed, or that never clean up, leave folders in =/tmp=.
+=tmp-tests= deletes a folder only when all of these hold: its name is a prefix
+that only tests use (=TEST_LEFTOVER_PREFIXES=) followed by the random suffix of
+=mkdtemp= or =mktemp=; this user owns it; nothing in it changed for a day; no
+process is in it or listens on a socket in it; it is not held, and it is not a
+git checkout. Python's default =tmp????????= name is deliberately not listed:
+real work uses it too, and the 7-day move to scratch covers it.
 
 ** Cleaner
 
@@ -67,7 +96,7 @@ CACHE_REPORT_ONLY=(
   redstone-9x
 )
 
-KNOWN_TARGETS=(npm-cache npx-cache user-cache tmp-offload tmp-durability worktrees podman-images guix-generations)
+KNOWN_TARGETS=(npm-cache npx-cache user-cache tmp-tests tmp-offload tmp-durability worktrees podman-images guix-generations)
 ALWAYS=0
 SKIPPED=()
 TOTAL_FREED=0
@@ -100,20 +129,26 @@ Targets:
   npx-cache    entries under ~/.npm/_npx/ with mtime older than 7 days
   user-cache   entries directly under ~/.cache/ older than 30 days, except the
                CACHE_ALLOWLIST names at the top of this script
+  tmp-tests    folders directly under /tmp left by test suites (known test
+               prefixes only), owned by this user, untouched for a day, with no
+               process inside: DELETED
   tmp-offload  entries directly under /tmp owned by this user, idle over 7 days,
                not open or used by a live process and holding no socket: MOVED
-               to /srv/scratch/kikin-offload/tmp-sweep-<date>/
+               to /srv/scratch/kikin-offload/tmp-sweep-<date>/. A copy that
+               cannot be completed and verified is removed and the reason
+               printed; the original stays.
   tmp-durability  names /tmp folders that look like real work kept there (over
                100 MB or 1,000 files, holding files older than a day) and, on
                --apply, mails the list to Hermes once (R-0089). Removes nothing.
-  worktrees    (the daily --always run also mails each lane, once, its unlanded
-               or uncommitted worktrees idle over a day: the landing reminder)
-               worktrees under ~/worktrees of each repo in DISK_JANITOR_REPOS
-               (default ~/DotCortex): all commits on master, nothing
-               uncommitted and idle 24h -> git worktree remove (never --force;
-               branch kept); unlanded or uncommitted and idle 72h -> MOVED to
-               /srv/scratch/worktrees/ and git worktree repair. Locked trees, trees
-               in use and trees holding .janitor-keep are never touched.
+  worktrees    worktrees under ~/worktrees of each repo in DISK_JANITOR_REPOS
+               (default ~/DotCortex): git worktree remove (never --force; branch
+               kept) when all commits are on master, nothing is uncommitted, no
+               process is inside, no PromptGolf builder is open and nothing has
+               used the tree for 24h. Used means: a file changed, HEAD moved, a
+               process inside, or an open builder; git status and searches do
+               not count. Every other tree gets one line with its reasons and is
+               never touched. The daily --always run also mails each lane, once,
+               its unlanded or uncommitted trees idle over a day.
   podman-images  podman image prune -f (dangling images only)
   guix-generations  Guix profile and pull generations older than 30 days are
                deleted (never the current one), then guix gc
@@ -124,7 +159,9 @@ never moved or retired. /tmp/bunta (the Bunta 2.5 quarantine) is held by name.
 
 Limit: the in-use check sees only this user's processes. A process of another
 uid (an agent-* account) using one of this user's /tmp entries or worktrees is
-not seen; every move is reversible from the offload MANIFEST.md.
+not seen; every move is reversible from the offload MANIFEST.md. Deletions
+(caches, test leftovers, retired worktrees including their ignored files) are
+not reversible.
 
 Safety: cache removals only for paths whose realpath resolves inside ~/.npm or
 ~/.cache, owned by the current uid. Moves happen only onto a writable offload
@@ -210,28 +247,80 @@ is_report_only() {
   return 1
 }
 
-# Paths a live process of this uid is using: its cwd, every absolute path in its argv, and
-# every file it has mapped. Built once per run (scanning /proc per entry would be slow) and
-# matched by prefix. Fable's review: a long-running MCP server runs out of ~/.npm/_npx/<hash>
-# whose mtime is from first install.
+# Paths a live process of this uid is using: its cwd, every absolute path in its argv, every
+# file it has mapped or holds open, and every bound unix socket. Read in one pass (a fork per
+# process took many seconds on Kikin's 1,300 processes) and matched by prefix. Fable's review:
+# a long-running MCP server runs out of ~/.npm/_npx/<hash> whose mtime is from first install.
+# If the list cannot be read, everything counts as in use: nothing is removed or moved.
 IN_USE_FILE=""
+IN_USE_BROKEN=0
 trap '[ -n "$IN_USE_FILE" ] && rm -f -- "$IN_USE_FILE"' EXIT
 in_use_paths() {
   [ -n "$IN_USE_FILE" ] && return 0
   IN_USE_FILE="$(mktemp)"
-  local p uid
-  uid="$(id -u)"
-  for p in /proc/[0-9]*; do
-    [ "$(stat -c %u -- "$p" 2>/dev/null)" = "$uid" ] || continue
-    readlink -- "$p/cwd" 2>/dev/null
-    tr '\0' '\n' < "$p/cmdline" 2>/dev/null | grep '^/' || true
-    awk '$6 ~ /^\// { print $6 }' "$p/maps" 2>/dev/null || true
-    # open files too: a /tmp or worktree entry a process holds open is in use whatever its age
-    find "$p/fd" -mindepth 1 -maxdepth 1 -printf '%l\n' 2>/dev/null | grep '^/' || true
-  done | sort -u > "$IN_USE_FILE"
+  IN_USE_BROKEN=0
+  if ! python3 -I - >"$IN_USE_FILE" 2>/dev/null <<'PY'
+import os, sys
+
+uid = os.getuid()
+seen = set()
+for pid in os.listdir('/proc'):
+    if not pid.isdigit():
+        continue
+    base = '/proc/' + pid
+    try:
+        if os.stat(base).st_uid != uid:
+            continue
+    except OSError:
+        continue
+    try:
+        seen.add(os.fsencode(os.readlink(base + '/cwd')))
+    except OSError:
+        pass
+    try:
+        with open(base + '/cmdline', 'rb') as handle:
+            seen.update(a for a in handle.read().split(b'\0') if a.startswith(b'/'))
+    except OSError:
+        pass
+    try:
+        with open(base + '/maps', 'rb') as handle:
+            for line in handle:
+                fields = line.rstrip(b'\n').split(None, 5)
+                if len(fields) == 6 and fields[5].startswith(b'/'):
+                    seen.add(fields[5])
+    except OSError:
+        pass
+    try:
+        for fd in os.listdir(base + '/fd'):
+            try:
+                target = os.fsencode(os.readlink(base + '/fd/' + fd))
+            except OSError:
+                continue
+            if target.startswith(b'/'):
+                seen.add(target)
+    except OSError:
+        pass
+# a listening server's fd reads as socket:[inode]; its path is only here
+with open('/proc/net/unix', 'rb') as handle:
+    for line in handle:
+        fields = line.rstrip(b'\n').split(None, 7)
+        if len(fields) == 8 and fields[7].startswith(b'/'):
+            seen.add(fields[7])
+sys.stdout.buffer.write(b''.join(p + b'\n' for p in sorted(seen)))
+PY
+  then
+    IN_USE_BROKEN=1
+    say "cannot read the process list; treating everything as in use"
+  fi
+}
+in_use_refresh() {
+  [ -n "$IN_USE_FILE" ] && rm -f -- "$IN_USE_FILE"
+  IN_USE_FILE=""
+  in_use_paths
 }
 entry_in_use() { # entry_in_use <path>: true when a live process of this uid uses anything under it
   in_use_paths
+  [ "$IN_USE_BROKEN" = 0 ] || return 0
   local p
   # /proc reports resolved paths (cwd, maps), argv may carry either form: check both.
   for p in "$1" "$(readlink -f -- "$1" 2>/dev/null || echo "$1")"; do
@@ -439,13 +528,11 @@ report_external_sizes() {
 # is kept) are removed outright: each is recreatable.
 
 OFFLOAD_ROOT="${DISK_JANITOR_OFFLOAD_ROOT:-/srv/scratch/kikin-offload}"
-WORKTREE_OFFLOAD_ROOT="${DISK_JANITOR_WORKTREE_OFFLOAD_ROOT:-/srv/scratch/worktrees}"
 TMP_ROOT="${DISK_JANITOR_TMP_ROOT:-/tmp}"
 WORKTREE_ROOT="${DISK_JANITOR_WORKTREE_ROOT:-$HOME/worktrees}"
 read -r -a JANITOR_REPOS <<<"${DISK_JANITOR_REPOS:-$HOME/DotCortex}"
 TMP_MAX_AGE_DAYS=7
-WORKTREE_RETIRE_IDLE_HOURS=24
-WORKTREE_OFFLOAD_IDLE_HOURS=72
+WORKTREE_IDLE_HOURS=24
 GUIX_KEEP_DAYS=30
 OFFLOAD_SPARE_BYTES=$((1024 * 1024 * 1024))
 # /tmp entries that belong to live session plumbing, whatever their age.
@@ -503,29 +590,128 @@ manifest_row() { # manifest_row <root> <item> <src> <dst> <bytes> <files> <verif
   printf '| %s | %s | `%s` | `%s` | %s | %s | %s |\n' "$(date +%Y-%m-%d)" "$2" "$3" "$4" "$5" "$6" "$7" >>"$manifest"
 }
 
-# offload_move <target> <src> <dest-dir> <manifest-root> <item>: copy, verify by checksum, then remove the
-# original. Sets OFFLOAD_DST on success (no command substitution: the counters must stay in this shell).
-# The original stays whenever the copy cannot be proven equal.
-OFFLOAD_DST=""
+# Why a tree could not be removed completely (printed), or status 1 when nothing stands in the way.
+removal_blocker() {
+  local real
+  real="$(canonical "$1")"
+  if P="$real" awk '{ m = $5; gsub(/\\040/, " ", m); if (m == ENVIRON["P"] || index(m, ENVIRON["P"] "/") == 1) found = 1 }
+                    END { exit !found }' /proc/self/mountinfo; then
+    echo "something is mounted inside it"; return 0
+  fi
+  if [ -d "$1" ] && [ ! -L "$1" ] && [ -n "$(find "$1" -xdev -type d ! -uid "$(id -u)" -print -quit 2>/dev/null)" ]; then
+    echo "it holds a folder owned by another user"; return 0
+  fi
+  return 1
+}
+
+# Read-only folders stop rm from unlinking their files. Open our own, then remove. Status 1
+# when anything is left.
+open_folders() {
+  [ -d "$1" ] && [ ! -L "$1" ] || return 0
+  find "$1" -xdev -type d ! -perm -u+rwx -exec chmod u+rwx -- {} \; 2>/dev/null || true
+}
+remove_tree() {
+  open_folders "$1"
+  rm -rf -- "$1" 2>/dev/null || true
+  [ ! -e "$1" ] && [ ! -L "$1" ]
+}
+
+# offload_move <target> <src> <dest-dir> <manifest-root> <item>: copy, verify by checksum, then
+# remove the original. Call it in this shell, never in a command substitution: it keeps the
+# counters. The original is not touched until the copy is proven equal; a copy that cannot be
+# proven equal is removed again.
+drop_copy() { # drop_copy <dst> <src> <reason>
+  if remove_tree "$1"; then
+    say "  $3; half copy removed, original kept: $2"
+  else
+    say "  $3; original kept: $2 (the half copy at $1 could not be removed)"
+  fi
+  FAILURES=$(( FAILURES + 1 ))
+}
 offload_move() {
-  local target="$1" src="$2" destdir="$3" mroot="$4" item="$5" dst bytes files diffs a b
+  local target="$1" src="$2" destdir="$3" mroot="$4" item="$5" dst bytes files diffs err why a b
+  if why="$(removal_blocker "$src")"; then say "  not moved ($why), original kept: $src"; FAILURES=$(( FAILURES + 1 )); return 1; fi
   bytes="$(path_bytes "$src")"
   dst="$destdir/$(basename -- "$src")"
-  [ -e "$dst" ] && dst="$dst.$(date +%Y%m%d%H%M%S)"
+  if [ -e "$dst" ] || [ -L "$dst" ]; then dst="$dst.$(date +%Y%m%d%H%M%S).$$"; fi
+  if [ -e "$dst" ] || [ -L "$dst" ]; then say "  destination exists, original kept: $src"; FAILURES=$(( FAILURES + 1 )); return 1; fi
   mkdir -p -- "$destdir" || return 1
   if [ -d "$src" ] && [ ! -L "$src" ]; then a="$src/"; b="$dst/"; else a="$src"; b="$dst"; fi
   files="$(find "$src" -xdev 2>/dev/null | wc -l)"
-  rsync -aHAX -- "$a" "$b" >/dev/null 2>&1 || { say "  copy failed, original kept: $src"; FAILURES=$(( FAILURES + 1 )); return 1; }
-  diffs="$(rsync -aHAX --checksum --dry-run --itemize-changes -- "$a" "$b" 2>/dev/null | wc -l)" || diffs=x
-  if [ "$diffs" != 0 ]; then
-    say "  copy differs from the original ($diffs differences), original kept: $src"
+  if ! err="$(rsync -aHAX -- "$a" "$b" 2>&1 >/dev/null)"; then
+    drop_copy "$dst" "$src" "copy failed (${err%%$'\n'*})"; return 1
+  fi
+  if ! diffs="$(rsync -aHAX --checksum --dry-run --itemize-changes -- "$a" "$b" 2>/dev/null)"; then
+    drop_copy "$dst" "$src" "the copy could not be verified"; return 1
+  fi
+  if [ -n "$diffs" ]; then
+    drop_copy "$dst" "$src" "the copy differs from the original (${diffs%%$'\n'*})"; return 1
+  fi
+  if ! remove_tree "$src"; then
+    # part of the original may already be gone: the verified copy is now the whole one
+    manifest_row "$mroot" "$item" "$src" "$dst" "$bytes" "$files" "copy verified; original only partly removed (disk-janitor $target)"
+    log_action "$target" "$src" 0 "copy verified at $dst; original only partly removed"
+    say "  copy verified at $dst but the original could not be removed completely: $src"
     FAILURES=$(( FAILURES + 1 )); return 1
   fi
-  rm -rf -- "$src" || { say "  verified copy at $dst but the original could not be removed: $src"; FAILURES=$(( FAILURES + 1 )); return 1; }
   manifest_row "$mroot" "$item" "$src" "$dst" "$bytes" "$files" "rsync -aHAX --checksum dry-run: 0 differences (disk-janitor $target)"
   log_action "$target" "$src" "$bytes" "moved to $dst after a checksum-verified copy"
   TOTAL_FREED=$(( TOTAL_FREED + bytes )); ACTIONS=$(( ACTIONS + 1 ))
-  OFFLOAD_DST="$dst"
+}
+
+# Name prefixes that only test suites create. Each must be followed by exactly the random suffix
+# of Python's mkdtemp (8 of a-z0-9_); the one shell suite's mktemp XXXXXX has its own rule.
+TEST_LEFTOVER_PREFIXES=(
+  aura-wrapper-test- bunta-ops-att- bunta-ops-test- bunta-replay. disk-janitor-test-
+  ductor-busy-test- ductor-e2e- ductor-e2e-env- ductor-restart-test- harness-guards-
+  mc-sandbox-acl- nano-isolation-module- opencode-watchdog- termux-voice-queue-
+  voice-adapter-test- wake-reconcile- worker-lane-safeguards-
+)
+TEST_LEFTOVER_MAX_AGE_SECONDS=$DAY_SECONDS
+is_test_leftover_name() {
+  local p rest
+  for p in "${TEST_LEFTOVER_PREFIXES[@]}"; do
+    [[ $1 == "$p"* ]] || continue
+    rest="${1#"$p"}"
+    if [[ $rest =~ ^[a-z0-9_]{8}$ ]]; then LEFTOVER_PREFIX="$p"; return 0; fi
+  done
+  if [[ $1 =~ ^voice-gate-test-[A-Za-z0-9]{6}$ ]]; then LEFTOVER_PREFIX=voice-gate-test-; return 0; fi
+  return 1
+}
+declare -A TEST_PICKED=()
+run_tmp_tests() {
+  local target="tmp-tests" entry name bytes sum=0 count=0 prefix
+  local -A per_prefix=()
+  [ -d "$TMP_ROOT" ] || { say "target $target: 0 bytes (no $TMP_ROOT)"; return 0; }
+  in_use_refresh
+  while IFS= read -r -d '' entry; do
+    name="${entry##*/}"
+    is_test_leftover_name "$name" || continue
+    [ -d "$entry" ] && [ ! -L "$entry" ] || continue
+    path_owned_by_current_uid "$entry" || continue
+    if [ -e "$entry/$WORKTREE_KEEP_MARKER" ] || on_keep_list "$entry"; then say "  held by $WORKTREE_KEEP_MARKER or the keep list (kept): $entry"; continue; fi
+    if path_is_git_worktree "$entry"; then say "  is a git checkout (kept): $entry"; continue; fi
+    [ "$(entry_age_seconds "$entry")" -gt "$TEST_LEFTOVER_MAX_AGE_SECONDS" ] || continue
+    if entry_in_use "$entry"; then say "  in use by a live process (kept): $entry"; continue; fi
+    if removal_blocker "$entry" >/dev/null; then say "  $(removal_blocker "$entry") (kept): $entry"; continue; fi
+    bytes="$(path_bytes "$entry")"
+    prefix="$LEFTOVER_PREFIX"
+    if [ "$MODE" = apply ]; then
+      if ! remove_tree "$entry"; then say "  could not be removed completely: $entry"; FAILURES=$(( FAILURES + 1 )); continue; fi
+      log_action "$target" "$entry" "$bytes" "test leftover untouched for a day, no process inside"
+    else
+      TEST_PICKED["$entry"]=1
+    fi
+    per_prefix["$prefix"]=$(( ${per_prefix["$prefix"]:-0} + 1 ))
+    sum=$(( sum + bytes )); count=$(( count + 1 ))
+  done < <(find "$TMP_ROOT" -mindepth 1 -maxdepth 1 -print0 2>/dev/null | sort -z)
+  for prefix in "${!per_prefix[@]}"; do say "  ${per_prefix[$prefix]} folder(s) named $prefix*"; done
+  TOTAL_FREED=$(( TOTAL_FREED + sum )); ACTIONS=$(( ACTIONS + count ))
+  if [ "$MODE" = apply ]; then
+    say "target $target: freed $sum bytes by removing $count test folder(s) under $TMP_ROOT"
+  else
+    say "target $target: would free $sum bytes in $count test folder(s) under $TMP_ROOT"
+  fi
 }
 
 tmp_keep() {
@@ -546,6 +732,7 @@ run_tmp_offload() {
   destdir="$OFFLOAD_ROOT/tmp-sweep-$(date +%Y%m%d)"
   local -a picked=()
   while IFS= read -r -d '' entry; do
+    [ -z "${TEST_PICKED["$entry"]:-}" ] || continue
     tmp_keep "$entry" && continue
     if [ -e "$entry/$WORKTREE_KEEP_MARKER" ] || on_keep_list "$entry"; then say "  held by $WORKTREE_KEEP_MARKER or the keep list (kept): $entry"; continue; fi
     path_owned_by_current_uid "$entry" || continue
@@ -610,19 +797,63 @@ run_tmp_durability() {
   fi
 }
 
-# Newest activity inside a worktree, its private git dir included (index, HEAD, logs).
-worktree_idle_for() { # worktree_idle_for <path> <gitdir> <hours>
-  local stamp rc=0
-  stamp="$(mktemp)"
-  touch -d "@$(( $(date +%s) - $3 * 3600 ))" -- "$stamp"
-  if [ -n "$(find "$1" "$2" -xdev -newer "$stamp" -print -quit 2>/dev/null)" ]; then rc=1; fi
-  rm -f -- "$stamp"
-  return "$rc"
+# Who last really used a worktree: the newest of its files (not folders, not .git), its last
+# HEAD reflog entry and its HEAD commit. Sets USE_AT (epoch) and USE_WHAT. Status 1 when some
+# file cannot be read, so that an unreadable tree is never taken for an idle one.
+USE_AT=0
+USE_WHAT=""
+worktree_last_use() { # worktree_last_use <path> <gitdir>
+  local newest at
+  USE_AT=0; USE_WHAT="nothing"
+  newest="$(find "$1" -xdev -path "$1/.git" -prune -o ! -type d -printf '%T@\t%P\n' 2>/dev/null |
+    awk -F'\t' 'NR == 1 || $1 + 0 > m { m = $1 + 0; f = $2 } END { if (NR) printf "%d\t%s", m, f }')" || return 1
+  if [ -n "$newest" ]; then USE_AT="${newest%%$'\t'*}"; USE_WHAT="file ${newest#*$'\t'} changed"; fi
+  at="$(awk -F'\t' 'END { if (NR) { n = split($1, a, " "); print a[n - 1] } }' "$2/logs/HEAD" 2>/dev/null)" || at=""
+  if [ -n "$at" ] && [ "$at" -gt "$USE_AT" ]; then USE_AT="$at"; USE_WHAT="HEAD moved (commit, checkout or reset)"; fi
+  at="$(git -C "$1" log -1 --format=%ct HEAD 2>/dev/null)" || at=""
+  if [ -n "$at" ] && [ "$at" -gt "$USE_AT" ]; then USE_AT="$at"; USE_WHAT="HEAD commit made"; fi
+  return 0
+}
+age_text() { # age_text <epoch>
+  local h=$(( ($(date +%s) - $1) / 3600 ))
+  [ "$h" -ge 0 ] || h=0
+  if [ "$h" -lt 48 ]; then echo "${h}h ago"; else echo "$(( h / 24 ))d ago"; fi
+}
+
+# Open PromptGolf builders: one "repo<TAB>branch" key per worktree not yet retired there.
+BUILDER_MAP="${DISK_JANITOR_WORKTREE_MAP:-$HOME/HelmCortex/ROOTS/PromptGolf/registry/worktree-map.json}"
+declare -A BUILDERS=()
+BUILDERS_ERROR=""
+load_builders() {
+  local out repo branch hole
+  BUILDERS=(); BUILDERS_ERROR=""
+  if ! out="$(timeout 60 python3 -I - "$BUILDER_MAP" 2>/dev/null <<'PY'
+import json, sys
+
+with open(sys.argv[1], encoding='utf-8') as handle:
+    for entry in json.load(handle)['entries']:
+        print(entry['repo'], entry['branch'], entry['hole'], sep='\t')
+PY
+  )"; then
+    BUILDERS_ERROR="cannot read the PromptGolf builder map $BUILDER_MAP"
+    return 0
+  fi
+  while IFS=$'\t' read -r repo branch hole; do
+    if [ -n "$repo" ]; then BUILDERS["$repo"$'\t'"$branch"]="$hole"; fi
+  done <<<"$out"
+}
+
+git_operation_in_progress() { # git_operation_in_progress <gitdir>
+  local f
+  for f in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG; do
+    [ -e "$1/$f" ] && return 0
+  done
+  return 1
 }
 
 # Landing reminders (Telegram 14187): MailCortex is where consorts are reminded to land their
 # worktrees. The daily routine run mails each lane, once, the unlanded or uncommitted worktrees it
-# has left idle for a day, before the 72-hour move to the scratch disk.
+# has left idle for a day.
 declare -A REMIND=()
 lane_address() { # lane_address <branch> <dir-name>: the seat that owns a worktree, by branch prefix, else dir prefix
   local key="${1%%/*}"
@@ -638,8 +869,8 @@ send_reminders() {
   local mc="${DISK_JANITOR_MAILCORTEX_BIN:-mailcortex}" to
   command -v "$mc" >/dev/null 2>&1 || return 0
   for to in "${!REMIND[@]}"; do
-    printf 'Automated worktree report. The following idle trees contain changes or unmerged commits. Configured offload root: %s. This report grants no permission to merge, move or delete them.\n\n%s' \
-      "$WORKTREE_OFFLOAD_ROOT" "${REMIND[$to]}" |
+    printf 'Automated worktree report. The following idle trees contain changes or unmerged commits. This report grants no permission to merge, move or delete them.\n\n%s' \
+      "${REMIND[$to]}" |
       "$mc" send --from "${DISK_JANITOR_DURABILITY_FROM:-mailcortex@kikin.helm}" --to "$to" \
         --subject "[disk-janitor] idle worktree report" --body-file /dev/stdin >/dev/null 2>&1 ||
       say "  reminder to $to failed"
@@ -647,67 +878,112 @@ send_reminders() {
 }
 
 run_worktrees() {
-  local repo wt gitdir head dirty master_ref name dst retire=0 moved=0 sum=0 why canon_root
+  local repo repo_name wt gitdir head master_ref name branch canon_root status dirty ahead bytes why hole idle
+  local retire=0 retire_bytes=0 kept=0 kept_bytes=0 held=0 held_bytes=0 builder_only
+  local -a reasons
   [ -d "$WORKTREE_ROOT" ] || { say "target worktrees: none (no $WORKTREE_ROOT)"; return 0; }
   canon_root="$(canonical "$WORKTREE_ROOT")"
+  load_builders
+  in_use_refresh
   for repo in "${JANITOR_REPOS[@]}"; do
     [ -d "$repo" ] || continue
-    master_ref="$(git -C "$repo" rev-parse --verify -q refs/heads/master 2>/dev/null)" || { say "  $repo has no master; skipped"; continue; }
+    repo_name="$(basename -- "$(canonical "$repo")")"
+    master_ref="$(git -C "$repo" rev-parse --verify -q refs/heads/master 2>/dev/null)" || { say "  $repo has no master; its worktrees are kept"; continue; }
     while IFS= read -r wt; do
-      case "$(canonical "$wt")" in "$canon_root"/*) ;; *) continue ;; esac
+      reasons=(); builder_only=0; idle=0; dirty=0; ahead=0; branch=""; gitdir=""; USE_AT=0
       name="$(basename -- "$wt")"
-      if [ -e "$wt/$WORKTREE_KEEP_MARKER" ] || on_keep_list "$wt"; then say "  held by $WORKTREE_KEEP_MARKER or the keep list (kept): $wt"; continue; fi
-      gitdir="$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null)" || { say "  unreadable worktree (kept): $wt"; continue; }
-      [ -e "$gitdir/locked" ] && { say "  locked (kept): $wt"; continue; }
-      if entry_in_use "$wt"; then say "  in use by a live process (kept): $wt"; continue; fi
-      # Idleness is read before any git status: status may refresh the index and make the tree look fresh.
-      worktree_idle_for "$wt" "$gitdir" "$WORKTREE_RETIRE_IDLE_HOURS" || continue
-      head="$(git -C "$wt" rev-parse HEAD 2>/dev/null)" || continue
-      dirty="$(git --no-optional-locks -C "$wt" status --porcelain 2>/dev/null | wc -l)"
-      if git -C "$repo" merge-base --is-ancestor "$head" "$master_ref" 2>/dev/null && [ "$dirty" -eq 0 ]; then
+      if [ ! -d "$wt" ]; then
+        say "  keep $wt: its folder is missing (git worktree prune clears the record)"; kept=$(( kept + 1 )); continue
+      fi
+      case "$(canonical "$wt")" in
+        "$canon_root"/*) ;;
+        *) say "  keep $wt: outside $WORKTREE_ROOT, not managed by the janitor"; kept=$(( kept + 1 )); continue ;;
+      esac
+      if [ -e "$wt/$WORKTREE_KEEP_MARKER" ] || on_keep_list "$wt"; then reasons+=("held by $WORKTREE_KEEP_MARKER or the keep list"); fi
+      if ! gitdir="$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null)" || ! head="$(git -C "$wt" rev-parse --verify -q HEAD 2>/dev/null)"; then
+        reasons+=("unreadable worktree")
+      else
+        [ ! -e "$gitdir/locked" ] || reasons+=("locked")
+        git_operation_in_progress "$gitdir" && reasons+=("git operation in progress")
+        if status="$(git --no-optional-locks -C "$wt" status --porcelain --untracked-files=normal --ignore-submodules=none 2>/dev/null)"; then
+          if [ -n "$status" ]; then dirty="$(printf '%s\n' "$status" | wc -l)"; reasons+=("$dirty uncommitted path(s)"); fi
+        else
+          reasons+=("git status failed")
+        fi
+        if ! git -C "$repo" merge-base --is-ancestor "$head" "$master_ref" 2>/dev/null; then
+          ahead="$(git -C "$repo" rev-list --count "$master_ref..$head" 2>/dev/null || echo '?')"
+          reasons+=("$ahead commit(s) not on master")
+        fi
+        branch="$(git -C "$wt" symbolic-ref -q --short HEAD 2>/dev/null)" || branch=""
+        if [ -n "$BUILDERS_ERROR" ]; then
+          reasons+=("$BUILDERS_ERROR")
+        else
+          hole="${BUILDERS["$repo_name"$'\t'"$branch"]:-}"
+          if [ -n "$hole" ]; then
+            [ "${#reasons[@]}" -ne 0 ] || builder_only=1
+            reasons+=("open PromptGolf builder (hole $hole)")
+          fi
+        fi
+      fi
+      if entry_in_use "$wt"; then
+        if [ "$IN_USE_BROKEN" = 0 ]; then reasons+=("a live process is inside it"); else reasons+=("cannot read the process list"); fi
+        builder_only=0
+      fi
+      if [ -n "$gitdir" ] && worktree_last_use "$wt" "$gitdir"; then
+        if [ $(( $(date +%s) - USE_AT )) -gt $(( WORKTREE_IDLE_HOURS * 3600 )) ]; then
+          idle=1
+        else
+          reasons+=("used $(age_text "$USE_AT"): $USE_WHAT"); builder_only=0
+        fi
+      else
+        reasons+=("cannot read every file in it"); builder_only=0
+      fi
+      if [ "${#reasons[@]}" -eq 0 ] && why="$(removal_blocker "$wt")"; then reasons+=("$why"); fi
+      bytes="$(path_bytes "$wt")"
+
+      if [ "${#reasons[@]}" -eq 0 ]; then
+        why="all commits on master, nothing uncommitted, no builder, no process, last used $(age_text "$USE_AT")"
         if [ "$MODE" != apply ]; then
-          say "  would retire (all commits on master, nothing uncommitted, idle ${WORKTREE_RETIRE_IDLE_HOURS}h+; branch kept): $wt"
-          sum=$(( sum + $(path_bytes "$wt") )); retire=$(( retire + 1 )); continue
+          say "  would retire $wt ($bytes bytes): $why; branch kept"
+          retire=$(( retire + 1 )); retire_bytes=$(( retire_bytes + bytes )); continue
         fi
-        local bytes; bytes="$(path_bytes "$wt")"
-        if git -C "$repo" worktree remove -- "$wt" >/dev/null 2>&1; then
-          log_action worktree-retire "$wt" "$bytes" "HEAD $head on master, clean, idle; branch kept"
-          TOTAL_FREED=$(( TOTAL_FREED + bytes )); ACTIONS=$(( ACTIONS + 1 )); retire=$(( retire + 1 ))
+        # look again just before removing: the run may have taken minutes
+        in_use_refresh
+        if entry_in_use "$wt" || [ -n "$(git --no-optional-locks -C "$wt" status --porcelain --untracked-files=normal 2>/dev/null || echo failed)" ]; then
+          reasons+=("came into use during this run")
         else
-          say "  git worktree remove refused (kept): $wt"; FAILURES=$(( FAILURES + 1 ))
+          # git deletes its record of the tree even when a read-only folder stops the removal
+          open_folders "$wt"
+          if git -C "$repo" worktree remove -- "$wt" >/dev/null 2>&1; then
+            log_action worktree-retire "$wt" "$bytes" "HEAD $head on master, clean, idle; branch kept"
+            say "  retired $wt ($bytes bytes): $why; branch kept"
+            retire=$(( retire + 1 )); retire_bytes=$(( retire_bytes + bytes )); continue
+          fi
+          reasons+=("git worktree remove refused"); FAILURES=$(( FAILURES + 1 ))
         fi
-        continue
       fi
-      local lane ahead
-      lane="$(lane_address "$(git -C "$wt" branch --show-current 2>/dev/null)" "$name")"
-      ahead="$(git -C "$repo" rev-list --count "$master_ref..$head" 2>/dev/null || echo '?')"
-      REMIND[$lane]+="- $wt: $ahead commit(s) not on master, $dirty uncommitted path(s)"$'\n'
-      worktree_idle_for "$wt" "$gitdir" "$WORKTREE_OFFLOAD_IDLE_HOURS" || continue
-      local bytes2 st0 st1; bytes2="$(path_bytes "$wt")"
-      if [ "$MODE" != apply ]; then
-        say "  would move to $WORKTREE_OFFLOAD_ROOT (unlanded or uncommitted work, idle ${WORKTREE_OFFLOAD_IDLE_HOURS}h+): $wt"
-        sum=$(( sum + bytes2 )); moved=$(( moved + 1 )); continue
-      fi
-      if ! why="$(offload_ready "$WORKTREE_OFFLOAD_ROOT" "$bytes2")"; then say "  skipped $wt ($why)"; continue; fi
-      st0="$(git --no-optional-locks -C "$wt" status --porcelain 2>/dev/null | md5sum)"
-      if offload_move worktree-offload "$wt" "$WORKTREE_OFFLOAD_ROOT" "$OFFLOAD_ROOT" "B:$name"; then
-        dst="$OFFLOAD_DST"
-        git -C "$repo" worktree repair -- "$dst" >/dev/null 2>&1 || true
-        st1="$(git --no-optional-locks -C "$dst" status --porcelain 2>/dev/null | md5sum)"
-        if [ "$(git -C "$dst" rev-parse HEAD 2>/dev/null)" = "$head" ] && [ "$st0" = "$st1" ]; then
-          moved=$(( moved + 1 ))
-        else
-          say "  moved $wt to $dst but HEAD or status differ after repair; check it by hand"; FAILURES=$(( FAILURES + 1 ))
-        fi
+
+      say "  keep $wt ($bytes bytes): $(printf '%s; ' "${reasons[@]}" | sed 's/; $//')"
+      kept=$(( kept + 1 )); kept_bytes=$(( kept_bytes + bytes ))
+      if [ "$builder_only" = 1 ] && [ "$idle" = 1 ]; then held=$(( held + 1 )); held_bytes=$(( held_bytes + bytes )); fi
+      # landing reminder: idle work that nobody is in and nobody holds
+      if [ "$idle" = 1 ] && { [ "$dirty" -gt 0 ] || [ "$ahead" != 0 ]; } && [ ! -e "$gitdir/locked" ] &&
+         [ ! -e "$wt/$WORKTREE_KEEP_MARKER" ] && ! on_keep_list "$wt" && ! entry_in_use "$wt"; then
+        local lane
+        lane="$(lane_address "$branch" "$name")"
+        REMIND[$lane]+="- $wt: $ahead commit(s) not on master, $dirty uncommitted path(s)"$'\n'
       fi
     done < <(git -C "$repo" worktree list --porcelain 2>/dev/null | awk '/^worktree /{ sub(/^worktree /, ""); print }' | tail -n +2)
   done
   if [ "$MODE" = apply ]; then
-    say "target worktrees: retired $retire, moved $moved to $WORKTREE_OFFLOAD_ROOT"
+    say "target worktrees: retired $retire tree(s) ($retire_bytes bytes), keeping $kept ($kept_bytes bytes)"
   else
-    say "target worktrees: would retire $retire and move $moved ($sum bytes)"
-    TOTAL_FREED=$(( TOTAL_FREED + sum )); ACTIONS=$(( ACTIONS + retire + moved ))
+    say "target worktrees: would free $retire_bytes bytes by retiring $retire tree(s), keeping $kept ($kept_bytes bytes)"
   fi
+  if [ "$held" -gt 0 ]; then
+    say "  a further $held_bytes bytes in $held tree(s) could be freed: clean, landed and idle, held only by an open PromptGolf builder (retire the builder in PromptGolf to release it)"
+  fi
+  TOTAL_FREED=$(( TOTAL_FREED + retire_bytes )); ACTIONS=$(( ACTIONS + retire ))
 }
 
 run_guix_generations() {
@@ -827,6 +1103,7 @@ main() {
       npm-cache) run_npm_cache ;;
       npx-cache) sweep_dir "$t" "$HOME/.npm/_npx" "$NPX_MAX_AGE_DAYS" 0 ;;
       user-cache) sweep_dir "$t" "$HOME/.cache" "$CACHE_MAX_AGE_DAYS" 1 ;;
+      tmp-tests) run_tmp_tests ;;
       tmp-offload) run_tmp_offload ;;
       tmp-durability) run_tmp_durability ;;
       worktrees) run_worktrees; send_reminders ;;
@@ -969,8 +1246,12 @@ side-effect-free.
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
+import signal
+import socket
 from pathlib import Path
 import subprocess
 import tempfile
@@ -996,8 +1277,10 @@ def write_df(path: Path, avail_kb: int) -> None:
 
 class DiskJanitorTests(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = tempfile.TemporaryDirectory(prefix="disk-janitor-test-")
         self.root = Path(self._tmp.name)
+        self.builder_map = self.root / "worktree-map.json"
+        self.write_builders()
         self.home = self.root / "home"
         (self.home / ".npm" / "_npx").mkdir(parents=True)
         (self.home / ".cache").mkdir(parents=True)
@@ -1038,12 +1321,20 @@ class DiskJanitorTests(unittest.TestCase):
         self.tmproot.mkdir()
         self.offload = self.root / "offload"
         self.offload.mkdir()
-        self.offload_wt = self.root / "offload-worktrees"
-        self.offload_wt.mkdir()
         self.df = self.root / "df.txt"
 
     def tearDown(self) -> None:
+        # read-only and unreadable fixtures would otherwise survive the cleanup
+        for dirpath, dirnames, _ in os.walk(self.root):
+            for name in dirnames:
+                path = os.path.join(dirpath, name)
+                if not os.path.islink(path):
+                    os.chmod(path, 0o700)
         self._tmp.cleanup()
+
+    def write_builders(self, *entries: tuple[str, str, str]) -> None:
+        self.builder_map.write_text(json.dumps(
+            {"entries": [{"repo": r, "branch": b, "hole": h} for r, b, h in entries]}), encoding="utf-8")
 
     def env(self, avail_kb: int = BELOW_THRESHOLD_AVAIL_KB) -> dict[str, str]:
         write_df(self.df, avail_kb)
@@ -1059,7 +1350,8 @@ class DiskJanitorTests(unittest.TestCase):
                 # the routine targets never see the real /tmp, worktrees, podman or scratch disk
                 "DISK_JANITOR_TMP_ROOT": str(self.tmproot),
                 "DISK_JANITOR_OFFLOAD_ROOT": str(self.offload),
-                "DISK_JANITOR_WORKTREE_OFFLOAD_ROOT": str(self.offload_wt),
+                # never the live PromptGolf registry
+                "DISK_JANITOR_WORKTREE_MAP": str(self.builder_map),
                 "DISK_JANITOR_WORKTREE_ROOT": str(self.home / "worktrees"),
                 "DISK_JANITOR_REPOS": str(self.home / "repo"),
                 "DISK_JANITOR_PODMAN_BIN": str(self.bin / "podman"),
@@ -1226,13 +1518,13 @@ class DiskJanitorTests(unittest.TestCase):
         fake.write_text("#!/bin/sh\nsleep 60\n")
         fake.chmod(0o755)
         # an install-type verb is what blocks the clean (its argv reads "pnpm install")
-        proc = subprocess.Popen(["/bin/sh", str(fake), "install"])
+        proc = subprocess.Popen(["/bin/sh", str(fake), "install"], start_new_session=True)
         try:
             env = self.env()
             env["DISK_JANITOR_PGREP"] = shutil.which("pgrep")
             result = subprocess.run([str(CLEANER), "--report"], env=env, text=True, capture_output=True)
         finally:
-            proc.kill()
+            os.killpg(proc.pid, signal.SIGKILL)   # its own group: the shell and its sleep
             proc.wait()
         self.assertIn("target npm-cache: skipped (an npm, npx or pnpm process", result.stdout)
         self.assertTrue(made["cacache"].exists())
@@ -1349,10 +1641,12 @@ class DiskJanitorTests(unittest.TestCase):
                 os.utime(os.path.join(dirpath, name), (stamp, stamp), follow_symlinks=False)
         os.utime(path, (stamp, stamp))
 
-    def git(self, cwd: Path, *args: str) -> str:
+    def git(self, cwd: Path, *args: str, age_days: float = 10) -> str:
         env = os.environ.copy()
+        stamp = "@%d +0000" % (time.time() - age_days * DAY)
         env.update({"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
-                    "GIT_COMMITTER_EMAIL": "t@t", "HOME": str(self.home)})
+                    "GIT_COMMITTER_EMAIL": "t@t", "HOME": str(self.home),
+                    "GIT_AUTHOR_DATE": stamp, "GIT_COMMITTER_DATE": stamp})
         return subprocess.run(["git", "-C", str(cwd), *args], env=env, text=True,
                               capture_output=True, check=True).stdout.strip()
 
@@ -1477,37 +1771,30 @@ class DiskJanitorTests(unittest.TestCase):
         self.assertIn("frees nothing", result.stderr)
         self.assertEqual(list(self.offload.iterdir()), [])
 
-    def test_worktrees_retire_merged_clean_move_unlanded_and_keep_the_rest(self) -> None:
+    def test_worktrees_retire_merged_clean_and_never_touch_work(self) -> None:
         repo = self.make_repo()
         merged = self.add_worktree(repo, "merged-clean")
         unlanded = self.add_worktree(repo, "unlanded")
         (unlanded / "u.txt").write_text("u\n")
         self.git(unlanded, "add", "u.txt")
         self.git(unlanded, "commit", "-q", "-m", "unlanded work")
-        unlanded_head = self.git(unlanded, "rev-parse", "HEAD")
-        dirty_young = self.add_worktree(repo, "dirty-young")
-        (dirty_young / "a.txt").write_text("changed\n")
+        dirty = self.add_worktree(repo, "merged-dirty")
+        (dirty / "a.txt").write_text("precious\n")
         marked = self.add_worktree(repo, "marked")
         (marked / ".janitor-keep").write_text("")
-        for wt in (merged, marked):
-            self.age_worktree(repo, wt, 2)
-        self.age_worktree(repo, unlanded, 4)
+        for wt in (merged, unlanded, dirty, marked):
+            self.age_worktree(repo, wt, 30)
         result = self.run_cleaner("--report")
-        self.assertIn("would retire", result.stdout)
+        self.assertIn("would retire %s" % merged, result.stdout)
         self.assertTrue(merged.exists(), "report mode must change nothing")
         result = self.run_cleaner("--apply", "--skip", "tmp-offload", "--skip", "guix-generations")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(merged.exists())
         self.assertEqual(self.git(repo, "branch", "--list", "b/merged-clean"), "b/merged-clean")
-        self.assertFalse(unlanded.exists())
-        dst = self.offload_wt / "unlanded"
-        self.assertEqual(self.git(dst, "rev-parse", "HEAD"), unlanded_head)
-        self.assertIn(str(dst.resolve()), self.git(repo, "worktree", "list"))
-        self.assertEqual((dst / "u.txt").read_text(), "u\n")
-        self.assertIn("B:unlanded", (self.offload / "MANIFEST.md").read_text())
-        self.assertTrue(dirty_young.exists())
-        self.assertEqual((dirty_young / "a.txt").read_text(), "changed\n")
+        self.assertEqual((unlanded / "u.txt").read_text(), "u\n")
+        self.assertEqual((dirty / "a.txt").read_text(), "precious\n")
         self.assertTrue(marked.exists())
+        self.assertFalse((self.offload / "MANIFEST.md").exists(), "work is never moved")
 
     def test_daily_run_reminds_each_lane_to_land_its_idle_worktrees(self) -> None:
         repo = self.make_repo()
@@ -1535,14 +1822,258 @@ class DiskJanitorTests(unittest.TestCase):
         self.assertIn("nano-idle: 1 commit(s) not on master", sent)
         self.assertTrue(wt.exists(), "a 2-day-idle unlanded tree is reminded, not moved")
 
-    def test_a_merged_tree_with_uncommitted_work_is_moved_not_removed(self) -> None:
+    # --- what counts as use of a worktree (R-0422) ----------------------------
+
+    WORKTREES_ONLY = ("--apply", "--skip", "tmp-tests", "--skip", "tmp-offload",
+                      "--skip", "tmp-durability", "--skip", "guix-generations")
+
+    def lines_about(self, out: str, path: Path) -> list[str]:
+        return [line for line in out.splitlines()
+                if re.match(r"\s*(keep|would retire|retired) %s[ (:]" % re.escape(str(path)), line)]
+
+    def idle_tree(self, repo: Path, name: str, days: float = 3) -> Path:
+        wt = self.add_worktree(repo, name)
+        self.age_worktree(repo, wt, days)
+        return wt
+
+    def test_git_status_and_searches_do_not_count_as_use(self) -> None:
         repo = self.make_repo()
-        wt = self.add_worktree(repo, "merged-dirty")
-        (wt / "a.txt").write_text("precious\n")
-        self.age_worktree(repo, wt, 4)
-        result = self.run_cleaner("--apply", "--skip", "tmp-offload", "--skip", "guix-generations")
+        wt = self.idle_tree(repo, "looked-at")
+        # what git status, a search or an editor probe leave behind: a rewritten index and
+        # fresh folder dates, with no file in the tree changed
+        os.utime(repo / ".git/worktrees/looked-at/index")
+        (wt / "probe.swp").write_text("x")
+        (wt / "probe.swp").unlink()
+        os.utime(wt)
+        os.utime(repo / ".git/worktrees/looked-at")
+        result = self.run_cleaner(*self.WORKTREES_ONLY)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((self.offload_wt / "merged-dirty" / "a.txt").read_text(), "precious\n")
+        self.assertFalse(wt.exists(), result.stderr)
+
+    def test_a_changed_file_and_a_moved_head_count_as_use(self) -> None:
+        repo = self.make_repo()
+        (repo / ".git/info/exclude").write_text("*.log\n")
+        written = self.idle_tree(repo, "written")
+        (written / "run.log").write_text("ignored, but somebody ran something here\n")
+        moved = self.idle_tree(repo, "head-moved")
+        self.git(moved, "checkout", "-q", "--detach", age_days=0)
+        result = self.run_cleaner(*self.WORKTREES_ONLY)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(written.exists())
+        self.assertTrue(moved.exists())
+        self.assertRegex(self.lines_about(result.stderr, written)[0], r"used 0h ago: file run\.log changed")
+        self.assertRegex(self.lines_about(result.stderr, moved)[0], r"used 0h ago: HEAD moved")
+
+    def test_every_kept_tree_gets_one_line_with_its_reasons_and_a_total(self) -> None:
+        repo = self.make_repo()
+        free = self.idle_tree(repo, "free")
+        held = self.idle_tree(repo, "builder-held")
+        dirty = self.idle_tree(repo, "dirty")
+        (dirty / "new.txt").write_text("n")
+        unlanded = self.add_worktree(repo, "ahead")
+        self.git(unlanded, "commit", "-q", "--allow-empty", "-m", "ahead")
+        busy = self.idle_tree(repo, "busy")
+        fresh = self.add_worktree(repo, "fresh")
+        outside = self.root / "elsewhere-tree"
+        self.git(repo, "worktree", "add", "-q", "-b", "b/outside", str(outside), "master")
+        self.write_builders(("repo", "b/builder-held", "some-hole"), ("other", "b/free", "not-this-repo"))
+        proc = subprocess.Popen(["sleep", "60"], cwd=busy)
+        try:
+            result = self.run_cleaner("--report")
+        finally:
+            proc.kill()
+            proc.wait()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = result.stdout
+        expected = {
+            free: "all commits on master",
+            held: "open PromptGolf builder (hole some-hole)",
+            dirty: "1 uncommitted path(s)",
+            unlanded: "1 commit(s) not on master",
+            busy: "a live process is inside it",
+            fresh: "used 0h ago",
+            outside: "outside ",
+        }
+        for path, reason in expected.items():
+            lines = self.lines_about(out, path)
+            self.assertEqual(len(lines), 1, "%s\n%s" % (path, out))
+            self.assertIn(reason, lines[0])
+        total = re.search(r"^target worktrees: would free (\d+) bytes by retiring 1 tree\(s\), keeping 6", out, re.M)
+        self.assertIsNotNone(total, out)
+        self.assertGreater(int(total.group(1)), 0)
+        self.assertRegex(out, r"a further \d+ bytes in 1 tree\(s\) .*held only by an open PromptGolf builder")
+
+    def test_an_open_builder_keeps_a_clean_landed_idle_tree(self) -> None:
+        repo = self.make_repo()
+        wt = self.idle_tree(repo, "commissioned", days=30)
+        self.write_builders(("repo", "b/commissioned", "h"))
+        result = self.run_cleaner(*self.WORKTREES_ONLY)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(wt.exists())
+
+    def test_an_unreadable_builder_map_keeps_every_tree(self) -> None:
+        repo = self.make_repo()
+        wt = self.idle_tree(repo, "unknown", days=30)
+        for content in (None, "{not json", '{"entries": [{"repo": "repo"}]}'):
+            with self.subTest(content=content):
+                if content is None:
+                    self.builder_map.unlink()
+                else:
+                    self.builder_map.write_text(content)
+                result = self.run_cleaner(*self.WORKTREES_ONLY)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(wt.exists())
+                self.assertIn("cannot read the PromptGolf builder map", self.lines_about(result.stderr, wt)[0])
+
+    def test_a_git_operation_in_progress_keeps_the_tree(self) -> None:
+        repo = self.make_repo()
+        wt = self.idle_tree(repo, "midway", days=30)
+        (repo / ".git/worktrees/midway/rebase-merge").mkdir()
+        result = self.run_cleaner(*self.WORKTREES_ONLY)
+        self.assertTrue(wt.exists())
+        self.assertIn("git operation in progress", result.stderr)
+
+    def test_retiring_a_tree_with_a_read_only_folder_leaves_nothing_behind(self) -> None:
+        # git worktree remove deletes the tree's git record even when the files will not go
+        repo = self.make_repo()
+        (repo / ".git/info/exclude").write_text("cache/\n")
+        wt = self.add_worktree(repo, "read-only-cache")
+        (wt / "cache/pkg").mkdir(parents=True)
+        (wt / "cache/pkg/f").write_text("x")
+        self.age_worktree(repo, wt, 3)
+        os.chmod(wt / "cache/pkg", 0o500)
+        os.chmod(wt / "cache", 0o500)
+        result = self.run_cleaner(*self.WORKTREES_ONLY)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(wt.exists(), result.stderr)
+        self.assertNotIn(str(wt), self.git(repo, "worktree", "list"))
+
+    # --- read-only and unreadable entries leaving /tmp (R-0422) ----------------
+
+    TMP_ONLY = ("--apply", "--skip", "tmp-tests", "--skip", "worktrees", "--skip", "guix-generations")
+
+    def sweep_copies(self) -> list[Path]:
+        return list(self.offload.glob("tmp-sweep-*/*"))
+
+    def test_a_read_only_tree_is_moved_completely(self) -> None:
+        old = self.make_entry(self.tmproot, "plugins", 10, 32)
+        (old / "a/b").mkdir(parents=True)
+        (old / "a/b/SKILL.md").write_text("skill")
+        (old / "a/b/SKILL.md").chmod(0o444)
+        self.age_tree(old, 10)
+        for folder in (old / "a/b", old / "a", old):
+            folder.chmod(0o555)
+        result = self.run_cleaner(*self.TMP_ONLY)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(old.exists(), result.stderr)
+        (copy,) = self.sweep_copies()
+        self.assertEqual((copy / "a/b/SKILL.md").read_text(), "skill")
+        self.assertEqual((copy / "a").stat().st_mode & 0o777, 0o555, "the copy keeps the modes")
+        self.assertEqual((self.offload / "MANIFEST.md").read_text().count("| tmp:plugins |"), 1)
+
+    def test_a_failed_copy_is_removed_and_the_reason_printed(self) -> None:
+        old = self.make_entry(self.tmproot, "locked-file", 10, 32)
+        (old / "secret.org").write_text("s")
+        self.age_tree(old, 10)
+        (old / "secret.org").chmod(0o000)
+        result = self.run_cleaner(*self.TMP_ONLY)
+        self.assertEqual(result.returncode, 1, "a failed move is reported by the exit status")
+        self.assertTrue((old / "data.bin").exists())
+        self.assertTrue((old / "secret.org").exists())
+        self.assertEqual(self.sweep_copies(), [], "no half copy is left on the scratch disk")
+        self.assertRegex(result.stderr, r"copy failed.*secret\.org.*half copy removed, original kept: %s" % re.escape(str(old)))
+
+    def test_a_copy_that_does_not_verify_is_removed(self) -> None:
+        old = self.make_entry(self.tmproot, "old-build", 10, 32)
+        fake = self.bin / "rsync"
+        fake.write_text("#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = --dry-run ] && { echo '>fc........ data.bin'; exit 0; }; done\n"
+                        "exec %s \"$@\"\n" % shutil.which("rsync"))
+        fake.chmod(0o755)
+        result = self.run_cleaner(*self.TMP_ONLY)
+        self.assertEqual(result.returncode, 1)
+        self.assertTrue((old / "data.bin").exists())
+        self.assertEqual(self.sweep_copies(), [])
+        self.assertIn("half copy removed, original kept", result.stderr)
+
+    def test_a_verified_copy_survives_a_source_that_will_not_go(self) -> None:
+        old = self.make_entry(self.tmproot, "stuck", 10, 32)
+        driver = self.root / "driver.sh"
+        driver.write_text("#!/usr/bin/env bash\nset -euo pipefail\nDISK_JANITOR_NO_MAIN=1\nsource %s\n"
+                          "remove_tree() { case \"$1\" in */tmproot/*) return 1 ;; esac; rm -rf -- \"$1\"; }\n"
+                          "main --apply --skip tmp-tests --skip worktrees --skip guix-generations\n" % CLEANER)
+        driver.chmod(0o755)
+        result = subprocess.run([str(driver)], env=self.env(), text=True, capture_output=True)
+        self.assertEqual(result.returncode, 1)
+        (copy,) = self.sweep_copies()
+        self.assertEqual((copy / "data.bin").read_bytes(), b"x" * 32)
+        self.assertIn("original only partly removed", (self.offload / "MANIFEST.md").read_text())
+
+    # --- test leftovers in /tmp (R-0422) --------------------------------------
+
+    TESTS_ONLY = ("--apply", "--skip", "tmp-offload", "--skip", "worktrees", "--skip", "guix-generations")
+
+    def test_old_test_leftovers_are_removed_and_nothing_else(self) -> None:
+        def leftover(name: str, age: int = 2) -> Path:
+            return self.make_entry(self.tmproot, name, age, 64)
+
+        gone = [leftover("ductor-restart-test-r_e37gjk"), leftover("worker-lane-safeguards-abcd1234"),
+                leftover("wake-reconcile-0a1b2c3d"), leftover("voice-gate-test-Ab3xY9")]
+        read_only = leftover("aura-wrapper-test-abcdefgh")
+        (read_only / "d").mkdir()
+        (read_only / "d/f").write_text("f")
+        self.age_tree(read_only, 2)
+        (read_only / "d").chmod(0o500)
+        gone.append(read_only)
+        kept = [
+            leftover("ductor-restart-test-young123", age=0),
+            leftover("ductor-restart-test-notes"),        # not a mkdtemp suffix
+            leftover("tmpabcd1234"),                      # Python's default name: real work uses it too
+            leftover("my-ductor-e2e-abcd1234"),
+            leftover("wake-reconcile-review"),            # named by hand, not a mktemp shape
+        ]
+        marked = leftover("harness-guards-abcd1234")
+        (marked / ".janitor-keep").write_text("")
+        self.age_tree(marked, 2)
+        checkout = leftover("ductor-e2e-checkout")
+        (checkout / ".git").write_text("gitdir: /somewhere\n")
+        self.age_tree(checkout, 2)
+        busy = leftover("ductor-busy-test-abcd1234")
+        outside = self.make_entry(self.root, "precious", 9, 16)
+        link = self.tmproot / "ductor-e2e-abcd1234"
+        link.symlink_to(outside)
+        served = leftover("bunta-ops-att-abcd1234")
+        server = socket.socket(socket.AF_UNIX)
+        server.bind(str(served / "s"))
+        server.listen()
+        self.age_tree(served, 2)
+        kept += [marked, checkout, busy, outside, served]
+        proc = subprocess.Popen(["sleep", "60"], cwd=busy)
+        try:
+            report = self.run_cleaner("--report")
+            self.assertRegex(report.stdout, r"target tmp-tests: would free \d+ bytes in 5 test folder")
+            for path in gone:
+                self.assertTrue(path.exists(), "report mode must change nothing")
+            result = self.run_cleaner(*self.TESTS_ONLY)
+        finally:
+            proc.kill()
+            proc.wait()
+            server.close()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for path in gone:
+            self.assertFalse(path.exists(), "%s\n%s" % (path, result.stderr))
+        for path in kept:
+            self.assertTrue(path.exists(), "%s\n%s" % (path, result.stderr))
+        self.assertTrue(link.is_symlink())
+        self.assertIn("target=tmp-tests", (self.home / ".local/state/disk-janitor/actions.log").read_text())
+
+    def test_nothing_in_tmp_is_removed_when_processes_cannot_be_read(self) -> None:
+        old = self.make_entry(self.tmproot, "ductor-e2e-abcd1234", 2, 16)
+        broken = self.bin / "python3"
+        broken.write_text("#!/bin/sh\nexit 1\n")
+        broken.chmod(0o755)
+        result = self.run_cleaner(*self.TESTS_ONLY)
+        self.assertTrue(old.exists())
+        self.assertIn("cannot read the process list", result.stderr)
 
     def test_guix_generations_and_podman_run_only_on_apply(self) -> None:
         self.run_cleaner("--report")
