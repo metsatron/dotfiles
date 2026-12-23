@@ -660,6 +660,24 @@ class DiskJanitorTests(unittest.TestCase):
         self.assertGreater(int(total.group(1)), 0)
         self.assertRegex(out, r"a further \d+ bytes in 1 tree\(s\) .*held only by an open PromptGolf builder")
 
+    def test_sizes_are_space_on_disk_and_idle_trees_say_how_long(self) -> None:
+        # 200 one-byte files are 200 bytes long and 800 KiB on disk; only the second is freed
+        repo = self.make_repo()
+        (repo / ".git/info/exclude").write_text("small/\n")
+        for name in ("free", "held"):
+            wt = self.add_worktree(repo, name)
+            (wt / "small").mkdir()
+            for i in range(200):
+                (wt / "small" / str(i)).write_text("x")
+            self.age_worktree(repo, wt, 3)
+        self.write_builders(("repo", "b/held", "h"))
+        out = self.run_cleaner("--report").stdout
+        (held,) = self.lines_about(out, self.home / "worktrees/held")
+        self.assertIn("last used 3d ago", held)
+        for name in ("free", "held"):
+            (line,) = self.lines_about(out, self.home / "worktrees" / name)
+            self.assertGreaterEqual(int(re.search(r"\((\d+) bytes\)", line).group(1)), 200 * 4096, line)
+
     def test_an_open_builder_keeps_a_clean_landed_idle_tree(self) -> None:
         repo = self.make_repo()
         wt = self.idle_tree(repo, "commissioned", days=30)
