@@ -71,7 +71,8 @@ class SuitesLeaveNothingBehind(unittest.TestCase):
     def test_no_folder_and_no_process_is_left(self) -> None:
         only = [n for n in os.environ.get("SUITES_ONLY", "").split(",") if n]
         suites = [s for s in SUITES if not only or Path(s).stem in only]
-        with tempfile.TemporaryDirectory(prefix="suites-") as base:
+        with tempfile.TemporaryDirectory(prefix="suites-") as made:
+            base = str(Path(made).resolve())   # /proc reports resolved working folders
             with ThreadPoolExecutor(max_workers=3) as pool:
                 results = list(pool.map(lambda pair: run_suite(pair[1], Path(base, "s%d" % pair[0])),
                                         enumerate(suites)))
