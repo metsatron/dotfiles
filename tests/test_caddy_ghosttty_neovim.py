@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -75,6 +77,43 @@ class GhostttyNeovimLaneTests(unittest.TestCase):
             res2 = subprocess.run([str(INDEX_SCRIPT)], env=env, capture_output=True, text=True)
             self.assertEqual(res2.returncode, 0, res2.stderr)
             self.assertEqual(out_path.stat().st_mtime_ns, mtime1)
+
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_page_starts_and_takes_text_from_a_phone_keyboard(self) -> None:
+        """Runs the page's own script against a terminal with the functions ghostty-web 0.4.0 really has.
+
+        That version has no onBinary: calling it ended the page with a TypeError before it had
+        connected (R-0396). It also cancels beforeinput, which is how a phone keyboard types.
+        """
+        bundle_js = (
+            "async function i0(){}\n"
+            "class T0{constructor(){this.cols=80;this.rows=24}loadAddon(){}open(){}onData(f){globalThis.typed=f}"
+            "onResize(){}write(t){globalThis.shown=t}}\n"
+            "class F0{fit(){}}\nexport { i0 as init, T0 as Terminal, F0 as FitAddon };\n"
+        )
+        stubs = """
+const box={textContent:'',on:{},addEventListener(n,f){this.on[n]=f}};
+globalThis.document={getElementById:()=>box,addEventListener(){}};
+globalThis.window=globalThis;globalThis.addEventListener=()=>{};
+globalThis.location={protocol:'https:',host:'h:7683',pathname:'/'};
+const sent=[];globalThis.WebSocket=class{static OPEN=1;constructor(u,p){this.url=u;this.p=p;this.readyState=1;globalThis.ws=this}send(d){sent.push(new TextDecoder().decode(d))}};
+setTimeout(()=>{ws.onopen();const go=(inputType,data,isComposing=false)=>box.on.beforeinput({inputType,data,isComposing,preventDefault(){}});
+typed('k');go('insertText','ls -la');go('insertCompositionText','half',true);go('insertLineBreak',null);go('insertParagraph',null);go('deleteContentBackward',null);go('insertFromPaste','p');
+console.log(JSON.stringify({url:ws.url,error:box.textContent,sent}))},50);
+"""
+        with tempfile.TemporaryDirectory(prefix="ghosttty-page-") as tmp:
+            root = pathlib.Path(tmp)
+            (root / "b.js").write_text(bundle_js, encoding="utf-8")
+            env = {**os.environ, "GHOSTTY_TTYD_BUNDLE": str(root / "b.js"), "GHOSTTY_TTYD_CACHE": str(root / "cache")}
+            html = pathlib.Path(subprocess.run([str(INDEX_SCRIPT)], env=env, capture_output=True, text=True, check=True).stdout.strip()).read_text()
+            script = html.split('<script type="module">\n', 1)[1].split("\n</script>", 1)[0]
+            (root / "page.mjs").write_text(stubs + script, encoding="utf-8")
+            res = subprocess.run(["node", str(root / "page.mjs")], capture_output=True, text=True, timeout=30)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        seen = json.loads(res.stdout)
+        self.assertEqual(seen["error"], "")
+        self.assertEqual(seen["url"], "wss://h:7683/ws")
+        self.assertEqual(seen["sent"][2:], ["0k", "0ls -la", "0\r", "0\r", "0\x7f"])
 
     def test_index_builder_rejects_bad_inputs_and_script_breakout(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ghosttty-bad-") as tmp:
