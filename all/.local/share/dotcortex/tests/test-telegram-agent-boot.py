@@ -66,6 +66,25 @@ class TelegramAgentBootTest(unittest.TestCase):
             text=True, capture_output=True, env=env, timeout=10,
         )
 
+    def test_leftover_retired_lane_is_never_started_at_boot(self) -> None:
+        # The real manager answers `enabled` from a leftover hosts.conf; every
+        # start is only recorded, so no agent runs.
+        agents = self.root / "agents"
+        agents.mkdir()
+        (agents / "hosts.conf").write_text(f"{HOST}|ductor,shoukichi,codex\n", encoding="utf-8")
+        self.manager.write_text(
+            "#!/bin/sh\n"
+            f"if [ \"$1\" = enabled ]; then DOTCORTEX_AGENTS_DIR={str(agents)!r} exec {str(MANAGER)!r} enabled; fi\n"
+            f"printf '%s\\n' \"$2\" >>{str(self.root / 'calls')!r}\n",
+            encoding="utf-8",
+        )
+        self.manager.chmod(self.manager.stat().st_mode | stat.S_IXUSR)
+        result = self.run_boot("--attempts", "1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.root / "calls").read_text().splitlines(), ["ductor", "codex"])
+        receipt = json.loads((self.state / "receipt.json").read_text())
+        self.assertEqual(receipt["agents"], {"ductor": "ready", "codex": "ready"})
+
     def test_retry_then_ready_receipt(self) -> None:
         self.write_manager({"ductor": 1})
         result = self.run_boot("--attempts", "3")

@@ -249,7 +249,8 @@ class WatchdogTests(unittest.TestCase):
         self.run_watchdog(backoff="3600")
         self.assertEqual(self.starts(), ["codex"])
 
-    def request(self, agent: str, requester_pid: int, env: dict | None = None) -> subprocess.CompletedProcess:
+    def request(self, agent: str, requester_pid: int, env: dict | None = None,
+                manager: Path | None = None) -> subprocess.CompletedProcess:
         request_env = {key: value for key, value in os.environ.items()
                        if key not in {"TELEGRAM_AGENT_SELF", "CLAUDE_WARM_HERDR_AGENT"}}
         request_env.update({"FAKE_ROOT": str(self.root), "XDG_STATE_HOME": str(self.root / "xdg-state"),
@@ -258,10 +259,25 @@ class WatchdogTests(unittest.TestCase):
         return subprocess.run(
             [str(WATCHDOG), "request", agent, "--requester-pid", str(requester_pid),
              "--state-dir", str(self.root / "state"), "--pid-dir", str(self.root / "pids"),
-             "--warm-file", str(self.root / "warm"), "--nurse", str(self.nurse)],
+             "--warm-file", str(self.root / "warm"), "--nurse", str(self.nurse),
+             "--manager", str(manager or self.manager)],
             env=request_env,
             text=True, capture_output=True, timeout=30,
         )
+
+    def test_request_for_a_retired_lane_is_refused_with_its_ruling(self) -> None:
+        host = WATCHDOG.with_name("telegram-agent-host")
+        result = self.request("shoukichi", 999999991, env={"HOME": str(self.root)}, manager=host)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("retired by ruling R-0219", result.stderr)
+        self.assertIn("lives on Honey", result.stderr)
+        self.assertFalse((self.root / "state/requests/shoukichi.json").exists())
+
+    def test_request_for_an_unknown_agent_keeps_the_generic_answer(self) -> None:
+        host = WATCHDOG.with_name("telegram-agent-host")
+        result = self.request("nobody", 999999991, env={"HOME": str(self.root)}, manager=host)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("name a known agent", result.stderr)
 
     def prepare_warm_request(self, name: str = "Fable") -> str:
         session_id = "01234567-89ab-cdef-0123-456789abcdef"

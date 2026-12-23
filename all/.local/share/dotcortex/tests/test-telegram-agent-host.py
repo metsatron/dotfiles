@@ -302,6 +302,7 @@ class TelegramAgentHostColdStartTest(unittest.TestCase):
         # bystander group (the 2026-10-25 recurrent gateway SIGTERM class).
         for pid_file in (
             self.state / "telegram-agents/ductor-supervise.pid",
+            self.state / "telegram-agents/ductor-child.pid",
             self.state / "telegram-agents/codex-helmastra-telegram.pid",
             self.state / "gemma-pi-telegram/adapter.pid",
             self.state / "vibe-telegram/adapter.pid",
@@ -1824,24 +1825,172 @@ class TelegramAgentHostColdStartTest(unittest.TestCase):
         )
         bridge_py.chmod(0o755)
 
-    def test_shoukichi_targeted_lifecycle_and_argv_ownership(self) -> None:
+    # -- Retired lanes (rulings R-0219, R-0422) -------------------------------
+    RETIRED_SENTENCE = (
+        "Refused: the shoukichi lane is retired by ruling R-0219 and must not be "
+        "started again; Shoukichi lives on Honey as the Claude Haiku seat @honey_haiku_bot."
+    )
+
+    def unretired_bin(self) -> Path:
+        """Copies of the lane's two scripts with its retired entry removed.
+
+        The start code is kept for undo, so its own safety checks stay tested
+        here. This also proves the list entry is the single switch."""
+        target = self.root / "unretired"
+        target.mkdir(exist_ok=True)
+        for name in ("telegram-agent-host", "shoukichi-telegram"):
+            text = (HERE.parents[3] / "bin" / name).read_text(encoding="utf-8")
+            stripped, count = re.subn(r'(?m)^ +"shoukichi\|R-0219\|[^\n]*"\n', "", text)
+            self.assertEqual(count, 1, name)
+            self.write_executable(name, stripped, directory=target)
+        return target
+
+    def prepare_leftover_shoukichi(self) -> Path:
+        """Every leftover the old lane needs to run, plus a bridge that records
+        a launch. It keeps the default TERM action so cleanup can reap it."""
+        self.prepare_shoukichi()
+        marker = self.root / "bridge-launched"
+        self.shoukichi_bridge_py.write_text(
+            "#!/bin/sh\n"
+            f": > {str(marker)!r}\n"
+            "while :; do sleep 1; done\n",
+            encoding="utf-8",
+        )
+        return marker
+
+    def assert_never_launched(self, marker: Path) -> None:
+        self.assertFalse(marker.exists(), "the retired bridge was launched")
+        self.assertFalse((self.state / "vibe-telegram/adapter.pid").exists())
+
+    def test_retired_lane_refuses_every_start_verb_with_one_sentence(self) -> None:
+        marker = self.prepare_leftover_shoukichi()
+        hosts = self.agents / "hosts.conf"
+        hosts.write_text(f"{HOST}|pi-agent\n", encoding="utf-8")
+        for verb in ("start", "enable", "restart", "recover"):
+            with self.subTest(verb=verb):
+                result = self.run_manager(verb, "shoukichi", timeout=8)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(result.stderr, self.RETIRED_SENTENCE + "\n")
+                self.assertEqual(result.stdout, "")
+                self.assert_never_launched(marker)
+        self.assertEqual(hosts.read_text(encoding="utf-8"), f"{HOST}|pi-agent\n")
+
+    def test_retired_lane_is_refused_by_start_all_and_others_still_start(self) -> None:
+        marker = self.prepare_leftover_shoukichi()
+        self.agents.joinpath("hosts.conf").write_text(f"{HOST}|shoukichi,nanobot\n", encoding="utf-8")
+        self.prepare_nanobot_wrapper()
+        result = self.run_manager("start", timeout=8)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(self.RETIRED_SENTENCE, result.stderr)
+        self.assertIn("nanobot started", result.stdout)
+        self.assert_never_launched(marker)
+
+    def test_retired_lane_leftover_listing_is_hidden_from_supervisors(self) -> None:
+        # telegram-agent-boot and telegram-agent-watchdog act on `enabled`; the
+        # watchdog merges stderr into it, so it must carry agent names only.
+        self.agents.joinpath("hosts.conf").write_text(f"{HOST}|ductor,shoukichi,pi-agent\n", encoding="utf-8")
+        result = self.run_manager("enabled")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((result.stdout, result.stderr), ("ductor pi-agent\n", ""))
+
+    def test_enabled_still_fails_for_an_unlisted_host(self) -> None:
+        self.agents.joinpath("hosts.conf").write_text("some-other-host|ductor\n", encoding="utf-8")
+        result = self.run_manager("enabled")
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+
+    def test_retired_lane_leftover_listing_can_still_be_disabled(self) -> None:
+        hosts = self.agents / "hosts.conf"
+        hosts.write_text(f"{HOST}|pi-agent,shoukichi\n", encoding="utf-8")
+        result = self.run_manager("disable", "shoukichi")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(hosts.read_text(encoding="utf-8"), f"{HOST}|pi-agent\n")
+
+    def test_retired_query_answers_only_for_retired_lanes(self) -> None:
+        retired = self.run_manager("retired", "shoukichi")
+        self.assertEqual((retired.returncode, retired.stdout, retired.stderr),
+                         (0, self.RETIRED_SENTENCE + "\n", ""))
+        for name in ("pi-agent", "nobody"):
+            other = self.run_manager("retired", name)
+            self.assertEqual((other.returncode, other.stdout, other.stderr), (1, "", ""), name)
+
+    def test_retired_lane_is_marked_in_the_agent_list(self) -> None:
+        listed = self.run_manager("list")
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertIn("shoukichi   - retired by ruling R-0219 (stop and status only)", listed.stdout)
+        self.assertNotIn("vibe-bridge Telegram gateway", listed.stdout)
+
+    def test_retired_lane_wrapper_refuses_direct_launch(self) -> None:
+        marker = self.prepare_leftover_shoukichi()
+        wrapper = HERE.parents[3] / "bin/shoukichi-telegram"
+        result = subprocess.run(
+            [str(wrapper)],
+            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.home)},
+            text=True, capture_output=True, timeout=10,
+        )
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (1, "", self.RETIRED_SENTENCE + "\n"))
+        self.assertFalse((self.home / ".config/vibe-telegram/vibe-home/AGENTS.md").exists())
+        self.assert_never_launched(marker)
+
+    def test_retired_lane_remote_start_is_refused(self) -> None:
+        remote = HERE.parents[3] / "bin/telegram-agent-remote-start"
+        result = subprocess.run(
+            [str(remote), "shoukichi"], env=self.environment(2),
+            text=True, capture_output=True, timeout=10,
+        )
+        self.assertEqual((result.returncode, result.stderr), (1, self.RETIRED_SENTENCE + "\n"))
+
+    def test_shoukichi_leftover_process_is_reported_and_stopped_but_never_restarted(self) -> None:
         self.agents.joinpath("hosts.conf").write_text(f"{HOST}|shoukichi\n", encoding="utf-8")
         self.prepare_shoukichi()
-        started = self.run_manager("start", "shoukichi", timeout=8)
-        self.assertEqual(started.returncode, 0, started.stdout + started.stderr)
-        status = self.run_manager("status", "shoukichi", timeout=4)
-        self.assertEqual(status.returncode, 0, status.stderr)
-        self.assertRegex(status.stdout, r"^shoukichi: RUNNING pid=\d+ \(vibe-bridge\)\n$")
-        stopped = self.run_manager("stop", "shoukichi", timeout=8)
-        self.assertEqual(stopped.returncode, 0, stopped.stderr)
+        leftover = self.register_owned(subprocess.Popen(
+            [str(self.shoukichi_bridge_py), "-m", "vibe_bridge.main"],
+            env=self.environment(8), start_new_session=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ))
         pid_file = self.state / "vibe-telegram/adapter.pid"
+        pid_file.parent.mkdir(parents=True, exist_ok=True)
+        pid_file.write_text(f"{leftover.pid}\n", encoding="utf-8")
+        status = self.run_manager("status", "shoukichi", timeout=4)
+        self.assertEqual(status.stdout, f"shoukichi: RUNNING pid={leftover.pid} (vibe-bridge)\n")
+        started = self.run_manager("start", "shoukichi", timeout=8)
+        self.assertEqual((started.returncode, started.stderr), (1, self.RETIRED_SENTENCE + "\n"))
+        self.assertIsNone(leftover.poll(), "a refused start must not touch the leftover")
+        stopped = self.run_manager("stop", "shoukichi", timeout=15)
+        self.assertEqual(stopped.returncode, 0, stopped.stderr)
+        leftover.wait(timeout=5)
         self.assertFalse(pid_file.exists())
+
+    def test_shoukichi_stop_waits_for_a_killed_leftover_to_exit(self) -> None:
+        # SIGKILL is asynchronous: on a busy host the process can still be
+        # readable on the next line. Deterministic stand-in, no signal sent.
+        text = MANAGER.read_text(encoding="utf-8")
+        stop = "stop_shoukichi() {" + text.split("stop_shoukichi() {", 1)[1].split("\n}\n", 1)[0] + "\n}"
+        script = """set -euo pipefail
+SHOUKICHI_PID_FILE=$1/adapter.pid
+echo 424242 >"$SHOUKICHI_PID_FILE"
+killed=0 lingering=3
+shoukichi_verified_kill() { [ "$2" != KILL ] || killed=1; }
+shoukichi_running() {
+    [ "$killed" = 1 ] || return 0
+    [ "$lingering" -gt 0 ] || return 1
+    lingering=$((lingering - 1))
+}
+sleep() { :; }
+""" + stop + "\nstop_shoukichi\n"
+        result = subprocess.run(["bash", "-c", script, "stop", str(self.root)],
+                                env={"PATH": "/usr/bin:/bin"}, text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.root / "adapter.pid").exists())
 
     def test_shoukichi_start_refuses_missing_private_env(self) -> None:
         self.agents.joinpath("hosts.conf").write_text(f"{HOST}|shoukichi\n", encoding="utf-8")
         self.prepare_shoukichi()
         (self.home / ".config/vibe-telegram/env").unlink()
-        result = self.run_manager("start", "shoukichi", timeout=4)
+        result = subprocess.run(
+            [str(self.unretired_bin() / "telegram-agent-host"), "start", "shoukichi"],
+            env=self.environment(4), text=True, capture_output=True, timeout=9,
+        )
         self.assertEqual(result.returncode, 1)
         self.assertIn("private env missing", result.stderr)
 
@@ -2020,7 +2169,7 @@ class TelegramAgentHostColdStartTest(unittest.TestCase):
             encoding="utf-8",
         )
         probe.chmod(0o755)
-        wrapper = HERE.parents[3] / "bin/shoukichi-telegram"
+        wrapper = self.unretired_bin() / "shoukichi-telegram"
         result = subprocess.run(
             [str(wrapper)],
             env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.home)},
@@ -2046,7 +2195,7 @@ class TelegramAgentHostColdStartTest(unittest.TestCase):
         self.prepare_shoukichi()
         env_file = self.home / ".config/vibe-telegram/env"
         full = env_file.read_text(encoding="utf-8")
-        wrapper = HERE.parents[3] / "bin/shoukichi-telegram"
+        wrapper = self.unretired_bin() / "shoukichi-telegram"
         base_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.home)}
         for missing, message in (
             ("TELEGRAM_BOT_TOKEN", "TELEGRAM_BOT_TOKEN is not provisioned"),
@@ -2068,7 +2217,7 @@ class TelegramAgentHostColdStartTest(unittest.TestCase):
 
     def test_shoukichi_wrapper_projects_identity_into_vibe_home(self) -> None:
         self.prepare_shoukichi()
-        wrapper = HERE.parents[3] / "bin/shoukichi-telegram"
+        wrapper = self.unretired_bin() / "shoukichi-telegram"
         vibe_home = self.home / ".config/vibe-telegram/vibe-home"
         # Pre-existing divergent identity must be overwritten.
         (vibe_home / "AGENTS.md").write_text("stale persona\n", encoding="utf-8")
