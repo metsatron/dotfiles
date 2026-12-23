@@ -20,6 +20,64 @@ CLEANER = ROOT / "linux/.local/bin/disk-janitor"
 INSTALLER = ROOT / "linux/.local/bin/disk-janitor-cron-apply"
 
 DAY = 86400
+
+# The janitor drives PromptGolf through two verbs. This keeps their contract against a
+# temporary map; test-disk-janitor-promptgolf.py runs the same moves against the real one.
+FAKE_PROMPT_GOLF = """#!/usr/bin/env python3
+import json, os, subprocess, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+map_path = Path(os.environ["FAKE_PG_MAP"])
+fail = os.environ.get("FAKE_PG_FAIL", "").split(",")
+with open(os.environ["FAKE_PG_LOG"], "a") as log:
+    log.write(" ".join(args) + "\\n")
+
+def git(tree, *words):
+    done = subprocess.run(["git", "-C", tree, *words], capture_output=True, text=True)
+    if done.returncode:
+        sys.exit(words[0] + ": " + done.stderr.strip())
+    return done.stdout.strip()
+
+def refuse(why):
+    sys.exit(args[0] + ": " + why)
+
+if "--help" in args:
+    sys.exit("no such verb" if "no-record-move" in fail else 0)
+if args[0] in fail:
+    refuse("refused by the test")
+entries = json.loads(map_path.read_text())["entries"]
+if args[0] == "adopt":
+    course, hole, _, tree = args[1:5]
+    holes = Path(os.environ["HELMCORTEX_ROOT"]) / "ROOTS/PromptGolf/courses" / course / "holes"
+    if not any((holes / state / (hole + ".json")).is_file() for state in ("active", "queued")):
+        refuse("refusing unknown hole")
+    if any(e["hole"] == hole for e in entries):
+        refuse("hole " + hole + " already has a live builder")
+    branch = git(tree, "symbolic-ref", "--short", "HEAD")
+    repo = Path(git(tree, "worktree", "list", "--porcelain").splitlines()[0].split(" ", 1)[1]).name
+    entries.append({"repo": repo, "branch": branch, "hole": hole})
+elif args[0] == "record-move":
+    opts = dict(zip(args[1::2], args[2::2]))
+    if "record-silently" in fail:
+        sys.exit(0)
+    now = opts["--to"]
+    branch = git(now, "symbolic-ref", "--short", "HEAD")
+    if "worktree " + now not in git(now, "worktree", "list", "--porcelain").splitlines():
+        refuse("git does not record a worktree at " + now)
+    found = [e for e in entries if e["branch"] == branch]
+    if not found:
+        refuse(branch + " is not bound to any hole: adopt it first")
+    moves = found[0].setdefault("moves", [])
+    moves.append({"from": opts["--from"], "to": now, "by": opts["--by"], "why": opts["--reason"], "at": "t"})
+    if now == moves[0]["from"]:
+        git(now, "worktree", "unlock", now)
+    else:
+        git(now, "worktree", "lock", "--reason", "promptgolf-moved from:" + moves[0]["from"], now)
+else:
+    refuse("unknown verb")
+map_path.write_text(json.dumps({"entries": entries}))
+"""
 BELOW_THRESHOLD_AVAIL_KB = 10_000_000   # ~9.5 GiB free on / -> below the 15 GiB default
 ABOVE_THRESHOLD_AVAIL_KB = 100_000_000  # ~95 GiB free on / -> above the threshold
 
@@ -82,6 +140,13 @@ class DiskJanitorTests(unittest.TestCase):
         self.offload_wt = self.root / "offload-worktrees"
         self.offload_wt.mkdir()
         self.df = self.root / "df.txt"
+        self.helm = self.root / "helm"
+        self.golf = self.bin / "prompt-golf"
+        self.golf.write_text(FAKE_PROMPT_GOLF, encoding="utf-8")
+        self.golf.chmod(0o755)
+        self.golf_log = self.root / "prompt-golf.log"
+        # the janitor's own scratch files: a killed run cannot remove them, the fixture does
+        (self.root / "scratch-tmp").mkdir()
 
     def tearDown(self) -> None:
         # read-only and unreadable fixtures would otherwise survive the cleanup
@@ -111,8 +176,13 @@ class DiskJanitorTests(unittest.TestCase):
                 "DISK_JANITOR_TMP_ROOT": str(self.tmproot),
                 "DISK_JANITOR_OFFLOAD_ROOT": str(self.offload),
                 "DISK_JANITOR_WORKTREE_OFFLOAD_ROOT": str(self.offload_wt),
-                # never the live PromptGolf registry
+                # never the live PromptGolf registry, its holes or its command
                 "DISK_JANITOR_WORKTREE_MAP": str(self.builder_map),
+                "DISK_JANITOR_HELMCORTEX_ROOT": str(self.helm),
+                "DISK_JANITOR_PROMPT_GOLF": str(self.golf),
+                "FAKE_PG_MAP": str(self.builder_map),
+                "FAKE_PG_LOG": str(self.golf_log),
+                "TMPDIR": str(self.root / "scratch-tmp"),
                 "DISK_JANITOR_WORKTREE_ROOT": str(self.home / "worktrees"),
                 "DISK_JANITOR_REPOS": str(self.home / "repo"),
                 "DISK_JANITOR_PODMAN_BIN": str(self.bin / "podman"),
@@ -547,6 +617,7 @@ class DiskJanitorTests(unittest.TestCase):
         for wt in (merged, marked):
             self.age_worktree(repo, wt, 2)
         self.age_worktree(repo, unlanded, 4)
+        self.add_builder("unlanded")
         result = self.run_cleaner("--report")
         self.assertIn("would retire", result.stdout)
         self.assertIn("would move %s " % unlanded, result.stdout)
@@ -560,7 +631,7 @@ class DiskJanitorTests(unittest.TestCase):
         self.assertTrue(unlanded.is_symlink(), result.stderr)
         self.assertEqual(os.path.realpath(unlanded), str(dst.resolve()))
         self.assertEqual(self.git(unlanded, "rev-parse", "HEAD"), unlanded_head)
-        self.assertIn(str(unlanded), self.git(repo, "worktree", "list"))
+        self.assertIn(str(dst), self.git(repo, "worktree", "list"), "git records where it really is")
         self.assertEqual((dst / "u.txt").read_text(), "u\n")
         self.assertIn("B:unlanded", (self.offload / "MANIFEST.md").read_text())
         self.assertFalse(dirty_young.is_symlink())
@@ -572,6 +643,7 @@ class DiskJanitorTests(unittest.TestCase):
         wt = self.add_worktree(repo, "merged-dirty")
         (wt / "a.txt").write_text("precious\n")
         self.age_worktree(repo, wt, 4)
+        self.add_builder("merged-dirty")
         result = self.run_cleaner("--apply", "--skip", "tmp-offload", "--skip", "guix-generations")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.offload_wt / "merged-dirty" / "a.txt").read_text(), "precious\n")
@@ -705,7 +777,22 @@ class DiskJanitorTests(unittest.TestCase):
 
     # --- moving idle work to the scratch disk (R-0088, R-0422) ----------------
 
-    def work_tree(self, repo: Path, name: str = "work", days: float = 4) -> Path:
+    def add_builder(self, name: str, hole: str | None = None) -> None:
+        entries = json.loads(self.builder_map.read_text())["entries"]
+        entries.append({"repo": "repo", "branch": "b/" + name.replace(" ", "-"), "hole": hole or name})
+        self.builder_map.write_text(json.dumps({"entries": entries}), encoding="utf-8")
+
+    def make_hole(self, name: str) -> None:
+        holes = self.helm / "ROOTS/PromptGolf/courses/HelmCortex/holes/active"
+        holes.mkdir(parents=True, exist_ok=True)
+        (holes / (name + ".json")).write_text(json.dumps({"id": name}), encoding="utf-8")
+
+    def entry(self, name: str) -> dict | None:
+        branch = "b/" + name.replace(" ", "-")
+        found = [e for e in json.loads(self.builder_map.read_text())["entries"] if e["branch"] == branch]
+        return found[0] if found else None
+
+    def work_tree(self, repo: Path, name: str = "work", days: float = 4, bound: bool = True) -> Path:
         """A worktree holding every kind of work: a commit, staged, unstaged, deleted,
         mode-changed, untracked and ignored files, and a link."""
         exclude = repo / ".git/info/exclude"
@@ -729,6 +816,8 @@ class DiskJanitorTests(unittest.TestCase):
         (wt / "ignored/secret.env").write_text("i\n")
         (wt / "link").symlink_to("a.txt")
         self.age_worktree(repo, wt, days)
+        if bound:
+            self.add_builder(name)
         return wt
 
     def status_of(self, wt: Path) -> str:
@@ -761,7 +850,7 @@ class DiskJanitorTests(unittest.TestCase):
             self.assertIn(part, row)
         self.assertRegex(row, r"\| \d+ \|")
         self.git(wt, "commit", "-q", "-m", "work goes on", age_days=0)
-        self.assertIn(str(wt), self.git(repo, "worktree", "list"))
+        self.assertIn(str(dst), self.git(repo, "worktree", "list"), "git records where it really is")
 
     def test_the_manifest_command_moves_it_back(self) -> None:
         repo = self.make_repo()
@@ -793,6 +882,7 @@ class DiskJanitorTests(unittest.TestCase):
         self.git(repo, "commit", "-q", "-m", "submodule")
         wt = self.add_worktree(repo, "with-sub")
         self.git(wt, *allow, "submodule", "update", "-q", "--init")
+        self.add_builder("with-sub")
         self.assertRegex((wt / "vendor/library/.git").read_text(), r"^gitdir: \.\./")
         (wt / "vendor/library/lib.txt").write_text("changed inside\n")
         self.age_worktree(repo, wt, 4)
@@ -825,6 +915,7 @@ class DiskJanitorTests(unittest.TestCase):
         wt = self.add_worktree(repo, "later-landed")
         self.git(wt, "commit", "-q", "--allow-empty", "-m", "unlanded")
         self.age_worktree(repo, wt, 4)
+        self.add_builder("later-landed")
         self.run_cleaner(*self.WORKTREES_ONLY)
         self.git(repo, "merge", "-q", "--ff-only", "b/later-landed")
         self.age_worktree(repo, wt, 30)
@@ -834,17 +925,243 @@ class DiskJanitorTests(unittest.TestCase):
         self.assertIn("already moved", self.lines_about(result.stderr, wt)[0])
         self.assertEqual([p.name for p in self.offload_wt.iterdir()], ["later-landed"])
 
-    def test_work_moves_only_after_72_idle_hours_and_without_a_builder(self) -> None:
+    def test_work_moves_only_after_72_idle_hours(self) -> None:
         repo = self.make_repo()
         resting = self.work_tree(repo, "resting", days=2.5)
-        held = self.work_tree(repo, "held")
-        self.write_builders(("repo", "b/held", "h"))
         out = self.run_cleaner("--report").stdout
         self.assertIn("moves after 72h", self.lines_about(out, resting)[0])
-        self.assertIn("would move if its builder were closed", self.lines_about(out, held)[0])
-        self.assertRegex(out, r"a further \d+ bytes in 1 tree\(s\) .*open PromptGolf builder")
         self.run_cleaner(*self.WORKTREES_ONLY)
         self.assertEqual(list(self.offload_wt.iterdir()), [])
+
+    # --- moved trees are tracked in PromptGolf (R-0424) -----------------------
+
+    def test_the_move_is_recorded_and_read_back_before_the_original_goes(self) -> None:
+        repo = self.make_repo()
+        wt = self.work_tree(repo)
+        seen = self.root / "at-removal"
+        result = self.run_with_override(
+            'eval "real_$(declare -f remove_tree)"\n'
+            'remove_tree() { case "$1" in *.janitor-moving-*) cp "$BUILDER_MAP" %s ;; esac; real_remove_tree "$1"; }' % seen)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        dst = self.offload_wt / "work"
+        [recorded] = [e for e in json.loads(seen.read_text())["entries"] if e["branch"] == "b/work"]
+        self.assertEqual([(m["from"], m["to"]) for m in recorded["moves"]], [(str(wt), str(dst))])
+        self.assertIn("disk-janitor", recorded["moves"][0]["by"])
+        self.assertIn("not on master", recorded["moves"][0]["why"])
+        self.assertIn("locked promptgolf-moved from:%s" % wt, self.git(repo, "worktree", "list", "--porcelain"))
+        self.assertIn("(hole work)", [l for l in result.stderr.splitlines() if l.startswith("  moved %s " % wt)][0])
+
+    def test_a_move_promptgolf_will_not_record_leaves_the_tree(self) -> None:
+        repo = self.make_repo()
+        wt = self.work_tree(repo)
+        before = self.status_of(wt)
+        for fault, reason in (("record-move", "PromptGolf would not record the move"),
+                              ("record-silently", "the PromptGolf record does not read back")):
+            with self.subTest(fault=fault):
+                env = dict(self.env(), FAKE_PG_FAIL=fault)
+                result = subprocess.run([str(CLEANER), *self.WORKTREES_ONLY], env=env,
+                                        text=True, capture_output=True)
+                self.assertIn(reason, self.lines_about(result.stderr, wt)[0])
+                self.assert_not_moved(wt)
+                self.assertEqual(self.status_of(wt), before)
+                self.assertIn(str(wt), self.git(repo, "worktree", "list"))
+                self.assertNotIn("moves", self.entry("work"))
+
+    def test_an_idle_tree_promptgolf_does_not_know_is_adopted_then_moved(self) -> None:
+        repo = self.make_repo()
+        wt = self.work_tree(repo, "adopt-me", bound=False)
+        self.make_hole("adopt-me")
+        report = self.run_cleaner("--report").stdout
+        self.assertIn("needs adopting into HelmCortex/adopt-me", self.lines_about(report, wt)[0])
+        self.assertIsNone(self.entry("adopt-me"), "a dry run adopts nothing")
+        result = self.run_cleaner(*self.WORKTREES_ONLY)
+        self.assertTrue(wt.is_symlink(), result.stderr)
+        self.assertEqual(self.entry("adopt-me")["hole"], "adopt-me")
+        calls = [c for c in self.golf_log.read_text().splitlines() if "--help" not in c]
+        self.assertEqual([c.split()[0] for c in calls], ["adopt", "record-move"])
+        self.assertIn("adopt HelmCortex adopt-me --worktree %s" % wt, calls[0])
+
+    def test_a_tree_that_cannot_be_adopted_stays_with_the_reason(self) -> None:
+        repo = self.make_repo()
+        nameless = self.work_tree(repo, "no-hole-here", bound=False)
+        taken = self.work_tree(repo, "taken", bound=False)
+        refused = self.work_tree(repo, "refused", bound=False)
+        self.make_hole("taken")
+        self.make_hole("refused")
+        self.write_builders(("repo", "b/someone-else", "taken"))
+        env = dict(self.env(), FAKE_PG_FAIL="adopt")
+        result = subprocess.run([str(CLEANER), *self.WORKTREES_ONLY], env=env, text=True, capture_output=True)
+        for wt, reason in ((nameless, "no open hole is named no-hole-here"),
+                           (taken, "hole HelmCortex/taken already has a builder"),
+                           (refused, "PromptGolf refused to adopt it: adopt: refused by the test")):
+            (line,) = self.lines_about(result.stderr, wt)
+            self.assertIn(reason, line)
+            self.assertFalse(wt.is_symlink(), result.stderr)
+        self.assertEqual(list(self.offload_wt.iterdir()), [])
+
+    def test_a_run_stopped_after_the_record_takes_the_record_back(self) -> None:
+        repo = self.make_repo()
+        wt = self.work_tree(repo)
+        before = self.status_of(wt)
+        result = self.run_with_override(
+            'eval "real_$(declare -f load_builders)"\n'
+            'load_builders() { real_load_builders; '
+            'if [ -n "$SWITCH_DST" ] && [ "${#MOVED_HOME[@]}" -gt 0 ]; then kill -TERM $$; fi; }')
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_not_moved(wt)
+        self.assertEqual(self.status_of(wt), before)
+        moves = self.entry("work")["moves"]
+        self.assertEqual([m["to"] for m in moves], [str(self.offload_wt / "work"), str(wt)], result.stderr)
+        self.assertNotIn("locked", self.git(repo, "worktree", "list", "--porcelain"))
+
+    def test_an_older_prompt_golf_is_never_left_with_a_half_done_adoption(self) -> None:
+        repo = self.make_repo()
+        wt = self.work_tree(repo, "adopt-me", bound=False)
+        self.make_hole("adopt-me")
+        env = dict(self.env(), FAKE_PG_FAIL="no-record-move")
+        result = subprocess.run([str(CLEANER), *self.WORKTREES_ONLY], env=env, text=True, capture_output=True)
+        self.assertIn("cannot record a move", self.lines_about(result.stderr, wt)[0])
+        self.assertIsNone(self.entry("adopt-me"))
+        self.assertFalse(wt.is_symlink())
+
+    def test_every_idle_tree_shows_its_hole_or_that_it_needs_adopting(self) -> None:
+        repo = self.make_repo()
+        bound = self.work_tree(repo, "bound-tree")
+        unbound = self.work_tree(repo, "unbound-tree", bound=False)
+        clean = self.idle_tree(repo, "clean-unknown")
+        out = self.run_cleaner("--report").stdout
+        self.assertIn("(hole bound-tree)", self.lines_about(out, bound)[0])
+        self.assertIn("not in PromptGolf, would need adopting", self.lines_about(out, unbound)[0])
+        self.assertIn("not in PromptGolf", self.lines_about(out, clean)[0])
+
+    # --- read again just before acting (review finding 6) ----------------------
+
+    def when_measured(self, wt: Path, body: str) -> subprocess.CompletedProcess[str]:
+        """Run body once after the tree has been read and judged, before anything happens to it."""
+        flag = self.root / "injected"
+        flag.unlink(missing_ok=True)
+        return self.run_with_override(
+            'eval "real_$(declare -f path_bytes)"\n'
+            'path_bytes() { if [ "$1" = %s ] && [ ! -e %s ]; then : > %s; { %s; } >/dev/null 2>&1; fi; real_path_bytes "$1"; }'
+            % (wt, flag, flag, body))
+
+    def test_anything_that_changes_mid_run_keeps_a_tree_about_to_be_retired(self) -> None:
+        repo = self.make_repo()
+        (repo / ".git/info/exclude").write_text("*.local\n")
+        (repo / "base2.txt").write_text("2")
+        self.git(repo, "add", "base2.txt")
+        self.git(repo, "commit", "-q", "-m", "second")
+        opened = json.dumps({"entries": [{"repo": "repo", "branch": "b/opened", "hole": "h"}]})
+        cases = {
+            "opened": ("echo '%s' > %s" % (opened, self.builder_map), "PromptGolf entry changed"),
+            "committed": ("GIT_COMMITTER_DATE=@1700000000+0000 git -C {wt} -c user.name=t -c user.email=t@t "
+                          "commit -q --allow-empty -m late", "HEAD moved"),
+            "ignored": ("touch -d '2026-01-01' {wt}/keys.local", "ignored files changed"),
+            "unlanded": ("git -C %s update-ref refs/heads/master HEAD~1" % repo, "landed state changed"),
+        }
+        for name, (body, reason) in cases.items():
+            with self.subTest(change=name):
+                self.write_builders()
+                wt = self.idle_tree(repo, name)
+                result = self.when_measured(wt, body.replace("{wt}", str(wt)))
+                self.assertTrue((self.root / "injected").exists(), result.stderr)
+                self.assertTrue(wt.is_dir(), result.stderr)
+                self.assertIn(reason, self.lines_about(result.stderr, wt)[0])
+                self.git(repo, "worktree", "remove", "--force", str(wt))
+
+    def test_a_commit_before_the_copy_keeps_a_tree_about_to_be_moved(self) -> None:
+        repo = self.make_repo()
+        wt = self.work_tree(repo)
+        result = self.when_measured(wt, "GIT_COMMITTER_DATE=@1700000000+0000 git -C %s -c user.name=t "
+                                        "-c user.email=t@t commit -q --allow-empty -m late" % wt)
+        self.assertIn("HEAD moved", self.lines_about(result.stderr, wt)[0])
+        self.assert_not_moved(wt)
+
+    # --- retired trees lose their ignored files (review finding 7) -------------
+
+    def test_retiring_says_that_ignored_files_are_deleted_for_good(self) -> None:
+        repo = self.make_repo()
+        (repo / ".git/info/exclude").write_text("*.local\n")
+        wt = self.add_worktree(repo, "has-secrets")
+        (wt / "keys.local").write_text("k")
+        self.age_worktree(repo, wt, 3)
+        said = "git-ignored files are deleted too and cannot be brought back"
+        self.assertIn(said, self.lines_about(self.run_cleaner("--report").stdout, wt)[0])
+        result = self.run_cleaner(*self.WORKTREES_ONLY)
+        self.assertFalse(wt.exists())
+        line = self.lines_about(result.stderr, wt)[0]
+        self.assertIn(said, line)
+        self.assertIn("keys.local", line)
+        [row] = [l for l in (self.offload / "MANIFEST.md").read_text().splitlines() if "RETIRED:has-secrets" in l]
+        self.assertIn(said, row)
+        self.assertIn("keys.local", row)
+
+    # --- a copy cut off by a signal (review finding 8) --------------------------
+
+    def stop_during_the_copy(self, signal_name: str, *args: str) -> subprocess.CompletedProcess[str]:
+        fake = self.bin / "rsync"
+        fake.write_text('#!/bin/sh\n%s "$@"\nkill -%s "$JANITOR_PID"\n' % (shutil.which("rsync"), signal_name))
+        fake.chmod(0o755)
+        driver = self.root / "driver.sh"
+        driver.write_text("#!/usr/bin/env bash\nset -euo pipefail\nDISK_JANITOR_NO_MAIN=1\nsource %s\n"
+                          "export JANITOR_PID=$$\nmain %s\n" % (CLEANER, " ".join(args or self.WORKTREES_ONLY)))
+        driver.chmod(0o755)
+        try:
+            return subprocess.run([str(driver)], env=self.env(), text=True, capture_output=True)
+        finally:
+            fake.unlink()
+
+    def test_a_stopped_copy_is_removed_and_written_up(self) -> None:
+        repo = self.make_repo()
+        for signal_name in ("TERM", "INT", "HUP"):
+            with self.subTest(signal=signal_name):
+                wt = self.work_tree(repo, "stopped-" + signal_name)
+                result = self.stop_during_the_copy(signal_name)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(list(self.offload_wt.iterdir()), [], result.stderr)
+                rows = [l for l in (self.offload / "MANIFEST.md").read_text().splitlines()
+                        if str(self.offload_wt / wt.name) in l]
+                self.assertIn("PENDING:", rows[0])
+                self.assertIn("ABANDONED:", rows[-1])
+                self.git(repo, "worktree", "remove", "--force", str(wt))
+
+    def test_after_a_kill_the_next_run_reports_the_half_copy(self) -> None:
+        repo = self.make_repo()
+        wt = self.work_tree(repo)
+        result = self.stop_during_the_copy("KILL")
+        self.assertNotEqual(result.returncode, 0)
+        dst = self.offload_wt / "work"
+        self.assertTrue(dst.is_dir(), "nothing could clean up")
+        self.assertFalse(wt.is_symlink())
+        for _ in range(2):   # it is reported until someone deals with it
+            out = self.run_cleaner("--report").stdout
+            [line] = [l for l in out.splitlines() if "half copy" in l]
+            self.assertIn("rm -rf -- %s" % dst, line)
+            self.assertIn(str(wt), line)
+        shutil.rmtree(dst)
+        self.assertNotIn("half copy", self.run_cleaner("--report").stdout)
+
+    def test_a_killed_tmp_move_is_reported_too(self) -> None:
+        old = self.make_entry(self.tmproot, "old-build", 10, 64)
+        result = self.stop_during_the_copy("KILL", "--apply", "--skip", "tmp-tests", "--skip", "worktrees",
+                                           "--skip", "guix-generations")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(old.is_dir())
+        [line] = [l for l in self.run_cleaner("--report").stdout.splitlines() if "half copy" in l]
+        self.assertIn(str(old), line)
+
+    def test_a_kill_after_the_record_never_advises_removing_the_live_tree(self) -> None:
+        repo = self.make_repo()
+        wt = self.work_tree(repo)
+        self.run_with_override(
+            'eval "real_$(declare -f manifest_row)"\n'
+            'manifest_row() { case "$2" in B:*) kill -KILL $$ ;; esac; real_manifest_row "$@"; }')
+        self.assertTrue(wt.is_symlink())
+        out = self.run_cleaner("--report").stdout
+        dst = self.offload_wt / "work"
+        [line] = [l for l in out.splitlines() if str(dst) in l and "not written up" in l]
+        self.assertIn("live tree", line)
+        self.assertNotIn("rm -rf", out)
 
     def test_work_is_not_moved_when_the_map_or_the_process_list_cannot_be_read(self) -> None:
         repo = self.make_repo()
@@ -880,6 +1197,7 @@ class DiskJanitorTests(unittest.TestCase):
             "ignored-file": ": > '{wt}/ignored/late'",
             "deleted": "rm '{wt}/ignored/secret.env'",
             "index": "git -C '{wt}' add -A",
+            "landed": "git -C '%s' merge -q --ff-only b/landed" % repo,
         }
         for name, command in cases.items():
             with self.subTest(change=name):
@@ -899,13 +1217,13 @@ class DiskJanitorTests(unittest.TestCase):
         cases = {
             "late-process": ("cd '{wt}' && setsid sleep 60 </dev/null >/dev/null 2>&1 & echo $! > %s; sleep 1" % pidfile,
                              "a process came into it"),
-            "late-builder": ("echo '%s' > '%s'" % (map_entry, self.builder_map), "open PromptGolf builder"),
+            "late-builder": ("echo '%s' > '%s'" % (map_entry, self.builder_map), "PromptGolf entry changed"),
             "lost-map": ("rm '%s'" % self.builder_map, "cannot read the PromptGolf builder map"),
         }
         for name, (command, reason) in cases.items():
             with self.subTest(arrival=name):
-                wt = self.work_tree(repo, name)
                 self.write_builders()
+                wt = self.work_tree(repo, name)
                 (self.root / "injected").unlink(missing_ok=True)
                 self.after_the_copy_is_verified(command.replace("{wt}", str(wt)))
                 try:
@@ -1002,6 +1320,20 @@ class DiskJanitorTests(unittest.TestCase):
         self.assertTrue((aside / "committed.txt").is_file())
         self.assertEqual((wt / "new-here").read_text(), "new\n")
         self.assertIn("the original is at %s" % aside, result.stderr)
+        later = self.run_cleaner("--report").stdout
+        self.assertNotIn("rm -rf", later, "the copy is not offered up while the original is set aside")
+        self.assertIn("the original is at %s" % aside, later)
+
+    def test_a_copy_written_to_during_a_failed_switch_is_never_offered_for_removal(self) -> None:
+        repo = self.make_repo()
+        wt = self.work_tree(repo)
+        result = self.run_with_override(
+            'tree_status() { if [ -L "$1" ]; then echo late > "$1/written-through.txt"; echo different; else echo same; fi; }')
+        dst = self.offload_wt / "work"
+        self.assertEqual((dst / "written-through.txt").read_text(), "late\n", result.stderr)
+        self.assertFalse(wt.is_symlink())
+        self.assertNotIn("rm -rf", self.run_cleaner("--report").stdout)
+        self.assertIn("KEPT:B:work", (self.offload / "MANIFEST.md").read_text())
 
     def test_a_tree_left_aside_by_a_killed_run_is_named_with_the_way_back(self) -> None:
         repo = self.make_repo()
