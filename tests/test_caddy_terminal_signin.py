@@ -37,8 +37,8 @@ PASSWD = REPO_ROOT / "all/.local/bin/caddy-terminal-passwd"
 
 PASSWORD = "scratch-only-password"  # stands in for the user password
 OWN = "scratch-own-p\u00e4ssword"
-CENTRE = "https://kikin-kushi.example.test:1996"
-HOST = "https://kikin-kushi.example.test"
+CENTRE = "https://caddy-host.example.test:1996"
+HOST = "https://caddy-host.example.test"
 APPS = {
     "terminal": ("Terminal", 7682),
     "ghosttty": ("GhostTTY", 7686),
@@ -160,7 +160,7 @@ class Service(unittest.TestCase):
         apps["mailcortex"] = {"name": "MailCortex", "origin": CENTRE, "program": ""}
         self.list.write_text(json.dumps({
             "schema": "helmcortex.caddy-signin.v1", "apps": apps,
-            "keyring": {"centre": CENTRE, "account": "Kikin", "inside": ["Files", "Chat"]}}))
+            "keyring": {"centre": CENTRE, "account": "Harbour", "inside": ["Files", "Chat"]}}))
         self.list.chmod(0o600)
 
     def start(self, **extra):
@@ -229,9 +229,9 @@ class SignIn(Service):
 
     def test_wrong_missing_and_lookalike_addresses_are_refused(self):
         bad = [None, "null", "", "*", HOST, HOST + ":1996", HOST + ":7684", HOST + ":76820", HOST + ":7682/",
-               HOST + ":7682.evil.example", "http://kikin-kushi.example.test:7682",
-               "https://kikin-kushi.example.test.evil.example:7682", "https://evil-kikin-kushi.example.test:7682",
-               CENTRE, "https://KIKIN-KUSHI.example.test:7682", f"{HOST}:7682 {HOST}:7683", "https://other.example.test:7682"]
+               HOST + ":7682.evil.example", "http://caddy-host.example.test:7682",
+               "https://caddy-host.example.test.evil.example:7682", "https://evil-caddy-host.example.test:7682",
+               CENTRE, "https://CADDY-HOST.example.test:7682", f"{HOST}:7682 {HOST}:7683", "https://other.example.test:7682"]
         for app in ("terminal", "emacs"):
             for origin in bad:
                 with self.subTest(app=app, origin=origin):
@@ -682,7 +682,7 @@ class OwnPasswords(Service):
     def test_the_page_learns_no_secret(self):
         self.change()
         state = self.settings()
-        self.assertEqual((state["account"], state["inside"]), ("Kikin", ["Files", "Chat"]))
+        self.assertEqual((state["account"], state["inside"]), ("Harbour", ["Files", "Chat"]))
         self.assertEqual(set(state), {"account", "apps", "inside", "token"})
         self.assertEqual(set(state["apps"][0]), {"app", "name", "uses", "changed"})
 
@@ -713,7 +713,7 @@ class OwnPasswords(Service):
     def test_the_sign_in_page_says_which_password_it_wants(self):
         def page():
             return http(self.sock, "GET", "/login", X_Caddy_App="terminal")[2]
-        self.assertIn("Your Kikin user password", page())
+        self.assertIn("Your Harbour user password", page())
         self.assertIn('autocomplete="current-password"', page())
         self.change()
         self.assertIn("Terminal’s own password, set in Caddy Keyring", page())
