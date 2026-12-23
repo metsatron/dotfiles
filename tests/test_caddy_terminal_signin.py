@@ -109,6 +109,8 @@ here = os.path.dirname(os.path.abspath(__file__))
 given = sys.stdin.buffer.read().rstrip(b'\\0') if os.environ['PAM_TYPE'] == 'auth' else b''
 with open(here + '/asked', 'a') as log:
     log.write(os.environ['PAM_TYPE'] + ' ' + os.environ['PAM_USER'] + '\\n')
+with open(here + '/parents', 'a') as log:
+    log.write(str(os.getppid()) + '\\n')
 if os.path.exists(here + '/hang'):
     time.sleep(120)
 if os.environ['PAM_TYPE'] == 'account':
@@ -136,7 +138,7 @@ sys.exit(given != open(here + '/password', 'rb').read())
 class Service(unittest.TestCase):
     """The real verifier on a scratch socket. Holds no tests of its own."""
 
-    LIMITS = {"MAX_FAILURES": "3"}
+    LIMITS = {"MAX_FAILURES": "3", "WRONG_SECONDS": "0"}
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="caddy-signin-")
@@ -145,7 +147,7 @@ class Service(unittest.TestCase):
         self.account = FakeAccount(self.state / "pam")
         self.accounts_file = self.state / "shadow"
         self.accounts_file.touch()
-        self.store = self.state / "passwords.json"
+        self.store = self.state / "keyring.json"
         self.list = self.state / "apps.json"
         self.write_list()
         self.start()
@@ -155,13 +157,10 @@ class Service(unittest.TestCase):
                 for ident, (name, port) in APPS.items()}
         for ident, change in changes.items():
             apps[ident.replace("_", "-")].update(change)
-        apps["mailcortex"] = {"name": "MailCortex", "origin": CENTRE, "program": "", "password": "mail"}
+        apps["mailcortex"] = {"name": "MailCortex", "origin": CENTRE, "program": ""}
         self.list.write_text(json.dumps({
             "schema": "helmcortex.caddy-signin.v1", "apps": apps,
-            "passwords": {"centre": CENTRE, "account": "Kikin",
-                          "entries": {"terminals": {"name": "Terminal and editors", "places": "Terminal, Emacs"},
-                                      "mail": {"name": "MailCortex", "places": "The mailbox"}},
-                          "elsewhere": [{"name": "Files", "where": "In Files", "why": "It keeps its own list."}]}}))
+            "keyring": {"centre": CENTRE, "account": "Kikin", "inside": ["Files", "Chat"]}}))
         self.list.chmod(0o600)
 
     def start(self, **extra):
@@ -198,21 +197,22 @@ class Service(unittest.TestCase):
         return headers["set-cookie"].split(";")[0] if "set-cookie" in headers else None
 
     def valid(self, cookie, app="terminal"):
+        """`cookie`: one, or several at once as a browser sends them."""
         return http(self.sock, "GET", "/check", Cookie=cookie, X_Caddy_App=app)[0] == 204
 
     def settings(self):
-        status, _, body = http(self.sock, "GET", "/settings/passwords", Sec_Fetch_Site="same-origin")
+        status, _, body = http(self.sock, "GET", "/settings/keyring", Sec_Fetch_Site="same-origin")
         self.assertEqual(status, 200, body)
         return json.loads(body)
 
     def change(self, headers=None, raw=None, **fields):
-        """One change as the Settings page sends it: status and answer."""
-        fields = {"entry": "terminals", "use": "own", "new": OWN, "confirm": PASSWORD, **fields}
+        """One change as the Caddy Keyring sends it: status and answer."""
+        fields = {"app": "terminal", "use": "own", "new": OWN, "confirm": PASSWORD, **fields}
         sent = {"Origin": CENTRE, "Content_Type": "application/json", "Sec_Fetch_Site": "same-origin", **(headers or {})}
         if "X_Caddy_Csrf" not in sent:
             sent["X_Caddy_Csrf"] = self.settings()["token"]
         body = raw if raw is not None else json.dumps({k: v for k, v in fields.items() if v is not None}).encode()
-        status, _, answer = http(self.sock, "POST", "/settings/passwords", body, **sent)
+        status, _, answer = http(self.sock, "POST", "/settings/keyring", body, **sent)
         return status, json.loads(answer)
 
 
@@ -222,15 +222,17 @@ class SignIn(Service):
             with self.subTest(app=ident):
                 status, headers, _ = self.login(f"{HOST}:{port}", ident)
                 self.assertEqual((status, headers.get("location")), (303, "/"))
-                for part in ("Secure", "HttpOnly", "SameSite=None", "Partitioned"):
-                    self.assertIn(part, headers["set-cookie"])
+                for part in ("Secure", "HttpOnly", "SameSite=Strict", "Path=/"):
+                    self.assertIn(part, headers["set-cookie"].split("; "))
+                self.assertTrue(headers["set-cookie"].startswith("__Host-"))
+                self.assertLessEqual(int(re.search(r"Max-Age=(\d+)", headers["set-cookie"])[1]), 4 * 3600)
 
     def test_wrong_missing_and_lookalike_addresses_are_refused(self):
         bad = [None, "null", "", "*", HOST, HOST + ":1996", HOST + ":7684", HOST + ":76820", HOST + ":7682/",
                HOST + ":7682.evil.example", "http://kikin-kushi.example.test:7682",
                "https://kikin-kushi.example.test.evil.example:7682", "https://evil-kikin-kushi.example.test:7682",
-               "https://KIKIN-KUSHI.example.test:7682", f"{HOST}:7682 {HOST}:7683", "https://other.example.test:7682"]
-        for app in ("terminal", None):
+               CENTRE, "https://KIKIN-KUSHI.example.test:7682", f"{HOST}:7682 {HOST}:7683", "https://other.example.test:7682"]
+        for app in ("terminal", "emacs"):
             for origin in bad:
                 with self.subTest(app=app, origin=origin):
                     status, headers, body = self.login(origin, app)
@@ -241,7 +243,9 @@ class SignIn(Service):
 
     def test_one_apps_page_cannot_sign_in_at_another_apps_door(self):
         self.assertEqual(self.login(f"{HOST}:8789", "terminal")[0], 403)
-        self.assertEqual(self.login(f"{HOST}:7682", "no-such-app")[0], 403)
+        for unknown in ("no-such-app", None, ""):
+            self.assertEqual(self.login(f"{HOST}:7682", unknown)[0], 403)
+            self.assertFalse(self.valid(self.signed_in(), unknown), "a door that does not say its app opens nothing")
 
     def test_the_list_is_read_again_without_a_restart(self):
         self.write_list(emacs={"origin": HOST + ":9999"})
@@ -378,7 +382,7 @@ class UserPassword(Service):
     def test_a_hanging_check_is_given_up_and_blocks_nobody_else(self):
         self.stop()
         self.start(CADDY_TERMINAL_PAM_SECONDS="3")
-        self.assertEqual(self.change(entry="mail")[0], 200)
+        self.assertEqual(self.change(app="mailcortex")[0], 200)
         (self.account.folder / "hang").touch()
         asked, answers = len(self.account.asked()), []
         waiting = [threading.Thread(target=lambda n=n: answers.append(self.login(HOST + ":7682", "terminal", client=f"192.0.2.{n}")))
@@ -389,7 +393,7 @@ class UserPassword(Service):
         while len(self.account.asked()) < asked + 3 and time.time() < deadline:
             time.sleep(0.02)
         begun = time.time()
-        self.assertTrue(self.signed_in(OWN, "mailcortex"), "a place with its own password does not wait for PAM")
+        self.assertTrue(self.signed_in(OWN, "mailcortex"), "an app with its own password does not wait for PAM")
         self.assertLess(time.time() - begun, 1.5)
         self.assertEqual(answers, [], "the hanging checks were still running")
         for thread in waiting:
@@ -415,12 +419,31 @@ class UserPassword(Service):
         self.assertIn("a test service has to bring its own test account", self.log.read())
         self.assertFalse((self.state / "pam.d").exists())
 
-    def test_the_built_in_rule_asks_the_local_account_only(self):
-        """Read, never run: this rule would ask about the real account."""
-        text = AUTHD.read_text()
-        rule = re.search(r"PAM_RULE = \"\"\"(.*?)\"\"\"", text, re.S)[1]
+    def test_the_built_in_rule_brings_no_other_module(self):
+        """Hermes: never common-auth, "other" or winbind. libpam loads its modules when a session starts, before any
+        question. This starts one with the service's own rule, looks what was loaded, and ends it. Nothing is asked."""
+        rule = re.search(r'PAM_RULE = """(.*?)"""', AUTHD.read_text(), re.S)[1]
         self.assertEqual([line.split() for line in rule.splitlines() if line and line[0] != "#"],
                          [["auth", "required", "pam_unix.so"], ["account", "required", "pam_unix.so"]])
+        (self.state / "rule").mkdir()
+        (self.state / "rule/caddy").write_text(rule)
+        (self.state / "empty").mkdir()
+        look = """import ctypes, re, sys
+pam, handle = ctypes.CDLL("libpam.so.0"), ctypes.c_void_p()
+conversation = (ctypes.c_void_p * 2)()
+code = pam.pam_start_confdir(b"caddy", b"nobody", ctypes.byref(conversation), sys.argv[1].encode(), ctypes.byref(handle))
+print(code == 0, *sorted(set(re.findall(r"pam_\\w+[.]so", open("/proc/self/maps").read()))))
+"""
+        for folder, seen in (("rule", "True pam_unix.so"), ("empty", "False")):
+            done = subprocess.run([sys.executable, "-c", look, str(self.state / folder)], capture_output=True, text=True, timeout=20)
+            self.assertEqual(done.stdout.strip(), seen, done.stderr)
+        self.assertNotIn("pam_start(", AUTHD.read_text(), "the plain call would read /etc/pam.d")
+
+    def test_each_check_has_a_process_of_its_own(self):
+        for _ in range(2):
+            self.assertTrue(self.signed_in())
+        parents = (self.account.folder / "parents").read_text().split()
+        self.assertEqual((len(parents), len(set(parents))), (4, 2), "two checks, each with one question for the password and one for the account")
 
     def test_the_old_password_file_decides_nothing(self):
         old = self.state / "terminal-auth"
@@ -430,7 +453,7 @@ class UserPassword(Service):
         (self.state / "authd-sessions.json").write_text(json.dumps({"from-the-old-password": time.time() + 9999}))
         self.stop()
         self.start()
-        self.assertFalse(self.valid("term_session=from-the-old-password"))
+        self.assertFalse(self.valid("__Host-caddy=from-the-old-password; term_session=from-the-old-password"))
         self.assertFalse(self.signed_in("old-unknown"))
         self.assertTrue(self.signed_in())
         old.chmod(0o600)
@@ -441,12 +464,12 @@ class UserPassword(Service):
     def test_the_old_command_only_points_to_settings(self):
         done = subprocess.run([PASSWD], env={**os.environ, "CADDY_TERMINAL_AUTH": str(self.state / "x"), "HOME": str(self.state)},
                               input="typed\ntyped\n", capture_output=True, text=True)
-        self.assertEqual((done.returncode, "Settings > Passwords" in done.stderr), (1, True))
+        self.assertEqual((done.returncode, "Caddy Keyring" in done.stderr), (1, True))
         self.assertFalse((self.state / "x").exists() or (self.state / ".local").exists())
 
 
 class Guessing(Service):
-    LIMITS = {"MAX_FAILURES": "3", "SERVICE_FAILURES": "7"}
+    LIMITS = {"MAX_FAILURES": "3", "SERVICE_FAILURES": "7", "WRONG_SECONDS": "0"}
 
     def test_the_whole_service_has_a_limit_too(self):
         for n in range(7):
@@ -484,26 +507,69 @@ class Guessing(Service):
         self.login(HOST + ":7682", "terminal", "wrong", "192.0.2.1")
         self.assertFalse(self.signed_in(client="192.0.2.8"), "seven wrong ones from anywhere close the service for a while")
 
-    def test_wrong_confirmations_on_the_settings_page_count_as_well(self):
+    def test_wrong_confirmations_on_the_keyring_count_as_well(self):
         for _ in range(3):
             self.assertEqual(self.change(confirm="wrong")[0], 403)
         self.assertEqual(self.change()[0], 429)
         self.assertFalse(self.store.exists())
 
 
+class SlowAnswer(Service):
+    LIMITS = {"WRONG_SECONDS": "1.2"}
+
+    def test_a_wrong_password_is_answered_late_a_right_one_at_once(self):
+        def lasts(*args, **kwargs):
+            begun = time.monotonic()
+            self.signed_in(*args, **kwargs)
+            return time.monotonic() - begun
+        self.change(app="emacs")
+        self.assertGreater(lasts("wrong"), 1.2)
+        self.assertGreater(lasts("wrong", "emacs"), 1.2)
+        self.assertLess(lasts(), 1.2)
+        begun = time.monotonic()
+        self.assertEqual(self.change(confirm="wrong")[0], 403)
+        self.assertGreater(time.monotonic() - begun, 1.2)
+        default = re.search(r"WRONG_SECONDS', '([0-9.]+)'", AUTHD.read_text())[1]
+        self.assertGreaterEqual(float(default), 2)
+
+    def test_nothing_of_a_body_reaches_the_log(self):
+        secret = b"password=never-in-a-log"
+        head = b"POST /login HTTP/1.1\r\nHost: x\r\nX-Caddy-App: terminal\r\nOrigin: " + HOST.encode() + b":7682\r\n"
+        for request in (head + b"\r\n" + secret + b"\r\n\r\n",  # no length: the body then looks like the next request
+                        head + b"Content-Length: 3\r\n\r\n" + secret + b" /x HTTP/1.1\r\n\r\n",
+                        head + b"Content-Length: 99999\r\n\r\n" + secret, head + b"Content-Length: x\r\n\r\n" + secret + b"\r\n\r\n",
+                        head + b"Transfer-Encoding: chunked\r\n\r\n17\r\n" + secret + b"\r\n0\r\n\r\n",
+                        b"GET /login?" + secret + b" HTTP/1.1\r\nHost: x\r\n\r\n", b"POST /" + secret + b" HTTP/1.1\r\nHost: x\r\n\r\n"):
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(3)
+                client.connect(str(self.sock))
+                client.sendall(request)
+                client.shutdown(socket.SHUT_WR)
+                try:
+                    while client.recv(65536):
+                        pass
+                except TimeoutError:
+                    pass
+        self.change(new="never-in-a-log", confirm="never-in-a-log-2")
+        self.log.seek(0)
+        text = self.log.read()
+        self.assertIn("POST /login", text)
+        self.assertNotIn("never-in-a-log", text)
+
+
 class OwnPasswords(Service):
-    def test_an_own_password_replaces_the_user_password_for_that_place_only(self):
-        self.assertEqual([(row["id"], row["uses"], row["changed"]) for row in self.settings()["entries"]],
-                         [("terminals", "user", None), ("mail", "user", None)])
-        status, answer = self.change()
+    def test_an_own_password_opens_its_own_app_only(self):
+        self.assertEqual([(row["app"], row["name"], row["uses"], row["changed"]) for row in self.settings()["apps"]],
+                         [(app, name, "user", None) for app, name in ((*((i, n) for i, (n, _) in APPS.items()), ("mailcortex", "MailCortex")))])
+        status, answer = self.change(app="emacs")
         self.assertEqual(status, 200, answer)
-        row = answer["entries"][0]
+        row = next(row for row in answer["apps"] if row["app"] == "emacs")
         self.assertEqual((row["uses"], row["changed"][:4]), ("own", time.strftime("%Y", time.gmtime())))
-        for app in APPS:
-            self.assertTrue(self.signed_in(OWN, app), app)
-        self.assertFalse(self.signed_in())
-        self.assertTrue(self.signed_in(app="mailcortex"))
-        self.assertFalse(self.signed_in(OWN, "mailcortex"))
+        self.assertEqual([row["app"] for row in answer["apps"] if row["uses"] == "own"], ["emacs"])
+        for number, app in enumerate((*APPS, "mailcortex")):
+            with self.subTest(app=app):
+                self.assertEqual(bool(self.signed_in(OWN, app, client=f"192.0.2.{number}")), app == "emacs")
+                self.assertEqual(bool(self.signed_in(PASSWORD, app, client=f"192.0.2.{number}")), app != "emacs")
         self.assertEqual(self.store.stat().st_mode & 0o777, 0o600)
         text = self.store.read_text()
         self.assertTrue(re.search(r"\$2b\$1[2-9]\$", text))
@@ -512,33 +578,63 @@ class OwnPasswords(Service):
             self.assertNotIn(secret, text + json.dumps(answer) + self.log.read())
         self.stop()
         self.start()
-        self.assertTrue(self.signed_in(OWN), "it outlives a restart")
-        self.assertEqual(self.change(use="user", new=None)[0], 200)
-        self.assertTrue(self.signed_in())
-        self.assertFalse(self.signed_in(OWN))
+        self.assertTrue(self.signed_in(OWN, "emacs"), "it outlives a restart")
+        self.assertEqual(self.change(app="emacs", use="user", new=None)[0], 200)
+        self.assertTrue(self.signed_in(app="emacs"))
+        self.assertFalse(self.signed_in(OWN, "emacs"))
         self.assertNotIn("$2b$", self.store.read_text())
 
-    def test_each_change_ends_the_sessions_of_that_place_only(self):
-        first, mail = self.signed_in(), self.signed_in(app="mailcortex")
-        self.assertTrue(self.valid(first) and self.valid(mail, "mailcortex"))
-        self.assertFalse(self.valid(first, "mailcortex") or self.valid(mail), "one place's session is no key to the other")
-        self.change()
-        self.assertFalse(self.valid(first))
-        self.assertTrue(self.valid(mail, "mailcortex"))
-        second = self.signed_in(OWN)
-        self.change(new="another-own-password")
-        self.assertFalse(self.valid(second))
-        third = self.signed_in("another-own-password")
+    def test_sessions_follow_the_password_of_each_app(self):
+        user = self.signed_in()
+        everywhere = (*APPS, "mailcortex")
+        self.assertEqual([app for app in everywhere if self.valid(user, app)], list(everywhere),
+                         "one sign-in with the user password serves every app that uses it")
+        self.change(app="emacs")
+        self.change(app="vscodium-web", new="own-of-codium")
+        others = [app for app in everywhere if app not in ("emacs", "vscodium-web")]
+        self.assertEqual([app for app in everywhere if self.valid(user, app)], others)
+        emacs, codium = self.signed_in(OWN, "emacs"), self.signed_in("own-of-codium", "vscodium-web")
+        self.assertEqual([app for app in everywhere if self.valid(emacs, app)], ["emacs"])
+        self.assertEqual([app for app in everywhere if self.valid(codium, app)], ["vscodium-web"])
+        browser = "; ".join((user, emacs, codium))
+        self.assertEqual([app for app in everywhere if self.valid(browser, app)], list(everywhere), "the cookies stand side by side")
+        renamed = "__Host-caddy-vscodium-web=" + emacs.split("=", 1)[1]
+        self.assertFalse(self.valid(renamed, "vscodium-web") or self.valid("__Host-caddy=" + emacs.split("=", 1)[1]))
         os.utime(self.accounts_file, (1, 1))
-        self.assertTrue(self.valid(third), "passwd does not concern an own password")
-        self.change(use="user", new=None)
-        self.assertFalse(self.valid(third) or self.valid(first) or self.valid(second))
+        self.assertEqual([app for app in everywhere if self.valid(browser, app)], ["vscodium-web", "emacs"],
+                         "passwd ends the sessions made with the user password, and only those")
+        user = self.signed_in()
+        browser = "; ".join((user, emacs, codium))
+        self.change(app="emacs", new="another-own")
+        self.assertEqual([app for app in everywhere if not self.valid(browser, app)], ["emacs"])
+        self.change(app="emacs", use="user", new=None)
+        self.assertFalse(self.valid(browser, "emacs"), "taking the own password away ends the app's older sessions, too")
+        self.assertTrue(self.valid(self.signed_in(app="emacs"), "emacs"))
+
+    def test_signing_out_of_one_app(self):
+        user = self.signed_in()
+        self.change(app="emacs")
+        emacs = self.signed_in(OWN, "emacs")
+        both = user + "; " + emacs
+        self.assertIn("__Host-caddy-emacs=;", http(self.sock, "GET", "/logout", Cookie=both, X_Caddy_App="emacs")[1]["set-cookie"])
+        self.assertFalse(self.valid(both, "emacs"))
+        self.assertTrue(self.valid(both))
+        http(self.sock, "GET", "/logout", Cookie=both, X_Caddy_App="terminal")
+        self.assertFalse(self.valid(both) or self.valid(both, "ghosttty"))
+
+    def test_a_new_app_in_the_list_has_an_entry_at_once(self):
+        document = json.loads(self.list.read_text())
+        document["apps"]["brand-new"] = {"name": "Brand New", "origin": HOST + ":7999", "program": ""}
+        self.list.write_text(json.dumps(document))
+        self.assertIn({"app": "brand-new", "name": "Brand New", "uses": "user", "changed": None}, self.settings()["apps"])
+        self.assertEqual(self.change(app="brand-new")[0], 200)
+        self.assertEqual(self.login(HOST + ":7999", "brand-new", OWN)[0], 303)
 
     def test_a_sign_in_that_overlaps_a_change_gets_no_session(self):
         slow = bcrypt.hashpw(OWN.encode(), bcrypt.gensalt(rounds=14)).decode()  # about a second to check
         self.change()
         kept = json.loads(self.store.read_text())
-        kept["entries"]["terminals"]["hash"] = slow
+        kept["apps"]["terminal"]["hash"] = slow
         self.store.write_text(json.dumps(kept))
         result = []
         thread = threading.Thread(target=lambda: result.append(self.signed_in(OWN)))
@@ -564,7 +660,7 @@ class OwnPasswords(Service):
         for confirm in ("wrong", OWN, "", None, 5):
             with self.subTest(confirm=confirm):
                 self.assertIn(self.change(use="user", new=None, confirm=confirm)[0], (400, 403, 429))
-        self.assertEqual(self.settings()["entries"][0]["uses"], "own")
+        self.assertEqual(self.settings()["apps"][0]["uses"], "own")
 
     def test_only_the_centres_own_page_may_ask_for_a_change(self):
         token = self.settings()["token"]
@@ -574,31 +670,31 @@ class OwnPasswords(Service):
                         {"Transfer_Encoding": "chunked"}):
             with self.subTest(headers):
                 self.assertIn(self.change({"X_Caddy_Csrf": token, **headers})[0], (403, 413, 415))
-        for raw in (b"[]", b"{", b"\xff", b'"x"', b"x" * 5000, b"", b'{"entry":"nowhere","use":"own","new":"a","confirm":"b"}',
-                    b'{"entry":["terminals"],"use":"own","new":"a","confirm":"b"}', b'{"entry":"terminals","use":"other","confirm":"b"}'):
+        for raw in (b"[]", b"{", b"\xff", b'"x"', b"x" * 5000, b"", b'{"app":"nowhere","use":"own","new":"a","confirm":"b"}',
+                    b'{"app":["terminal"],"use":"own","new":"a","confirm":"b"}', b'{"app":"terminal","use":"other","confirm":"b"}'):
             with self.subTest(raw=raw[:20]):
                 self.assertIn(self.change({"X_Caddy_Csrf": token}, raw=raw)[0], (400, 413))
         self.assertEqual(self.account.asked(), [], "none of these reaches the password check")
         self.assertFalse(self.store.exists())
         for headers in ({}, {"Sec_Fetch_Site": "cross-site"}, {"Sec_Fetch_Site": "same-origin", "Origin": HOST + ":7682"}):
-            self.assertEqual(http(self.sock, "GET", "/settings/passwords", **headers)[0], 403)
+            self.assertEqual(http(self.sock, "GET", "/settings/keyring", **headers)[0], 403)
 
-    def test_the_page_learns_the_places_set_elsewhere_and_no_secret(self):
+    def test_the_page_learns_no_secret(self):
         self.change()
         state = self.settings()
-        self.assertEqual(state["elsewhere"], [{"name": "Files", "where": "In Files", "why": "It keeps its own list."}])
-        self.assertEqual((state["account"], state["entries"][0]["places"]), ("Kikin", "Terminal, Emacs"))
-        self.assertEqual(set(state["entries"][0]), {"id", "name", "places", "uses", "changed"})
+        self.assertEqual((state["account"], state["inside"]), ("Kikin", ["Files", "Chat"]))
+        self.assertEqual(set(state), {"account", "apps", "inside", "token"})
+        self.assertEqual(set(state["apps"][0]), {"app", "name", "uses", "changed"})
 
     def test_a_damaged_or_open_store_refuses_instead_of_falling_back(self):
         self.change()
         good = self.store.read_text()
-        for text, mode in (("{", 0o600), (good, 0o644), (good.replace("$2b$", "$9$"), 0o600), ('{"entries":[]}', 0o600)):
+        for text, mode in (("{", 0o600), (good, 0o644), (good.replace("$2b$", "$9$"), 0o600), ('{"apps":[]}', 0o600)):
             with self.subTest(mode=mode, text=text[:3]):
                 self.store.write_text(text)
                 self.store.chmod(mode)
                 self.assertFalse(self.signed_in() or self.signed_in(OWN))
-                self.assertEqual(http(self.sock, "GET", "/settings/passwords", Sec_Fetch_Site="same-origin")[0], 503)
+                self.assertEqual(http(self.sock, "GET", "/settings/keyring", Sec_Fetch_Site="same-origin")[0], 503)
                 self.assertEqual(self.store.read_text(), text)
                 self.stop()
                 self.start()
@@ -620,7 +716,7 @@ class OwnPasswords(Service):
         self.assertIn("Your Kikin user password", page())
         self.assertIn('autocomplete="current-password"', page())
         self.change()
-        self.assertIn("Settings &gt; Passwords", page())
+        self.assertIn("Terminal’s own password, set in Caddy Keyring", page())
 
 
 class Launchers(unittest.TestCase):

@@ -3,8 +3,8 @@
 
 It listens on a private unix socket behind Caddy's front doors. By default every door asks for the
 password of the account that runs this service, and PAM checks it: nothing of it is stored, and a
-change made with passwd counts at once. In Settings > Passwords a place can get a password of its
-own, kept here as a bcrypt hash. Passwords arrive in a request body only. They are never logged,
+change made with passwd counts at once. In Caddy Keyring, a page of the Centre's Settings, each app
+can get a password of its own, kept here as a bcrypt hash. Passwords arrive in a request body only. They are never logged,
 echoed, or put on a command line or into the environment.
 """
 import bcrypt
@@ -34,25 +34,25 @@ STATE = os.environ.get('CADDY_TERMINAL_STATE', os.path.expanduser('~/.local/stat
 SOCKET = os.environ.get('CADDY_TERMINAL_AUTHD_SOCKET', os.path.join(STATE, 'authd.sock'))
 SESSION_FILE = os.environ.get('CADDY_TERMINAL_AUTHD_SESSIONS', os.path.join(STATE, 'authd-sessions.json'))
 TTYD_SOCKET = os.environ.get('CADDY_TERMINAL_AUTHD_TTYD_SOCKET', os.path.join(STATE, 'run', 'terminal.sock'))
-COOKIE = os.environ.get('CADDY_TERMINAL_AUTHD_COOKIE', 'term_session')
-SESSION_SECONDS = int(os.environ.get('CADDY_TERMINAL_AUTHD_SESSION_SECONDS', '43200'))
+COOKIE = os.environ.get('CADDY_TERMINAL_AUTHD_COOKIE', '__Host-caddy')
+SESSION_SECONDS = int(os.environ.get('CADDY_TERMINAL_AUTHD_SESSION_SECONDS', '14400'))
 # Wrong passwords: at most this many from one client, and this many from everybody together.
 MAX_FAILURES = int(os.environ.get('CADDY_TERMINAL_AUTHD_MAX_FAILURES', '5'))
 FAILURE_WINDOW = int(os.environ.get('CADDY_TERMINAL_AUTHD_FAILURE_WINDOW_SECONDS', '900'))
 LOCKOUT_SECONDS = int(os.environ.get('CADDY_TERMINAL_AUTHD_LOCKOUT_SECONDS', '900'))
 SERVICE_FAILURES = int(os.environ.get('CADDY_TERMINAL_AUTHD_SERVICE_FAILURES', '15'))
 SERVICE_SECONDS = int(os.environ.get('CADDY_TERMINAL_AUTHD_SERVICE_SECONDS', '3600'))
-# The one list of the web apps and of the places with a password. caddy-serve writes it from Caddy's
+WRONG_SECONDS = float(os.environ.get('CADDY_TERMINAL_AUTHD_WRONG_SECONDS', '3'))  # no answer to a wrong one before this
+# The one list of the apps that ask for a password here. caddy-serve writes it from Caddy's
 # own registry together with the front doors, so both sides follow one source.
 APPS_FILE = os.environ.get('CADDY_TERMINAL_APPS', os.path.join(STATE, 'apps.json'))
 # Space-separated exact origins that replace the list, for scratch test stacks only.
 TEST_ORIGINS = os.environ.get('CADDY_TERMINAL_ORIGINS')
 ORIGIN_SHAPE = re.compile(r'https://[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::[0-9]{1,5})?')
-# The places' own passwords. The old terminal-auth file beside it is not read by anything here.
-STORE_FILE = os.path.join(STATE, 'passwords.json')
-STORE_SCHEMA = 'caddy-passwords.v1'
+# The apps' own passwords. The old terminal-auth file beside it is not read by anything here.
+STORE_FILE = os.path.join(STATE, 'keyring.json')
+STORE_SCHEMA = 'caddy-keyring.v1'
 HASH_SHAPE = re.compile(r'\$2[aby]\$[0-9]{2}\$[./A-Za-z0-9]{53}')
-SHARED = 'terminals'  # the place every app belongs to that names no other
 # The kernel's date of this file tells that passwd was used. Its content is not readable from here.
 ACCOUNTS_FILE = os.environ.get('CADDY_TERMINAL_ACCOUNTS', '/etc/shadow')
 
@@ -60,8 +60,8 @@ PAM_LIBRARY = os.environ.get('CADDY_TERMINAL_PAM_LIBRARY', 'libpam.so.0')
 PAM_SECONDS = float(os.environ.get('CADDY_TERMINAL_PAM_SECONDS', '10'))
 PAM_CONFDIR = os.environ.get('CADDY_TERMINAL_PAM_CONFDIR') or None  # a test's own rule, never the real account
 PAM_SERVICE = 'caddy'
-PAM_RULE = """# Written by caddy-terminal-authd. The local account's own password and nothing else: no domain
-# account of the same name (winbind), and no counter that could lock the desktop login (faillock).
+PAM_RULE = """# Written by caddy-terminal-authd. The local account's own password and nothing else. Never include
+# common-auth here: it goes on to winbind, which can hang or count towards a lockout of the desktop.
 auth required pam_unix.so
 account required pam_unix.so
 """
@@ -69,7 +69,7 @@ account required pam_unix.so
 MAX_BODY = 4096
 MAX_PASSWORD = 511   # what PAM takes
 MAX_OWN = 72         # what bcrypt reads
-SETTINGS_PATH = '/settings/passwords'
+SETTINGS_PATH = '/settings/keyring'
 # Only a script on the Centre's own page can read this. A restart makes a new one; the page asks again.
 SETTINGS_TOKEN = secrets.token_urlsafe(32)
 
@@ -78,7 +78,7 @@ SETTINGS_TOKEN = secrets.token_urlsafe(32)
 
 def load_list():
     """Read the list afresh. A missing, malformed or unsafe list is empty: every sign-in is refused."""
-    found = {'apps': {}, 'entries': {SHARED: {'name': 'Terminal', 'places': ''}}, 'elsewhere': [], 'account': '', 'centre': None}
+    found = {'apps': {}, 'inside': [], 'account': '', 'centre': None}
     if TEST_ORIGINS is not None:
         return found
     try:
@@ -87,37 +87,30 @@ def load_list():
             if info.st_uid != os.getuid() or info.st_mode & 0o022:
                 raise ValueError('owned by another user, or writable by others')
             document = json.load(handle)
-        places = document.get('passwords')
-        if places is not None:
-            if not ORIGIN_SHAPE.fullmatch(places['centre']):
-                raise ValueError('the Centre has no exact https address')
-            entries = {ident: {'name': str(row['name']), 'places': str(row['places'])} for ident, row in places['entries'].items()}
-            if SHARED not in entries or not all(re.fullmatch(r'[a-z][a-z0-9-]{0,31}', ident) for ident in entries):
-                raise ValueError('the places with a password are not named')
-            elsewhere = [{key: str(row[key]) for key in ('name', 'where', 'why')} for row in places['elsewhere']]
-            found.update(entries=entries, elsewhere=elsewhere, account=str(places['account']), centre=places['centre'])
         apps = document['apps']
-        for app in apps.values():
+        for ident, app in apps.items():
+            if not re.fullmatch(r'[a-z][a-z0-9-]{0,63}', ident):
+                raise ValueError('an app has no proper id')
             if not ORIGIN_SHAPE.fullmatch(app['origin']) or not isinstance(app['program'], str):
                 raise ValueError('an entry has no exact https address or no program')
             app['name'] = str(app['name'])
-            if app.setdefault('password', SHARED) not in found['entries']:
-                raise ValueError('an entry names an unknown password')
-        found['apps'] = apps
-        return found
+        keyring = document.get('keyring')
+        if keyring is not None:
+            if not ORIGIN_SHAPE.fullmatch(keyring['centre']):
+                raise ValueError('the Centre has no exact https address')
+            found.update(inside=[str(name) for name in keyring['inside']], account=str(keyring['account']), centre=keyring['centre'])
+        return {**found, 'apps': apps}
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         sys.stderr.write('caddy-terminal-authd: app list %s refused: %s\n' % (APPS_FILE, error))
-        return {'apps': {}, 'entries': {}, 'elsewhere': [], 'account': '', 'centre': None}
+        return found
 
 
 def door(listed, ident):
-    """The place whose password this door asks for, and the exact addresses that may sign in at it."""
+    """The app this door belongs to, and the exact addresses that may sign in at it. A door that names no app is shut."""
     if TEST_ORIGINS is not None:
-        return SHARED, TEST_ORIGINS.split()
-    if ident is None:  # a front door older than the list
-        return SHARED, [app['origin'] for app in listed['apps'].values() if app['password'] == SHARED]
+        return 'terminal', TEST_ORIGINS.split()
     app = listed['apps'].get(ident)
-    return (app['password'], [app['origin']]) if app else (None, [])
+    return (ident, [app['origin']]) if app else (None, [])
 
 
 # --- own passwords -----------------------------------------------------------------------------------
@@ -142,7 +135,7 @@ def write_private(path, value):
 
 
 def read_store():
-    """place -> {hash or None, changed, revision}. A place without a row uses the user password."""
+    """app -> {hash or None, changed, revision}. An app without a row uses the user password."""
     try:
         with os.fdopen(os.open(STORE_FILE, os.O_RDONLY | os.O_NOFOLLOW), encoding='utf-8') as handle:
             info = os.fstat(handle.fileno())
@@ -151,12 +144,12 @@ def read_store():
             document = json.load(handle)
         if document['schema'] != STORE_SCHEMA:
             raise StoreError('it has an unknown form')
-        for row in document['entries'].values():
+        for row in document['apps'].values():
             if row['hash'] is not None and not HASH_SHAPE.fullmatch(row['hash']):
                 raise StoreError('it holds something else than a password hash')
             if not isinstance(row['revision'], str) or not isinstance(row['changed'], str):
                 raise StoreError('an entry is incomplete')
-        return document['entries']
+        return document['apps']
     except FileNotFoundError:
         return {}
     except StoreError:
@@ -165,16 +158,18 @@ def read_store():
         raise StoreError(type(error).__name__) from None
 
 
-def basis(row):
-    """What a sign-in rests on. A session lives only as long as this stays the same."""
-    if row.get('hash'):
-        return row['revision']
+def accounts_stamp():
+    """Changes when any local password is changed."""
     try:
         info = os.stat(ACCOUNTS_FILE)
-        stamp = f'{info.st_ino}.{info.st_mtime_ns}'
+        return f'{info.st_ino}.{info.st_mtime_ns}'
     except OSError:
-        stamp = 'unknown'
-    return f"{row.get('revision', '')}:{stamp}"
+        return 'unknown'
+
+
+def basis(row):
+    """What a sign-in at this app rests on: its own password, or the user password as it is now."""
+    return [row.get('revision', ''), None if row.get('hash') else accounts_stamp()]
 
 
 # --- the user password -------------------------------------------------------------------------------
@@ -327,9 +322,9 @@ def pam_process():
     return {'right': 0, 'wrong': 1}.get(answer, 2)
 
 
-def check_password(place, password):
-    """The answer for this place, and what the answer rests on."""
-    row = read_store().get(place, {})
+def check_password(app, password):
+    """The answer for this app, and what the answer rests on."""
+    row = read_store().get(app, {})
     resting = basis(row)  # taken first: a change during the check must not count for the old password
     if not password or len(password) > MAX_PASSWORD or 0 in password:
         return 'wrong', resting
@@ -391,6 +386,11 @@ def client_key(headers):
     return str(getattr(address, 'ipv4_mapped', None) or address)
 
 
+def wait_after_wrong(begun):
+    """The same least time for every wrong password, whichever way it was checked."""
+    time.sleep(max(0, begun + WRONG_SECONDS - time.monotonic()))
+
+
 def minutes(seconds):
     count = (seconds + 59) // 60
     return '1 minute' if count == 1 else f'{count} minutes'
@@ -398,13 +398,19 @@ def minutes(seconds):
 
 # --- sessions ----------------------------------------------------------------------------------------
 
+#
+# A session made with the user password serves every app that uses the user password. A session made
+# with an app's own password serves that app alone. Each remembers what it rests on:
+#   {app: null, stamp, seen: {app: revision}, expires}   or   {app, revision, expires}
+# so a changed password ends the right sessions by itself, whether or not this file is tidied up.
+
 def load_sessions():
-    """token -> {place, expires, basis}. Sessions of the time before places are over."""
+    """Sessions of the time before the Keyring are over."""
     try:
         with open(SESSION_FILE, encoding='utf-8') as handle:
             value = json.load(handle)
         now = time.time()
-        return {token: row for token, row in value.items() if isinstance(row, dict) and row['expires'] > now}
+        return {token: row for token, row in value.items() if isinstance(row, dict) and 'app' in row and row['expires'] > now}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return {}
 
@@ -413,44 +419,67 @@ _lock = threading.RLock()  # sessions, and changes of the store
 _sessions = load_sessions()
 
 
-def open_session(place, resting):
-    """A new session's token, or None when the password was changed while it was being checked."""
+def open_session(app, resting):
+    """A new session's cookie, or None when the password was changed while it was being checked."""
     with _lock:
-        if basis(read_store().get(place, {})) != resting:
+        store = read_store()
+        if basis(store.get(app, {})) != resting:
             return None
-        now, token = time.time(), secrets.token_urlsafe(32)
+        now, token, (revision, stamp) = time.time(), secrets.token_urlsafe(32), resting
         for old in [old for old, row in _sessions.items() if row['expires'] <= now]:
             del _sessions[old]
-        _sessions[token] = {'place': place, 'expires': now + SESSION_SECONDS, 'basis': resting}
+        _sessions[token] = {'expires': now + SESSION_SECONDS, **(
+            {'app': app, 'revision': revision} if stamp is None else
+            {'app': None, 'stamp': stamp, 'seen': {other: row['revision'] for other, row in store.items()}})}
         write_private(SESSION_FILE, _sessions)
-        return token
+        return cookie(app if stamp is None else None, token, SESSION_SECONDS)
 
 
-def session_valid(token, place):
+def session_valid(cookies, app):
     with _lock:
-        row = _sessions.get(token)
-        if row is None or row['place'] != place:
-            return False
         try:
-            if row['expires'] > time.time() and row['basis'] == basis(read_store().get(place, {})):
-                return True
+            row = read_store().get(app, {})
         except StoreError:
             return False
-        del _sessions[token]
-        write_private(SESSION_FILE, _sessions)
-        return False
+        own = bool(row.get('hash'))
+        session = _sessions.get(cookie_value(cookies, app if own else None))
+        if session is None or session['expires'] <= time.time():
+            return False
+        if own:
+            return session['app'] == app and session['revision'] == row['revision']
+        return session['app'] is None and session['stamp'] == accounts_stamp() and session['seen'].get(app, '') == row.get('revision', '')
 
 
-def cookie_name(place):
-    """A cookie cannot be limited to a port, and all places share a host: each needs a name of its own."""
-    return COOKIE if place == SHARED else f'{COOKIE}_{place}'
+def end_session(cookies, app):
+    """Sign out at this app: ends the session that opens it. Returns the cookie that clears the browser's."""
+    with _lock:
+        try:
+            whose = app if read_store().get(app, {}).get('hash') else None
+        except StoreError:
+            whose = None
+        if _sessions.pop(cookie_value(cookies, whose), None):
+            write_private(SESSION_FILE, _sessions)
+        return cookie(whose, '', 0)
 
 
-def cookie(place, token, max_age):
-    return f'{cookie_name(place)}={token}; Path=/; Max-Age={max_age}; Secure; HttpOnly; SameSite=None; Partitioned'
+def cookie_name(app):
+    """All apps share a host, and a cookie cannot be limited to a port, so each own password has its own name."""
+    return f'{COOKIE}-{app}' if app else COOKIE
 
 
-# --- Settings > Passwords ----------------------------------------------------------------------------
+def cookie_value(cookies, app):
+    try:
+        return SimpleCookie(cookies)[cookie_name(app)].value or None
+    except (CookieError, KeyError):
+        return None
+
+
+def cookie(app, token, max_age):
+    # The Centre frames the apps from the same site, so the strictest rule holds in its windows as well.
+    return f'{cookie_name(app)}={token}; Path=/; Max-Age={max_age}; Secure; HttpOnly; SameSite=Strict'
+
+
+# --- Caddy Keyring -----------------------------------------------------------------------------------
 
 class Refused(Exception):
     def __init__(self, status, message, retry=None):
@@ -459,7 +488,7 @@ class Refused(Exception):
 
 
 STORE_BROKEN = ('Caddy cannot safely read its file with the own passwords, so nobody can sign in. '
-                'Nothing was changed. The way out is in the README of Caddy, under Passwords.')
+                'Nothing was changed. The way out is in the README of Caddy, under Caddy Keyring.')
 
 
 def settings_state(listed):
@@ -469,18 +498,18 @@ def settings_state(listed):
         sys.stderr.write('caddy-terminal-authd: %s refused: %s\n' % (STORE_FILE, error))
         raise Refused(503, STORE_BROKEN) from None
     rows = []
-    for place, entry in listed['entries'].items():
-        row = store.get(place, {})
+    for app, entry in listed['apps'].items():
+        row = store.get(app, {})
         own = bool(row.get('hash'))
-        rows.append({'id': place, **entry, 'uses': 'own' if own else 'user', 'changed': row['changed'] if own else None})
-    return {'account': listed['account'], 'entries': rows, 'elsewhere': listed['elsewhere']}
+        rows.append({'app': app, 'name': entry['name'], 'uses': 'own' if own else 'user', 'changed': row['changed'] if own else None})
+    return {'account': listed['account'], 'apps': rows, 'inside': listed['inside']}
 
 
 def settings_change(listed, client, wanted):
-    """Give a place its own password, or the user password again. The user password confirms both."""
-    place, use, new, confirm = (wanted.get(key) for key in ('entry', 'use', 'new', 'confirm'))
+    """Give an app its own password, or the user password again. The user password confirms both."""
+    app, use, new, confirm = (wanted.get(key) for key in ('app', 'use', 'new', 'confirm'))
     user = f"{listed['account']} user password".strip()
-    if set(wanted) - {'entry', 'use', 'new', 'confirm'} or not isinstance(place, str) or place not in listed['entries'] \
+    if set(wanted) - {'app', 'use', 'new', 'confirm'} or not isinstance(app, str) or app not in listed['apps'] \
             or use not in ('own', 'user'):
         raise Refused(400, 'Caddy did not understand this change. Reload the page.')
     if not isinstance(confirm, str) or not confirm:
@@ -500,11 +529,13 @@ def settings_change(listed, client, wanted):
     if wait:
         raise Refused(429, f'Too many wrong passwords. Try again in {minutes(wait)}. Your desktop login still works. '
                            'Nothing was changed.', wait)
+    begun = time.monotonic()
     typed = bytearray(confirm.encode('utf-8', 'replace'))
     fits = len(typed) <= MAX_PASSWORD and 0 not in typed
     answer = ask_pam(typed) if fits else 'wrong'
     typed[:] = bytes(len(typed))
     if answer == 'wrong':
+        wait_after_wrong(begun)
         raise Refused(403, f'That is not your {user}. Nothing was changed.')
     if answer != 'right':
         raise Refused(503, f'Your {user} could not be checked just now. Nothing was changed.')
@@ -513,18 +544,18 @@ def settings_change(listed, client, wanted):
            'changed': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), 'revision': secrets.token_hex(8)}
     with _lock:
         try:
-            write_private(STORE_FILE, {'schema': STORE_SCHEMA, 'entries': {**read_store(), place: row}})
+            write_private(STORE_FILE, {'schema': STORE_SCHEMA, 'apps': {**read_store(), app: row}})
         except StoreError:
             raise Refused(503, STORE_BROKEN) from None
         except OSError as error:
             sys.stderr.write('caddy-terminal-authd: could not write %s: %s\n' % (STORE_FILE, error.strerror))
             raise Refused(503, 'The change could not be saved. Nothing was changed.') from None
-        # The new revision has already ended them. This only tidies up, so it may fail.
-        for token in [token for token, session in _sessions.items() if session['place'] == place]:
+        # The new revision has already ended the app's sessions. This only tidies up, so it may fail.
+        for token in [token for token, session in _sessions.items() if session['app'] == app]:
             del _sessions[token]
         with contextlib.suppress(OSError):
             write_private(SESSION_FILE, _sessions)
-    sys.stderr.write('caddy-terminal-authd: %s now uses %s password\n' % (place, 'its own' if use == 'own' else 'the user'))
+    sys.stderr.write('caddy-terminal-authd: %s now uses %s password\n' % (app, 'its own' if use == 'own' else 'the user'))
 
 
 # --- HTTP --------------------------------------------------------------------------------------------
@@ -558,13 +589,14 @@ MESSAGES = {
 
 
 def login_page(listed, ident, message=''):
-    place, _ = door(listed, ident)
+    app, _ = door(listed, ident)
+    name = listed['apps'].get(app, {}).get('name', 'Terminal')
     try:
-        own = bool(read_store().get(place, {}).get('hash'))
+        own = bool(read_store().get(app, {}).get('hash'))
     except StoreError:
-        own, message = False, 'Nobody can sign in: the file with Caddy\'s own passwords is damaged.'
-    which = 'The password set in Settings > Passwords' if own else f"Your {listed['account']} user password".replace('  ', ' ')
-    fields = {'name': listed['apps'].get(ident, {}).get('name', 'Terminal'), 'which': which}
+        own, message = False, 'Nobody can sign in: Caddy\'s file with the own passwords is damaged.'
+    which = f'{name}’s own password, set in Caddy Keyring' if own else ' '.join(f"Your {listed['account']} user password".split())
+    fields = {'name': name, 'which': which}
     page = PAGE.replace('{msg}', f'<p role="alert">{html.escape(message)}</p>' if message else '')
     return re.sub(r'\{(name|which)\}', lambda found: html.escape(fields[found[1]]), page).encode('utf-8')
 
@@ -595,8 +627,19 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):  # noqa: A002 — stdlib signature
         sys.stderr.write('caddy-terminal-authd: %s %s\n' % (self.address_string(), format % args))
 
+    def log_request(self, code='-', size='-'):
+        # Only known words. The rest of a request line can hold what somebody typed: a query, or, after a
+        # malformed request, a piece of its body.
+        path = urlsplit(getattr(self, 'path', None) or '').path
+        known = path if path in ('/healthz', '/login', '/logout', '/check', SETTINGS_PATH) else '(another path)'
+        command = self.command if self.command in ('GET', 'HEAD', 'POST') else '(another request)'
+        self.log_message('%s %s %s', command, known, int(code) if str(code).isdigit() else '-')
+
+    def log_error(self, format, *args):  # noqa: A002
+        self.log_message('a malformed or unfinished request was refused')
+
     def address_string(self):
-        return client_key(self.headers) if hasattr(self, 'headers') else 'local'
+        return client_key(self.headers) if getattr(self, 'headers', None) else 'local'
 
     def _respond(self, status, body=b'', content_type='text/html; charset=utf-8', headers=()):
         self.send_response(status)
@@ -606,6 +649,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Type', content_type)
             self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', 'no-store')
+        if self.close_connection:
+            self.send_header('Connection', 'close')
         self.end_headers()
         if self.command != 'HEAD' and status != 204:
             self.wfile.write(body)
@@ -638,7 +683,8 @@ class Handler(BaseHTTPRequestHandler):
     def _serve(self):
         path = urlsplit(self.path).path
         listed = load_list()
-        place, _ = door(listed, self._app())
+        app, _ = door(listed, self._app())
+        cookies = self.headers.get('Cookie', '')
         if path == '/healthz':
             ident = self._app()
             program = 'unix/' + TTYD_SOCKET if ident is None else listed['apps'].get(ident, {}).get('program', '')
@@ -650,14 +696,9 @@ class Handler(BaseHTTPRequestHandler):
             query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
             self._login_page(200, listed, next((MESSAGES[name] for name in query if name in MESSAGES), ''))
         elif path == '/logout':
-            token = self._session_token(place)
-            with _lock:
-                if token in _sessions and _sessions[token]['place'] == place:
-                    del _sessions[token]
-                    write_private(SESSION_FILE, _sessions)
-            self._redirect('/login?loggedout', [('Set-Cookie', cookie(place, '', 0))] if place else [])
+            self._redirect('/login?loggedout', [('Set-Cookie', end_session(cookies, app))] if app else [])
         elif path == '/check':
-            if place and session_valid(self._session_token(place), place):
+            if app and session_valid(cookies, app):
                 self._respond(204)
             else:
                 self._redirect('/login?auth')
@@ -666,17 +707,11 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._respond(404, b'not found\n', 'text/plain; charset=utf-8')
 
-    def _session_token(self, place):
-        try:
-            return SimpleCookie(self.headers.get('Cookie', ''))[cookie_name(place)].value or None
-        except (CookieError, KeyError):
-            return None
-
     def do_POST(self):  # noqa: N802
         # Drain the body BEFORE any early return: a pooled keep-alive
         # connection with unread bytes desyncs the next request.
         try:
-            declared = int(self.headers.get('Content-Length', '0'))
+            declared = int(self.headers.get('Content-Length', '-1'))
         except ValueError:
             declared = -1
         whole = 0 <= declared <= MAX_BODY and not self.headers.get('Transfer-Encoding')
@@ -708,7 +743,7 @@ class Handler(BaseHTTPRequestHandler):
         # attacker must not be able to lock the Admiral out with junk
         # Origin headers). The password is never logged either way.
         listed = load_list()
-        place, origins = door(listed, self._app())
+        app, origins = door(listed, self._app())
         origin = self.headers.get('Origin')
         if origin is None or origin not in origins:
             self.log_message('POST /login refused: Origin %s', (origin or '<missing>')[:200])
@@ -721,6 +756,7 @@ class Handler(BaseHTTPRequestHandler):
             self._login_page(429, listed, f'Too many wrong passwords. Try again in {minutes(wait)}. Your desktop login still works.',
                              [('Retry-After', str(wait))])
             return
+        begun = time.monotonic()
         try:
             # One password, taken as it came: nothing is replaced, joined or cut.
             typed = parse_qs(body.decode('ascii'), errors='strict', max_num_fields=8)['password'] if body else []
@@ -728,18 +764,20 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, KeyError):
             password = bytearray()
         try:
-            answer, resting = check_password(place, password)
-            token = open_session(place, resting) if answer == 'right' else None
+            answer, resting = check_password(app, password)
+            opened = open_session(app, resting) if answer == 'right' else None
         except StoreError as error:
             sys.stderr.write('caddy-terminal-authd: %s refused: %s\n' % (STORE_FILE, error))
             answer = 'unavailable'
         finally:
             password[:] = bytes(len(password))
-        if answer != 'right' or token is None:
+        if answer != 'right' or opened is None:
+            if answer != 'unavailable':
+                wait_after_wrong(begun)
             self._redirect('/login?unavailable' if answer == 'unavailable' else '/login?error')
             return
         LIMITS.right(client, mark)
-        self._redirect('/', [('Set-Cookie', cookie(place, token, SESSION_SECONDS))])
+        self._redirect('/', [('Set-Cookie', opened)])
 
     def _settings(self, work):
         try:
