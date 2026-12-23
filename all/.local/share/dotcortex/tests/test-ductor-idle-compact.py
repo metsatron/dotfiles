@@ -6,6 +6,7 @@ directory, or DOTCORTEX_DUCTOR_SEAMS) against the installed ductor_bot.
 
 from __future__ import annotations
 
+import shutil
 import asyncio
 import json
 import tempfile
@@ -120,6 +121,7 @@ class FakeCodexClient:
 class IdleCompactTests(unittest.IsolatedAsyncioTestCase):
     def make(self, sessions, config=None, busy=False):
         tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
         (tmp / "config").mkdir()
         (tmp / "config" / "config.json").write_text(json.dumps(config or {}))
         cli = FakeCLI()

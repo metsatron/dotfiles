@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Worst-case replay: Bunta's Honey prompt shapes vs the shared engine."""
+import shutil
+import atexit
 import json
 import os
 import subprocess
@@ -12,6 +14,7 @@ HERE = Path(__file__).resolve()
 ENGINE = HERE.parents[3] / "lib/dotcortex/claude_approval_kikin.py"
 MANIFEST_SRC = HERE.parents[4] / ".config/dotcortex/claude-approval-bunta.honey.v2.json"
 TMP = Path(tempfile.mkdtemp(prefix="bunta-replay."))
+atexit.register(shutil.rmtree, TMP, True)
 # Test watchdog only; engine, transport and lock deadlines stay unchanged.
 SUBPROCESS_TIMEOUT = 30
 

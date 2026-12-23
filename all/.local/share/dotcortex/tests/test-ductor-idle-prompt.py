@@ -448,7 +448,7 @@ class EndToEndDaemonTests(unittest.TestCase):
                     return s.getsockname()[1]
 
             async def main():
-                root = Path(tempfile.mkdtemp(prefix="ductor-e2e-"))
+                root = Path(tempfile.mkdtemp(prefix="ductor-e2e-", dir=Path.home()))  # removed with it
                 home = root / "home"
                 home.mkdir()
                 port = free_port()

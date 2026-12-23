@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Fixture tests for mailcortex-xmpp-bridge (no network, no slixmpp)."""
 
+import shutil
 import asyncio
 import hashlib
 import importlib.machinery
@@ -55,6 +56,7 @@ class FakeRun:
 class ConfigTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
 
     def write(self, data):
         path = self.tmp / "bridge.json"
@@ -111,6 +113,7 @@ class ConfigTests(unittest.TestCase):
 class PermissionTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
         self.secret = self.tmp / "secret"
         self.secret.write_text("s" * 32)
         os.chmod(self.secret, 0o600)
@@ -848,7 +851,9 @@ class GateTests(unittest.TestCase):
 
 class SeenTests(unittest.TestCase):
     def test_dedupe_persists_across_instances(self):
-        path = Path(tempfile.mkdtemp()) / "seen.json"
+        directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, directory, True)
+        path = directory / "seen.json"
         self.assertTrue(bridge.Seen(path).check_and_add("k1"))
         again = bridge.Seen(path)
         self.assertFalse(again.check_and_add("k1"))
@@ -858,6 +863,7 @@ class SeenTests(unittest.TestCase):
 class RoutingTests(unittest.TestCase):
     def setUp(self):
         tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
         path = tmp / "bridge.json"
         path.write_text(json.dumps(base_config(tmp)))
         self.cfg = bridge.load_config(path)
@@ -908,6 +914,7 @@ class RoutingTests(unittest.TestCase):
 class RoomTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
         data = base_config(self.tmp) | {
             "upload_base_url": "https://uploads.example.test/file_share/",
             "upload_service_jid": "example.test",
@@ -1169,6 +1176,29 @@ while :; do sleep 0.05; done
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
+        self.stop_detached_fixtures()
+
+    def stop_detached_fixtures(self):
+        """The service under test restarts prosody and the bridge detached; stop those too.
+
+        Only a process whose argv names this test's own temporary home, held by a pidfd so
+        that a reused number can never be signalled.
+        """
+        marker = os.fsencode(str(self.home) + "/")
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit() or int(entry) == os.getpid():
+                continue
+            try:
+                handle = os.pidfd_open(int(entry))
+            except OSError:
+                continue
+            try:
+                if marker in Path("/proc", entry, "cmdline").read_bytes():
+                    signal.pidfd_send_signal(handle, signal.SIGKILL)
+            except OSError:
+                pass
+            finally:
+                os.close(handle)
 
     def write_fake(self, name, body):
         path = self.fakebin / name

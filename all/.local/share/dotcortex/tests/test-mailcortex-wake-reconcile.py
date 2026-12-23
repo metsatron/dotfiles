@@ -24,6 +24,7 @@ The lost-wake alarm and both crash windows of Bunta's ruling are tested here too
 
 from __future__ import annotations
 
+import shutil
 import contextlib
 import importlib.machinery
 import importlib.util

@@ -301,6 +301,8 @@ class TelegramAgentHostColdStartTest(unittest.TestCase):
         # argument is a group id, and a stale/recycled value would SIGTERM a
         # bystander group (the 2026-10-25 recurrent gateway SIGTERM class).
         for pid_file in (
+            # the supervisor's ductor child outlives its supervisor: stop it too
+            self.state / "telegram-agents/ductor-child.pid",
             self.state / "telegram-agents/ductor-supervise.pid",
             self.state / "telegram-agents/codex-helmastra-telegram.pid",
             self.state / "gemma-pi-telegram/adapter.pid",
