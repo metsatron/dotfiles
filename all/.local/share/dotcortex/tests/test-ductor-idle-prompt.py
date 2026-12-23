@@ -4,8 +4,13 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 from types import SimpleNamespace
+import tempfile
+import textwrap
 import unittest
 from unittest import mock
 
@@ -60,7 +65,7 @@ class IdlePromptTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(self.orch._lock_pool.is_locked(key.lock_key))
             self.assertTrue(self.server._lock_pool.is_locked(key.lock_key))
             self.calls.append((key, text)); self.entered.set()
-            await self.finish.wait()
+            await asyncio.wait_for(self.finish.wait(), 10)
             return SimpleNamespace(text="handled", stream_fallback=False)
         self.orch.handle_message_streaming = handler
 
@@ -69,20 +74,20 @@ class IdlePromptTests(unittest.IsolatedAsyncioTestCase):
                    "session_key": fixture.KEY.storage_key, "text": "MailCortex delivery",
                    "mirror_to_telegram": True}
         payload.update(overrides)
-        await self.server._route_text_message(channel, client.encrypt(payload), fixture.KEY,
-            self.server._lock_pool.get(fixture.KEY.lock_key))
+        await asyncio.wait_for(self.server._route_text_message(channel, client.encrypt(payload),
+            fixture.KEY, self.server._lock_pool.get(fixture.KEY.lock_key)), 5)
         return [client.decrypt(frame) for frame in channel.ws.frames]
 
     async def settle(self):
         self.finish.set()
-        await asyncio.gather(*list(self.server._idle_tasks))
+        await asyncio.wait_for(asyncio.gather(*list(self.server._idle_tasks)), 5)
 
     async def test_idle_admission_uses_real_router_and_holds_both_lock_owners(self):
         self.prepare(); client, channel = self.channel()
         frames = await self.route(client, channel)
         self.assertEqual(frames, [{"type": "idle_admission", "request_id": "a" * 32,
             "session_key": fixture.KEY.storage_key, "status": "accepted"}])
-        await self.entered.wait()
+        await asyncio.wait_for(self.entered.wait(), 5)
         self.assertEqual(self.calls, [(fixture.KEY, "MailCortex delivery")])
         self.assertTrue(self.orch._lock_pool.is_locked(fixture.KEY.lock_key))
         await self.settle()
@@ -143,7 +148,7 @@ class IdlePromptTests(unittest.IsolatedAsyncioTestCase):
         frames = await self.route(client, channel)
         self.assertEqual(frames[-1]["status"], "busy")
         self.assertEqual(self.calls, [])
-        await waiter; lock.release()
+        await asyncio.wait_for(waiter, 5); lock.release()
 
     async def test_missing_authority_identity_or_peer_fails_closed(self):
         self.prepare()
@@ -165,7 +170,7 @@ class IdlePromptTests(unittest.IsolatedAsyncioTestCase):
         self.prepare(); client, channel = self.channel()
         await self.route(client, channel)
         channel.ws.closed = True
-        await self.entered.wait(); await self.settle()
+        await asyncio.wait_for(self.entered.wait(), 5); await self.settle()
         self.assertEqual(len(self.calls), 1)
         self.assertFalse(self.orch._lock_pool.is_locked(fixture.KEY.lock_key))
 
@@ -178,7 +183,7 @@ class IdlePromptTests(unittest.IsolatedAsyncioTestCase):
             await self.route(client, channel); await self.settle()
         self.assertFalse(self.orch._lock_pool.is_locked(fixture.KEY.lock_key))
         self.prepare(); client, channel = self.channel()
-        await self.route(client, channel); await self.entered.wait()
+        await self.route(client, channel); await asyncio.wait_for(self.entered.wait(), 5)
         await self.server.stop()
         self.assertFalse(self.orch._lock_pool.is_locked(fixture.KEY.lock_key))
         self.assertFalse(self.server._lock_pool.is_locked(fixture.KEY.lock_key))
@@ -219,7 +224,7 @@ class IdlePromptTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_second_admission_cannot_enter_during_first_turn(self):
         self.prepare(); client, channel = self.channel()
-        await self.route(client, channel); await self.entered.wait()
+        await self.route(client, channel); await asyncio.wait_for(self.entered.wait(), 5)
         other, second = self.channel()
         self.assertEqual((await self.route(other, second, request_id="b" * 32))[-1]["status"], "busy")
         self.assertEqual(len(self.calls), 1)
@@ -285,7 +290,7 @@ class IdlePromptTests(unittest.IsolatedAsyncioTestCase):
                 if inner.received:
                     if not result:
                         raise TimeoutError("fixture result unavailable")
-                    await test.entered.wait()
+                    await asyncio.wait_for(test.entered.wait(), 5)
                     await test.settle()
                 frame = inner.server_socket.frames[inner.received]
                 inner.received += 1
@@ -319,7 +324,7 @@ class IdlePromptTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(socket.sent[0]["type"], "idle_message")
         self.assertEqual(socket.sent[0]["session_key"], fixture.KEY.storage_key)
         self.assertIs(socket.sent[0]["mirror_to_telegram"], True)
-        await self.entered.wait(); await self.settle()
+        await asyncio.wait_for(self.entered.wait(), 5); await self.settle()
         self.assertEqual(len(self.calls), 1)
 
     async def test_production_watcher_verifies_result_on_the_admission_socket(self):
@@ -353,7 +358,7 @@ class IdlePromptTests(unittest.IsolatedAsyncioTestCase):
                     {"url": "http://localhost:YOUR_PORT", "token": "YOUR_API_TOKEN"},
                     fixture.KEY.storage_key, "mail")
             self.assertNotIsInstance(caught.exception, watcher.DuctorNotAdmittedError)
-            await self.entered.wait(); await self.settle()
+            await asyncio.wait_for(self.entered.wait(), 5); await self.settle()
             self.assertEqual(len(self.calls), 1)
 
     async def test_production_client_dependency_loss_before_send_is_safe_refusal(self):
@@ -417,6 +422,161 @@ class IdlePromptTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(server._idle_message_handler)
         response = await server._handle_busy(fixture.BusyTests.request(self))
         self.assertEqual(json.loads(response.text)["idle_prompt"], "ductor.idle_prompt.v2")
+
+
+class EndToEndDaemonTests(unittest.TestCase):
+    def test_daemon_starts_api_idle_busy_and_stops_with_stub_provider_and_telegram(self):
+        script = textwrap.dedent("""
+            import asyncio, json, socket, tempfile
+            from pathlib import Path
+            from types import SimpleNamespace
+            from unittest import mock
+
+            import aiohttp
+            from ductor_bot.api.crypto import E2ESession
+            from ductor_bot.bus.bus import MessageBus
+            from ductor_bot.config import AgentConfig
+            from ductor_bot.orchestrator import lifecycle as lc
+            from ductor_bot.session.key import SessionKey
+
+            TOKEN = "YOUR_API_TOKEN"
+            KEY = SessionKey(transport="tg", chat_id=1)
+
+            def free_port():
+                with socket.socket() as s:
+                    s.bind(("127.0.0.1", 0))
+                    return s.getsockname()[1]
+
+            async def main():
+                root = Path(tempfile.mkdtemp(prefix="ductor-e2e-"))
+                home = root / "home"
+                home.mkdir()
+                port = free_port()
+                config = AgentConfig(
+                    ductor_home=str(home), provider="antigravity", model="fixture-model",
+                    transport="telegram", telegram_token="YOUR_TELEGRAM_TOKEN",
+                    allowed_user_ids=[1], update_check=False,
+                    docker={"enabled": False},
+                    api={"enabled": True, "host": "127.0.0.1", "port": port,
+                         "token": TOKEN, "chat_id": 1, "allow_public": True},
+                )
+                def fake_auth():
+                    return {}
+                async def fake_caches(*a, **k):
+                    return None
+                async def fake_start_all(*a, **k):
+                    return None
+                async def fake_config_reloader(*a, **k):
+                    return None
+                with mock.patch.object(lc, "inject_runtime_environment", lambda *a, **k: None), \\
+                     mock.patch("ductor_bot.cli.auth.check_all_auth", fake_auth), \\
+                     mock.patch("ductor_bot.orchestrator.providers.ProviderManager.init_gemini_state",
+                                lambda *a, **k: None), \\
+                     mock.patch("ductor_bot.orchestrator.observers.ObserverManager.init_model_caches",
+                                fake_caches), \\
+                     mock.patch("ductor_bot.orchestrator.observers.ObserverManager.init_task_observers",
+                                lambda *a, **k: None), \\
+                     mock.patch("ductor_bot.orchestrator.observers.ObserverManager.start_all",
+                                fake_start_all), \\
+                     mock.patch("ductor_bot.orchestrator.observers.ObserverManager.start_config_reloader",
+                                fake_config_reloader):
+                    orch = await lc.create_orchestrator(config)
+                bus = MessageBus()
+                delivered = []
+                class Telegram:
+                    transport_name = "tg"
+                    async def deliver(self, envelope):
+                        delivered.append(envelope)
+                    async def deliver_broadcast(self, envelope):
+                        delivered.append(envelope)
+                bus.register_transport(Telegram())
+                orch._observers.wire_to_bus = lambda *a, **k: None
+                orch.wire_observers_to_bus(bus, wake_handler=None)
+                assert orch._message_bus is bus
+                provider_calls = []
+                provider_done = asyncio.Event()
+                async def stub_provider(key, text):
+                    provider_calls.append((key, text))
+                    provider_done.set()
+                    return SimpleNamespace(text="stub provider reply", stream_fallback=False)
+                orch.handle_message_streaming = stub_provider
+                base = f"http://127.0.0.1:{port}"
+                headers = {"Authorization": f"Bearer {TOKEN}"}
+                async with aiohttp.ClientSession(trust_env=False) as session:
+                    async with session.get(base + "/health") as r:
+                        health_status = r.status
+                        health = await r.json()
+                    async with session.get(base + "/busy", headers=headers) as r:
+                        busy_status = r.status
+                        busy = await r.json()
+                    client = E2ESession()
+                    async with session.ws_connect(base + "/ws") as ws:
+                        await ws.send_json({"type": "auth", "token": TOKEN,
+                                            "e2e_pk": client.local_pk_b64})
+                        auth_msg = await ws.receive_json(timeout=5)
+                        client.set_remote_key(auth_msg["e2e_pk"])
+                        payload = {"type": "idle_message", "request_id": "a" * 32,
+                                   "session_key": KEY.storage_key, "text": "stub idle prompt",
+                                   "mirror_to_telegram": True}
+                        await ws.send_str(client.encrypt(payload))
+                        ack = client.decrypt((await ws.receive(timeout=5)).data)
+                        result_frame = client.decrypt((await ws.receive(timeout=5)).data)
+                        await asyncio.wait_for(provider_done.wait(), 5)
+                        for _ in range(100):
+                            async with session.get(base + "/busy", headers=headers) as r:
+                                busy_now = (await r.json())["busy"]
+                            if not busy_now:
+                                break
+                            await asyncio.sleep(0.02)
+                        lock = orch._lock_pool.get(KEY.lock_key)
+                        await lock.acquire()
+                        async with session.get(base + "/busy", headers=headers) as r:
+                            busy_locked = await r.json()
+                        try:
+                            payload2 = dict(payload, request_id="b" * 32)
+                            await ws.send_str(client.encrypt(payload2))
+                            ack2 = client.decrypt((await ws.receive(timeout=5)).data)
+                        finally:
+                            lock.release()
+                        await ws.close()
+                await orch.shutdown()
+                tasks_left = [t for t in asyncio.all_tasks()
+                              if t is not asyncio.current_task() and not t.done()]
+                print(json.dumps({
+                    "health_status": health_status, "health": health,
+                    "busy_status": busy_status, "busy": busy,
+                    "auth": auth_msg.get("type"), "ack": ack, "ack2": ack2,
+                    "busy_locked": busy_locked, "result_frame": result_frame,
+                    "provider_calls": len(provider_calls), "delivered": len(delivered),
+                    "tasks_left": len(tasks_left),
+                }))
+            asyncio.run(main())
+        """)
+        with tempfile.TemporaryDirectory(prefix="ductor-e2e-env-") as home:
+            paths = [str(fixture.SITE)] + [p for p in sys.path if p and p != str(fixture.SITE)]
+            env = dict(os.environ, PYTHONPATH=os.pathsep.join(paths), HOME=home,
+                       PYTHONDONTWRITEBYTECODE="1")
+            env.pop("DUCTOR_HOME", None)
+            result = subprocess.run([sys.executable, "-c", script], cwd="/tmp", env=env,
+                                    text=True, capture_output=True, timeout=40)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        data = json.loads(result.stdout.strip().splitlines()[-1])
+        self.assertEqual((data["health_status"], data["health"]["status"]), (200, "ok"))
+        self.assertEqual(data["busy_status"], 200)
+        self.assertEqual(data["busy"], {"busy": False, "known": True,
+                                        "session_key": "tg:1", "reasons": [],
+                                        "idle_prompt": "ductor.idle_prompt.v2"})
+        self.assertEqual(data["auth"], "auth_ok")
+        self.assertEqual((data["ack"]["type"], data["ack"]["status"]),
+                         ("idle_admission", "accepted"))
+        self.assertEqual((data["result_frame"]["type"], data["result_frame"]["text"]),
+                         ("result", "stub provider reply"))
+        self.assertEqual(data["busy_locked"]["reasons"], ["session_lock"])
+        self.assertTrue(data["busy_locked"]["busy"])
+        self.assertEqual((data["ack2"]["type"], data["ack2"]["status"]),
+                         ("idle_admission", "busy"))
+        self.assertEqual((data["provider_calls"], data["delivered"], data["tasks_left"]),
+                         (1, 1, 0))
 
 
 if __name__ == "__main__":

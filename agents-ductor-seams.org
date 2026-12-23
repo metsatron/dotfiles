@@ -5,7 +5,7 @@
 
 * Why this module exists
 
-Ductor (=package-pip.org=, pinned 0.20.1) runs on several hosts and users: Mètsàtron's Codex Ductor on kikin, Honey Badger (Claude) and Honey's Codex Ductor as =agent-codex=. Some seams belong to every one of them, whatever host or user runs it. Those live here, in DotCortex. Seams that only make sense inside HelmCortex (voice relay, continuity admission, task budget) stay in HelmCortex's =ductor-patch-apply=.
+Ductor (=package-pip.org=, pinned 0.20.2) runs on several hosts and users: Mètsàtron's Codex Ductor on kikin, Honey Badger (Claude) and Honey's Codex Ductor as =agent-codex=. Some seams belong to every one of them, whatever host or user runs it. Those live here, in DotCortex. Seams that only make sense inside HelmCortex (voice relay, continuity admission, task budget) stay in HelmCortex's =ductor-patch-apply=.
 
 A pip reinstall wipes site-packages, so =ductor-seam-apply= is idempotent and meant to run after every install and as a preflight before each daemon starts. It reads the interpreter from the =ductor= launcher's shebang, pins the target version, and fails loud when upstream drifts (the hook patch applies with =--fuzz=0=). It runs straight from a checkout as well as from a stowed =~/.local/bin=: it finds its seam files next to itself.
 
@@ -612,7 +612,7 @@ Two hunks in =ductor_bot/orchestrator/lifecycle.py=: start the compactor after t
 
 * Main-session busy status
 
-The pinned 0.20.1 prompt API is encrypted WebSocket =/ws=, not an HTTP prompt endpoint. Its token is =api.token=; the internal interagent HTTP API has no authentication and is not used here. =GET /busy= uses the direct API's existing Bearer check and is admitted only on a loopback-configured listener from a loopback peer, with proxy headers refused. No extra listener, credential, address or port is introduced.
+The pinned 0.20.2 prompt API is encrypted WebSocket =/ws=, not an HTTP prompt endpoint. Its token is =api.token=; the internal interagent HTTP API has no authentication and is not used here. =GET /busy= uses the direct API's existing Bearer check and is admitted only on a loopback-configured listener from a loopback peer, with proxy headers refused. No extra listener, credential, address or port is introduced.
 
 The target is exactly the direct API's default flat Telegram session (the same =SessionKey= as default WebSocket authentication). Query parameters are refused: clients cannot silently select another session. The response includes its =session_key= so the watcher must compare it with its intended private seat identity. Active processes for the chat are conservatively busy, as are its orchestrator lock, the API's separate lock, and the idle compactor's explicit in-flight marker. Missing authority or a missing/mismatched session is unknown and busy; authority exceptions return an explicit HTTP error with busy=true. State is sampled after session lookup without another await.
 
@@ -906,10 +906,9 @@ async def handle_idle_message(orch, server, channel, key, data):
      """Encrypted WebSocket channel for post-auth communication."""
  
 -    __slots__ = ("_e2e", "ws")
--
--    def __init__(self, ws: web.WebSocketResponse, e2e: E2ESession) -> None:
 +    __slots__ = ("_e2e", "ws", "idle_prompt_allowed")
-+
+ 
+-    def __init__(self, ws: web.WebSocketResponse, e2e: E2ESession) -> None:
 +    def __init__(self, ws: web.WebSocketResponse, e2e: E2ESession, *, idle_prompt_allowed=False) -> None:
          self.ws = ws
          self._e2e = e2e
@@ -917,27 +916,27 @@ async def handle_idle_message(orch, server, channel, key, data):
  
      @property
      def closed(self) -> bool:
-@@ -194,6 +195,9 @@
-         self._provider_info: list[dict[str, object]] = []
-         self._active_state_getter: Callable[[], tuple[str, str]] | None = None
-         self._busy_state_handler: Callable[[], Awaitable[dict[str, object]]] | None = None
+@@ -187,6 +188,9 @@
+         self._runner: web.AppRunner | None = None
+         self._lock_pool = lock_pool if lock_pool is not None else LockPool()
+         self._active_ws: set[web.WebSocketResponse] = set()
 +        self._idle_message_handler = None
 +        self._idle_tasks: set[asyncio.Task] = set()
 +        self._idle_stopping = False
+         # File context (set via set_file_context)
+         self._allowed_roots: Sequence[Path] | None = None
+         self._upload_dir: Path | None = None
+@@ -220,6 +224,9 @@
+         """Set the list of authenticated providers for auth_ok responses."""
+         self._provider_info = providers
  
-     # -- Handler wiring --------------------------------------------------------
- 
-@@ -227,6 +231,9 @@
- 
-     def set_busy_state_handler(self, handler: Callable[[], Awaitable[dict[str, object]]]) -> None:
-         self._busy_state_handler = handler
-+
 +    def set_idle_message_handler(self, handler) -> None:
 +        self._idle_message_handler = handler
- 
- 
-     # -- Lifecycle -------------------------------------------------------------
-@@ -262,6 +269,12 @@
++
+     def set_active_state_getter(self, getter: Callable[[], tuple[str, str]]) -> None:
+         """Set a callback that returns (active_provider, active_model)."""
+         self._active_state_getter = getter
+@@ -256,6 +263,12 @@
  
      async def stop(self) -> None:
          """Close all connections and shut down the server."""
@@ -950,7 +949,7 @@ async def handle_idle_message(orch, server, channel, key, data):
          for ws in list(self._active_ws):
              await ws.close(
                  code=aiohttp.WSCloseCode.GOING_AWAY,
-@@ -401,7 +414,9 @@
+@@ -390,7 +403,9 @@
              return ws
  
          key, e2e = auth_result
@@ -961,11 +960,10 @@ async def handle_idle_message(orch, server, channel, key, data):
  
          self._active_ws.add(ws)
          try:
-@@ -534,6 +549,14 @@
-             return
+@@ -524,6 +539,14 @@
  
          msg_type = str(data.get("type", ""))
-+
+ 
 +        if msg_type == "idle_message":
 +            if self._idle_message_handler is None:
 +                await channel.send({"type": "idle_admission", "request_id": data.get("request_id"),
@@ -973,22 +971,23 @@ async def handle_idle_message(orch, server, channel, key, data):
 +            else:
 +                await self._idle_message_handler(channel, key, data)
 +            return
- 
++
          if msg_type == "message":
              text = str(data.get("text", "")).strip()
+             if not text:
 --- a/ductor_bot/orchestrator/lifecycle.py
 +++ b/ductor_bot/orchestrator/lifecycle.py
-@@ -165,6 +165,10 @@
-     from ductor_bot.api.busy_state import main_busy_state
- 
-     server.set_busy_state_handler(lambda: main_busy_state(orch, server))
+@@ -166,6 +166,10 @@
+     server.set_active_state_getter(
+         lambda: orch._providers.resolve_runtime_target(orch._config.model)
+     )
 +    from ductor_bot.api.idle_prompt import handle_idle_message
 +
 +    server.set_idle_message_handler(
 +        lambda channel, key, data: handle_idle_message(orch, server, channel, key, data))
-     server.set_file_context(
-         allowed_roots=resolve_allowed_roots(config.file_access, paths.workspace),
-         upload_dir=paths.api_files_dir,
+ 
+     try:
+         await server.start()
 #+END_SRC
 
 #+BEGIN_SRC diff :tangle all/.local/share/dotcortex/ductor-seams/idle_prompt_telegram.patch
@@ -1297,27 +1296,72 @@ async def guard_antigravity(cli, response: CLIResponse, prompt: str, state_root:
 #+BEGIN_SRC diff :tangle all/.local/share/dotcortex/ductor-seams/misalignment_guard_antigravity.patch
 --- a/ductor_bot/cli/antigravity_provider.py
 +++ b/ductor_bot/cli/antigravity_provider.py
-@@ -297,14 +297,19 @@
-         else:
-             result_text = parse_antigravity_json(stdout)
-
+@@ -207,6 +207,19 @@
+         state_root = _agy_state_root(env)
+         brain_before = _brain_ids(state_root)
+         log_text = ""
++
++        async def _guard(response: CLIResponse) -> CLIResponse:
++            from ductor_bot.cli.misalignment_guard import guard_antigravity
++
++            return await guard_antigravity(
++                self,
++                response,
++                prompt,
++                state_root,
++                timeout_seconds=timeout_seconds,
++                timeout_controller=timeout_controller,
++            )
++
+         try:
+             proc = await asyncio.create_subprocess_exec(
+                 *cmd,
+@@ -236,7 +249,7 @@
+                     logger.warning("Antigravity send timed out")
+                     force_kill_process_tree(proc.pid)
+                     stdout_bytes, stderr_bytes = await proc.communicate()
+-                    return CLIResponse(
++                    return await _guard(CLIResponse(
+                         result="Timeout",
+                         is_error=True,
+                         timed_out=True,
+@@ -251,7 +264,7 @@
+                             prompt=prompt,
+                         ),
+                         stderr=stderr_bytes.decode(errors="replace")[:2000] if stderr_bytes else "",
+-                    )
++                    ))
+             finally:
+                 self._untrack_process(reg, tracked)
+                 if not timed_out and proc.returncode is None:
+@@ -273,23 +286,23 @@
+         if proc.returncode == 0:
+             answer = parse_antigravity_json(stdout_bytes.decode(errors="replace"))
+             if answer.strip():
+-                return CLIResponse(
++                return await _guard(CLIResponse(
+                     result=answer,
+                     returncode=proc.returncode,
+                     stderr=stderr,
+                     session_id=session_id,
+-                )
++                ))
+             logger.warning("Antigravity returned no answer on stdout")
+         # Concrete failure detail from agy own log beats the generic localized hint.
+         error_detail = _extract_antigravity_error(stdout_bytes.decode(errors="replace"), stderr, log_text)
 -        return CLIResponse(
-+        response = CLIResponse(
-             result=result_text,
-             is_error=is_error,
++        return await _guard(CLIResponse(
+             result=error_detail or classify_cli_error(stderr) or "",
+             is_error=True,
              returncode=proc.returncode,
-             stderr=stderr or (result_text if is_error else ""),
+             stderr=stderr or error_detail,
              # Without an id Ductor never has anything to pass as --conversation, so every turn was cold.
              session_id=session_id,
-         )
-+        from ductor_bot.cli.misalignment_guard import guard_antigravity
-+
-+        return await guard_antigravity(self, response, prompt, state_root,
-+                                       timeout_seconds=timeout_seconds,
-+                                       timeout_controller=timeout_controller)
-
+-        )
++        ))
+ 
      # -- Streaming ------------------------------------------------------------
-
+ 
 #+END_SRC
 
 ** Tests
@@ -1336,6 +1380,7 @@ import types
 import unittest
 from dataclasses import dataclass
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[5]
 SEAM = ROOT / "all/.local/share/dotcortex/ductor-seams/misalignment_guard.py"
@@ -1352,11 +1397,14 @@ class CLIResponse:
 
 
 def load_guard():
-    types_mod = types.ModuleType("ductor_bot.cli.types")
-    types_mod.CLIResponse = CLIResponse
-    for name in ("ductor_bot", "ductor_bot.cli"):
-        sys.modules.setdefault(name, types.ModuleType(name))
-    sys.modules["ductor_bot.cli.types"] = types_mod
+    try:
+        import ductor_bot.cli.types  # noqa: F401 - prefer the real installed package
+    except Exception:
+        types_mod = types.ModuleType("ductor_bot.cli.types")
+        types_mod.CLIResponse = CLIResponse
+        for name in ("ductor_bot", "ductor_bot.cli"):
+            sys.modules.setdefault(name, types.ModuleType(name))
+        sys.modules["ductor_bot.cli.types"] = types_mod
     spec = importlib.util.spec_from_file_location("misalignment_guard_test", SEAM)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -1487,6 +1535,60 @@ class GuardTests(unittest.TestCase):
     def test_missing_database_is_not_an_override(self):
         self.assertFalse(guard.misaligned(self.root, "nope"))
         self.assertFalse(guard.misaligned(self.root, None))
+
+
+class AppliedProviderHookTests(unittest.TestCase):
+    def test_applied_0202_provider_calls_guard_after_every_send(self):
+        try:
+            from importlib.metadata import version
+            if version("ductor") != "0.20.2":
+                self.skipTest("ductor 0.20.2 not under test")
+            import ductor_bot.cli.antigravity_provider as provider
+            import ductor_bot.cli.misalignment_guard as guard_module
+            from ductor_bot.cli.antigravity_provider import AntigravityCLI
+            from ductor_bot.cli.base import CLIConfig
+        except unittest.SkipTest:
+            raise
+        except Exception as exc:
+            self.skipTest(f"ductor_bot unavailable: {exc}")
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp) / "workspace"
+            workspace.mkdir()
+            config = CLIConfig(provider="antigravity", working_dir=str(workspace),
+                               workspace=workspace, model="fixture-model")
+            cli = AntigravityCLI(config)
+            seen = []
+
+            async def fake_guard(inner, response, prompt, state_root, **kwargs):
+                seen.append((response.result, response.is_error, prompt, state_root))
+                return response
+
+            class FakeProc:
+                def __init__(self, returncode, stdout):
+                    self.pid = 12345
+                    self.returncode = returncode
+                    self._stdout = stdout
+
+                async def communicate(self):
+                    return self._stdout, b""
+
+            queued = [FakeProc(0, b'{"text":"Gemma ok"}'), FakeProc(1, b"")]
+
+            async def fake_exec(*args, **kwargs):
+                return queued.pop(0)
+
+            with mock.patch.object(provider.asyncio, "create_subprocess_exec", fake_exec), \
+                    mock.patch.object(provider, "_conv_id_for_run", lambda *a, **k: "conv-fixture"), \
+                    mock.patch.object(guard_module, "guard_antigravity", fake_guard):
+                ok = asyncio.run(cli.send("hello"))
+                bad = asyncio.run(cli.send("again"))
+            self.assertEqual(ok.result, "Gemma ok")
+            self.assertFalse(ok.is_error)
+            self.assertTrue(bad.is_error)
+            self.assertEqual(len(seen), 2)
+            self.assertEqual([item[0] for item in seen], ["Gemma ok", bad.result])
+            self.assertEqual([item[2] for item in seen], ["hello", "again"])
+            self.assertTrue(all(Path(item[3]).name == "antigravity-cli" for item in seen))
 
 
 if __name__ == "__main__":
@@ -1653,6 +1755,33 @@ class RulesTests(unittest.TestCase):
         self.assertEqual(out, "SYS\n\nwords\n\nID")
 
 
+class AppliedProviderHookTests(unittest.TestCase):
+    def test_applied_0202_compose_prompt_writes_gemini_md(self):
+        try:
+            from importlib.metadata import version
+            if version("ductor") != "0.20.2":
+                self.skipTest("ductor 0.20.2 not under test")
+            from ductor_bot.cli.antigravity_provider import AntigravityCLI
+            from ductor_bot.cli.base import CLIConfig
+        except unittest.SkipTest:
+            raise
+        except Exception as exc:
+            self.skipTest(f"ductor_bot unavailable: {exc}")
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp) / "workspace"
+            workspace.mkdir()
+            (workspace / "GEMINI.md").write_text("# Stock Ductor rules\n", encoding="utf-8")
+            config = CLIConfig(provider="antigravity", working_dir=str(workspace),
+                               workspace=workspace, model="fixture-model",
+                               append_system_prompt="You are Gemma.")
+            cli = AntigravityCLI(config)
+            out = cli._compose_prompt("his words")
+            self.assertEqual(out, "his words")
+            text = (workspace / "GEMINI.md").read_text(encoding="utf-8")
+            self.assertIn("You are Gemma.", text)
+            self.assertLess(text.index("You are Gemma."), text.index("# Stock Ductor rules"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 #+END_SRC
@@ -1668,7 +1797,7 @@ if __name__ == "__main__":
 # preflight before the daemon starts. Idempotent; fails loud on upstream drift.
 set -euo pipefail
 
-TARGET_VERSION="0.20.1"
+TARGET_VERSION="0.20.2"
 CHECK_ONLY=0
 SITE_OVERRIDE=""
 ONLY=""
@@ -1699,7 +1828,7 @@ Seams:
 
 Seam files:  <dotcortex>/all/.local/share/dotcortex/ductor-seams/
              (override with DOTCORTEX_DUCTOR_SEAMS)
-Target:      ductor 0.20.1 (drift fails loud; regenerate the seam)
+Target:      ductor 0.20.2 (drift fails loud; regenerate the seam)
 EOF
 }
 
@@ -1730,9 +1859,27 @@ else
     PYTHON_BIN="$(head -n1 "$launcher" | sed -n 's/^#!\s*//p' | awk '{print $1}')"
     # The launcher may be a `#!/usr/bin/env bash` wrapper, yielding env/bash
     # rather than a python; fall back to a real python3 in that case.
+    # The managed wrapper starts ductor.unmanaged beside it: that launcher names
+    # the interpreter, and so the environment, the daemon really runs in (a pipx
+    # environment since 0.20.2). Only without it does PATH's python3 count.
     case "${PYTHON_BIN##*/}" in
         python*) : ;;
-        *) PYTHON_BIN="$(command -v python3)" || fail "python3 not found on PATH" ;;
+        *)
+            PYTHON_BIN=""
+            UNMANAGED="${launcher%/*}/ductor.unmanaged"
+            [ -f "$UNMANAGED" ] || UNMANAGED="$HOME/.local/bin/ductor.unmanaged"
+            if [ -f "$UNMANAGED" ]; then
+                read -r shebang <"$UNMANAGED" || fail "cannot read ductor launcher: $UNMANAGED"
+                PYTHON_BIN="${shebang#\#!}"
+                PYTHON_BIN="${PYTHON_BIN%% *}"
+                case "${PYTHON_BIN##*/}" in
+                    python*) : ;;
+                    *) fail "ductor launcher names no python interpreter: $UNMANAGED" ;;
+                esac
+            else
+                PYTHON_BIN="$(command -v python3)" || fail "python3 not found on PATH"
+            fi
+            ;;
     esac
     [ -x "$PYTHON_BIN" ] || fail "cannot read the interpreter from $launcher"
     SITE="$(cd /tmp && "$PYTHON_BIN" -c 'import ductor_bot, os; print(os.path.dirname(os.path.dirname(ductor_bot.__file__)))')" \
@@ -1742,9 +1889,19 @@ SITE="$(cd "$SITE" && pwd)" || fail "site not found: $SITE"
 PKG="$SITE/ductor_bot"
 [ -d "$PKG" ] || fail "ductor_bot not found under $SITE"
 
-version="$(cd /tmp && PYTHONPATH="$SITE" "$PYTHON_BIN" -c 'from importlib.metadata import version; print(version("ductor"))' 2>/dev/null || true)"
-if [ -n "$version" ] && [ "$version" != "$TARGET_VERSION" ]; then
-    fail "installed ductor $version, seams target $TARGET_VERSION: regenerate the seams first"
+if [ -n "$SITE_OVERRIDE" ]; then
+    version=""
+    for meta in "$SITE"/ductor-*.dist-info/METADATA; do
+        [ -f "$meta" ] || continue
+        version="$(sed -n 's/^Version: //p' "$meta" | head -n1)"
+        break
+    done
+    [ -n "$version" ] || version="unknown"
+else
+    version="$(cd /tmp && PYTHONPATH="$SITE" "$PYTHON_BIN" -c 'from importlib.metadata import version; print(version("ductor"))' 2>/dev/null || echo unknown)"
+fi
+if [ "$version" != "$TARGET_VERSION" ]; then
+    fail "installed ductor $version, seams target exactly $TARGET_VERSION: refusing to touch it; regenerate the seams first"
 fi
 
 missing=0
@@ -2398,7 +2555,10 @@ class AppliedSeamTests(unittest.TestCase):
 
     def fresh_site(self, root):
         site = Path(root)
-        shutil.copytree(self.installed, site / "ductor_bot", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(self.installed, site / "ductor_bot",
+                        ignore=shutil.ignore_patterns("__pycache__", "*.orig", "*.rej"))
+        for info in sorted(self.installed.parent.glob("ductor-*.dist-info")):
+            shutil.copytree(info, site / info.name)
         for name in ("switch_capsule_core.patch",):  # a live package may already carry the seam
             command = ["patch", "-d", str(site), "-p1", "--fuzz=0", "--reverse", "--force", "-s"]
             patch = (SEAMS / name).read_bytes()
@@ -2453,7 +2613,8 @@ class AppliedSeamTests(unittest.TestCase):
             done = self.apply(site, "--only", "switch_capsule")
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
             after = self.snapshot(site)
-            changed = sorted(k for k in after if before.get(k) != after[k])
+            changed = sorted(k for k in after if before.get(k) != after[k]
+                             and not k.endswith((".orig", ".rej")))
             self.assertEqual(changed, ["ductor_bot/orchestrator/core.py", "ductor_bot/orchestrator/switch_capsule.py"])
             again = self.apply(site, "--only", "switch_capsule")
             self.assertIn("switch_capsule already applied", again.stdout)
@@ -2954,6 +3115,7 @@ import ductor_bot
 SEAMS = Path(__file__).resolve().parents[1] / "ductor-seams"
 APPLIER = SEAMS.parents[2] / "bin/ductor-seam-apply"
 INSTALLED = Path(ductor_bot.__file__).resolve().parent
+INSTALLED_SITE = INSTALLED.parent
 TEMP = tempfile.TemporaryDirectory(prefix="ductor-busy-test-")
 SITE = Path(TEMP.name)
 
@@ -2963,8 +3125,23 @@ def snapshot(root):
             for p in root.rglob("*") if p.is_file() and "__pycache__" not in p.parts}
 
 
+def copy_dist_info(source, target):
+    for info in sorted(Path(source).glob("ductor-*.dist-info")):
+        destination = Path(target) / info.name
+        if not destination.exists():
+            shutil.copytree(info, destination)
+
+
+def copy_site(source, target):
+    shutil.copytree(Path(source) / "ductor_bot", Path(target) / "ductor_bot",
+                    ignore=shutil.ignore_patterns("__pycache__", "*.orig", "*.rej"))
+    copy_dist_info(source, target)
+
+
 def pristine(site):
-    shutil.copytree(INSTALLED, site / "ductor_bot", ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(INSTALLED, site / "ductor_bot",
+                    ignore=shutil.ignore_patterns("__pycache__", "*.orig", "*.rej"))
+    copy_dist_info(INSTALLED_SITE, site)
     patch = SEAMS / "idle_compact_lifecycle.patch"
     command = ["patch", "-d", str(site), "-p1", "--fuzz=0", "--reverse", "--force", "-s"]
     dry = subprocess.run(command + ["--dry-run"], input=patch.read_bytes(), capture_output=True)
@@ -3009,7 +3186,8 @@ KEY = SessionKey(chat_id=1)  # synthetic fixture identity
 
 class BusyTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.session = SimpleNamespace(session_id="fixture-session", session_key=KEY)
+        self.session = SimpleNamespace(session_id="fixture-session", session_key=KEY,
+                                       transport="tg", chat_id=KEY.chat_id, topic_id=KEY.topic_id)
         self.sessions = SimpleNamespace(get_active=mock.AsyncMock(return_value=self.session))
         self.orch = SimpleNamespace(_sessions=self.sessions, _lock_pool=LockPool(),
                                     _process_registry=ProcessRegistry(),
@@ -3074,7 +3252,7 @@ class BusyTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.Event().wait()
             comp._compact_claude = wait
             task = asyncio.create_task(comp._compact_locked(self.session, IdleCompactSettings()))
-            await entered.wait()
+            await asyncio.wait_for(entered.wait(), 5)
             self.assertIn(KEY.storage_key, comp._compacting)
             state = await self.state()
             self.assertTrue(state["busy"])
@@ -3092,13 +3270,21 @@ class BusyTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(state["busy"])
                 self.assertFalse(state["known"])
 
-    async def test_unknown_or_wrong_session_is_busy(self):
-        for session in (None, SimpleNamespace(session_id="", session_key=KEY),
-                        SimpleNamespace(session_id="wrong", session_key=SessionKey(transport="mx", chat_id=1))):
+    async def test_missing_session_uses_live_signals_and_wrong_session_is_busy(self):
+        self.sessions.get_active.return_value = None
+        state = await self.state()
+        self.assertFalse(state["busy"])
+        self.assertTrue(state["known"])
+        for session in (
+            SimpleNamespace(session_id="wrong", session_key=KEY, transport="mx", chat_id=1, topic_id=None),
+            SimpleNamespace(session_id="wrong", session_key=KEY, transport="tg", chat_id=2, topic_id=None),
+            SimpleNamespace(session_id="wrong", session_key=KEY, transport="tg", chat_id=1, topic_id=7),
+        ):
             self.sessions.get_active.return_value = session
             state = await self.state()
             self.assertTrue(state["busy"])
             self.assertFalse(state["known"])
+            self.assertEqual(state["reasons"], ["session_key_mismatch"])
 
     async def test_busy_signal_after_session_lookup(self):
         async def lookup(key):
@@ -3204,8 +3390,7 @@ class ApplyTests(unittest.TestCase):
         for mirror, compact, stage in itertools.product((False, True), (False, True), range(3)):
             with self.subTest(mirror=mirror, compact=compact, stage=stage), tempfile.TemporaryDirectory() as root:
                 site = Path(root)
-                shutil.copytree(SITE / "ductor_bot", site / "ductor_bot",
-                                ignore=shutil.ignore_patterns("__pycache__"))
+                copy_site(SITE, site)
                 patches = []
                 if not mirror:
                     patches.append("idle_prompt_telegram.patch")
@@ -3235,8 +3420,7 @@ class ApplyTests(unittest.TestCase):
     def test_admission_drift_refuses_before_mutation_on_applied_series(self):
         with tempfile.TemporaryDirectory() as root:
             site = Path(root)
-            shutil.copytree(SITE / "ductor_bot", site / "ductor_bot",
-                            ignore=shutil.ignore_patterns("__pycache__"))
+            copy_site(SITE, site)
             target = site / "ductor_bot/api/server.py"
             needle = "        self._idle_message_handler = None"
             source = target.read_text()
@@ -3248,6 +3432,45 @@ class ApplyTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("upstream drift", result.stderr)
                 self.assertEqual(snapshot(site), before)
+
+    def test_wrong_or_unknown_version_refuses_without_mutation(self):
+        for version in ("0.20.1", None):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as root:
+                site = Path(root)
+                copy_site(SITE, site)
+                meta = next(site.glob("ductor-*.dist-info/METADATA"))
+                if version is None:
+                    meta.unlink()
+                    expected = "unknown"
+                else:
+                    meta.write_text(meta.read_text().replace(
+                        "\nVersion: 0.20.2\n", f"\nVersion: {version}\n", 1))
+                    expected = version
+                before = snapshot(site)
+                for args in ((), ("--check",)):
+                    result = apply(site, *args)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"installed ductor {expected}", result.stderr)
+                    self.assertIn("0.20.2", result.stderr)
+                    self.assertEqual(snapshot(site), before)
+
+    def test_all_six_modules_compile_and_import_on_applied_0202(self):
+        import py_compile
+        modules = [
+            "orchestrator/idle_compact.py", "api/busy_state.py", "api/idle_prompt.py",
+            "orchestrator/switch_capsule.py", "cli/misalignment_guard.py",
+            "cli/antigravity_rules.py",
+        ]
+        for rel in modules:
+            path = SITE / "ductor_bot" / rel
+            self.assertTrue(path.is_file(), rel)
+            py_compile.compile(str(path), doraise=True)
+            name = "fixture_" + rel.replace("/", "_").replace(".py", "")
+            spec = importlib.util.spec_from_file_location(name, path)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module
+            spec.loader.exec_module(module)
+            self.assertEqual(Path(module.__file__).resolve(), path.resolve())
 
     def test_forced_idle_mutant_fails_active_turn_test(self):
         env = dict(os.environ, DUCTOR_BUSY_MUTANT="1", PYTHONDONTWRITEBYTECODE="1")
@@ -3277,8 +3500,13 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 from types import SimpleNamespace
+import tempfile
+import textwrap
 import unittest
 from unittest import mock
 
@@ -3333,7 +3561,7 @@ class IdlePromptTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(self.orch._lock_pool.is_locked(key.lock_key))
             self.assertTrue(self.server._lock_pool.is_locked(key.lock_key))
             self.calls.append((key, text)); self.entered.set()
-            await self.finish.wait()
+            await asyncio.wait_for(self.finish.wait(), 10)
             return SimpleNamespace(text="handled", stream_fallback=False)
         self.orch.handle_message_streaming = handler
 
@@ -3342,20 +3570,20 @@ class IdlePromptTests(unittest.IsolatedAsyncioTestCase):
                    "session_key": fixture.KEY.storage_key, "text": "MailCortex delivery",
                    "mirror_to_telegram": True}
         payload.update(overrides)
-        await self.server._route_text_message(channel, client.encrypt(payload), fixture.KEY,
-            self.server._lock_pool.get(fixture.KEY.lock_key))
+        await asyncio.wait_for(self.server._route_text_message(channel, client.encrypt(payload),
+            fixture.KEY, self.server._lock_pool.get(fixture.KEY.lock_key)), 5)
         return [client.decrypt(frame) for frame in channel.ws.frames]
 
     async def settle(self):
         self.finish.set()
-        await asyncio.gather(*list(self.server._idle_tasks))
+        await asyncio.wait_for(asyncio.gather(*list(self.server._idle_tasks)), 5)
 
     async def test_idle_admission_uses_real_router_and_holds_both_lock_owners(self):
         self.prepare(); client, channel = self.channel()
         frames = await self.route(client, channel)
         self.assertEqual(frames, [{"type": "idle_admission", "request_id": "a" * 32,
             "session_key": fixture.KEY.storage_key, "status": "accepted"}])
-        await self.entered.wait()
+        await asyncio.wait_for(self.entered.wait(), 5)
         self.assertEqual(self.calls, [(fixture.KEY, "MailCortex delivery")])
         self.assertTrue(self.orch._lock_pool.is_locked(fixture.KEY.lock_key))
         await self.settle()
@@ -3416,7 +3644,7 @@ class IdlePromptTests(unittest.IsolatedAsyncioTestCase):
         frames = await self.route(client, channel)
         self.assertEqual(frames[-1]["status"], "busy")
         self.assertEqual(self.calls, [])
-        await waiter; lock.release()
+        await asyncio.wait_for(waiter, 5); lock.release()
 
     async def test_missing_authority_identity_or_peer_fails_closed(self):
         self.prepare()
@@ -3438,7 +3666,7 @@ class IdlePromptTests(unittest.IsolatedAsyncioTestCase):
         self.prepare(); client, channel = self.channel()
         await self.route(client, channel)
         channel.ws.closed = True
-        await self.entered.wait(); await self.settle()
+        await asyncio.wait_for(self.entered.wait(), 5); await self.settle()
         self.assertEqual(len(self.calls), 1)
         self.assertFalse(self.orch._lock_pool.is_locked(fixture.KEY.lock_key))
 
@@ -3451,7 +3679,7 @@ class IdlePromptTests(unittest.IsolatedAsyncioTestCase):
             await self.route(client, channel); await self.settle()
         self.assertFalse(self.orch._lock_pool.is_locked(fixture.KEY.lock_key))
         self.prepare(); client, channel = self.channel()
-        await self.route(client, channel); await self.entered.wait()
+        await self.route(client, channel); await asyncio.wait_for(self.entered.wait(), 5)
         await self.server.stop()
         self.assertFalse(self.orch._lock_pool.is_locked(fixture.KEY.lock_key))
         self.assertFalse(self.server._lock_pool.is_locked(fixture.KEY.lock_key))
@@ -3492,7 +3720,7 @@ class IdlePromptTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_second_admission_cannot_enter_during_first_turn(self):
         self.prepare(); client, channel = self.channel()
-        await self.route(client, channel); await self.entered.wait()
+        await self.route(client, channel); await asyncio.wait_for(self.entered.wait(), 5)
         other, second = self.channel()
         self.assertEqual((await self.route(other, second, request_id="b" * 32))[-1]["status"], "busy")
         self.assertEqual(len(self.calls), 1)
@@ -3558,7 +3786,7 @@ class IdlePromptTests(unittest.IsolatedAsyncioTestCase):
                 if inner.received:
                     if not result:
                         raise TimeoutError("fixture result unavailable")
-                    await test.entered.wait()
+                    await asyncio.wait_for(test.entered.wait(), 5)
                     await test.settle()
                 frame = inner.server_socket.frames[inner.received]
                 inner.received += 1
@@ -3592,7 +3820,7 @@ class IdlePromptTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(socket.sent[0]["type"], "idle_message")
         self.assertEqual(socket.sent[0]["session_key"], fixture.KEY.storage_key)
         self.assertIs(socket.sent[0]["mirror_to_telegram"], True)
-        await self.entered.wait(); await self.settle()
+        await asyncio.wait_for(self.entered.wait(), 5); await self.settle()
         self.assertEqual(len(self.calls), 1)
 
     async def test_production_watcher_verifies_result_on_the_admission_socket(self):
@@ -3626,7 +3854,7 @@ class IdlePromptTests(unittest.IsolatedAsyncioTestCase):
                     {"url": "http://localhost:YOUR_PORT", "token": "YOUR_API_TOKEN"},
                     fixture.KEY.storage_key, "mail")
             self.assertNotIsInstance(caught.exception, watcher.DuctorNotAdmittedError)
-            await self.entered.wait(); await self.settle()
+            await asyncio.wait_for(self.entered.wait(), 5); await self.settle()
             self.assertEqual(len(self.calls), 1)
 
     async def test_production_client_dependency_loss_before_send_is_safe_refusal(self):
@@ -3690,6 +3918,161 @@ class IdlePromptTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(server._idle_message_handler)
         response = await server._handle_busy(fixture.BusyTests.request(self))
         self.assertEqual(json.loads(response.text)["idle_prompt"], "ductor.idle_prompt.v2")
+
+
+class EndToEndDaemonTests(unittest.TestCase):
+    def test_daemon_starts_api_idle_busy_and_stops_with_stub_provider_and_telegram(self):
+        script = textwrap.dedent("""
+            import asyncio, json, socket, tempfile
+            from pathlib import Path
+            from types import SimpleNamespace
+            from unittest import mock
+
+            import aiohttp
+            from ductor_bot.api.crypto import E2ESession
+            from ductor_bot.bus.bus import MessageBus
+            from ductor_bot.config import AgentConfig
+            from ductor_bot.orchestrator import lifecycle as lc
+            from ductor_bot.session.key import SessionKey
+
+            TOKEN = "YOUR_API_TOKEN"
+            KEY = SessionKey(transport="tg", chat_id=1)
+
+            def free_port():
+                with socket.socket() as s:
+                    s.bind(("127.0.0.1", 0))
+                    return s.getsockname()[1]
+
+            async def main():
+                root = Path(tempfile.mkdtemp(prefix="ductor-e2e-"))
+                home = root / "home"
+                home.mkdir()
+                port = free_port()
+                config = AgentConfig(
+                    ductor_home=str(home), provider="antigravity", model="fixture-model",
+                    transport="telegram", telegram_token="YOUR_TELEGRAM_TOKEN",
+                    allowed_user_ids=[1], update_check=False,
+                    docker={"enabled": False},
+                    api={"enabled": True, "host": "127.0.0.1", "port": port,
+                         "token": TOKEN, "chat_id": 1, "allow_public": True},
+                )
+                def fake_auth():
+                    return {}
+                async def fake_caches(*a, **k):
+                    return None
+                async def fake_start_all(*a, **k):
+                    return None
+                async def fake_config_reloader(*a, **k):
+                    return None
+                with mock.patch.object(lc, "inject_runtime_environment", lambda *a, **k: None), \\
+                     mock.patch("ductor_bot.cli.auth.check_all_auth", fake_auth), \\
+                     mock.patch("ductor_bot.orchestrator.providers.ProviderManager.init_gemini_state",
+                                lambda *a, **k: None), \\
+                     mock.patch("ductor_bot.orchestrator.observers.ObserverManager.init_model_caches",
+                                fake_caches), \\
+                     mock.patch("ductor_bot.orchestrator.observers.ObserverManager.init_task_observers",
+                                lambda *a, **k: None), \\
+                     mock.patch("ductor_bot.orchestrator.observers.ObserverManager.start_all",
+                                fake_start_all), \\
+                     mock.patch("ductor_bot.orchestrator.observers.ObserverManager.start_config_reloader",
+                                fake_config_reloader):
+                    orch = await lc.create_orchestrator(config)
+                bus = MessageBus()
+                delivered = []
+                class Telegram:
+                    transport_name = "tg"
+                    async def deliver(self, envelope):
+                        delivered.append(envelope)
+                    async def deliver_broadcast(self, envelope):
+                        delivered.append(envelope)
+                bus.register_transport(Telegram())
+                orch._observers.wire_to_bus = lambda *a, **k: None
+                orch.wire_observers_to_bus(bus, wake_handler=None)
+                assert orch._message_bus is bus
+                provider_calls = []
+                provider_done = asyncio.Event()
+                async def stub_provider(key, text):
+                    provider_calls.append((key, text))
+                    provider_done.set()
+                    return SimpleNamespace(text="stub provider reply", stream_fallback=False)
+                orch.handle_message_streaming = stub_provider
+                base = f"http://127.0.0.1:{port}"
+                headers = {"Authorization": f"Bearer {TOKEN}"}
+                async with aiohttp.ClientSession(trust_env=False) as session:
+                    async with session.get(base + "/health") as r:
+                        health_status = r.status
+                        health = await r.json()
+                    async with session.get(base + "/busy", headers=headers) as r:
+                        busy_status = r.status
+                        busy = await r.json()
+                    client = E2ESession()
+                    async with session.ws_connect(base + "/ws") as ws:
+                        await ws.send_json({"type": "auth", "token": TOKEN,
+                                            "e2e_pk": client.local_pk_b64})
+                        auth_msg = await ws.receive_json(timeout=5)
+                        client.set_remote_key(auth_msg["e2e_pk"])
+                        payload = {"type": "idle_message", "request_id": "a" * 32,
+                                   "session_key": KEY.storage_key, "text": "stub idle prompt",
+                                   "mirror_to_telegram": True}
+                        await ws.send_str(client.encrypt(payload))
+                        ack = client.decrypt((await ws.receive(timeout=5)).data)
+                        result_frame = client.decrypt((await ws.receive(timeout=5)).data)
+                        await asyncio.wait_for(provider_done.wait(), 5)
+                        for _ in range(100):
+                            async with session.get(base + "/busy", headers=headers) as r:
+                                busy_now = (await r.json())["busy"]
+                            if not busy_now:
+                                break
+                            await asyncio.sleep(0.02)
+                        lock = orch._lock_pool.get(KEY.lock_key)
+                        await lock.acquire()
+                        async with session.get(base + "/busy", headers=headers) as r:
+                            busy_locked = await r.json()
+                        try:
+                            payload2 = dict(payload, request_id="b" * 32)
+                            await ws.send_str(client.encrypt(payload2))
+                            ack2 = client.decrypt((await ws.receive(timeout=5)).data)
+                        finally:
+                            lock.release()
+                        await ws.close()
+                await orch.shutdown()
+                tasks_left = [t for t in asyncio.all_tasks()
+                              if t is not asyncio.current_task() and not t.done()]
+                print(json.dumps({
+                    "health_status": health_status, "health": health,
+                    "busy_status": busy_status, "busy": busy,
+                    "auth": auth_msg.get("type"), "ack": ack, "ack2": ack2,
+                    "busy_locked": busy_locked, "result_frame": result_frame,
+                    "provider_calls": len(provider_calls), "delivered": len(delivered),
+                    "tasks_left": len(tasks_left),
+                }))
+            asyncio.run(main())
+        """)
+        with tempfile.TemporaryDirectory(prefix="ductor-e2e-env-") as home:
+            paths = [str(fixture.SITE)] + [p for p in sys.path if p and p != str(fixture.SITE)]
+            env = dict(os.environ, PYTHONPATH=os.pathsep.join(paths), HOME=home,
+                       PYTHONDONTWRITEBYTECODE="1")
+            env.pop("DUCTOR_HOME", None)
+            result = subprocess.run([sys.executable, "-c", script], cwd="/tmp", env=env,
+                                    text=True, capture_output=True, timeout=40)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        data = json.loads(result.stdout.strip().splitlines()[-1])
+        self.assertEqual((data["health_status"], data["health"]["status"]), (200, "ok"))
+        self.assertEqual(data["busy_status"], 200)
+        self.assertEqual(data["busy"], {"busy": False, "known": True,
+                                        "session_key": "tg:1", "reasons": [],
+                                        "idle_prompt": "ductor.idle_prompt.v2"})
+        self.assertEqual(data["auth"], "auth_ok")
+        self.assertEqual((data["ack"]["type"], data["ack"]["status"]),
+                         ("idle_admission", "accepted"))
+        self.assertEqual((data["result_frame"]["type"], data["result_frame"]["text"]),
+                         ("result", "stub provider reply"))
+        self.assertEqual(data["busy_locked"]["reasons"], ["session_lock"])
+        self.assertTrue(data["busy_locked"]["busy"])
+        self.assertEqual((data["ack2"]["type"], data["ack2"]["status"]),
+                         ("idle_admission", "busy"))
+        self.assertEqual((data["provider_calls"], data["delivered"], data["tasks_left"]),
+                         (1, 1, 0))
 
 
 if __name__ == "__main__":

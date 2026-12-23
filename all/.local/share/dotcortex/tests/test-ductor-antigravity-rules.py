@@ -63,5 +63,32 @@ class RulesTests(unittest.TestCase):
         self.assertEqual(out, "SYS\n\nwords\n\nID")
 
 
+class AppliedProviderHookTests(unittest.TestCase):
+    def test_applied_0202_compose_prompt_writes_gemini_md(self):
+        try:
+            from importlib.metadata import version
+            if version("ductor") != "0.20.2":
+                self.skipTest("ductor 0.20.2 not under test")
+            from ductor_bot.cli.antigravity_provider import AntigravityCLI
+            from ductor_bot.cli.base import CLIConfig
+        except unittest.SkipTest:
+            raise
+        except Exception as exc:
+            self.skipTest(f"ductor_bot unavailable: {exc}")
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp) / "workspace"
+            workspace.mkdir()
+            (workspace / "GEMINI.md").write_text("# Stock Ductor rules\n", encoding="utf-8")
+            config = CLIConfig(provider="antigravity", working_dir=str(workspace),
+                               workspace=workspace, model="fixture-model",
+                               append_system_prompt="You are Gemma.")
+            cli = AntigravityCLI(config)
+            out = cli._compose_prompt("his words")
+            self.assertEqual(out, "his words")
+            text = (workspace / "GEMINI.md").read_text(encoding="utf-8")
+            self.assertIn("You are Gemma.", text)
+            self.assertLess(text.index("You are Gemma."), text.index("# Stock Ductor rules"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
