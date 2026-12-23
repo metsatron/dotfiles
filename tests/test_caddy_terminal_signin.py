@@ -4,6 +4,9 @@
 The verifier takes the addresses it accepts from one list, which caddy-serve writes from Caddy's
 own registry. These tests give it a scratch list, a scratch state folder and a scratch socket.
 They use a test password, never the operator's, and stop only the processes they start.
+
+No test asks the system about a real account. The verifier runs the real libpam, but with a scratch
+rule whose only module hands the typed text to a small program here (FakeAccount).
 """
 
 from __future__ import annotations
@@ -11,6 +14,8 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import pwd
+import re
 import signal
 import socket
 import subprocess
@@ -28,8 +33,11 @@ AUTHD = REPO_ROOT / "all/.local/bin/caddy-terminal-authd"
 CODIUM_SERVE = REPO_ROOT / "all/.local/bin/caddy-vscodium-web-serve"
 EMACS_SERVE = REPO_ROOT / "all/.local/bin/caddy-emacs-broadway-serve"
 CRON_APPLY = REPO_ROOT / "linux/.local/bin/caddy-terminal-cron-apply"
+PASSWD = REPO_ROOT / "all/.local/bin/caddy-terminal-passwd"
 
-PASSWORD = "scratch-only-password"
+PASSWORD = "scratch-only-password"  # stands in for the user password
+OWN = "scratch-own-p\u00e4ssword"
+CENTRE = "https://kikin-kushi.example.test:1996"
 HOST = "https://kikin-kushi.example.test"
 APPS = {
     "terminal": ("Terminal", 7682),
@@ -53,7 +61,18 @@ def http(sock_path, method, target, body=b"", **headers):
             data += chunk
     head, _, payload = data.partition(b"\r\n\r\n")
     rows = head.decode().split("\r\n")
-    return int(rows[0].split()[1]), dict(r.lower().split(": ", 1) for r in rows[1:]), payload.decode()
+    return int(rows[0].split()[1]), {n.lower(): v for n, v in (r.split(": ", 1) for r in rows[1:])}, payload.decode()
+
+
+def processes():
+    """The command lines of every running process."""
+    found = []
+    for entry in pathlib.Path("/proc").glob("[0-9]*/cmdline"):
+        try:
+            found.append(entry.read_bytes().replace(b"\0", b" ").decode("utf-8", "replace"))
+        except OSError:
+            pass
+    return found
 
 
 class FakeProgram:
@@ -82,13 +101,51 @@ class FakeProgram:
         self.path.unlink()
 
 
-class SignIn(unittest.TestCase):
+class FakeAccount:
+    """The account database as PAM sees it. `password`, `hang` and `closed` are files, read at each question."""
+
+    PROGRAM = """import os, sys, time
+here = os.path.dirname(os.path.abspath(__file__))
+given = sys.stdin.buffer.read().rstrip(b'\\0') if os.environ['PAM_TYPE'] == 'auth' else b''
+with open(here + '/asked', 'a') as log:
+    log.write(os.environ['PAM_TYPE'] + ' ' + os.environ['PAM_USER'] + '\\n')
+if os.path.exists(here + '/hang'):
+    time.sleep(120)
+if os.environ['PAM_TYPE'] == 'account':
+    sys.exit(os.path.exists(here + '/closed'))
+sys.exit(given != open(here + '/password', 'rb').read())
+"""
+
+    def __init__(self, folder, password=PASSWORD):
+        self.folder = folder
+        folder.mkdir()
+        (folder / "program.py").write_text(self.PROGRAM)
+        self.set(password)
+        module = f"pam_exec.so quiet expose_authtok {sys.executable} {folder}/program.py"
+        (folder / "caddy").write_text("".join(
+            f"{kind} sufficient {module}\n{kind} required pam_deny.so\n" for kind in ("auth", "account")))
+
+    def set(self, password):
+        (self.folder / "password").write_bytes(password.encode())
+
+    def asked(self):
+        path = self.folder / "asked"
+        return path.read_text().splitlines() if path.exists() else []
+
+
+class Service(unittest.TestCase):
+    """The real verifier on a scratch socket. Holds no tests of its own."""
+
+    LIMITS = {"MAX_FAILURES": "3"}
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="caddy-signin-")
         self.addCleanup(tmp.cleanup)
         self.state = pathlib.Path(tmp.name)
-        hashed = bcrypt.hashpw(PASSWORD.encode(), bcrypt.gensalt(rounds=4)).decode()
-        (self.state / "terminal-auth").write_text("basic_auth {\n\tmetsatron %s\n}\n" % hashed)
+        self.account = FakeAccount(self.state / "pam")
+        self.accounts_file = self.state / "shadow"
+        self.accounts_file.touch()
+        self.store = self.state / "passwords.json"
         self.list = self.state / "apps.json"
         self.write_list()
         self.start()
@@ -98,21 +155,31 @@ class SignIn(unittest.TestCase):
                 for ident, (name, port) in APPS.items()}
         for ident, change in changes.items():
             apps[ident.replace("_", "-")].update(change)
-        self.list.write_text(json.dumps({"schema": "helmcortex.caddy-signin.v1", "apps": apps}))
+        apps["mailcortex"] = {"name": "MailCortex", "origin": CENTRE, "program": "", "password": "mail"}
+        self.list.write_text(json.dumps({
+            "schema": "helmcortex.caddy-signin.v1", "apps": apps,
+            "passwords": {"centre": CENTRE, "account": "Kikin",
+                          "entries": {"terminals": {"name": "Terminal and editors", "places": "Terminal, Emacs"},
+                                      "mail": {"name": "MailCortex", "places": "The mailbox"}},
+                          "elsewhere": [{"name": "Files", "where": "In Files", "why": "It keeps its own list."}]}}))
         self.list.chmod(0o600)
 
-    def start(self):
+    def start(self, **extra):
         env = {k: v for k, v in os.environ.items() if not k.startswith("CADDY_TERMINAL")}
         self.log = open(self.state / "authd.log", "w+")
         self.addCleanup(self.log.close)
         process = subprocess.Popen([sys.executable, str(AUTHD)], start_new_session=True, stderr=self.log,
                                    env={**env, "CADDY_TERMINAL_STATE": str(self.state),
-                                        "CADDY_TERMINAL_AUTHD_MAX_FAILURES": "3"})
+                                        "CADDY_TERMINAL_PAM_CONFDIR": str(self.account.folder),
+                                        "CADDY_TERMINAL_ACCOUNTS": str(self.accounts_file),
+                                        **{"CADDY_TERMINAL_AUTHD_" + k: v for k, v in self.LIMITS.items()}, **extra})
 
         def stop():
             process.terminate()
             process.wait(timeout=10)
+            self.sock.unlink(missing_ok=True)
 
+        self.stop = stop
         self.addCleanup(stop)
         self.sock = self.state / "authd.sock"
         deadline = time.time() + 15
@@ -121,16 +188,41 @@ class SignIn(unittest.TestCase):
             time.sleep(0.05)
         time.sleep(0.1)
 
-    def login(self, origin, app=None, password=PASSWORD):
+    def login(self, origin, app=None, password=PASSWORD, client=None):
         return http(self.sock, "POST", "/login", b"password=" + quote(password).encode(),
-                    Origin=origin, X_Caddy_App=app)
+                    Origin=origin, X_Caddy_App=app, X_Forwarded_For=client)
 
+    def signed_in(self, password=PASSWORD, app="terminal", **more):
+        """The cookie of a successful sign-in, or None."""
+        headers = self.login(CENTRE if app == "mailcortex" else f"{HOST}:{APPS[app][1]}", app, password, **more)[1]
+        return headers["set-cookie"].split(";")[0] if "set-cookie" in headers else None
+
+    def valid(self, cookie, app="terminal"):
+        return http(self.sock, "GET", "/check", Cookie=cookie, X_Caddy_App=app)[0] == 204
+
+    def settings(self):
+        status, _, body = http(self.sock, "GET", "/settings/passwords", Sec_Fetch_Site="same-origin")
+        self.assertEqual(status, 200, body)
+        return json.loads(body)
+
+    def change(self, headers=None, raw=None, **fields):
+        """One change as the Settings page sends it: status and answer."""
+        fields = {"entry": "terminals", "use": "own", "new": OWN, "confirm": PASSWORD, **fields}
+        sent = {"Origin": CENTRE, "Content_Type": "application/json", "Sec_Fetch_Site": "same-origin", **(headers or {})}
+        if "X_Caddy_Csrf" not in sent:
+            sent["X_Caddy_Csrf"] = self.settings()["token"]
+        body = raw if raw is not None else json.dumps({k: v for k, v in fields.items() if v is not None}).encode()
+        status, _, answer = http(self.sock, "POST", "/settings/passwords", body, **sent)
+        return status, json.loads(answer)
+
+
+class SignIn(Service):
     def test_every_app_signs_in_from_its_own_address(self):
         for ident, (_, port) in APPS.items():
             with self.subTest(app=ident):
                 status, headers, _ = self.login(f"{HOST}:{port}", ident)
                 self.assertEqual((status, headers.get("location")), (303, "/"))
-                for part in ("secure", "httponly", "samesite=none", "partitioned"):
+                for part in ("Secure", "HttpOnly", "SameSite=None", "Partitioned"):
                     self.assertIn(part, headers["set-cookie"])
 
     def test_wrong_missing_and_lookalike_addresses_are_refused(self):
@@ -187,10 +279,13 @@ class SignIn(unittest.TestCase):
                 self.write_list(terminal={"origin": origin})
                 self.assertEqual(self.login(origin, "terminal")[0], 403)
 
-    def test_password_check_and_lockout_are_unchanged(self):
+    def test_wrong_passwords_lock_the_client_out(self):
         for _ in range(3):
             self.assertEqual(self.login(HOST + ":7683", "ghosttty-nvim", "wrong")[1]["location"], "/login?error")
-        self.assertEqual(self.login(HOST + ":7683", "ghosttty-nvim")[0], 429)
+        status, headers, body = self.login(HOST + ":7683", "ghosttty-nvim")
+        self.assertEqual(status, 429)
+        self.assertGreater(int(headers["retry-after"]), 800)
+        self.assertIn("Try again in 15 minutes", body)
         self.log.seek(0)
         self.assertNotIn(PASSWORD, self.log.read())
 
@@ -233,6 +328,299 @@ class SignIn(unittest.TestCase):
             worker.join(5)
         self.write_list(emacs={"program": "192.0.2.1:80"})
         self.assertEqual(health("emacs"), 503, "only a program on this machine is ever asked")
+
+
+class UserPassword(Service):
+    """With nothing set, every door asks for the password of the account that runs the service (R-0397)."""
+
+    def test_the_accounts_own_password_opens_every_door(self):
+        for app in (*APPS, "mailcortex"):
+            with self.subTest(app=app):
+                self.assertTrue(self.signed_in(app=app))
+                self.assertFalse(self.signed_in("wrong", app))
+                self.assertTrue(self.signed_in(app=app))
+        me = pwd.getpwuid(os.getuid()).pw_name
+        self.assertEqual(set(self.account.asked()), {"auth " + me, "account " + me}, "no other account is ever asked about")
+        self.assertFalse(self.store.exists(), "nothing of the user password is stored")
+
+    def test_a_name_in_the_form_is_ignored(self):
+        body = b"username=root&user=root&password=" + quote(PASSWORD).encode()
+        self.assertEqual(http(self.sock, "POST", "/login", body, Origin=HOST + ":7682", X_Caddy_App="terminal")[0], 303)
+        self.assertNotIn("root", " ".join(self.account.asked()))
+
+    def test_a_password_changed_with_passwd_counts_at_once_and_ends_sessions(self):
+        cookie = self.signed_in()
+        self.assertTrue(self.valid(cookie))
+        self.account.set("changed-with-passwd")
+        os.utime(self.accounts_file, (1, 1))
+        self.assertFalse(self.valid(cookie))
+        self.assertFalse(self.signed_in())
+        self.assertTrue(self.signed_in("changed-with-passwd"))
+
+    def test_a_closed_or_expired_account_is_refused(self):
+        (self.account.folder / "closed").touch()
+        self.assertFalse(self.signed_in())
+        self.assertIn("account " + pwd.getpwuid(os.getuid()).pw_name, self.account.asked())
+
+    def test_long_and_odd_passwords_are_never_cut(self):
+        long = "\u00e4" * 100 + "&=%+ x"
+        self.account.set(long)
+        self.assertTrue(self.signed_in(long))
+        for bad in (long[:-1], long + "x", long + "\0", "\0", "", " "):
+            with self.subTest(length=len(bad)):
+                self.stop()
+                self.start()
+                self.assertFalse(self.signed_in(bad))
+        for body in (b"password=a&password=" + quote(long).encode(), b"password=%ff", b"x" * 5000, b""):
+            with self.subTest(body=body[:12]):
+                self.assertNotIn("set-cookie", http(self.sock, "POST", "/login", body, Origin=HOST + ":7682", X_Caddy_App="terminal")[1])
+
+    def test_a_hanging_check_is_given_up_and_blocks_nobody_else(self):
+        self.stop()
+        self.start(CADDY_TERMINAL_PAM_SECONDS="3")
+        self.assertEqual(self.change(entry="mail")[0], 200)
+        (self.account.folder / "hang").touch()
+        asked, answers = len(self.account.asked()), []
+        waiting = [threading.Thread(target=lambda n=n: answers.append(self.login(HOST + ":7682", "terminal", client=f"192.0.2.{n}")))
+                   for n in range(3)]
+        for thread in waiting:
+            thread.start()
+        deadline = time.time() + 3
+        while len(self.account.asked()) < asked + 3 and time.time() < deadline:
+            time.sleep(0.02)
+        begun = time.time()
+        self.assertTrue(self.signed_in(OWN, "mailcortex"), "a place with its own password does not wait for PAM")
+        self.assertLess(time.time() - begun, 1.5)
+        self.assertEqual(answers, [], "the hanging checks were still running")
+        for thread in waiting:
+            thread.join(15)
+        self.assertEqual([(status, headers["location"]) for status, headers, _ in answers], [(303, "/login?unavailable")] * 3)
+        self.assertFalse([line for line in processes() if str(self.account.folder) in line], "a hanging check was left running")
+
+    def test_a_missing_library_or_rule_is_a_refusal(self):
+        for extra in ({"CADDY_TERMINAL_PAM_LIBRARY": "libpam-absent.so.0"}, {"CADDY_TERMINAL_PAM_CONFDIR": str(self.state / "none")},
+                      {"CADDY_TERMINAL_PAM_LIBRARY": "libc.so.6"}):
+            with self.subTest(extra):
+                self.stop()
+                self.start(**extra)
+                self.assertEqual(self.login(HOST + ":7682", "terminal")[1]["location"], "/login?unavailable")
+        self.assertEqual(self.account.asked(), [])
+
+    def test_a_scratch_service_never_asks_about_the_real_account(self):
+        """A test stack that forgets its test account must not send wrong passwords to the real one."""
+        self.stop()
+        self.start(CADDY_TERMINAL_PAM_CONFDIR="")
+        self.assertEqual(self.login(HOST + ":7682", "terminal")[1]["location"], "/login?unavailable")
+        self.log.seek(0)
+        self.assertIn("a test service has to bring its own test account", self.log.read())
+        self.assertFalse((self.state / "pam.d").exists())
+
+    def test_the_built_in_rule_asks_the_local_account_only(self):
+        """Read, never run: this rule would ask about the real account."""
+        text = AUTHD.read_text()
+        rule = re.search(r"PAM_RULE = \"\"\"(.*?)\"\"\"", text, re.S)[1]
+        self.assertEqual([line.split() for line in rule.splitlines() if line and line[0] != "#"],
+                         [["auth", "required", "pam_unix.so"], ["account", "required", "pam_unix.so"]])
+
+    def test_the_old_password_file_decides_nothing(self):
+        old = self.state / "terminal-auth"
+        text = "basic_auth {\n\tsomeone %s\n}\n" % bcrypt.hashpw(b"old-unknown", bcrypt.gensalt(rounds=4)).decode()
+        old.write_text(text)
+        old.chmod(0)  # and nothing even tries to read it
+        (self.state / "authd-sessions.json").write_text(json.dumps({"from-the-old-password": time.time() + 9999}))
+        self.stop()
+        self.start()
+        self.assertFalse(self.valid("term_session=from-the-old-password"))
+        self.assertFalse(self.signed_in("old-unknown"))
+        self.assertTrue(self.signed_in())
+        old.chmod(0o600)
+        self.assertEqual(old.read_text(), text, "kept for the undo")
+        self.log.seek(0)
+        self.assertNotIn("terminal-auth ", self.log.read())
+
+    def test_the_old_command_only_points_to_settings(self):
+        done = subprocess.run([PASSWD], env={**os.environ, "CADDY_TERMINAL_AUTH": str(self.state / "x"), "HOME": str(self.state)},
+                              input="typed\ntyped\n", capture_output=True, text=True)
+        self.assertEqual((done.returncode, "Settings > Passwords" in done.stderr), (1, True))
+        self.assertFalse((self.state / "x").exists() or (self.state / ".local").exists())
+
+
+class Guessing(Service):
+    LIMITS = {"MAX_FAILURES": "3", "SERVICE_FAILURES": "7"}
+
+    def test_the_whole_service_has_a_limit_too(self):
+        for n in range(7):
+            self.assertEqual(self.login(HOST + ":7682", "terminal", "wrong", f"192.0.2.{n}")[0], 303)
+        asked = len(self.account.asked())
+        for app in ("terminal", "mailcortex"):
+            self.assertFalse(self.signed_in(app=app, client="198.51.100.9"))
+        status, answer = self.change()
+        self.assertEqual((status, "Too many" in answer["message"]), (429, True))
+        self.assertEqual(len(self.account.asked()), asked, "while locked, the account is not asked at all")
+
+    def test_a_client_cannot_rename_itself(self):
+        # Caddy puts the address it sees last. What stands before it is the client's own claim.
+        for n in range(3):
+            self.login(HOST + ":7682", "terminal", "wrong", f"203.0.113.{n}, 192.0.2.1")
+        self.assertEqual(self.login(HOST + ":7682", "terminal", client="198.51.100.1, 192.0.2.1")[0], 429)
+        self.assertEqual(self.login(HOST + ":7682", "terminal", client="::ffff:192.0.2.1")[0], 429)
+        self.assertEqual(self.login(HOST + ":7682", "terminal", client="192.0.2.2")[0], 303)
+
+    def test_guesses_sent_at_the_same_moment_all_count(self):
+        answers = []
+        crowd = [threading.Thread(target=lambda: answers.append(self.login(HOST + ":7682", "terminal", "wrong", "192.0.2.1")[0]))
+                 for _ in range(12)]
+        for thread in crowd:
+            thread.start()
+        for thread in crowd:
+            thread.join(30)
+        self.assertEqual((answers.count(303), answers.count(429)), (3, 9))
+
+    def test_a_right_password_clears_the_clients_count_only(self):
+        for _ in range(3):
+            for _ in range(2):
+                self.login(HOST + ":7682", "terminal", "wrong", "192.0.2.1")
+            self.assertTrue(self.signed_in(client="192.0.2.1"))
+        self.login(HOST + ":7682", "terminal", "wrong", "192.0.2.1")
+        self.assertFalse(self.signed_in(client="192.0.2.8"), "seven wrong ones from anywhere close the service for a while")
+
+    def test_wrong_confirmations_on_the_settings_page_count_as_well(self):
+        for _ in range(3):
+            self.assertEqual(self.change(confirm="wrong")[0], 403)
+        self.assertEqual(self.change()[0], 429)
+        self.assertFalse(self.store.exists())
+
+
+class OwnPasswords(Service):
+    def test_an_own_password_replaces_the_user_password_for_that_place_only(self):
+        self.assertEqual([(row["id"], row["uses"], row["changed"]) for row in self.settings()["entries"]],
+                         [("terminals", "user", None), ("mail", "user", None)])
+        status, answer = self.change()
+        self.assertEqual(status, 200, answer)
+        row = answer["entries"][0]
+        self.assertEqual((row["uses"], row["changed"][:4]), ("own", time.strftime("%Y", time.gmtime())))
+        for app in APPS:
+            self.assertTrue(self.signed_in(OWN, app), app)
+        self.assertFalse(self.signed_in())
+        self.assertTrue(self.signed_in(app="mailcortex"))
+        self.assertFalse(self.signed_in(OWN, "mailcortex"))
+        self.assertEqual(self.store.stat().st_mode & 0o777, 0o600)
+        text = self.store.read_text()
+        self.assertTrue(re.search(r"\$2b\$1[2-9]\$", text))
+        self.log.seek(0)
+        for secret in (OWN, PASSWORD, json.dumps(OWN)[1:-1]):
+            self.assertNotIn(secret, text + json.dumps(answer) + self.log.read())
+        self.stop()
+        self.start()
+        self.assertTrue(self.signed_in(OWN), "it outlives a restart")
+        self.assertEqual(self.change(use="user", new=None)[0], 200)
+        self.assertTrue(self.signed_in())
+        self.assertFalse(self.signed_in(OWN))
+        self.assertNotIn("$2b$", self.store.read_text())
+
+    def test_each_change_ends_the_sessions_of_that_place_only(self):
+        first, mail = self.signed_in(), self.signed_in(app="mailcortex")
+        self.assertTrue(self.valid(first) and self.valid(mail, "mailcortex"))
+        self.assertFalse(self.valid(first, "mailcortex") or self.valid(mail), "one place's session is no key to the other")
+        self.change()
+        self.assertFalse(self.valid(first))
+        self.assertTrue(self.valid(mail, "mailcortex"))
+        second = self.signed_in(OWN)
+        self.change(new="another-own-password")
+        self.assertFalse(self.valid(second))
+        third = self.signed_in("another-own-password")
+        os.utime(self.accounts_file, (1, 1))
+        self.assertTrue(self.valid(third), "passwd does not concern an own password")
+        self.change(use="user", new=None)
+        self.assertFalse(self.valid(third) or self.valid(first) or self.valid(second))
+
+    def test_a_sign_in_that_overlaps_a_change_gets_no_session(self):
+        slow = bcrypt.hashpw(OWN.encode(), bcrypt.gensalt(rounds=14)).decode()  # about a second to check
+        self.change()
+        kept = json.loads(self.store.read_text())
+        kept["entries"]["terminals"]["hash"] = slow
+        self.store.write_text(json.dumps(kept))
+        result = []
+        thread = threading.Thread(target=lambda: result.append(self.signed_in(OWN)))
+        thread.start()
+        time.sleep(0.15)
+        self.assertEqual(self.change(use="user", new=None)[0], 200)
+        thread.join(20)
+        self.assertFalse(result[0] and self.valid(result[0]))
+
+    def test_unusable_new_passwords_are_refused_whole(self):
+        for new, word in (("", "Type"), ("x" * 73, "72"), ("\u00e4" * 37, "72"), ("a\0b", "character"), (PASSWORD, "user password"),
+                          (None, "Type"), (["x"], "Type")):
+            with self.subTest(new=str(new)[:5]):
+                status, answer = self.change(new=new)
+                self.assertEqual((status, word in answer["message"]), (400, True), answer)
+        self.assertFalse(self.store.exists())
+        self.assertEqual(self.change(new="x" * 72)[0], 200)
+        self.assertTrue(self.signed_in("x" * 72))
+        self.assertFalse(self.signed_in("x" * 73), "bcrypt alone would let this in")
+
+    def test_every_change_needs_the_user_password(self):
+        self.change()
+        for confirm in ("wrong", OWN, "", None, 5):
+            with self.subTest(confirm=confirm):
+                self.assertIn(self.change(use="user", new=None, confirm=confirm)[0], (400, 403, 429))
+        self.assertEqual(self.settings()["entries"][0]["uses"], "own")
+
+    def test_only_the_centres_own_page_may_ask_for_a_change(self):
+        token = self.settings()["token"]
+        for headers in ({"Origin": None}, {"Origin": "null"}, {"Origin": HOST + ":7682"}, {"Origin": CENTRE + "0"}, {"Origin": CENTRE + "/"},
+                        {"Sec_Fetch_Site": "same-site"}, {"Sec_Fetch_Site": "cross-site"}, {"X_Caddy_Csrf": None}, {"X_Caddy_Csrf": "x"},
+                        {"X_Caddy_Csrf": "\u00e4"}, {"Content_Type": "text/plain"}, {"Content_Type": "application/x-www-form-urlencoded"},
+                        {"Transfer_Encoding": "chunked"}):
+            with self.subTest(headers):
+                self.assertIn(self.change({"X_Caddy_Csrf": token, **headers})[0], (403, 413, 415))
+        for raw in (b"[]", b"{", b"\xff", b'"x"', b"x" * 5000, b"", b'{"entry":"nowhere","use":"own","new":"a","confirm":"b"}',
+                    b'{"entry":["terminals"],"use":"own","new":"a","confirm":"b"}', b'{"entry":"terminals","use":"other","confirm":"b"}'):
+            with self.subTest(raw=raw[:20]):
+                self.assertIn(self.change({"X_Caddy_Csrf": token}, raw=raw)[0], (400, 413))
+        self.assertEqual(self.account.asked(), [], "none of these reaches the password check")
+        self.assertFalse(self.store.exists())
+        for headers in ({}, {"Sec_Fetch_Site": "cross-site"}, {"Sec_Fetch_Site": "same-origin", "Origin": HOST + ":7682"}):
+            self.assertEqual(http(self.sock, "GET", "/settings/passwords", **headers)[0], 403)
+
+    def test_the_page_learns_the_places_set_elsewhere_and_no_secret(self):
+        self.change()
+        state = self.settings()
+        self.assertEqual(state["elsewhere"], [{"name": "Files", "where": "In Files", "why": "It keeps its own list."}])
+        self.assertEqual((state["account"], state["entries"][0]["places"]), ("Kikin", "Terminal, Emacs"))
+        self.assertEqual(set(state["entries"][0]), {"id", "name", "places", "uses", "changed"})
+
+    def test_a_damaged_or_open_store_refuses_instead_of_falling_back(self):
+        self.change()
+        good = self.store.read_text()
+        for text, mode in (("{", 0o600), (good, 0o644), (good.replace("$2b$", "$9$"), 0o600), ('{"entries":[]}', 0o600)):
+            with self.subTest(mode=mode, text=text[:3]):
+                self.store.write_text(text)
+                self.store.chmod(mode)
+                self.assertFalse(self.signed_in() or self.signed_in(OWN))
+                self.assertEqual(http(self.sock, "GET", "/settings/passwords", Sec_Fetch_Site="same-origin")[0], 503)
+                self.assertEqual(self.store.read_text(), text)
+                self.stop()
+                self.start()
+
+    def test_a_change_that_cannot_be_written_is_not_reported_as_done(self):
+        token, cookie = self.settings()["token"], self.signed_in()
+        self.state.chmod(0o500)
+        try:
+            status, answer = self.change({"X_Caddy_Csrf": token})
+        finally:
+            self.state.chmod(0o700)
+        self.assertEqual((status, "Nothing was changed" in answer["message"]), (503, True))
+        self.assertTrue(self.valid(cookie))
+        self.assertEqual([path.name for path in self.state.iterdir() if path.name.startswith(".")], [])
+
+    def test_the_sign_in_page_says_which_password_it_wants(self):
+        def page():
+            return http(self.sock, "GET", "/login", X_Caddy_App="terminal")[2]
+        self.assertIn("Your Kikin user password", page())
+        self.assertIn('autocomplete="current-password"', page())
+        self.change()
+        self.assertIn("Settings &gt; Passwords", page())
 
 
 class Launchers(unittest.TestCase):
