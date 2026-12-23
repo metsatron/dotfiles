@@ -7,11 +7,11 @@ only ever in the POST body — never logged, echoed, or stored anywhere.
 """
 import bcrypt
 import collections
+import html
 import json
 import os
 import re
 import secrets
-import subprocess
 import socket
 import sys
 import tempfile
@@ -31,28 +31,46 @@ SESSION_SECONDS = int(os.environ.get('CADDY_TERMINAL_AUTHD_SESSION_SECONDS', '43
 MAX_FAILURES = int(os.environ.get('CADDY_TERMINAL_AUTHD_MAX_FAILURES', '5'))
 FAILURE_WINDOW = int(os.environ.get('CADDY_TERMINAL_AUTHD_FAILURE_WINDOW_SECONDS', '900'))
 LOCKOUT_SECONDS = int(os.environ.get('CADDY_TERMINAL_AUTHD_LOCKOUT_SECONDS', '900'))
-# Fix round 3 (CSWSH): the exact Origin(s) allowed to POST /login — the
-# ttyd page's own origin inside the Centre iframe. Space-separated so a
-# scratch test stack can name its own; production never overrides it.
+# The one list of the web apps: id -> {name, origin, program}. caddy-serve writes it from Caddy's own
+# registry together with the front doors, so both sides follow one source.
+APPS_FILE = os.environ.get('CADDY_TERMINAL_APPS', os.path.join(STATE, 'apps.json'))
+# Space-separated exact origins that replace the list, for scratch test stacks only.
+TEST_ORIGINS = os.environ.get('CADDY_TERMINAL_ORIGINS')
+ORIGIN_SHAPE = re.compile(r'https://[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::[0-9]{1,5})?')
 
 
-def tailnet_origin():
-    # The tailnet name is private and this repo is public: ask at runtime.
+def load_apps():
+    """Read the list afresh. A missing, malformed or unsafe list is empty: every sign-in is refused."""
     try:
-        out = subprocess.run(['tailscale', 'status', '--self', '--peers=false', '--json'],
-                             capture_output=True, text=True, timeout=10, check=True).stdout
-        name = json.loads(out)['Self']['DNSName'].rstrip('.')
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
-        return ''
-    return 'https://%s:7682' % name if name else ''
+        with os.fdopen(os.open(APPS_FILE, os.O_RDONLY | os.O_NOFOLLOW), encoding='utf-8') as handle:
+            info = os.fstat(handle.fileno())
+            if info.st_uid != os.getuid() or info.st_mode & 0o022:
+                raise ValueError('owned by another user, or writable by others')
+            apps = json.load(handle)['apps']
+        for app in apps.values():
+            if not ORIGIN_SHAPE.fullmatch(app['origin']) or not isinstance(app['program'], str):
+                raise ValueError('an entry has no exact https address or no program')
+            app['name'] = str(app['name'])
+        return apps
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        sys.stderr.write('caddy-terminal-authd: app list %s refused: %s\n' % (APPS_FILE, error))
+        return {}
 
 
-_origins = os.environ.get('CADDY_TERMINAL_ORIGINS')
-ORIGINS = [value for value in (tailnet_origin() if _origins is None else _origins).split() if value]
+def allowed_origins(ident):
+    """The exact addresses that may sign in at this door: the named app's own, and no other app's."""
+    if TEST_ORIGINS is not None:
+        return TEST_ORIGINS.split()
+    apps = load_apps()
+    if ident is None:
+        return [app['origin'] for app in apps.values()]
+    return [apps[ident]['origin']] if ident in apps else []
+
+
 MAX_BODY = 4096
 
 PAGE = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Terminal — Sign In</title>
+<title>{name} — Sign In</title>
 <style>
 body{margin:0;min-height:100vh;display:grid;place-items:center;background:#161616;font:14px/1.4 "DejaVu Sans",sans-serif}
 main{background:#f0c878;border:1px solid #101010;border-top:2px solid #fffdf4;border-radius:8px 8px 0 0;padding:18px 22px;min-width:280px;color:#161616}
@@ -61,16 +79,16 @@ input{width:100%;box-sizing:border-box;border:1px solid #101010;background:#fffd
 button{margin-top:10px;width:100%;border:1px solid #101010;background:#fffdf4;padding:6px 10px;font:inherit;border-radius:3px;cursor:pointer}
 p{margin:10px 0 0;color:#8a2b0e;font-size:13px}
 </style>
-<main><h1>Terminal</h1>
+<main><h1>{name}</h1>
 <form method="post" action="/login">
 <input type="password" name="password" placeholder="Password" autofocus required aria-label="Password">
-<button type="submit">Open Terminal</button>
+<button type="submit">Open {name}</button>
 </form>{msg}</main>"""
 
 MESSAGES = {
     'error': '<p>Wrong password.</p>',
     'locked': '<p>Too many attempts — locked, try again later.</p>',
-    'auth': '<p>Sign in to open the terminal.</p>',
+    'auth': '<p>Sign in to continue.</p>',
     'expired': '<p>Session expired — sign in again.</p>',
     'loggedout': '<p>Signed out.</p>',
 }
@@ -148,14 +166,23 @@ def lockout_remaining(key):
         return int(until - time.time()) + 1
 
 
-def ttyd_alive():
+def program_alive(program):
+    """True when this program answers HTTP. Only a unix socket or a loopback port is ever asked."""
+    loopback = re.fullmatch(r'127\.0\.0\.1:([0-9]{1,5})', program)
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        if loopback:
+            probe = socket.create_connection(('127.0.0.1', int(loopback[1])), timeout=1.0)
+        elif program.startswith('unix//'):
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        else:
+            return False
+        with probe:
             probe.settimeout(1.0)
-            probe.connect(TTYD_SOCKET)
+            if not loopback:
+                probe.connect(program[len('unix/'):])
             probe.sendall(b'GET / HTTP/1.0\r\n\r\n')
             return probe.recv(12).startswith(b'HTTP/')
-    except OSError:
+    except (OSError, OverflowError):
         return False
 
 
@@ -193,6 +220,10 @@ class Handler(BaseHTTPRequestHandler):
         self._respond(303, b'', 'text/plain; charset=utf-8',
                       [('Location', location), *headers])
 
+    def _app(self):
+        """Which app's door this is. The gate sets the header itself, over anything a caller sends."""
+        return self.headers.get('X-Caddy-App')
+
     def do_GET(self):  # noqa: N802 — stdlib naming
         self._serve()
 
@@ -202,7 +233,9 @@ class Handler(BaseHTTPRequestHandler):
     def _serve(self):
         path = urlsplit(self.path).path
         if path == '/healthz':
-            if ttyd_alive():
+            ident = self._app()
+            program = 'unix/' + TTYD_SOCKET if ident is None else load_apps().get(ident, {}).get('program', '')
+            if program_alive(program):
                 self._respond(200, b'ok\n', 'text/plain; charset=utf-8')
             else:
                 self._respond(503, b'down\n', 'text/plain; charset=utf-8')
@@ -210,7 +243,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/login':
             query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
             note = next((MESSAGES[name] for name in query if name in MESSAGES), '')
-            self._respond(200, PAGE.replace('{msg}', note).encode('utf-8'))
+            name = html.escape(load_apps().get(self._app() or '', {}).get('name', 'Terminal'))
+            # The Centre frames its apps with referrerPolicy 'no-referrer'. WebKit hands that policy
+            # on to the framed page, whose form then sends "Origin: null". State our own policy so
+            # that the browser names this page's true address.
+            self._respond(200, PAGE.replace('{name}', name).replace('{msg}', note).encode('utf-8'),
+                          headers=[('Referrer-Policy', 'same-origin')])
             return
         if path == '/logout':
             token = self._session_token()
@@ -258,13 +296,13 @@ class Handler(BaseHTTPRequestHandler):
             self._respond(404, b'not found\n', 'text/plain; charset=utf-8')
             return
         # Fix round 3: cross-site request forgery is the missing CSRF token.
-        # The login POST is only ever issued by the gate's own page inside the
-        # Centre iframe, so every other Origin — or none — is refused BEFORE
+        # The login POST is only ever issued by this app's own login page, so
+        # every other Origin — null, or none — is refused BEFORE
         # the password is read (refusals never count toward lockout: an
         # attacker must not be able to lock the Admiral out with junk
         # Origin headers). The password is never logged either way.
         origin = self.headers.get('Origin')
-        if origin not in ORIGINS:
+        if origin is None or origin not in allowed_origins(self._app()):
             self.log_message('POST /login refused: Origin %s', (origin or '<missing>')[:200])
             self._respond(403, b'bad origin\n', 'text/plain; charset=utf-8')
             return
