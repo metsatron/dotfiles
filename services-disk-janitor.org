@@ -29,17 +29,27 @@ else:
 - a file in it changed (any non-directory, ignored files included);
 - its HEAD moved (the last HEAD reflog entry, or the HEAD commit time);
 - a live process of this user is inside it;
-- it has an open PromptGolf builder (an entry for its branch in
-  =registry/worktree-map.json=). This stops removal. It does not stop a move:
-  a moved tree must be one PromptGolf knows (R-0424).
+- for a tree with a PromptGolf builder, activity on its hole: a swing, a lie,
+  a review or a reference written on it, or a landing or closing record naming
+  it (=prompt-golf activity=).
+
+An open builder entry is not use. It stops removal, never a move: a moved tree
+stays its builder's, and the record follows it (R-0424). Before a tree is moved
+all of these must be quiet for 72 hours. The janitor can only see processes
+while it runs, so every =--apply= run, hourly ones included, notes which trees
+have one in =~/.local/state/disk-janitor/worktree-processes=; "no process for 72
+hours" means none seen in that time.
 
 The janitor removes a tree only when it is clean, every commit is on master, it
-has no builder and no process, and it has not been used for a day; the line and
-the manifest row say that its git-ignored files go with it and cannot be brought
-back. A tree with uncommitted or unlanded work is never removed. Unused for 72
-hours with no process, it is moved to the scratch disk (R-0088). When the builder
-map or the process list cannot be read, nothing is removed or moved. Everything
-that decides is read again directly before the removal or the move.
+has no builder (nor has any branch it was switched away from) and no process,
+and it has not been used for a day; the line and the manifest row say that its
+git-ignored files go with it and cannot be brought back. A landed tree with a
+builder is retired only through PromptGolf. Unused for 72 hours, a tree with
+uncommitted or unlanded work, or with a builder, is moved to the scratch disk
+(R-0088). A =.janitor-keep= file, a keep-list line or a git lock holds a tree.
+When the builder map, a hole's activity or the process list cannot be read,
+nothing is removed or moved. Everything that decides is read again directly
+before the removal or the move.
 
 *** Moved trees are tracked in PromptGolf (R-0424)
 
@@ -193,10 +203,10 @@ Targets:
                kept) when all commits are on master, nothing is uncommitted, no
                process is inside, no PromptGolf builder is open and nothing has
                used the tree for 24h. Used means: a file changed, HEAD moved, a
-               process inside, or an open builder; git status and searches do
-               not count. A tree with uncommitted or unlanded work, no process
-               and no use for 72h is MOVED to /srv/scratch/worktrees/ with a
-               link left at its old path, and recorded with prompt-golf; it is
+               process inside, or activity on its PromptGolf hole; git status
+               and searches do not count. A tree with work or with an open
+               builder, unused for 72h, is MOVED to /srv/scratch/worktrees/ with
+               a link left at its old path, and recorded with prompt-golf; it is
                never removed. A tree PromptGolf does not know is adopted first,
                or kept. Every other tree gets one line with its reasons. The daily --always run
                also mails each lane, once, its unlanded or uncommitted trees idle
@@ -1028,13 +1038,17 @@ read_facts() { # read_facts <path> <gitdir> <repo> <repo-name>
   if worktree_last_use "$1" "$2"; then FACT[used]="$USE_AT"; else FACT[used]="unreadable"; fi
   FACT[locked]=""; [ ! -e "$2/locked" ] || FACT[locked]="yes"
   FACT[op]=""; if git_operation_in_progress "$2"; then FACT[op]="yes"; fi
+  FACT[activity]=""; FACT[activity_what]=""
+  if [ -n "${FACT[map]}" ]; then
+    hole_activity "${FACT[map]}"; FACT[activity]="$HOLE_AT"; FACT[activity_what]="$HOLE_WHAT"
+  fi
 }
 CHANGED=""
 facts_changed() { # sets CHANGED to what differs from SEEN, or empty
   local key
   CHANGED="$BUILDERS_ERROR"
   [ -z "$CHANGED" ] || return 0
-  for key in map branch head ahead dirty ignored used locked op; do
+  for key in map branch head ahead dirty ignored used locked op activity; do
     [ "${SEEN[$key]:-}" != "${FACT[$key]:-}" ] || continue
     case "$key" in
       map) CHANGED="its PromptGolf entry changed" ;;
@@ -1045,9 +1059,71 @@ facts_changed() { # sets CHANGED to what differs from SEEN, or empty
       used) CHANGED="it was used" ;;
       locked) CHANGED="it was locked" ;;
       op) CHANGED="a git operation started" ;;
+      activity) CHANGED="there was PromptGolf activity on its hole" ;;
     esac
     return 0
   done
+}
+
+# Which trees had a process inside, and when. The janitor sees processes only while it runs,
+# so each --apply run notes them; a week is kept.
+SEEN_PROCESSES="$LOG_DIR/worktree-processes"
+note_trees_in_use() {
+  local repo wt now at path noted=0
+  local -A last=()
+  [ -d "$WORKTREE_ROOT" ] || return 0
+  now="$(date +%s)"
+  if [ -r "$SEEN_PROCESSES" ]; then
+    while IFS=$'\t' read -r at path; do
+      if [ -n "$path" ] && [ $(( now - at )) -le $(( 7 * DAY_SECONDS )) ]; then last["$path"]="$at"; fi
+    done <"$SEEN_PROCESSES"
+  fi
+  in_use_refresh
+  [ "$IN_USE_BROKEN" = 0 ] || return 0
+  for repo in "${JANITOR_REPOS[@]}"; do
+    [ -d "$repo" ] || continue
+    while IFS= read -r wt; do
+      if [ -d "$wt" ] && entry_in_use "$wt"; then last["$wt"]="$now"; noted=1; fi
+    done < <(git -C "$repo" worktree list --porcelain 2>/dev/null | awk '/^worktree /{ sub(/^worktree /, ""); print }' | tail -n +2)
+  done
+  [ "$noted" = 1 ] || return 0
+  mkdir -p "$LOG_DIR"
+  for path in "${!last[@]}"; do printf '%s\t%s\n' "${last["$path"]}" "$path"; done >"$SEEN_PROCESSES.new" &&
+    mv -f -- "$SEEN_PROCESSES.new" "$SEEN_PROCESSES"
+}
+process_seen() { # process_seen <path>: when a run last saw a process inside, or nothing
+  [ -r "$SEEN_PROCESSES" ] || return 0
+  P="$1" awk -F'\t' '$2 == ENVIRON["P"] { at = $1 } END { if (at) print at }' "$SEEN_PROCESSES"
+}
+
+# When PromptGolf last saw work on a hole. Sets HOLE_AT (epoch, or "unknown") and HOLE_WHAT.
+HOLE_AT=""; HOLE_WHAT=""
+hole_activity() { # hole_activity <hole>
+  local out name at what
+  HOLE_AT="unknown"; HOLE_WHAT="PromptGolf did not answer"
+  if ! out="$(prompt_golf activity "$1")"; then HOLE_WHAT="${out##*$'\n'}"; return 0; fi
+  while IFS=$'\t' read -r name at what; do
+    if [ "$name" = "$1" ]; then HOLE_AT="$at"; HOLE_WHAT="$what"; fi
+  done <<<"$out"
+}
+hole_quiet_block() { # hole_quiet_block <hole>: why the hole's state stops a move; uses HOLE_AT
+  if [ "$HOLE_AT" = unknown ]; then
+    echo "PromptGolf cannot tell when hole $1 was last used: $HOLE_WHAT"
+  elif [ $(( $(date +%s) - HOLE_AT )) -le $(( WORKTREE_OFFLOAD_IDLE_HOURS * 3600 )) ]; then
+    echo "hole $1 had PromptGolf activity $(age_text "$HOLE_AT") ($HOLE_WHAT)"
+  fi
+}
+
+# A tree switched away from a builder's branch no longer matches its entry, yet the builder is
+# still open: name the first such branch from the tree's own HEAD log.
+builder_branch_left() { # builder_branch_left <gitdir> <repo-name>
+  local branch
+  while IFS= read -r branch; do
+    if [ -n "$branch" ] && [ -n "${BUILDERS["$2"$'\t'"$branch"]:-}" ]; then
+      printf '%s, which has an open PromptGolf builder (hole %s)' "$branch" "${BUILDERS["$2"$'\t'"$branch"]}"; return 0
+    fi
+  done < <(awk -F'\t' '$2 ~ /^checkout: moving from / { line = $2; sub(/^checkout: moving from /, "", line)
+                        split(line, name, " to "); print name[1]; print name[2] }' "$1/logs/HEAD" 2>/dev/null)
 }
 
 # The one open hole named after a tree PromptGolf does not know. Sets ADOPT_COURSE and
@@ -1358,8 +1434,8 @@ send_reminders() {
 
 run_worktrees() {
   local repo repo_name wt gitdir name branch canon_root dirty ahead bytes why hole home
-  local age dst reason aside line lane moved_note note out ignored can_record=""
-  local retire=0 retire_bytes=0 moved=0 moved_bytes=0 kept=0 kept_bytes=0 held=0 held_bytes=0 builder_only
+  local age dst reason aside line lane moved_note note out ignored can_record="" going seen left
+  local retire=0 retire_bytes=0 moved=0 moved_bytes=0 kept=0 kept_bytes=0
   local -a blocks work
   [ -d "$WORKTREE_ROOT" ] || { say "target worktrees: none (no $WORKTREE_ROOT)"; return 0; }
   canon_root="$(canonical "$WORKTREE_ROOT")"
@@ -1370,7 +1446,7 @@ run_worktrees() {
     repo_name="$(basename -- "$(canonical "$repo")")"
     git -C "$repo" rev-parse --verify -q refs/heads/master >/dev/null 2>&1 || { say "  $repo has no master; its worktrees are kept"; continue; }
     while IFS= read -r wt; do
-      blocks=(); work=(); builder_only=0; dirty=0; ahead=0; branch=""; gitdir=""; age=0; USE_AT=0; moved_note=""; hole=""; note=""
+      blocks=(); work=(); dirty=0; ahead=0; branch=""; gitdir=""; age=0; USE_AT=0; moved_note=""; hole=""; note=""
       name="$(basename -- "$wt")"
       home="${MOVED_HOME["$wt"]:-}"
       if [ -n "$home" ]; then
@@ -1411,47 +1487,57 @@ run_worktrees() {
         if [ "${FACT[dirty]}" = failed ]; then blocks+=("git status failed")
         elif [ -n "${FACT[dirty]}" ]; then dirty="$(printf '%s\n' "${FACT[dirty]}" | wc -l)"; work+=("$dirty uncommitted path(s)"); fi
         [ "$ahead" = 0 ] || work+=("$ahead commit(s) not on master")
-        if [ -n "$BUILDERS_ERROR" ]; then
-          blocks+=("$BUILDERS_ERROR")
-        elif [ -n "$hole" ] && [ "${#work[@]}" -eq 0 ]; then
-          # an open builder stops removal; a tree with work is moved, and tracked
-          [ "${#blocks[@]}" -ne 0 ] || builder_only=1
-          blocks+=("open PromptGolf builder (hole $hole)")
-        fi
+        [ -z "$BUILDERS_ERROR" ] || blocks+=("$BUILDERS_ERROR")
       fi
+      # work or an open builder: the tree can only move. Otherwise it can only be retired.
+      going=retire
+      if [ "${#work[@]}" -gt 0 ] || [ -n "$hole" ]; then going=move; fi
       if entry_in_use "$wt"; then
         if [ "$IN_USE_BROKEN" = 0 ]; then blocks+=("a live process is inside it"); else blocks+=("cannot read the process list"); fi
-        builder_only=0
+      elif [ "$going" = move ]; then
+        seen="$(process_seen "$wt")"
+        if [ -n "$seen" ] && [ $(( $(date +%s) - seen )) -le $(( WORKTREE_OFFLOAD_IDLE_HOURS * 3600 )) ]; then
+          blocks+=("a process was inside it $(age_text "$seen")")
+        fi
       fi
       if [ -n "$gitdir" ] && [ "${FACT[used]}" != unreadable ]; then
         USE_AT="${FACT[used]}"
         age=$(( $(date +%s) - USE_AT ))
         if [ "$age" -le $(( WORKTREE_IDLE_HOURS * 3600 )) ]; then
-          blocks+=("used $(age_text "$USE_AT"): $USE_WHAT"); builder_only=0
-        elif [ "${#work[@]}" -gt 0 ] && [ "$age" -le $(( WORKTREE_OFFLOAD_IDLE_HOURS * 3600 )) ]; then
-          blocks+=("work moves after ${WORKTREE_OFFLOAD_IDLE_HOURS}h unused"); builder_only=0
+          blocks+=("used $(age_text "$USE_AT"): $USE_WHAT")
+        elif [ "$going" = move ] && [ "$age" -le $(( WORKTREE_OFFLOAD_IDLE_HOURS * 3600 )) ]; then
+          blocks+=("moves after ${WORKTREE_OFFLOAD_IDLE_HOURS}h unused")
         fi
       else
-        blocks+=("cannot read every file in it"); builder_only=0
+        blocks+=("cannot read every file in it")
+      fi
+      if [ -n "$hole" ] && [ -n "$gitdir" ]; then
+        HOLE_AT="${FACT[activity]}"; HOLE_WHAT="${FACT[activity_what]}"
+        why="$(hole_quiet_block "$hole")"
+        [ -z "$why" ] || blocks+=("$why")
+      fi
+      if [ "$going" = retire ] && [ -n "$gitdir" ]; then
+        left="$(builder_branch_left "$gitdir" "$repo_name")"
+        [ -z "$left" ] || blocks+=("it was on branch $left")
       fi
       bytes="$(path_bytes "$wt")"
       # the last questions are asked only of a tree that could otherwise go
-      if [ "${#blocks[@]}" -eq 0 ] || [ "$builder_only" = 1 ]; then
-        if why="$(removal_blocker "$wt")"; then blocks+=("$why"); builder_only=0; fi
-        if [ ! -w "$OFFLOAD_ROOT" ]; then blocks+=("no writable manifest folder at $OFFLOAD_ROOT"); builder_only=0; fi
-        if [ "${#work[@]}" -gt 0 ]; then
+      if [ "${#blocks[@]}" -eq 0 ]; then
+        if why="$(removal_blocker "$wt")"; then blocks+=("$why"); fi
+        if [ ! -w "$OFFLOAD_ROOT" ]; then blocks+=("no writable manifest folder at $OFFLOAD_ROOT"); fi
+        if [ "$going" = move ]; then
           why="$(foreign_entry "$wt")"
-          if [ -n "$why" ]; then blocks+=("$why is owned by another user"); builder_only=0; fi
+          [ -z "$why" ] || blocks+=("$why is owned by another user")
           why="$(outward_link "$wt")" || why="(links could not be read)"
-          if [ -n "$why" ]; then blocks+=("relative link $why leaves the tree"); builder_only=0; fi
-          if ! why="$(offload_ready "$WORKTREE_OFFLOAD_ROOT" "$bytes")"; then blocks+=("$why"); builder_only=0; fi
+          [ -z "$why" ] || blocks+=("relative link $why leaves the tree")
+          if ! why="$(offload_ready "$WORKTREE_OFFLOAD_ROOT" "$bytes")"; then blocks+=("$why"); fi
         fi
       fi
       # which hole it belongs to, or what it would take for PromptGolf to know it
       if [ -n "$gitdir" ] && [ -z "$BUILDERS_ERROR" ]; then
         if [ -n "$hole" ]; then
-          [ "${#work[@]}" -eq 0 ] || note=" (hole $hole)"
-        elif [ "${#work[@]}" -eq 0 ]; then
+          note=" (hole $hole)"
+        elif [ "$going" = retire ]; then
           note="; not in PromptGolf"
         else
           adoption_hole "$wt" "$branch"
@@ -1459,11 +1545,11 @@ run_worktrees() {
           else note="; not in PromptGolf, needs adopting into $ADOPT_COURSE/$ADOPT_HOLE"; fi
         fi
       fi
-      reason=""
+      reason="clean and landed, its builder stays open"
       if [ "${#work[@]}" -gt 0 ]; then reason="$(printf '%s; ' "${work[@]}" | sed 's/; $//')"; fi
 
-      # a tree with work may go only if PromptGolf knows it, or can be made to
-      if [ "${#blocks[@]}" -eq 0 ] && [ "${#work[@]}" -gt 0 ]; then
+      # a tree may move only if PromptGolf knows it, or can be made to
+      if [ "${#blocks[@]}" -eq 0 ] && [ "$going" = move ]; then
         if [ -z "$can_record" ]; then
           if prompt_golf record-move --help >/dev/null; then can_record=yes; else can_record=no; fi
         fi
@@ -1471,6 +1557,8 @@ run_worktrees() {
           blocks+=("this PromptGolf cannot record a move ($PROMPT_GOLF)")
         elif [ -z "$hole" ] && [ -n "$ADOPT_WHY" ]; then
           blocks+=("not in PromptGolf, would need adopting: $ADOPT_WHY"); note=""
+        elif [ -z "$hole" ] && { hole_activity "$ADOPT_HOLE"; why="$(hole_quiet_block "$ADOPT_HOLE")"; [ -n "$why" ]; }; then
+          blocks+=("$why")
         elif [ -z "$hole" ] && [ "$MODE" = apply ]; then
           if ! out="$(prompt_golf adopt "$ADOPT_COURSE" "$ADOPT_HOLE" --worktree "$wt")"; then
             blocks+=("PromptGolf refused to adopt it: ${out##*$'\n'}"); note=""
@@ -1478,12 +1566,12 @@ run_worktrees() {
             load_builders
             hole="${BUILDERS["$repo_name"$'\t'"$branch"]:-}"
             if [ "$hole" != "$ADOPT_HOLE" ]; then blocks+=("the adoption does not read back"); note=""
-            else SEEN[map]="$hole"; note=" (hole $hole, adopted now)"; fi
+            else SEEN[map]="$hole"; SEEN[activity]="$HOLE_AT"; note=" (hole $hole, adopted now)"; fi
           fi
         fi
       fi
 
-      if [ "${#blocks[@]}" -eq 0 ] && [ "${#work[@]}" -eq 0 ]; then
+      if [ "${#blocks[@]}" -eq 0 ] && [ "$going" = retire ]; then
         why="all commits on master, nothing uncommitted, no builder, no process, last used $(age_text "$USE_AT")"
         ignored="$(awk 'NR <= 12 { printf "%s%s", sep, $0; sep = " " } END { if (NR > 12) printf " and %d more", NR - 12 }' <<<"${SEEN[ignored]}")"
         ignored="its git-ignored files are deleted too and cannot be brought back: ${ignored:-it has none}"
@@ -1499,6 +1587,8 @@ run_worktrees() {
           blocks+=("changed during the run: $CHANGED")
         elif entry_in_use "$wt"; then
           blocks+=("came into use during this run")
+        elif left="$(builder_branch_left "$gitdir" "$repo_name")"; [ -n "$left" ]; then
+          blocks+=("it was on branch $left")
         else
           # git deletes its record of the tree even when a read-only folder stops the removal
           open_folders "$wt"
@@ -1530,10 +1620,6 @@ run_worktrees() {
 
       line="$(printf '%s; ' "${work[@]}" "${blocks[@]}" | sed 's/^; //; s/; $//')$note"
       if [ "$age" -gt $(( WORKTREE_IDLE_HOURS * 3600 )) ]; then line="$line; last used $(age_text "$USE_AT")"; fi
-      if [ "$builder_only" = 1 ] && [ "$age" -gt $(( WORKTREE_IDLE_HOURS * 3600 )) ] && [ "${#blocks[@]}" -eq 1 ]; then
-        held=$(( held + 1 )); held_bytes=$(( held_bytes + bytes ))
-        line="$line; would be retired if its builder were closed"
-      fi
       say "  keep $wt ($bytes bytes): $line"
       kept=$(( kept + 1 )); kept_bytes=$(( kept_bytes + bytes ))
       # landing reminder: idle work that nobody is in and nobody holds
@@ -1548,9 +1634,6 @@ run_worktrees() {
     say "target worktrees: retired $retire tree(s) and moved $moved to $WORKTREE_OFFLOAD_ROOT, freed $(( retire_bytes + moved_bytes )) bytes, keeping $kept ($kept_bytes bytes)"
   else
     say "target worktrees: would free $(( retire_bytes + moved_bytes )) bytes by retiring $retire tree(s) and moving $moved to $WORKTREE_OFFLOAD_ROOT, keeping $kept ($kept_bytes bytes)"
-  fi
-  if [ "$held" -gt 0 ]; then
-    say "  a further $held_bytes bytes in $held tree(s) could be freed: idle, and held only by an open PromptGolf builder (close the builder in PromptGolf to release it)"
   fi
   TOTAL_FREED=$(( TOTAL_FREED + retire_bytes + moved_bytes )); ACTIONS=$(( ACTIONS + retire + moved ))
 }
@@ -1652,6 +1735,7 @@ main() {
   free_gb=$(( free_bytes / 1073741824 ))
   if [ "$MODE" = apply ]; then
     umask 077
+    is_skipped worktrees || note_trees_in_use
     if [ "$ALWAYS" != 1 ] && [ "$free_bytes" -ge $(( MIN_FREE_GB * 1073741824 )) ]; then
       echo "$TAG: / has ${free_gb} GB free, at or above the ${MIN_FREE_GB} GB threshold; nothing to do"
       return 0
@@ -1859,6 +1943,15 @@ if "--help" in args:
     sys.exit("no such verb" if "no-record-move" in fail else 0)
 if args[0] in fail:
     refuse("refused by the test")
+if args[0] == "activity":
+    courses = Path(os.environ["HELMCORTEX_ROOT"]) / "ROOTS/PromptGolf/courses"
+    for hole in args[1:]:
+        files = list(courses.glob("*/holes/*/" + hole + ".json"))
+        if files:
+            print(hole + "\\t" + str(int(max(f.stat().st_mtime for f in files))) + "\\tthe hole file written")
+        else:
+            print(hole + "\\tunknown\\tno hole of that name")
+    sys.exit(0)
 entries = json.loads(map_path.read_text())["entries"]
 if args[0] == "adopt":
     course, hole, _, tree = args[1:5]
@@ -1973,6 +2066,8 @@ class DiskJanitorTests(unittest.TestCase):
     def write_builders(self, *entries: tuple[str, str, str]) -> None:
         self.builder_map.write_text(json.dumps(
             {"entries": [{"repo": r, "branch": b, "hole": h} for r, b, h in entries]}), encoding="utf-8")
+        for _, _, hole in entries:
+            self.make_hole(hole)
 
     def env(self, avail_kb: int = BELOW_THRESHOLD_AVAIL_KB) -> dict[str, str]:
         write_df(self.df, avail_kb)
@@ -2554,7 +2649,7 @@ class DiskJanitorTests(unittest.TestCase):
         out = result.stdout
         expected = {
             free: "all commits on master",
-            held: "open PromptGolf builder (hole some-hole)",
+            held: "(hole some-hole)",
             dirty: "1 uncommitted path(s)",
             unlanded: "1 commit(s) not on master",
             busy: "a live process is inside it",
@@ -2565,10 +2660,9 @@ class DiskJanitorTests(unittest.TestCase):
             lines = self.lines_about(out, path)
             self.assertEqual(len(lines), 1, "%s\n%s" % (path, out))
             self.assertIn(reason, lines[0])
-        total = re.search(r"^target worktrees: would free (\d+) bytes by retiring 1 tree\(s\) and moving 0 to \S+, keeping 6", out, re.M)
+        total = re.search(r"^target worktrees: would free (\d+) bytes by retiring 1 tree\(s\) and moving 1 to \S+, keeping 5", out, re.M)
         self.assertIsNotNone(total, out)
         self.assertGreater(int(total.group(1)), 0)
-        self.assertRegex(out, r"a further \d+ bytes in 1 tree\(s\) .*held only by an open PromptGolf builder")
 
     def test_sizes_are_space_on_disk_and_idle_trees_say_how_long(self) -> None:
         # 200 one-byte files are 200 bytes long and 800 KiB on disk; only the second is freed
@@ -2594,11 +2688,21 @@ class DiskJanitorTests(unittest.TestCase):
         entries = json.loads(self.builder_map.read_text())["entries"]
         entries.append({"repo": "repo", "branch": "b/" + name.replace(" ", "-"), "hole": hole or name})
         self.builder_map.write_text(json.dumps({"entries": entries}), encoding="utf-8")
+        self.make_hole(hole or name)
+
+    def hole_file(self, name: str) -> Path:
+        return self.helm / "ROOTS/PromptGolf/courses/HelmCortex/holes/active" / (name + ".json")
 
     def make_hole(self, name: str) -> None:
-        holes = self.helm / "ROOTS/PromptGolf/courses/HelmCortex/holes/active"
-        holes.mkdir(parents=True, exist_ok=True)
-        (holes / (name + ".json")).write_text(json.dumps({"id": name}), encoding="utf-8")
+        path = self.hole_file(name)
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"id": name}), encoding="utf-8")
+            self.worked_on(name, 30)
+
+    def worked_on(self, name: str, days_ago: float) -> None:
+        stamp = time.time() - days_ago * DAY
+        os.utime(self.hole_file(name), (stamp, stamp))
 
     def entry(self, name: str) -> dict | None:
         branch = "b/" + name.replace(" ", "-")
@@ -2790,7 +2894,9 @@ class DiskJanitorTests(unittest.TestCase):
         result = self.run_cleaner(*self.WORKTREES_ONLY)
         self.assertTrue(wt.is_symlink(), result.stderr)
         self.assertEqual(self.entry("adopt-me")["hole"], "adopt-me")
-        calls = [c for c in self.golf_log.read_text().splitlines() if "--help" not in c]
+        # the calls that write; `activity` and --help only read
+        calls = [c for c in self.golf_log.read_text().splitlines()
+                 if c.split()[0] in ("adopt", "record-move") and "--help" not in c]
         self.assertEqual([c.split()[0] for c in calls], ["adopt", "record-move"])
         self.assertIn("adopt HelmCortex adopt-me --worktree %s" % wt, calls[0])
 
@@ -3204,13 +3310,116 @@ class DiskJanitorTests(unittest.TestCase):
         self.assertIn("frees nothing", self.lines_about(result.stderr, wt)[0])
         self.assert_not_moved(wt)
 
-    def test_an_open_builder_keeps_a_clean_landed_idle_tree(self) -> None:
+    def test_an_open_builder_alone_does_not_keep_a_tree(self) -> None:
         repo = self.make_repo()
-        wt = self.idle_tree(repo, "commissioned", days=30)
-        self.write_builders(("repo", "b/commissioned", "h"))
+        plain = self.idle_tree(repo, "commissioned", days=4)
+        self.add_builder("commissioned")
+        marked = self.idle_tree(repo, "held-by-marker", days=4)
+        (marked / ".janitor-keep").write_text("")
+        self.add_builder("held-by-marker")
+        listed = self.idle_tree(repo, "held-by-list", days=4)
+        self.add_builder("held-by-list")
+        self.age_worktree(repo, marked, 4)
+        keep = self.home / ".config/disk-janitor/keep"
+        keep.parent.mkdir(parents=True)
+        keep.write_text("%s\n" % listed)
+        report = self.run_cleaner("--report").stdout
+        self.assertRegex(self.lines_about(report, plain)[0], r"would move .*\(hole commissioned\)")
         result = self.run_cleaner(*self.WORKTREES_ONLY)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(wt.exists())
+        self.assertTrue(plain.is_symlink() and plain.is_dir(), result.stderr)
+        self.assertFalse(marked.is_symlink())
+        self.assertFalse(listed.is_symlink())
+        entry = self.entry("commissioned")
+        self.assertEqual(entry["hole"], "commissioned", "the builder stays open")
+        self.assertEqual([m["to"] for m in entry["moves"]], [str(self.offload_wt / "commissioned")])
+        self.assertEqual(self.git(repo, "branch", "--list", "b/commissioned").strip("+ "), "b/commissioned")
+
+    def test_a_builders_clean_tree_waits_72_hours_too(self) -> None:
+        repo = self.make_repo()
+        wt = self.idle_tree(repo, "resting-clean", days=1.5)
+        self.add_builder("resting-clean")
+        self.assertIn("moves after 72h", self.lines_about(self.run_cleaner("--report").stdout, wt)[0])
+        self.run_cleaner(*self.WORKTREES_ONLY)
+        self.assertTrue(wt.is_dir() and not wt.is_symlink())
+
+    def test_promptgolf_activity_on_its_hole_keeps_a_tree(self) -> None:
+        repo = self.make_repo()
+        wt = self.work_tree(repo, "worked-on", days=10)
+        self.worked_on("worked-on", 1)
+        result = self.run_cleaner(*self.WORKTREES_ONLY)
+        self.assertRegex(self.lines_about(result.stderr, wt)[0],
+                         r"hole worked-on had PromptGolf activity 24h ago")
+        self.assert_not_moved(wt)
+        self.worked_on("worked-on", 4)
+        self.run_cleaner(*self.WORKTREES_ONLY)
+        self.assertTrue(wt.is_symlink())
+
+    def test_a_tree_whose_hole_cannot_be_dated_stays(self) -> None:
+        repo = self.make_repo()
+        wt = self.work_tree(repo, "undated", days=10)
+        env = dict(self.env(), FAKE_PG_FAIL="activity")
+        result = subprocess.run([str(CLEANER), *self.WORKTREES_ONLY], env=env, text=True, capture_output=True)
+        self.assertIn("cannot tell when hole undated was last used", self.lines_about(result.stderr, wt)[0])
+        self.hole_file("undated").unlink()
+        result = self.run_cleaner(*self.WORKTREES_ONLY)
+        self.assertIn("no hole of that name", self.lines_about(result.stderr, wt)[0])
+        self.assert_not_moved(wt)
+
+    def test_activity_recorded_during_the_copy_abandons_the_move(self) -> None:
+        repo = self.make_repo()
+        wt = self.work_tree(repo, "swung", days=10)
+        self.after_the_copy_is_verified("touch '%s'" % self.hole_file("swung"))
+        result = self.run_cleaner(*self.WORKTREES_ONLY)
+        self.assertIn("PromptGolf activity on its hole", self.lines_about(result.stderr, wt)[0])
+        self.assert_not_moved(wt)
+
+    def test_an_unknown_tree_is_not_adopted_into_a_hole_just_worked_on(self) -> None:
+        repo = self.make_repo()
+        wt = self.work_tree(repo, "fresh-hole", bound=False)
+        self.make_hole("fresh-hole")
+        self.worked_on("fresh-hole", 0.5)
+        result = self.run_cleaner(*self.WORKTREES_ONLY)
+        self.assertIn("had PromptGolf activity 12h ago", self.lines_about(result.stderr, wt)[0])
+        self.assertIsNone(self.entry("fresh-hole"))
+        self.assert_not_moved(wt)
+
+    def test_a_process_seen_inside_in_the_last_72_hours_keeps_a_tree(self) -> None:
+        repo = self.make_repo()
+        wt = self.work_tree(repo, "visited", days=10)
+        seen = self.home / ".local/state/disk-janitor/worktree-processes"
+        proc = subprocess.Popen(["sleep", "60"], cwd=wt)
+        try:
+            self.run_cleaner("--report")
+            self.assertFalse(seen.exists(), "a dry run writes nothing")
+            # the hourly run notes who is inside even when there is room and it does nothing else
+            out = self.run_cleaner("--apply", avail_kb=ABOVE_THRESHOLD_AVAIL_KB).stdout
+            self.assertIn("nothing to do", out)
+        finally:
+            proc.kill()
+            proc.wait()
+        self.assertIn(str(wt), seen.read_text())
+        result = self.run_cleaner(*self.WORKTREES_ONLY)
+        self.assertIn("a process was inside it 0h ago", self.lines_about(result.stderr, wt)[0])
+        self.assert_not_moved(wt)
+        seen.write_text("%d\t%s\n" % (time.time() - 4 * DAY, wt))
+        self.run_cleaner(*self.WORKTREES_ONLY)
+        self.assertTrue(wt.is_symlink())
+
+    def test_a_tree_that_left_its_builders_branch_is_never_retired(self) -> None:
+        repo = self.make_repo()
+        switched = self.add_worktree(repo, "switched")
+        self.git(switched, "checkout", "-q", "-b", "side-quest")
+        detached = self.add_worktree(repo, "detached")
+        self.git(detached, "checkout", "-q", "--detach")
+        for name, wt in (("switched", switched), ("detached", detached)):
+            self.add_builder(name)
+            self.age_worktree(repo, wt, 30)
+        result = self.run_cleaner(*self.WORKTREES_ONLY)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name, wt in (("switched", switched), ("detached", detached)):
+            self.assertTrue(wt.is_dir(), result.stderr)
+            self.assertIn("b/%s, which has an open PromptGolf builder" % name, self.lines_about(result.stderr, wt)[0])
 
     def test_an_unreadable_builder_map_keeps_every_tree(self) -> None:
         repo = self.make_repo()
@@ -3609,8 +3818,11 @@ class RealPromptGolfTests(unittest.TestCase):
             folder.mkdir()
         golf = self.helm / "ROOTS/PromptGolf"
         (golf / "courses/HelmCortex/holes/active").mkdir(parents=True)
-        (golf / "courses/HelmCortex/holes/active/idle-work.json").write_text(
-            json.dumps({"id": "idle-work", "course": "HelmCortex"}))
+        self.holes = golf / "courses/HelmCortex/holes/active"
+        for name in ("idle-work", "landed-work"):
+            (self.holes / (name + ".json")).write_text(json.dumps(
+                {"id": name, "course": "HelmCortex", "vault_note": "LOGS/%s.md" % name}))
+            self.age_hole(name)
         self.map = golf / "registry/worktree-map.json"
         self.map.parent.mkdir()
         self.map.write_text('{"entries": []}')
@@ -3644,6 +3856,16 @@ class RealPromptGolfTests(unittest.TestCase):
             for name in files:
                 os.utime(os.path.join(folder, name), (stamp, stamp))
 
+    def age_hole(self, name: str, days: float = 10) -> None:
+        stamp = time.time() - days * 86400
+        os.utime(self.holes / (name + ".json"), (stamp, stamp))
+
+    def golf(self, *args: str) -> str:
+        done = subprocess.run([str(PROMPT_GOLF), *args], env=dict(self.env, HELMCORTEX_ROOT=str(self.helm)),
+                              text=True, capture_output=True, timeout=300)
+        self.assertEqual(done.returncode, 0, "%s\n%s%s" % (args, done.stdout, done.stderr))
+        return done.stdout + done.stderr
+
     def run_ok(self, *args: str) -> str:
         done = subprocess.run(args, env=self.env, text=True, capture_output=True, timeout=300)
         self.assertEqual(done.returncode, 0, "%s\n%s%s" % (args, done.stdout, done.stderr))
@@ -3662,23 +3884,50 @@ class RealPromptGolfTests(unittest.TestCase):
                               text=True, capture_output=True, timeout=300)
         return done.stdout + done.stderr
 
-    def test_adopt_move_list_and_move_back(self) -> None:
-        before = self.git(self.tree, "--no-optional-locks", "status")
+    def janitor(self) -> str:
         skip = [word for target in OTHER_TARGETS for word in ("--skip", target)]
-        out = self.run_ok(str(CLEANER), "--apply", *skip)
+        return self.run_ok(str(CLEANER), "--apply", *skip)
+
+    def moves(self, branch: str) -> list:
+        [entry] = [e for e in json.loads(self.map.read_text())["entries"] if e["branch"] == branch]
+        return [(m["from"], m["to"]) for m in entry.get("moves", [])]
+
+    def test_swings_hold_builders_move_and_the_way_back(self) -> None:
+        # a second builder whose work has landed: clean, on master, still open in PromptGolf
+        landed = self.tree.with_name("landed-work")
+        self.git(self.repo, "worktree", "add", "-q", "-b", "seat/landed-work", str(landed))
+        stamp = time.time() - 4 * 86400
+        for folder, _, files in os.walk(landed):
+            for name in files:
+                os.utime(os.path.join(folder, name), (stamp, stamp))
+        self.golf("adopt", "HelmCortex", "landed-work", "--worktree", str(landed))
+        self.golf("record-swing", "--hole", "idle-work", "--aimed", "look", "--session-id", "s1",
+                  "--agent", "claude-code")
+        before = self.git(self.tree, "--no-optional-locks", "status")
+
+        out = self.janitor()
+        self.assertFalse(self.tree.is_symlink(), out)
+        self.assertIn("hole idle-work had PromptGolf activity 0h ago", out)
+        self.assertTrue(landed.is_symlink(), out)
+        self.assertEqual(self.moves("seat/landed-work"), [(str(landed), str(self.scratch / "landed-work"))])
+
+        self.age_hole("idle-work")
+        out = self.janitor()
         self.assertTrue(self.tree.is_symlink(), out)
         place = self.scratch / "idle-work"
-        self.assertEqual((self.entry()["hole"], self.entry()["branch"]), ("idle-work", "seat/idle-work"))
-        self.assertEqual([(m["from"], m["to"]) for m in self.entry()["moves"]], [(str(self.tree), str(place))])
-        self.assertIn("MOVED hole=idle-work DotCortex/seat/idle-work: now at %s" % place, self.doctor())
-        [row] = [l for l in (self.offload / "MANIFEST.md").read_text().splitlines() if "move back: `" in l]
+        self.assertEqual(self.moves("seat/idle-work"), [(str(self.tree), str(place))])
+        listed = self.doctor()
+        for name, tree in (("idle-work", "idle-work"), ("landed-work", "landed-work")):
+            self.assertIn("MOVED hole=%s DotCortex/seat/%s: now at %s" % (name, name, self.scratch / tree), listed)
+
+        [row] = [l for l in (self.offload / "MANIFEST.md").read_text().splitlines()
+                 if "| B:idle-work |" in l and "move back: `" in l]
         self.run_ok("bash", "-c", row.split("move back: `", 1)[1].split("`", 1)[0])
         self.assertFalse(self.tree.is_symlink())
         self.assertFalse(place.exists())
         self.assertEqual(self.git(self.tree, "--no-optional-locks", "status"), before)
-        self.assertEqual(len(self.entry()["moves"]), 2)
-        self.assertNotIn("MOVED", self.doctor())
-        self.assertNotIn("locked", self.git(self.repo, "worktree", "list", "--porcelain"))
+        self.assertEqual(len(self.moves("seat/idle-work")), 2)
+        self.assertNotIn("seat/idle-work: now at", self.doctor())
 
 
 if __name__ == "__main__":

@@ -46,6 +46,15 @@ if "--help" in args:
     sys.exit("no such verb" if "no-record-move" in fail else 0)
 if args[0] in fail:
     refuse("refused by the test")
+if args[0] == "activity":
+    courses = Path(os.environ["HELMCORTEX_ROOT"]) / "ROOTS/PromptGolf/courses"
+    for hole in args[1:]:
+        files = list(courses.glob("*/holes/*/" + hole + ".json"))
+        if files:
+            print(hole + "\\t" + str(int(max(f.stat().st_mtime for f in files))) + "\\tthe hole file written")
+        else:
+            print(hole + "\\tunknown\\tno hole of that name")
+    sys.exit(0)
 entries = json.loads(map_path.read_text())["entries"]
 if args[0] == "adopt":
     course, hole, _, tree = args[1:5]
@@ -160,6 +169,8 @@ class DiskJanitorTests(unittest.TestCase):
     def write_builders(self, *entries: tuple[str, str, str]) -> None:
         self.builder_map.write_text(json.dumps(
             {"entries": [{"repo": r, "branch": b, "hole": h} for r, b, h in entries]}), encoding="utf-8")
+        for _, _, hole in entries:
+            self.make_hole(hole)
 
     def env(self, avail_kb: int = BELOW_THRESHOLD_AVAIL_KB) -> dict[str, str]:
         write_df(self.df, avail_kb)
@@ -741,7 +752,7 @@ class DiskJanitorTests(unittest.TestCase):
         out = result.stdout
         expected = {
             free: "all commits on master",
-            held: "open PromptGolf builder (hole some-hole)",
+            held: "(hole some-hole)",
             dirty: "1 uncommitted path(s)",
             unlanded: "1 commit(s) not on master",
             busy: "a live process is inside it",
@@ -752,10 +763,9 @@ class DiskJanitorTests(unittest.TestCase):
             lines = self.lines_about(out, path)
             self.assertEqual(len(lines), 1, "%s\n%s" % (path, out))
             self.assertIn(reason, lines[0])
-        total = re.search(r"^target worktrees: would free (\d+) bytes by retiring 1 tree\(s\) and moving 0 to \S+, keeping 6", out, re.M)
+        total = re.search(r"^target worktrees: would free (\d+) bytes by retiring 1 tree\(s\) and moving 1 to \S+, keeping 5", out, re.M)
         self.assertIsNotNone(total, out)
         self.assertGreater(int(total.group(1)), 0)
-        self.assertRegex(out, r"a further \d+ bytes in 1 tree\(s\) .*held only by an open PromptGolf builder")
 
     def test_sizes_are_space_on_disk_and_idle_trees_say_how_long(self) -> None:
         # 200 one-byte files are 200 bytes long and 800 KiB on disk; only the second is freed
@@ -781,11 +791,21 @@ class DiskJanitorTests(unittest.TestCase):
         entries = json.loads(self.builder_map.read_text())["entries"]
         entries.append({"repo": "repo", "branch": "b/" + name.replace(" ", "-"), "hole": hole or name})
         self.builder_map.write_text(json.dumps({"entries": entries}), encoding="utf-8")
+        self.make_hole(hole or name)
+
+    def hole_file(self, name: str) -> Path:
+        return self.helm / "ROOTS/PromptGolf/courses/HelmCortex/holes/active" / (name + ".json")
 
     def make_hole(self, name: str) -> None:
-        holes = self.helm / "ROOTS/PromptGolf/courses/HelmCortex/holes/active"
-        holes.mkdir(parents=True, exist_ok=True)
-        (holes / (name + ".json")).write_text(json.dumps({"id": name}), encoding="utf-8")
+        path = self.hole_file(name)
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"id": name}), encoding="utf-8")
+            self.worked_on(name, 30)
+
+    def worked_on(self, name: str, days_ago: float) -> None:
+        stamp = time.time() - days_ago * DAY
+        os.utime(self.hole_file(name), (stamp, stamp))
 
     def entry(self, name: str) -> dict | None:
         branch = "b/" + name.replace(" ", "-")
@@ -977,7 +997,9 @@ class DiskJanitorTests(unittest.TestCase):
         result = self.run_cleaner(*self.WORKTREES_ONLY)
         self.assertTrue(wt.is_symlink(), result.stderr)
         self.assertEqual(self.entry("adopt-me")["hole"], "adopt-me")
-        calls = [c for c in self.golf_log.read_text().splitlines() if "--help" not in c]
+        # the calls that write; `activity` and --help only read
+        calls = [c for c in self.golf_log.read_text().splitlines()
+                 if c.split()[0] in ("adopt", "record-move") and "--help" not in c]
         self.assertEqual([c.split()[0] for c in calls], ["adopt", "record-move"])
         self.assertIn("adopt HelmCortex adopt-me --worktree %s" % wt, calls[0])
 
@@ -1391,13 +1413,116 @@ class DiskJanitorTests(unittest.TestCase):
         self.assertIn("frees nothing", self.lines_about(result.stderr, wt)[0])
         self.assert_not_moved(wt)
 
-    def test_an_open_builder_keeps_a_clean_landed_idle_tree(self) -> None:
+    def test_an_open_builder_alone_does_not_keep_a_tree(self) -> None:
         repo = self.make_repo()
-        wt = self.idle_tree(repo, "commissioned", days=30)
-        self.write_builders(("repo", "b/commissioned", "h"))
+        plain = self.idle_tree(repo, "commissioned", days=4)
+        self.add_builder("commissioned")
+        marked = self.idle_tree(repo, "held-by-marker", days=4)
+        (marked / ".janitor-keep").write_text("")
+        self.add_builder("held-by-marker")
+        listed = self.idle_tree(repo, "held-by-list", days=4)
+        self.add_builder("held-by-list")
+        self.age_worktree(repo, marked, 4)
+        keep = self.home / ".config/disk-janitor/keep"
+        keep.parent.mkdir(parents=True)
+        keep.write_text("%s\n" % listed)
+        report = self.run_cleaner("--report").stdout
+        self.assertRegex(self.lines_about(report, plain)[0], r"would move .*\(hole commissioned\)")
         result = self.run_cleaner(*self.WORKTREES_ONLY)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(wt.exists())
+        self.assertTrue(plain.is_symlink() and plain.is_dir(), result.stderr)
+        self.assertFalse(marked.is_symlink())
+        self.assertFalse(listed.is_symlink())
+        entry = self.entry("commissioned")
+        self.assertEqual(entry["hole"], "commissioned", "the builder stays open")
+        self.assertEqual([m["to"] for m in entry["moves"]], [str(self.offload_wt / "commissioned")])
+        self.assertEqual(self.git(repo, "branch", "--list", "b/commissioned").strip("+ "), "b/commissioned")
+
+    def test_a_builders_clean_tree_waits_72_hours_too(self) -> None:
+        repo = self.make_repo()
+        wt = self.idle_tree(repo, "resting-clean", days=1.5)
+        self.add_builder("resting-clean")
+        self.assertIn("moves after 72h", self.lines_about(self.run_cleaner("--report").stdout, wt)[0])
+        self.run_cleaner(*self.WORKTREES_ONLY)
+        self.assertTrue(wt.is_dir() and not wt.is_symlink())
+
+    def test_promptgolf_activity_on_its_hole_keeps_a_tree(self) -> None:
+        repo = self.make_repo()
+        wt = self.work_tree(repo, "worked-on", days=10)
+        self.worked_on("worked-on", 1)
+        result = self.run_cleaner(*self.WORKTREES_ONLY)
+        self.assertRegex(self.lines_about(result.stderr, wt)[0],
+                         r"hole worked-on had PromptGolf activity 24h ago")
+        self.assert_not_moved(wt)
+        self.worked_on("worked-on", 4)
+        self.run_cleaner(*self.WORKTREES_ONLY)
+        self.assertTrue(wt.is_symlink())
+
+    def test_a_tree_whose_hole_cannot_be_dated_stays(self) -> None:
+        repo = self.make_repo()
+        wt = self.work_tree(repo, "undated", days=10)
+        env = dict(self.env(), FAKE_PG_FAIL="activity")
+        result = subprocess.run([str(CLEANER), *self.WORKTREES_ONLY], env=env, text=True, capture_output=True)
+        self.assertIn("cannot tell when hole undated was last used", self.lines_about(result.stderr, wt)[0])
+        self.hole_file("undated").unlink()
+        result = self.run_cleaner(*self.WORKTREES_ONLY)
+        self.assertIn("no hole of that name", self.lines_about(result.stderr, wt)[0])
+        self.assert_not_moved(wt)
+
+    def test_activity_recorded_during_the_copy_abandons_the_move(self) -> None:
+        repo = self.make_repo()
+        wt = self.work_tree(repo, "swung", days=10)
+        self.after_the_copy_is_verified("touch '%s'" % self.hole_file("swung"))
+        result = self.run_cleaner(*self.WORKTREES_ONLY)
+        self.assertIn("PromptGolf activity on its hole", self.lines_about(result.stderr, wt)[0])
+        self.assert_not_moved(wt)
+
+    def test_an_unknown_tree_is_not_adopted_into_a_hole_just_worked_on(self) -> None:
+        repo = self.make_repo()
+        wt = self.work_tree(repo, "fresh-hole", bound=False)
+        self.make_hole("fresh-hole")
+        self.worked_on("fresh-hole", 0.5)
+        result = self.run_cleaner(*self.WORKTREES_ONLY)
+        self.assertIn("had PromptGolf activity 12h ago", self.lines_about(result.stderr, wt)[0])
+        self.assertIsNone(self.entry("fresh-hole"))
+        self.assert_not_moved(wt)
+
+    def test_a_process_seen_inside_in_the_last_72_hours_keeps_a_tree(self) -> None:
+        repo = self.make_repo()
+        wt = self.work_tree(repo, "visited", days=10)
+        seen = self.home / ".local/state/disk-janitor/worktree-processes"
+        proc = subprocess.Popen(["sleep", "60"], cwd=wt)
+        try:
+            self.run_cleaner("--report")
+            self.assertFalse(seen.exists(), "a dry run writes nothing")
+            # the hourly run notes who is inside even when there is room and it does nothing else
+            out = self.run_cleaner("--apply", avail_kb=ABOVE_THRESHOLD_AVAIL_KB).stdout
+            self.assertIn("nothing to do", out)
+        finally:
+            proc.kill()
+            proc.wait()
+        self.assertIn(str(wt), seen.read_text())
+        result = self.run_cleaner(*self.WORKTREES_ONLY)
+        self.assertIn("a process was inside it 0h ago", self.lines_about(result.stderr, wt)[0])
+        self.assert_not_moved(wt)
+        seen.write_text("%d\t%s\n" % (time.time() - 4 * DAY, wt))
+        self.run_cleaner(*self.WORKTREES_ONLY)
+        self.assertTrue(wt.is_symlink())
+
+    def test_a_tree_that_left_its_builders_branch_is_never_retired(self) -> None:
+        repo = self.make_repo()
+        switched = self.add_worktree(repo, "switched")
+        self.git(switched, "checkout", "-q", "-b", "side-quest")
+        detached = self.add_worktree(repo, "detached")
+        self.git(detached, "checkout", "-q", "--detach")
+        for name, wt in (("switched", switched), ("detached", detached)):
+            self.add_builder(name)
+            self.age_worktree(repo, wt, 30)
+        result = self.run_cleaner(*self.WORKTREES_ONLY)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name, wt in (("switched", switched), ("detached", detached)):
+            self.assertTrue(wt.is_dir(), result.stderr)
+            self.assertIn("b/%s, which has an open PromptGolf builder" % name, self.lines_about(result.stderr, wt)[0])
 
     def test_an_unreadable_builder_map_keeps_every_tree(self) -> None:
         repo = self.make_repo()

@@ -30,8 +30,11 @@ class RealPromptGolfTests(unittest.TestCase):
             folder.mkdir()
         golf = self.helm / "ROOTS/PromptGolf"
         (golf / "courses/HelmCortex/holes/active").mkdir(parents=True)
-        (golf / "courses/HelmCortex/holes/active/idle-work.json").write_text(
-            json.dumps({"id": "idle-work", "course": "HelmCortex"}))
+        self.holes = golf / "courses/HelmCortex/holes/active"
+        for name in ("idle-work", "landed-work"):
+            (self.holes / (name + ".json")).write_text(json.dumps(
+                {"id": name, "course": "HelmCortex", "vault_note": "LOGS/%s.md" % name}))
+            self.age_hole(name)
         self.map = golf / "registry/worktree-map.json"
         self.map.parent.mkdir()
         self.map.write_text('{"entries": []}')
@@ -65,6 +68,16 @@ class RealPromptGolfTests(unittest.TestCase):
             for name in files:
                 os.utime(os.path.join(folder, name), (stamp, stamp))
 
+    def age_hole(self, name: str, days: float = 10) -> None:
+        stamp = time.time() - days * 86400
+        os.utime(self.holes / (name + ".json"), (stamp, stamp))
+
+    def golf(self, *args: str) -> str:
+        done = subprocess.run([str(PROMPT_GOLF), *args], env=dict(self.env, HELMCORTEX_ROOT=str(self.helm)),
+                              text=True, capture_output=True, timeout=300)
+        self.assertEqual(done.returncode, 0, "%s\n%s%s" % (args, done.stdout, done.stderr))
+        return done.stdout + done.stderr
+
     def run_ok(self, *args: str) -> str:
         done = subprocess.run(args, env=self.env, text=True, capture_output=True, timeout=300)
         self.assertEqual(done.returncode, 0, "%s\n%s%s" % (args, done.stdout, done.stderr))
@@ -83,23 +96,50 @@ class RealPromptGolfTests(unittest.TestCase):
                               text=True, capture_output=True, timeout=300)
         return done.stdout + done.stderr
 
-    def test_adopt_move_list_and_move_back(self) -> None:
-        before = self.git(self.tree, "--no-optional-locks", "status")
+    def janitor(self) -> str:
         skip = [word for target in OTHER_TARGETS for word in ("--skip", target)]
-        out = self.run_ok(str(CLEANER), "--apply", *skip)
+        return self.run_ok(str(CLEANER), "--apply", *skip)
+
+    def moves(self, branch: str) -> list:
+        [entry] = [e for e in json.loads(self.map.read_text())["entries"] if e["branch"] == branch]
+        return [(m["from"], m["to"]) for m in entry.get("moves", [])]
+
+    def test_swings_hold_builders_move_and_the_way_back(self) -> None:
+        # a second builder whose work has landed: clean, on master, still open in PromptGolf
+        landed = self.tree.with_name("landed-work")
+        self.git(self.repo, "worktree", "add", "-q", "-b", "seat/landed-work", str(landed))
+        stamp = time.time() - 4 * 86400
+        for folder, _, files in os.walk(landed):
+            for name in files:
+                os.utime(os.path.join(folder, name), (stamp, stamp))
+        self.golf("adopt", "HelmCortex", "landed-work", "--worktree", str(landed))
+        self.golf("record-swing", "--hole", "idle-work", "--aimed", "look", "--session-id", "s1",
+                  "--agent", "claude-code")
+        before = self.git(self.tree, "--no-optional-locks", "status")
+
+        out = self.janitor()
+        self.assertFalse(self.tree.is_symlink(), out)
+        self.assertIn("hole idle-work had PromptGolf activity 0h ago", out)
+        self.assertTrue(landed.is_symlink(), out)
+        self.assertEqual(self.moves("seat/landed-work"), [(str(landed), str(self.scratch / "landed-work"))])
+
+        self.age_hole("idle-work")
+        out = self.janitor()
         self.assertTrue(self.tree.is_symlink(), out)
         place = self.scratch / "idle-work"
-        self.assertEqual((self.entry()["hole"], self.entry()["branch"]), ("idle-work", "seat/idle-work"))
-        self.assertEqual([(m["from"], m["to"]) for m in self.entry()["moves"]], [(str(self.tree), str(place))])
-        self.assertIn("MOVED hole=idle-work DotCortex/seat/idle-work: now at %s" % place, self.doctor())
-        [row] = [l for l in (self.offload / "MANIFEST.md").read_text().splitlines() if "move back: `" in l]
+        self.assertEqual(self.moves("seat/idle-work"), [(str(self.tree), str(place))])
+        listed = self.doctor()
+        for name, tree in (("idle-work", "idle-work"), ("landed-work", "landed-work")):
+            self.assertIn("MOVED hole=%s DotCortex/seat/%s: now at %s" % (name, name, self.scratch / tree), listed)
+
+        [row] = [l for l in (self.offload / "MANIFEST.md").read_text().splitlines()
+                 if "| B:idle-work |" in l and "move back: `" in l]
         self.run_ok("bash", "-c", row.split("move back: `", 1)[1].split("`", 1)[0])
         self.assertFalse(self.tree.is_symlink())
         self.assertFalse(place.exists())
         self.assertEqual(self.git(self.tree, "--no-optional-locks", "status"), before)
-        self.assertEqual(len(self.entry()["moves"]), 2)
-        self.assertNotIn("MOVED", self.doctor())
-        self.assertNotIn("locked", self.git(self.repo, "worktree", "list", "--porcelain"))
+        self.assertEqual(len(self.moves("seat/idle-work")), 2)
+        self.assertNotIn("seat/idle-work: now at", self.doctor())
 
 
 if __name__ == "__main__":
