@@ -789,6 +789,18 @@ class Launchers(unittest.TestCase):
         self.assertEqual(argv, ["-a", "127.0.0.1", "-p", str(port), ":64"])
         self.assertFalse(pathlib.Path(f"/proc/{pid}").exists(), "the Broadway server outlived Emacs")
 
+    def test_emacs_finds_icons_and_image_loaders_in_a_bare_environment(self):
+        out = self.root / "env"
+        _, env = self.emacs_env(f"echo $XDG_DATA_DIRS $GUIX_GDK_PIXBUF_MODULE_FILES > {out}\n")
+        loaders = self.root / "theme/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"
+        loaders.parent.mkdir(parents=True)
+        loaders.touch()
+        bare = {"HOME": str(self.root), "PATH": os.environ["PATH"], "CADDY_EMACS_THEME_PROFILE": str(self.root / "theme"),
+                **{k: v for k, v in env.items() if k.startswith("CADDY_EMACS_")}}
+        run = subprocess.run([EMACS_SERVE], env=bare, capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(out.read_text().split(), [f"{self.root}/theme/share:/usr/local/share:/usr/share", str(loaders)])
+
     def test_stopping_the_emacs_launcher_stops_both_programs(self):
         pidfile = self.root / "pid"
         _, env = self.emacs_env(f"echo $$ > {pidfile}; exec sleep 60\n")
