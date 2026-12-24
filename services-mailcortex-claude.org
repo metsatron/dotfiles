@@ -950,6 +950,31 @@ def hold_notice_tick(owner, warm):
         return "local"
 
 
+def usage_limit_boundary(owner):
+    """A turn ended by a usage limit fires no Stop, so it left no idle boundary.
+
+    Every later wake was refused as lifecycle-activity until a person typed
+    (Telegram 10480).  Only the wake after a limit takes this boundary; other
+    failed turns stay closed to mail as before."""
+    ended = owner.last_lifecycle_activity
+    if owner.status == "idle" and ended and ended > (owner.last_normal_stop or 0):
+        owner.mailcortex_hold_idle_at = ended
+
+
+def usage_limit_request(owner, text):
+    """This owner's own wake request, for the ordinary admission path."""
+    return {"kind": "control", "channel": owner.channel, "protocol": PROTOCOL,
+            "request_id": uuid.uuid4().hex, "command": "mailcortex-admit", "text": text,
+            # Shape only: this request never leaves the process.
+            "target": {"tmux_socket": "/local", "tmux_session": "local", "runtime_dir": "/local"},
+            "owner": {"channel": owner.channel, "session_id": owner.session_id,
+                      "supervisor_pid": os.getpid(),
+                      "supervisor_start_time": owner.mailcortex_start_time,
+                      "epoch": owner.completed_turn_epoch,
+                      "pane_id": os.environ.get("TMUX_PANE"),
+                      "pane_tty": os.ttyname(sys.stdin.fileno())}}
+
+
 def wake_idle_boundary(owner):
     # PostCompact completes a native lifecycle without a normal-turn Stop.
     # This mail-only boundary never changes the governor's turn/cache epoch.
@@ -1243,10 +1268,32 @@ def launch(argv):
         def _mailcortex_barrier(self):
             return paused_child(self)
 
+        def _usage_limit_deliver(self, text):
+            # Every check of a mail wake, except the one that makes mail wait
+            # for this very line.
+            with self.mailcortex_admission_lock:
+                self._mailcortex_finish_startup()
+                self._mailcortex_classify_screen()
+                usage_limit_boundary(self)
+                self.usage_limit_delivering = True
+                try:
+                    return owner_control(self, usage_limit_request(self, text), types.SimpleNamespace(
+                        now=warm.now, write_all=write_wake)).get("status")
+                except OSError:
+                    return "unavailable"
+                finally:
+                    self.usage_limit_delivering = False
+
         def _hold_denied(self, queue_id):
             hold_notice_record(self, queue_id, types.SimpleNamespace(now=warm.now, write_all=write_wake))
 
         def _hold_notice_tick(self):
+            if self.status == "starting":
+                try:
+                    with self.mailcortex_admission_lock:
+                        self._mailcortex_finish_startup()
+                except (OSError, ValueError, AttributeError, RuntimeError, TypeError):
+                    pass
             if self.mailcortex_hold_notice is None:
                 return None
             try:
