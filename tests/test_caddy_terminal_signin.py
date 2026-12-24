@@ -11,6 +11,7 @@ rule whose only module hands the typed text to a small program here (FakeAccount
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import pathlib
@@ -18,12 +19,14 @@ import pwd
 import re
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from http import server as http_server
 from urllib.parse import quote
 
 import bcrypt
@@ -720,6 +723,233 @@ class OwnPasswords(Service):
         self.assertIn('autocomplete="current-password"', page())
         self.change()
         self.assertIn("Terminal’s own password, set in Caddy Keyring", page())
+
+
+class ScratchCentre:
+    """The public files the password page reads from the Centre, on a scratch address with TLS of its own."""
+
+    PNG = b"\x89PNG\r\n\x1a\n" + b"scratch icon"
+
+    def __init__(self, folder):
+        self.files, self.delay, self.asked = {}, 0, []
+        folder.mkdir()
+        self.certificate = folder / "centre.crt"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+                        "-days", "2", "-subj", "/CN=caddy-host.example.test", "-addext", "subjectAltName=DNS:caddy-host.example.test",
+                        "-keyout", str(folder / "centre.key"), "-out", str(self.certificate)], check=True, capture_output=True, timeout=30)
+        centre = self
+
+        class Answer(http_server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                centre.asked.append((self.path, sorted(name.lower() for name in self.headers)))
+                time.sleep(centre.delay)
+                body = centre.files.get(self.path)
+                self.send_response(404 if body is None else 200)
+                self.send_header("Content-Length", str(len(body or b"")))
+                self.end_headers()
+                self.wfile.write(body or b"")
+
+            def log_message(self, *_):
+                pass
+
+        self.server = http_server.ThreadingHTTPServer(("127.0.0.1", 0), Answer)
+        self.server.daemon_threads = True
+        self.server.handle_error = lambda *_: None  # the service hangs up on a slow or oversized answer
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(self.certificate, folder / "centre.key")
+        self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
+        self.origin = f"{HOST}:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.put("/dock/icons/terminal.png", self.PNG)
+
+    def put(self, path, value):
+        self.files[path] = value if isinstance(value, bytes) else json.dumps(value).encode()
+
+    def choose(self, theme, bright="light", machine="caddy", **colours):
+        """What Settings writes when he picks a theme, and the theme as the Centre publishes it."""
+        self.put("/settings/settings.json", {"schema": "helmcortex.caddy-settings.v1", "theme": bright, "desktop_themes": {
+            "elsewhere": {"theme": "other", "color_scheme_preference": "auto"},
+            machine: {"theme": theme, "color_scheme_preference": "auto"}}})
+        look = {"panel": "#c0c0c0", "control": "#c1c1c1", "document": "#fefefe", "text": "#010101", "muted": "#606060",
+                "shine": "#f0f0f0", "shadow": "#808080", "outline": "#404040", "scheme": "light",
+                "font": "sans-serif", "size": 12, **colours}
+        self.put(f"/themes/{theme}/resolved-theme.json", {"contractVersion": 1, "themeId": theme, "scheme": look["scheme"], "tokens": {
+            "surface": {"panel": look["panel"], "input": look["document"]}, "text": {"primary": look["text"], "secondary": look["muted"]},
+            "action": {"background": look["control"]},
+            "border": {"highlight": look["shine"], "shadow": look["shadow"], "strong": look["outline"]},
+            "metrics": {"fontFamily": look["font"], "fontSizePx": look["size"]}}})
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class PasswordPage(Service):
+    """The page itself (R-0431): Caddy's own look, one form for every app, and the way to the Keyring."""
+
+    PLAIN = "--be-panel:#d8d8d8"
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(prefix="caddy-centre-")
+        self.addCleanup(folder.cleanup)
+        self.centre = ScratchCentre(pathlib.Path(folder.name) / "centre")
+        self.addCleanup(self.centre.close)
+        super().setUp()
+
+    def start(self, **extra):
+        super().start(SSL_CERT_FILE=str(self.centre.certificate), **extra)
+
+    def write_list(self, **changes):
+        super().write_list(**changes)
+        document = json.loads(self.list.read_text())
+        document["keyring"]["centre"] = self.centre.origin
+        self.list.write_text(json.dumps(document))
+
+    def page(self, target="/login", app="terminal"):
+        status, headers, body = http(self.sock, "GET", target, X_Caddy_App=app)
+        self.assertEqual((status, headers["cache-control"], headers["referrer-policy"]), (200, "no-store", "same-origin"))
+        return body
+
+    def test_the_page_wears_the_chosen_theme_and_the_next_page_a_new_one(self):
+        self.centre.choose("windows-98")
+        page = self.page()
+        for value in ("--be-panel:#c0c0c0", "--be-control:#c1c1c1", "--be-document:#fefefe", "--be-text:#010101", "--be-muted:#606060",
+                      "--be-shine:#f0f0f0", "--be-shadow:#808080", "--be-outline:#404040",
+                      "color-scheme:light", "--size:12px"):
+            self.assertIn(value, page)
+        self.centre.choose("night", panel="#454545", text="#ffffff", scheme="dark", font="Noto Sans", size=14)
+        page = self.page()
+        for value in ("--be-panel:#454545", "--be-text:#ffffff", "color-scheme:dark", '"Noto Sans"', "--size:14px"):
+            self.assertIn(value, page)
+        self.assertNotIn("#c0c0c0", page)
+
+    def test_the_button_can_be_read_in_every_theme(self):
+        # Some published themes give a button colour that is the text colour, or close to it.
+        for control, used in (("#fff", "#454545"), ("#c8c8c8", "#454545"), ("#2a2a2a", "#2a2a2a")):
+            with self.subTest(control=control):
+                self.centre.choose("night", panel="#454545", text="#ffffff", control=control, scheme="dark")
+                self.assertIn(f"--be-control:{used};", self.page())
+
+    def test_the_beos_look_follows_light_and_dark(self):
+        names = ("panel", "control", "document", "text", "muted", "shine", "shadow", "outline")
+        for bright, first in (("light", "#d0d0"), ("dark", "#2020")):
+            sheet = "/* --be-panel: #bad000; */\n:root {\n" + "".join(f"  --be-{n}: {first}{i:02d};\n" for i, n in enumerate(names))
+            self.centre.put("/theme/beos.css" if bright == "light" else "/theme/beos-dark.css", (sheet + "}\n").encode())
+        for bright, value in (("light", "#d0d000"), ("dark", "#202000")):
+            for machine in ("caddy", "elsewhere"):  # chosen, or no choice at all for this desktop
+                with self.subTest(bright=bright, machine=machine):
+                    self.centre.choose("beos-r5", bright, machine=machine)
+                    page = self.page()
+                    self.assertIn(f"--be-panel:{value}", page)
+                    self.assertIn(f"color-scheme:{bright}", page)
+
+    def test_without_a_readable_theme_the_page_is_plain_and_never_an_error(self):
+        settings = "/settings/settings.json"
+        self.centre.choose("windows-98")
+        good = dict(self.centre.files)
+        broken = {"no settings": (settings, None), "no json": (settings, b"<html>"), "a list": (settings, []), "odd themes": (settings, {"desktop_themes": 7}),
+                  "a path as theme": (settings, {"desktop_themes": {"caddy": {"theme": "../../settings"}}}),
+                  "no theme file": ("/themes/windows-98/resolved-theme.json", None), "half a theme": ("/themes/windows-98/resolved-theme.json", {"tokens": {"surface": {}}}),
+                  "far too long": (settings, b" " * 2_000_000), "not text": (settings, b"\xff\xfe"), "deep": (settings, b"[" * 100_000)}
+        for what, (path, value) in broken.items():
+            with self.subTest(what):
+                self.centre.files = dict(good)
+                if value is None:
+                    del self.centre.files[path]
+                else:
+                    self.centre.put(path, value)
+                page = self.page()
+                self.assertIn(self.PLAIN, page)
+                self.assertIn("<h1>Terminal</h1>", page)
+        self.centre.files, self.centre.delay = good, 30
+        begun = time.monotonic()
+        self.assertIn(self.PLAIN, self.page())
+        self.assertLess(time.monotonic() - begun, 4, "a Centre that hangs holds nobody up")
+        self.centre.close()
+        self.assertIn(self.PLAIN, self.page())
+
+    def test_only_a_checked_value_gets_into_the_page(self):
+        for field, value in (("panel", "red;}</style><script>x()</script>"), ("panel", "url(https://evil.test/x)"), ("text", "#12345g"),
+                             ("muted", "#fff\n"), ("shine", 5), ("control", None), ("outline", "var(--x)"),
+                             ("font", 'x";}body{background:url(//evil.test)'), ("font", ["a"]), ("size", "12px;}"), ("size", 900), ("size", True),
+                             ("size", float("nan")), ("scheme", "dark;}")):
+            with self.subTest(field=field, value=value):
+                self.centre.choose("windows-98", **{field: value})
+                page = self.page()
+                self.assertIn(self.PLAIN, page)
+                for trace in ("evil", "<script", "var(--x)", "#12345g", "900", "dark;}"):
+                    self.assertNotIn(trace, page)
+
+    def test_the_page_brings_everything_along(self):
+        self.centre.choose("windows-98")
+        status, headers, page = http(self.sock, "GET", "/login", X_Caddy_App="terminal")
+        policy = headers["content-security-policy"]
+        self.assertEqual(status, 200)
+        for rule in ("default-src 'none'", "img-src data:", "form-action 'self'", "base-uri 'none'"):
+            self.assertIn(rule, policy)
+        self.assertNotIn("script-src", policy)
+        self.assertNotRegex(page, r"(?i)<script|<link|@import|url\(|\son[a-z]+=")
+        self.assertEqual(re.findall(r'src="([^"]{0,22})', page), ["data:image/png;base64,"])
+        # The Centre is asked for its public files and learns nothing about the visitor.
+        self.assertEqual({path for path, _ in self.centre.asked},
+                         {"/settings/settings.json", "/themes/windows-98/resolved-theme.json", "/dock/icons/terminal.png"})
+        http(self.sock, "GET", "/login", X_Caddy_App="terminal", Cookie="x=secret", X_Forwarded_For="192.0.2.7")
+        for _, names in self.centre.asked:
+            self.assertFalse({"cookie", "x-forwarded-for", "referer"} & set(names))
+
+    def test_every_app_has_its_icon_name_one_field_and_one_button(self):
+        self.centre.choose("windows-98")
+        for ident in (*APPS, "mailcortex"):
+            self.centre.put(f"/dock/icons/{ident}.png", self.centre.PNG + ident.encode())
+        for ident, name in [(ident, row[0]) for ident, row in APPS.items()] + [("mailcortex", "MailCortex")]:
+            with self.subTest(app=ident):
+                page = self.page(app=ident)
+                self.assertIn(base64.b64encode(self.centre.PNG + ident.encode()).decode(), page)
+                self.assertIn(f"<h1>{name}</h1>", page)
+                self.assertEqual((page.count("<input"), page.count("<button"), page.count("<form")), (1, 1, 1))
+                # Relative, so that the same page also works where MailCortex shows it, below a path of the Centre.
+                self.assertIn('method="post" action="login"', page)
+        for icon in (b"<svg onload=x()>", self.centre.PNG + b"x" * 100_000):
+            self.centre.put("/dock/icons/terminal.png", icon)
+            page = self.page()
+            self.assertNotIn("<img", page)
+            self.assertIn("--be-panel:#c0c0c0", page)
+
+    def test_each_trouble_has_its_own_clear_line(self):
+        self.centre.choose("windows-98")
+        program = FakeProgram(self.state / "terminal.sock")
+        self.assertNotIn('role="alert"', self.page())
+        self.assertRegex(self.page("/login?error"), r'role="alert">Wrong password\.')
+        self.assertRegex(self.page("/login?locked", "mailcortex"), r'role="alert">Too many wrong passwords\.')
+        self.assertRegex(self.page("/login?unavailable"), r'role="alert">The password could not be checked just now\.')
+        self.assertRegex(self.page("/login?auth"), r'role="status">Sign in to continue\.')
+        program.close()
+        for target in ("/login", "/login?auth"):
+            self.assertRegex(self.page(target), r'role="alert">Terminal is not reachable just now\.')
+        self.assertRegex(self.page("/login?error"), r'role="alert">Wrong password\.')
+        self.assertNotIn("not reachable", self.page(app="mailcortex"), "it has no program that could be asked")
+        for _ in range(3):
+            self.login(HOST + ":7682", "terminal", "wrong")
+        status, _, page = self.login(HOST + ":7682", "terminal")
+        self.assertEqual(status, 429)
+        self.assertRegex(page, r'role="alert">Too many wrong passwords\. Try again in 15 minutes\.')
+        self.assertIn("--be-panel:#c0c0c0", page)
+
+    def test_the_way_to_the_keyring(self):
+        self.centre.choose("windows-98")
+        self.assertIn(f'<a href="{self.centre.origin}/apps/settings/keyring.html">', self.page())
+        self.list.write_text(json.dumps({key: value for key, value in json.loads(self.list.read_text()).items() if key != "keyring"}))
+        page = self.page()
+        self.assertNotIn("<a ", page)
+        self.assertIn(self.PLAIN, page)
+
+    def test_the_supervisors_question_never_waits_for_the_centre(self):
+        self.centre.choose("windows-98")
+        http(self.sock, "GET", "/login")
+        http(self.sock, "GET", "/login", X_Caddy_App="no-such-app")
+        self.assertEqual(self.centre.asked, [])
 
 
 class Launchers(unittest.TestCase):
