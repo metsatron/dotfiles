@@ -450,7 +450,9 @@ print(code == 0, *sorted(set(re.findall(r"pam_\\w+[.]so", open("/proc/self/maps"
         text = "basic_auth {\n\tsomeone %s\n}\n" % bcrypt.hashpw(b"old-unknown", bcrypt.gensalt(rounds=4)).decode()
         old.write_text(text)
         old.chmod(0)  # and nothing even tries to read it
-        (self.state / "authd-sessions.json").write_text(json.dumps({"from-the-old-password": time.time() + 9999}))
+        sessions = self.state / "authd-sessions.json"
+        sessions.write_text(json.dumps({"from-the-old-password": time.time() + 9999}))
+        kept = sessions.read_text()
         self.stop()
         self.start()
         self.assertFalse(self.valid("__Host-caddy=from-the-old-password; term_session=from-the-old-password"))
@@ -458,6 +460,7 @@ print(code == 0, *sorted(set(re.findall(r"pam_\\w+[.]so", open("/proc/self/maps"
         self.assertTrue(self.signed_in())
         old.chmod(0o600)
         self.assertEqual(old.read_text(), text, "kept for the undo")
+        self.assertEqual(sessions.read_text(), kept, "the older service would not start with sessions of the new form in its file")
         self.log.seek(0)
         self.assertNotIn("terminal-auth ", self.log.read())
 
