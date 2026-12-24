@@ -5,6 +5,7 @@ under /tmp whose closure pin is filled in; the production launcher keeps REVIEW_
 no credential. Needs passwordless sudo for setpriv and the staged runtime under /home/agent-deepseek. Usage: test_boot_profile.py [LANE_DIR]
 LANE_DIR is a tangled lane tree (bin/, fca-synthetic-fixture/); by default the tree is assembled from the files next to this one, with the
 two unchanged fixture files taken from DotCortex at the frozen preimage 7fe4080df8."""
+import atexit
 import json
 import os
 import re
@@ -21,6 +22,8 @@ LANE_REL = 'all/.local/share/dotcortex/honey-fca-dsh/'
 STAGE = '/home/agent-deepseek/.local/share/fca-dsh-runtime'
 WORKER_HOME = '/home/agent-deepseek'
 WORK = tempfile.mkdtemp(prefix='fca-boot-')
+# tearDownClass does not run when the class is skipped
+atexit.register(shutil.rmtree, WORK, True)
 os.chmod(WORK, 0o755)
 
 TELEMETRY_ROW = 'session-telemetry-otel'

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end fixture for mailcortex-channel against the real mailcortex CLI."""
 
+import shutil
 import json
 import hashlib
 import hmac
@@ -32,6 +33,7 @@ FLEET_SEAT_ADDRESSES = {
 class ChannelTest(unittest.TestCase):
     def setUp(self):
         tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
         self.env = dict(os.environ, MAILCORTEX_ROOT=str(tmp / "Mail"), MAILCORTEX_RUNTIME=str(tmp / "state"))
         (tmp / "Mail").mkdir()
         self.mc(["provision", AGENT, FACE, STRANGER])
@@ -101,6 +103,7 @@ class ChannelTest(unittest.TestCase):
 class PermissionChannelTest(unittest.TestCase):
     def setUp(self):
         tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
         self.tmp = tmp
         self.env = dict(os.environ, MAILCORTEX_ROOT=str(tmp / "Mail"), MAILCORTEX_RUNTIME=str(tmp / "state"))
         (tmp / "Mail").mkdir()

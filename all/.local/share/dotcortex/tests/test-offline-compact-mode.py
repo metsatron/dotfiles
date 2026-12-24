@@ -10,6 +10,7 @@ Run: python3 test-offline-compact-mode.py
 """
 from __future__ import annotations
 
+import shutil
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -4244,7 +4245,9 @@ class SourceStillCurrentNamesTheCondition(unittest.TestCase):
             ROOT / "all/.local/lib/dotcortex/compaction_settings.py",
             "compaction_settings_reason_probe",
         )
-        self.source = Path(tempfile.mkdtemp()) / "source.jsonl"
+        directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, directory, True)
+        self.source = directory / "source.jsonl"
         self.source.write_bytes(b'{"uuid": "a"}\n')
         self.digest = hashlib.sha256(self.source.read_bytes()).digest()
         self.epoch = ("session-a", 4242, 7, 1000.0)
@@ -4341,6 +4344,7 @@ class RealInotifyWatcherDoesNotVetoAdoption(AlarmLeakGuard):
         import selectors
         settings = self.warm._compaction_settings_module()
         directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, directory, True)
         transcript = directory / "session.jsonl"
         transcript.write_text('{"uuid": "a"}\n', encoding="utf-8")
         watcher = self.warm.Inotify(directory)

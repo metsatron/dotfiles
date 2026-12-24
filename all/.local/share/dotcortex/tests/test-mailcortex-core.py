@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Threading and opt-in Message-ID output fixtures for mailcortex."""
 
+import shutil
 import os
 import subprocess
 import tempfile
@@ -16,6 +17,7 @@ FACE = "seat+xmpp-bridge@test.helm"
 class MailCortexCoreTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
         self.env = dict(os.environ,
                         MAILCORTEX_ROOT=str(self.tmp / "Mail"),
                         MAILCORTEX_RUNTIME=str(self.tmp / "state"))

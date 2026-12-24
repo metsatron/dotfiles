@@ -36,7 +36,7 @@ CACHE_REPORT_ONLY=(
   redstone-9x
 )
 
-KNOWN_TARGETS=(npm-cache npx-cache user-cache tmp-offload tmp-durability worktrees podman-images guix-generations)
+KNOWN_TARGETS=(npm-cache npx-cache user-cache tmp-tests tmp-offload tmp-durability worktrees podman-images guix-generations)
 ALWAYS=0
 SKIPPED=()
 TOTAL_FREED=0
@@ -69,20 +69,30 @@ Targets:
   npx-cache    entries under ~/.npm/_npx/ with mtime older than 7 days
   user-cache   entries directly under ~/.cache/ older than 30 days, except the
                CACHE_ALLOWLIST names at the top of this script
+  tmp-tests    folders directly under /tmp left by test suites (known test
+               prefixes only), owned by this user, untouched for a day, with no
+               process inside: DELETED
   tmp-offload  entries directly under /tmp owned by this user, idle over 7 days,
                not open or used by a live process and holding no socket: MOVED
-               to /srv/scratch/kikin-offload/tmp-sweep-<date>/
+               to /srv/scratch/kikin-offload/tmp-sweep-<date>/. A copy that
+               cannot be completed and verified is removed and the reason
+               printed; the original stays.
   tmp-durability  names /tmp folders that look like real work kept there (over
                100 MB or 1,000 files, holding files older than a day) and, on
                --apply, mails the list to Hermes once (R-0089). Removes nothing.
-  worktrees    (the daily --always run also mails each lane, once, its unlanded
-               or uncommitted worktrees idle over a day: the landing reminder)
-               worktrees under ~/worktrees of each repo in DISK_JANITOR_REPOS
-               (default ~/DotCortex): all commits on master, nothing
-               uncommitted and idle 24h -> git worktree remove (never --force;
-               branch kept); unlanded or uncommitted and idle 72h -> MOVED to
-               /srv/scratch/worktrees/ and git worktree repair. Locked trees, trees
-               in use and trees holding .janitor-keep are never touched.
+  worktrees    worktrees under ~/worktrees of each repo in DISK_JANITOR_REPOS
+               (default ~/DotCortex): git worktree remove (never --force; branch
+               kept) when all commits are on master, nothing is uncommitted, no
+               process is inside, no PromptGolf builder is open and nothing has
+               used the tree for 24h. Used means: a file changed, HEAD moved, a
+               process inside, or activity on its PromptGolf hole; git status
+               and searches do not count. A tree with work or with an open
+               builder, unused for 72h, is MOVED to /srv/scratch/worktrees/ with
+               a link left at its old path, and recorded with prompt-golf; it is
+               never removed. A tree PromptGolf does not know is adopted first,
+               or kept. Every other tree gets one line with its reasons. The daily --always run
+               also mails each lane, once, its unlanded or uncommitted trees idle
+               over a day.
   podman-images  podman image prune -f (dangling images only)
   guix-generations  Guix profile and pull generations older than 30 days are
                deleted (never the current one), then guix gc
@@ -93,7 +103,9 @@ never moved or retired. /tmp/bunta (the Bunta 2.5 quarantine) is held by name.
 
 Limit: the in-use check sees only this user's processes. A process of another
 uid (an agent-* account) using one of this user's /tmp entries or worktrees is
-not seen; every move is reversible from the offload MANIFEST.md.
+not seen; every move is reversible from the offload MANIFEST.md. Deletions
+(caches, test leftovers, retired worktrees including their ignored files) are
+not reversible.
 
 Safety: cache removals only for paths whose realpath resolves inside ~/.npm or
 ~/.cache, owned by the current uid. Moves happen only onto a writable offload
@@ -179,28 +191,127 @@ is_report_only() {
   return 1
 }
 
-# Paths a live process of this uid is using: its cwd, every absolute path in its argv, and
-# every file it has mapped. Built once per run (scanning /proc per entry would be slow) and
-# matched by prefix. Fable's review: a long-running MCP server runs out of ~/.npm/_npx/<hash>
-# whose mtime is from first install.
+# Paths a live process of this uid is using: its cwd, every absolute path in its argv, every
+# file it has mapped or holds open, and every bound unix socket. Read in one pass (a fork per
+# process took many seconds on Kikin's 1,300 processes) and matched by prefix. Fable's review:
+# a long-running MCP server runs out of ~/.npm/_npx/<hash> whose mtime is from first install.
+# If the list cannot be read, everything counts as in use: nothing is removed or moved.
 IN_USE_FILE=""
-trap '[ -n "$IN_USE_FILE" ] && rm -f -- "$IN_USE_FILE"' EXIT
+IN_USE_BROKEN=0
+SWITCH_WT=""
+SWITCH_ASIDE=""
+SWITCH_REPO=""
+SWITCH_DST=""
+# the copy being made: written up as PENDING before it starts, removed if the run stops
+PARTIAL_COPY=""
+PARTIAL_ITEM=""
+PARTIAL_SRC=""
+PARTIAL_DIGEST=""   # set once the old path may have led to it
+on_exit() {
+  local restored=1
+  if [ -n "$SWITCH_ASIDE" ] && [ -d "$SWITCH_ASIDE" ]; then restore_original || restored=0; fi
+  if [ "$restored" = 1 ] && [ -n "$PARTIAL_COPY" ]; then
+    if [ -n "$PARTIAL_DIGEST" ] && [ "$(tree_state "$PARTIAL_COPY" "")" != "$PARTIAL_DIGEST" ]; then
+      say "  the copy at $PARTIAL_COPY was written to, so it stays; the original is at $PARTIAL_SRC"
+    elif remove_tree "$PARTIAL_COPY"; then
+      say "  stopped: the copy at $PARTIAL_COPY is removed, the original stays at $PARTIAL_SRC"
+      copy_abandoned "the run was stopped"
+    else
+      say "  stopped: the half copy at $PARTIAL_COPY could not be removed"
+    fi
+  fi
+  [ -n "$IN_USE_FILE" ] && rm -f -- "$IN_USE_FILE"
+  return 0
+}
+# Put the tree that was set aside back at its own path, and git's and PromptGolf's records
+# with it. Status 1, with the place named, when something new has appeared there: nothing is
+# overwritten.
+restore_original() {
+  local wt="$SWITCH_WT" aside="$SWITCH_ASIDE" repo="$SWITCH_REPO" dst="$SWITCH_DST"
+  SWITCH_WT=""; SWITCH_ASIDE=""; SWITCH_REPO=""; SWITCH_DST=""
+  if [ -L "$wt" ]; then rm -f -- "$wt"; fi
+  if [ -e "$wt" ] || ! mv -T -- "$aside" "$wt"; then
+    PARTIAL_COPY=""
+    say "  something new is at $wt: the original is at $aside"
+    FAILURES=$(( FAILURES + 1 ))
+    return 1
+  fi
+  if [ -n "$repo" ]; then
+    settle_at_home "$repo" "$wt" "$dst" || FAILURES=$(( FAILURES + 1 ))
+  fi
+  return 0
+}
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 129' HUP
+trap on_exit EXIT
 in_use_paths() {
   [ -n "$IN_USE_FILE" ] && return 0
   IN_USE_FILE="$(mktemp)"
-  local p uid
-  uid="$(id -u)"
-  for p in /proc/[0-9]*; do
-    [ "$(stat -c %u -- "$p" 2>/dev/null)" = "$uid" ] || continue
-    readlink -- "$p/cwd" 2>/dev/null
-    tr '\0' '\n' < "$p/cmdline" 2>/dev/null | grep '^/' || true
-    awk '$6 ~ /^\// { print $6 }' "$p/maps" 2>/dev/null || true
-    # open files too: a /tmp or worktree entry a process holds open is in use whatever its age
-    find "$p/fd" -mindepth 1 -maxdepth 1 -printf '%l\n' 2>/dev/null | grep '^/' || true
-  done | sort -u > "$IN_USE_FILE"
+  IN_USE_BROKEN=0
+  if ! python3 -I - >"$IN_USE_FILE" 2>/dev/null <<'PY'
+import os, sys
+
+uid = os.getuid()
+seen = set()
+for pid in os.listdir('/proc'):
+    if not pid.isdigit():
+        continue
+    base = '/proc/' + pid
+    try:
+        if os.stat(base).st_uid != uid:
+            continue
+    except OSError:
+        continue
+    try:
+        seen.add(os.fsencode(os.readlink(base + '/cwd')))
+    except OSError:
+        pass
+    try:
+        with open(base + '/cmdline', 'rb') as handle:
+            seen.update(a for a in handle.read().split(b'\0') if a.startswith(b'/'))
+    except OSError:
+        pass
+    try:
+        with open(base + '/maps', 'rb') as handle:
+            for line in handle:
+                fields = line.rstrip(b'\n').split(None, 5)
+                if len(fields) == 6 and fields[5].startswith(b'/'):
+                    seen.add(fields[5])
+    except OSError:
+        pass
+    try:
+        for fd in os.listdir(base + '/fd'):
+            try:
+                target = os.fsencode(os.readlink(base + '/fd/' + fd))
+            except OSError:
+                continue
+            if target.startswith(b'/'):
+                seen.add(target)
+    except OSError:
+        pass
+# a listening server's fd reads as socket:[inode]; its path is only here
+with open('/proc/net/unix', 'rb') as handle:
+    for line in handle:
+        fields = line.rstrip(b'\n').split(None, 7)
+        if len(fields) == 8 and fields[7].startswith(b'/'):
+            seen.add(fields[7])
+sys.stdout.buffer.write(b''.join(p + b'\n' for p in sorted(seen)))
+PY
+  then
+    IN_USE_BROKEN=1
+    say "cannot read the process list; treating everything as in use"
+  fi
+}
+in_use_refresh() {
+  [ -n "$IN_USE_FILE" ] && rm -f -- "$IN_USE_FILE"
+  IN_USE_FILE=""
+  in_use_paths
 }
 entry_in_use() { # entry_in_use <path>: true when a live process of this uid uses anything under it
   in_use_paths
+  [ "$IN_USE_BROKEN" = 0 ] || return 0
+  [ -r "$IN_USE_FILE" ] || return 0   # a lost list must never read as "nobody is there"
   local p
   # /proc reports resolved paths (cwd, maps), argv may carry either form: check both.
   for p in "$1" "$(readlink -f -- "$1" 2>/dev/null || echo "$1")"; do
@@ -238,8 +349,10 @@ entry_age_seconds() {
   echo $(( $(date +%s) - mtime ))
 }
 
+# Space used on disk, which is what removing something gives back. File lengths (du -sb) showed a
+# 1.35 GB worktree as 0.58 GB.
 path_bytes() {
-  du -sb -- "$1" 2>/dev/null | awk '{ s = $1 } END { print s + 0 }'
+  du -s --block-size=1 -- "$1" 2>/dev/null | awk '{ s = $1 } END { printf "%.0f\n", s + 0 }'
 }
 
 root_free_bytes() {
@@ -409,11 +522,15 @@ report_external_sizes() {
 
 OFFLOAD_ROOT="${DISK_JANITOR_OFFLOAD_ROOT:-/srv/scratch/kikin-offload}"
 WORKTREE_OFFLOAD_ROOT="${DISK_JANITOR_WORKTREE_OFFLOAD_ROOT:-/srv/scratch/worktrees}"
+HELMCORTEX="${DISK_JANITOR_HELMCORTEX_ROOT:-$HOME/HelmCortex}"
+PROMPT_GOLF="${DISK_JANITOR_PROMPT_GOLF:-$HELMCORTEX/FORGE/bin/prompt-golf}"
+MOVER="disk-janitor@$(hostname -s 2>/dev/null || hostname)"
+prompt_golf() { HELMCORTEX_ROOT="$HELMCORTEX" timeout 120 "$PROMPT_GOLF" "$@" 2>&1; }
 TMP_ROOT="${DISK_JANITOR_TMP_ROOT:-/tmp}"
 WORKTREE_ROOT="${DISK_JANITOR_WORKTREE_ROOT:-$HOME/worktrees}"
 read -r -a JANITOR_REPOS <<<"${DISK_JANITOR_REPOS:-$HOME/DotCortex}"
 TMP_MAX_AGE_DAYS=7
-WORKTREE_RETIRE_IDLE_HOURS=24
+WORKTREE_IDLE_HOURS=24
 WORKTREE_OFFLOAD_IDLE_HOURS=72
 GUIX_KEEP_DAYS=30
 OFFLOAD_SPARE_BYTES=$((1024 * 1024 * 1024))
@@ -472,29 +589,410 @@ manifest_row() { # manifest_row <root> <item> <src> <dst> <bytes> <files> <verif
   printf '| %s | %s | `%s` | `%s` | %s | %s | %s |\n' "$(date +%Y-%m-%d)" "$2" "$3" "$4" "$5" "$6" "$7" >>"$manifest"
 }
 
-# offload_move <target> <src> <dest-dir> <manifest-root> <item>: copy, verify by checksum, then remove the
-# original. Sets OFFLOAD_DST on success (no command substitution: the counters must stay in this shell).
-# The original stays whenever the copy cannot be proven equal.
-OFFLOAD_DST=""
+# Why a tree could not be removed completely (printed), or status 1 when nothing stands in the way.
+removal_blocker() {
+  local real
+  real="$(canonical "$1")"
+  if P="$real" awk '{ m = $5; gsub(/\\040/, " ", m); if (m == ENVIRON["P"] || index(m, ENVIRON["P"] "/") == 1) found = 1 }
+                    END { exit !found }' /proc/self/mountinfo; then
+    echo "something is mounted inside it"; return 0
+  fi
+  if [ -d "$1" ] && [ ! -L "$1" ] && [ -n "$(find "$1" -xdev -type d ! -uid "$(id -u)" -print -quit 2>/dev/null)" ]; then
+    echo "it holds a folder owned by another user"; return 0
+  fi
+  return 1
+}
+
+# Read-only folders stop rm from unlinking their files. Open our own, then remove. Status 1
+# when anything is left.
+open_folders() {
+  [ -d "$1" ] && [ ! -L "$1" ] || return 0
+  find "$1" -xdev -type d ! -perm -u+rwx -exec chmod u+rwx -- {} \; 2>/dev/null || true
+}
+remove_tree() {
+  open_folders "$1"
+  rm -rf -- "$1" 2>/dev/null || true
+  [ ! -e "$1" ] && [ ! -L "$1" ]
+}
+
+copy_starts() { # copy_starts <item> <src> <dst> <bytes>: written up before the first byte
+  manifest_row "$OFFLOAD_ROOT" "PENDING:$1" "$2" "$3" "$4" "-" \
+    "copy started $(date -u +%Y-%m-%dT%H:%M:%SZ) by pid $$, not verified" || return 1
+  PARTIAL_ITEM="$1"; PARTIAL_SRC="$2"; PARTIAL_COPY="$3"; PARTIAL_DIGEST=""
+}
+copy_abandoned() { # copy_abandoned <reason>: the copy is gone again
+  manifest_row "$OFFLOAD_ROOT" "ABANDONED:$PARTIAL_ITEM" "$PARTIAL_SRC" "$PARTIAL_COPY" 0 "-" "copy removed: $1" || true
+  PARTIAL_COPY=""; PARTIAL_DIGEST=""
+}
+
+# A PENDING row with no later row for the same destination is a run that was cut off.
+pending_moves() { # prints destination, source, item and the pid of the run that began it
+  local manifest="$OFFLOAD_ROOT/MANIFEST.md"
+  [ -r "$manifest" ] || return 0
+  awk -F' *[|] *' '
+    $3 ~ /^PENDING:/ { s = $4; d = $5; gsub(/`/, "", s); gsub(/`/, "", d); open[d] = s; item[d] = $3
+                       pid[d] = match($8, /by pid [0-9]+/) ? substr($8, RSTART + 7, RLENGTH - 7) : ""; next }
+    NF > 5 { d = $5; gsub(/`/, "", d); delete open[d] }
+    END { for (d in open) print d "\t" open[d] "\t" item[d] "\t" pid[d] }' "$manifest"
+}
+# Copies kept because they were written to while the old path led to them.
+kept_copies() { # prints destination and source of each
+  local manifest="$OFFLOAD_ROOT/MANIFEST.md"
+  [ -r "$manifest" ] || return 0
+  awk -F' *[|] *' 'NF > 5 { s = $4; d = $5; gsub(/`/, "", s); gsub(/`/, "", d)
+                            if ($3 ~ /^KEPT:/) kept[d] = s; else delete kept[d] }
+                   END { for (d in kept) print d "\t" kept[d] }' "$manifest"
+}
+set_aside_copies() { compgen -G "$1.janitor-moving-*" || true; }
+
+# True when everything in <copy> is also in <other>, byte for byte. A submodule's pointer file
+# differs by design (it is made absolute in a moved copy) and is not compared.
+holds_nothing_more() { # holds_nothing_more <copy> <other>
+  local a="$1" b="$2" out
+  if [ -d "$a" ] && [ ! -L "$a" ]; then a="$a/"; b="$b/"; fi
+  out="$(rsync -rlD --checksum --dry-run --itemize-changes --include='.git/' --exclude='.git' -- "$a" "$b" 2>/dev/null)" || return 1
+  [ -z "$out" ]
+}
+
+# Name what a cut-off run left. The copy set aside is looked for before the link, and a copy the
+# old path already leads to is never offered for removal.
+report_half_copies() {
+  local row dst src item pid aside record named=" "
+  local -a rows=() asides=()
+  load_builders
+  mapfile -t rows < <(pending_moves)
+  for row in "${rows[@]}"; do
+    IFS=$'\t' read -r dst src item pid <<<"$row"
+    [ -n "$dst" ] && [ -n "$src" ] || continue
+    if [ -n "$pid" ] && mover_alive "$pid"; then
+      say "$dst is being copied from $src by another run (pid $pid); leave it alone"
+      named+="$(set_aside_copies "$src" | paste -s -d ' ' -) "
+      continue
+    fi
+    mapfile -t asides < <(set_aside_copies "$src")
+    aside="${asides[*]}"
+    [ -e "$dst" ] || [ -n "$aside" ] || continue
+    if [ -n "$aside" ]; then
+      named+="$aside "
+      record="PromptGolf has no record of the move"
+      [ "${MOVED_HOME["$dst"]:-}" != "$src" ] || record="PromptGolf records the move"
+      [ -z "$BUILDERS_ERROR" ] || record="$BUILDERS_ERROR"
+      if [ -L "$src" ]; then
+        say "interrupted move, not written up: the original is set aside at $aside; $src links to the live tree $dst; $record"
+      else
+        say "interrupted move: the original is at $aside, not at $src; the copy is at $dst; $record"
+      fi
+    elif [ -L "$src" ] && [ "$(canonical "$src")" = "$(canonical "$dst")" ]; then
+      say "interrupted move, not written up: $dst is the live tree ($src links to it); do not remove it"
+    elif [ ! -e "$src" ]; then
+      say "interrupted move: $src is missing; check $dst before removing anything"
+    elif holds_nothing_more "$dst" "$src"; then
+      say "half copy left by an interrupted run: $dst (of $src, which is intact); remove it with: rm -rf -- $(printf '%q' "$dst")"
+    else
+      say "half copy left by an interrupted run: $dst (of $src); it holds something the original does not (a cut-off copy leaves temporary files): compare them before removing it"
+    fi
+  done
+  mapfile -t rows < <(kept_copies)
+  for row in "${rows[@]}"; do
+    IFS=$'\t' read -r dst src <<<"$row"
+    [ -n "$dst" ] && [ -e "$dst" ] || continue
+    say "a copy is kept for comparison: $dst (written to while $src led to it); remove it once nothing in it is wanted"
+  done
+  # every copy set aside is named, whether or not a row is still open for it
+  for aside in "$WORKTREE_ROOT"/*.janitor-moving-* "$WORKTREE_ROOT"/*/*.janitor-moving-*; do
+    [ -e "$aside" ] || continue
+    [[ $named == *" $aside "* ]] ||
+      say "an original set aside by an interrupted run is at $aside (of ${aside%.janitor-moving-*})"
+  done
+}
+
+# ---- settling a move that was cut off -----------------------------------------------
+owning_repo() { # owning_repo <tree>: the primary checkout its git record lives in
+  local common
+  common="$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 1
+  printf '%s\n' "${common%/.git}"
+}
+mover_alive() { # mover_alive <pid>: a disk-janitor run with that number is still going
+  local command
+  command="$(tr '\0' ' ' 2>/dev/null <"/proc/$1/cmdline")" || return 1
+  [[ $command =~ (^|/)disk-janitor( |$) ]]
+}
+move_locked() { # move_locked <repo> <path>: git holds it with the lock PromptGolf puts on a moved tree
+  local listed
+  listed="$(git -C "$1" worktree list --porcelain 2>/dev/null)" || return 1
+  P="$2" awk '/^worktree /{ w = substr($0, 10) }
+              w == ENVIRON["P"] && /^locked promptgolf-moved from:/ { held = 1 }
+              END { exit !held }' <<<"$listed"
+}
+
+# The tree is at its old path: git, PromptGolf and the lock must all say so.
+settle_at_home() { # settle_at_home <repo> <path> <copy>
+  local listed out
+  listed="$(git -C "$1" worktree list --porcelain 2>/dev/null)" || return 1
+  if ! grep -qxF -- "worktree $2" <<<"$listed"; then
+    git -C "$1" worktree repair -- "$2" >/dev/null 2>&1 || { say "  run: git -C $1 worktree repair $2"; return 1; }
+  fi
+  load_builders
+  if [ -n "$3" ] && [ "${MOVED_HOME["$3"]:-}" = "$2" ]; then
+    if ! out="$(prompt_golf record-move --from "$3" --to "$2" --by "$MOVER" --reason "move abandoned")"; then
+      say "  PromptGolf still records $2 as moved to $3: ${out##*$'\n'}"; return 1
+    fi
+  elif move_locked "$1" "$2"; then
+    git -C "$1" worktree unlock "$2" >/dev/null 2>&1 || { say "  run: git -C $1 worktree unlock $2"; return 1; }
+  fi
+  return 0
+}
+
+# Remove the original set aside, only once the move is recorded and the live tree has all of it.
+drop_spare() { # drop_spare <aside> <live>
+  in_use_refresh
+  if entry_in_use "$1"; then
+    if [ "$IN_USE_BROKEN" = 0 ]; then say "  a process is inside the original set aside at $1: kept"
+    else say "  the process list cannot be read, so the original at $1 is kept"; fi
+  elif ! holds_nothing_more "$1" "$2"; then
+    say "  the original at $1 holds something the live tree at $2 does not: kept"
+  elif remove_tree "$1"; then
+    say "  removed the original set aside at $1: the live tree at $2 holds all of it"
+  else
+    say "  could not remove the original set aside at $1"; return 1
+  fi
+}
+
+finish_move() { # finish_move <path> <copy> <name> <aside or "">: PromptGolf already has the move
+  local repo bytes
+  repo="$(owning_repo "$2")" || { say "  cannot read the git record of $2; nothing changed"; return 1; }
+  bytes="$(path_bytes "$2")"
+  manifest_row "$OFFLOAD_ROOT" "B:$3" "$1" "$2" "$bytes" "$(find "$2" -xdev | wc -l)" \
+    "completed after an interrupted run; recorded in PromptGolf; move back: \`$(move_back_command "$1" "$2" "$repo")\`" ||
+    { say "  cannot write the manifest; nothing removed"; return 1; }
+  log_action worktree-offload "$1" "$bytes" "moved to $2: completed after an interrupted run"
+  say "  completed the interrupted move of $1 to $2"
+  [ -z "$4" ] || drop_spare "$4" "$2"
+}
+
+put_original_back() { # put_original_back <repo> <path> <copy> <name> <aside> <why>
+  if [ -L "$2" ]; then rm -f -- "$2" || return 1; fi
+  if [ -e "$2" ] || ! mv -T -- "$5" "$2"; then say "  could not put the original back: it is at $5"; return 1; fi
+  say "  put the original back at $2: $6"
+  settle_at_home "$1" "$2" "$3" || return 1
+  if ! holds_nothing_more "$3" "$2"; then
+    manifest_row "$OFFLOAD_ROOT" "KEPT:B:$4" "$2" "$3" "$(path_bytes "$3")" "-" \
+      "written to while the old path led to it: compare with the original before removing" || true
+    say "  the copy at $3 holds something the original does not: compare them before removing it"
+  fi
+}
+
+# The old path links to the copy and PromptGolf knows nothing of it: complete the move if both
+# copies are sound and alike, put the original back if it cannot be recorded, else touch nothing.
+settle_unrecorded() { # settle_unrecorded <path> <copy> <name> <aside>
+  local src="$1" dst="$2" name="$3" aside="$4" repo why="" one other status_aside status_live listed out
+  if [ -z "$aside" ]; then
+    say "  interrupted move of $src: it links to $dst, no original is set aside and PromptGolf has no record; nothing changed"; return 1
+  fi
+  one="$(git -C "$aside" rev-parse --absolute-git-dir 2>/dev/null)" || one=""
+  other="$(git -C "$dst" rev-parse --absolute-git-dir 2>/dev/null)" || other=""
+  if [ -z "$one" ] || [ "$one" != "$other" ]; then why="git does not see them as one worktree"
+  elif ! status_aside="$(tree_status "$aside")" || ! status_live="$(tree_status "$src")"; then why="git status fails"
+  elif [ "$status_aside" != "$status_live" ]; then why="git status differs between them"
+  elif ! holds_nothing_more "$aside" "$dst" || ! holds_nothing_more "$dst" "$aside"; then why="their files differ"
+  fi
+  if [ -n "$why" ]; then
+    say "  interrupted move of $src: it links to $dst, the original is set aside at $aside, PromptGolf has no record, and $why: nothing changed"
+    return 1
+  fi
+  repo="$(owning_repo "$aside")" || return 1
+  if [ -e "$dst/$WORKTREE_KEEP_MARKER" ] || on_keep_list "$src"; then why="it is held"
+  elif ! git -C "$repo" worktree repair -- "$dst" >/dev/null 2>&1 ||
+       ! listed="$(git -C "$repo" worktree list --porcelain)" || ! grep -qxF -- "worktree $dst" <<<"$listed"; then
+    why="git would not record the new place"
+  elif ! out="$(prompt_golf record-move --from "$src" --to "$dst" --by "$MOVER" --reason "completed after an interrupted run")"; then
+    why="PromptGolf would not record it (${out##*$'\n'})"
+  else
+    load_builders
+    [ "${MOVED_HOME["$dst"]:-}" = "$src" ] || why="the PromptGolf record does not read back"
+  fi
+  if [ -n "$why" ]; then put_original_back "$repo" "$src" "$dst" "$name" "$aside" "$why"; return; fi
+  finish_move "$src" "$dst" "$name" "$aside"
+}
+
+recover_move() { # recover_move <path> <copy> <name>: settle one move whose row is still open
+  local src="$1" dst="$2" name="$3" aside repo
+  local -a asides=()
+  mapfile -t asides < <(set_aside_copies "$src")
+  aside="${asides[0]:-}"
+  if [ -n "$aside" ] && mover_alive "${aside##*-}"; then say "  $src is being moved by another run (pid ${aside##*-}); left alone"; return 0; fi
+  if [ "${#asides[@]}" -gt 1 ]; then say "  $src has several originals set aside (${asides[*]}); nothing changed"; return 1; fi
+  load_builders
+  if [ -n "$BUILDERS_ERROR" ]; then say "  interrupted move of $src left as it is${aside:+, the original at $aside}: $BUILDERS_ERROR"; return 1; fi
+  if [ -L "$src" ]; then
+    if [ "$(canonical "$src")" != "$(canonical "$dst")" ]; then
+      # moved again since and recorded: this row is only an old half copy, which the report names
+      [ "${MOVED_HOME["$(canonical "$src")"]:-}" != "$src" ] || return 0
+      say "  interrupted move of $src: it links elsewhere than $dst${aside:+, the original is at $aside}; nothing changed"; return 1
+    fi
+    if [ ! -d "$dst" ]; then say "  interrupted move of $src: $dst cannot be reached${aside:+, the original is at $aside}; nothing changed"; return 1; fi
+    if [ "${MOVED_HOME["$dst"]:-}" = "$src" ]; then finish_move "$src" "$dst" "$name" "$aside"
+    else settle_unrecorded "$src" "$dst" "$name" "$aside"; fi
+  elif [ ! -e "$src" ]; then
+    [ -n "$aside" ] || return 0   # nothing to put back: the report says where the copy is
+    repo="$(owning_repo "$aside")" || { say "  cannot read the git record of $aside; nothing changed"; return 1; }
+    mv -T -- "$aside" "$src" || { say "  could not put $aside back at $src"; return 1; }
+    say "  put the original back at $src after an interrupted move"
+    settle_at_home "$repo" "$src" "$dst"
+  elif [ -d "$src" ] && [ -z "$aside" ]; then
+    repo="$(owning_repo "$src")" || return 0
+    settle_at_home "$repo" "$src" "$dst"
+  fi
+}
+
+# An original set aside with nothing at its old path goes back there, manifest or no manifest:
+# the manifest is on the scratch drive, which may not be mounted after a power cut.
+put_home_set_aside() {
+  local aside src repo to copy
+  for aside in "$WORKTREE_ROOT"/*.janitor-moving-* "$WORKTREE_ROOT"/*/*.janitor-moving-*; do
+    [ -d "$aside" ] || continue
+    src="${aside%.janitor-moving-*}"
+    if [ -e "$src" ] || [ -L "$src" ] || mover_alive "${aside##*-}"; then continue; fi
+    if [ "$(set_aside_copies "$src" | wc -l)" -ne 1 ]; then continue; fi   # the report names them all
+    load_builders
+    if [ -n "$BUILDERS_ERROR" ]; then say "  $aside is left as it is: $BUILDERS_ERROR"; FAILURES=$(( FAILURES + 1 )); continue; fi
+    copy=""
+    for to in "${!MOVED_HOME[@]}"; do
+      if [ "${MOVED_HOME["$to"]}" = "$src" ]; then copy="$to"; fi
+    done
+    repo="$(owning_repo "$aside")" || { say "  cannot read the git record of $aside; nothing changed"; continue; }
+    if ! mv -T -- "$aside" "$src"; then say "  could not put $aside back at $src"; FAILURES=$(( FAILURES + 1 )); continue; fi
+    say "  put the original back at $src after an interrupted move"
+    settle_at_home "$repo" "$src" "$copy" || FAILURES=$(( FAILURES + 1 ))
+  done
+}
+
+recover_interrupted_moves() {
+  local row dst src item pid aside
+  local -a rows=()
+  mapfile -t rows < <(pending_moves)
+  for row in "${rows[@]}"; do
+    IFS=$'\t' read -r dst src item pid <<<"$row"
+    [ -z "$pid" ] || ! mover_alive "$pid" || continue   # another run is on it right now
+    case "$item" in
+      PENDING:B:*) recover_move "$src" "$dst" "${item#PENDING:B:}" || FAILURES=$(( FAILURES + 1 )) ;;
+    esac
+  done
+  put_home_set_aside
+  # written up and recorded, but the run died while it was removing the original
+  load_builders
+  for dst in "${!MOVED_HOME[@]}"; do
+    src="${MOVED_HOME["$dst"]}"
+    [ -L "$src" ] && [ "$(canonical "$src")" = "$(canonical "$dst")" ] || continue
+    while IFS= read -r aside; do
+      [ -n "$aside" ] || continue
+      mover_alive "${aside##*-}" || drop_spare "$aside" "$dst" || FAILURES=$(( FAILURES + 1 ))
+    done < <(set_aside_copies "$src")
+  done
+}
+
+# offload_move <target> <src> <dest-dir> <manifest-root> <item>: copy, verify by checksum, then
+# remove the original. Call it in this shell, never in a command substitution: it keeps the
+# counters. The original is not touched until the copy is proven equal; a copy that cannot be
+# proven equal is removed again.
+drop_copy() { # drop_copy <dst> <src> <reason>
+  if remove_tree "$1"; then
+    copy_abandoned "$3"
+    say "  $3; half copy removed, original kept: $2"
+  else
+    PARTIAL_COPY=""
+    say "  $3; original kept: $2 (the half copy at $1 could not be removed)"
+  fi
+  FAILURES=$(( FAILURES + 1 ))
+}
 offload_move() {
-  local target="$1" src="$2" destdir="$3" mroot="$4" item="$5" dst bytes files diffs a b
+  local target="$1" src="$2" destdir="$3" mroot="$4" item="$5" dst bytes files diffs err why a b
+  if why="$(removal_blocker "$src")"; then say "  not moved ($why), original kept: $src"; FAILURES=$(( FAILURES + 1 )); return 1; fi
   bytes="$(path_bytes "$src")"
   dst="$destdir/$(basename -- "$src")"
-  [ -e "$dst" ] && dst="$dst.$(date +%Y%m%d%H%M%S)"
+  if [ -e "$dst" ] || [ -L "$dst" ]; then dst="$dst.$(date +%Y%m%d%H%M%S).$$"; fi
+  if [ -e "$dst" ] || [ -L "$dst" ]; then say "  destination exists, original kept: $src"; FAILURES=$(( FAILURES + 1 )); return 1; fi
   mkdir -p -- "$destdir" || return 1
   if [ -d "$src" ] && [ ! -L "$src" ]; then a="$src/"; b="$dst/"; else a="$src"; b="$dst"; fi
   files="$(find "$src" -xdev 2>/dev/null | wc -l)"
-  rsync -aHAX -- "$a" "$b" >/dev/null 2>&1 || { say "  copy failed, original kept: $src"; FAILURES=$(( FAILURES + 1 )); return 1; }
-  diffs="$(rsync -aHAX --checksum --dry-run --itemize-changes -- "$a" "$b" 2>/dev/null | wc -l)" || diffs=x
-  if [ "$diffs" != 0 ]; then
-    say "  copy differs from the original ($diffs differences), original kept: $src"
+  if ! copy_starts "$item" "$src" "$dst" "$bytes"; then
+    say "  cannot write the manifest, nothing copied: $src"; FAILURES=$(( FAILURES + 1 )); return 1
+  fi
+  if ! err="$(rsync -aHAX -- "$a" "$b" 2>&1 >/dev/null)"; then
+    drop_copy "$dst" "$src" "copy failed (${err%%$'\n'*})"; return 1
+  fi
+  if ! diffs="$(rsync -aHAX --checksum --dry-run --itemize-changes -- "$a" "$b" 2>/dev/null)"; then
+    drop_copy "$dst" "$src" "the copy could not be verified"; return 1
+  fi
+  if [ -n "$diffs" ]; then
+    drop_copy "$dst" "$src" "the copy differs from the original (${diffs%%$'\n'*})"; return 1
+  fi
+  PARTIAL_COPY=""   # verified: from here the copy is kept whatever happens
+  manifest_row "$mroot" "$item" "$src" "$dst" "$bytes" "$files" "rsync -aHAX --checksum dry-run: 0 differences (disk-janitor $target)"
+  if ! remove_tree "$src"; then
+    # part of the original may already be gone: the verified copy is now the whole one
+    manifest_row "$mroot" "$item" "$src" "$dst" "$bytes" "$files" "copy verified; original only partly removed (disk-janitor $target)"
+    log_action "$target" "$src" 0 "copy verified at $dst; original only partly removed"
+    say "  copy verified at $dst but the original could not be removed completely: $src"
     FAILURES=$(( FAILURES + 1 )); return 1
   fi
-  rm -rf -- "$src" || { say "  verified copy at $dst but the original could not be removed: $src"; FAILURES=$(( FAILURES + 1 )); return 1; }
-  manifest_row "$mroot" "$item" "$src" "$dst" "$bytes" "$files" "rsync -aHAX --checksum dry-run: 0 differences (disk-janitor $target)"
   log_action "$target" "$src" "$bytes" "moved to $dst after a checksum-verified copy"
   TOTAL_FREED=$(( TOTAL_FREED + bytes )); ACTIONS=$(( ACTIONS + 1 ))
-  OFFLOAD_DST="$dst"
+}
+
+# Name prefixes that only test suites create. Each must be followed by exactly the random suffix
+# of Python's mkdtemp (8 of a-z0-9_); the one shell suite's mktemp XXXXXX has its own rule.
+TEST_LEFTOVER_PREFIXES=(
+  aura-wrapper-test- bunta-ops-att- bunta-ops-test- bunta-replay. disk-janitor-test-
+  ductor-busy-test- ductor-e2e- ductor-e2e-env- ductor-restart-test- harness-guards-
+  mc-sandbox-acl- nano-isolation-module- opencode-watchdog- termux-voice-queue-
+  voice-adapter-test- wake-reconcile- worker-lane-safeguards-
+)
+TEST_LEFTOVER_MAX_AGE_SECONDS=$DAY_SECONDS
+is_test_leftover_name() {
+  local p rest
+  for p in "${TEST_LEFTOVER_PREFIXES[@]}"; do
+    [[ $1 == "$p"* ]] || continue
+    rest="${1#"$p"}"
+    if [[ $rest =~ ^[a-z0-9_]{8}$ ]]; then LEFTOVER_PREFIX="$p"; return 0; fi
+  done
+  if [[ $1 =~ ^voice-gate-test-[A-Za-z0-9]{6}$ ]]; then LEFTOVER_PREFIX=voice-gate-test-; return 0; fi
+  return 1
+}
+declare -A TEST_PICKED=()
+run_tmp_tests() {
+  local target="tmp-tests" entry name bytes sum=0 count=0 prefix
+  local -A per_prefix=()
+  [ -d "$TMP_ROOT" ] || { say "target $target: 0 bytes (no $TMP_ROOT)"; return 0; }
+  in_use_refresh
+  while IFS= read -r -d '' entry; do
+    name="${entry##*/}"
+    is_test_leftover_name "$name" || continue
+    [ -d "$entry" ] && [ ! -L "$entry" ] || continue
+    path_owned_by_current_uid "$entry" || continue
+    if [ -e "$entry/$WORKTREE_KEEP_MARKER" ] || on_keep_list "$entry"; then say "  held by $WORKTREE_KEEP_MARKER or the keep list (kept): $entry"; continue; fi
+    if path_is_git_worktree "$entry"; then say "  is a git checkout (kept): $entry"; continue; fi
+    [ "$(entry_age_seconds "$entry")" -gt "$TEST_LEFTOVER_MAX_AGE_SECONDS" ] || continue
+    if entry_in_use "$entry"; then say "  in use by a live process (kept): $entry"; continue; fi
+    if removal_blocker "$entry" >/dev/null; then say "  $(removal_blocker "$entry") (kept): $entry"; continue; fi
+    bytes="$(path_bytes "$entry")"
+    prefix="$LEFTOVER_PREFIX"
+    if [ "$MODE" = apply ]; then
+      if ! remove_tree "$entry"; then say "  could not be removed completely: $entry"; FAILURES=$(( FAILURES + 1 )); continue; fi
+      log_action "$target" "$entry" "$bytes" "test leftover untouched for a day, no process inside"
+    else
+      TEST_PICKED["$entry"]=1
+    fi
+    per_prefix["$prefix"]=$(( ${per_prefix["$prefix"]:-0} + 1 ))
+    sum=$(( sum + bytes )); count=$(( count + 1 ))
+  done < <(find "$TMP_ROOT" -mindepth 1 -maxdepth 1 -print0 2>/dev/null | sort -z)
+  for prefix in "${!per_prefix[@]}"; do say "  ${per_prefix[$prefix]} folder(s) named $prefix*"; done
+  TOTAL_FREED=$(( TOTAL_FREED + sum )); ACTIONS=$(( ACTIONS + count ))
+  if [ "$MODE" = apply ]; then
+    say "target $target: freed $sum bytes by removing $count test folder(s) under $TMP_ROOT"
+  else
+    say "target $target: would free $sum bytes in $count test folder(s) under $TMP_ROOT"
+  fi
 }
 
 tmp_keep() {
@@ -515,6 +1013,7 @@ run_tmp_offload() {
   destdir="$OFFLOAD_ROOT/tmp-sweep-$(date +%Y%m%d)"
   local -a picked=()
   while IFS= read -r -d '' entry; do
+    [ -z "${TEST_PICKED["$entry"]:-}" ] || continue
     tmp_keep "$entry" && continue
     if [ -e "$entry/$WORKTREE_KEEP_MARKER" ] || on_keep_list "$entry"; then say "  held by $WORKTREE_KEEP_MARKER or the keep list (kept): $entry"; continue; fi
     path_owned_by_current_uid "$entry" || continue
@@ -579,19 +1078,456 @@ run_tmp_durability() {
   fi
 }
 
-# Newest activity inside a worktree, its private git dir included (index, HEAD, logs).
-worktree_idle_for() { # worktree_idle_for <path> <gitdir> <hours>
-  local stamp rc=0
-  stamp="$(mktemp)"
-  touch -d "@$(( $(date +%s) - $3 * 3600 ))" -- "$stamp"
-  if [ -n "$(find "$1" "$2" -xdev -newer "$stamp" -print -quit 2>/dev/null)" ]; then rc=1; fi
-  rm -f -- "$stamp"
-  return "$rc"
+# Who last really used a worktree: the newest of its files (not folders, not .git), its last
+# HEAD reflog entry and its HEAD commit. Sets USE_AT (epoch) and USE_WHAT. Status 1 when some
+# file cannot be read, so that an unreadable tree is never taken for an idle one.
+USE_AT=0
+USE_WHAT=""
+worktree_last_use() { # worktree_last_use <path> <gitdir>
+  local newest at
+  USE_AT=0; USE_WHAT="nothing"
+  newest="$(find "$1" -xdev -path "$1/.git" -prune -o ! -type d -printf '%T@\t%P\n' 2>/dev/null |
+    awk -F'\t' 'NR == 1 || $1 + 0 > m { m = $1 + 0; f = $2 } END { if (NR) printf "%d\t%s", m, f }')" || return 1
+  if [ -n "$newest" ]; then USE_AT="${newest%%$'\t'*}"; USE_WHAT="file ${newest#*$'\t'} changed"; fi
+  at="$(awk -F'\t' 'END { if (NR) { n = split($1, a, " "); print a[n - 1] } }' "$2/logs/HEAD" 2>/dev/null)" || at=""
+  if [ -n "$at" ] && [ "$at" -gt "$USE_AT" ]; then USE_AT="$at"; USE_WHAT="HEAD moved (commit, checkout or reset)"; fi
+  at="$(git -C "$1" log -1 --format=%ct HEAD 2>/dev/null)" || at=""
+  if [ -n "$at" ] && [ "$at" -gt "$USE_AT" ]; then USE_AT="$at"; USE_WHAT="HEAD commit made"; fi
+  return 0
+}
+age_text() { # age_text <epoch>
+  local h=$(( ($(date +%s) - $1) / 3600 ))
+  [ "$h" -ge 0 ] || h=0
+  if [ "$h" -lt 48 ]; then echo "${h}h ago"; else echo "$(( h / 24 ))d ago"; fi
+}
+
+# Open PromptGolf builders: one "repo<TAB>branch" key per worktree not yet retired there, and
+# for one recorded as moved, where it is now and where it came from.
+BUILDER_MAP="${DISK_JANITOR_WORKTREE_MAP:-$HELMCORTEX/ROOTS/PromptGolf/registry/worktree-map.json}"
+declare -A BUILDERS=()
+declare -A MOVED_HOME=()
+declare -A MOVED_HOLE=()
+BUILDERS_ERROR=""
+load_builders() {
+  local out repo branch hole at home
+  BUILDERS=(); MOVED_HOME=(); MOVED_HOLE=(); BUILDERS_ERROR=""
+  if ! out="$(timeout 60 python3 -I - "$BUILDER_MAP" 2>/dev/null <<'PY'
+import json, sys
+
+with open(sys.argv[1], encoding='utf-8') as handle:
+    for entry in json.load(handle)['entries']:
+        moves = entry.get('moves') or []
+        away = bool(moves) and moves[-1]['to'] != moves[0]['from']
+        print(entry['repo'], entry['branch'], entry['hole'],
+              moves[-1]['to'] if away else '', moves[0]['from'] if away else '', sep='\t')
+PY
+  )"; then
+    BUILDERS_ERROR="cannot read the PromptGolf builder map $BUILDER_MAP"
+    return 0
+  fi
+  while IFS=$'\t' read -r repo branch hole at home; do
+    if [ -n "$repo" ]; then
+      BUILDERS["$repo"$'\t'"$branch"]="$hole"
+      if [ -n "$at" ]; then MOVED_HOME["$at"]="$home"; MOVED_HOLE["$at"]="$hole"; fi
+    fi
+  done <<<"$out"
+}
+
+# Everything that decides what happens to a tree, read in one place so that it can be read
+# again directly before acting. Fills FACT; never call it in a command substitution.
+declare -A FACT=()
+declare -A SEEN=()
+read_facts() { # read_facts <path> <gitdir> <repo> <repo-name>
+  local head master branch status ahead=0
+  FACT=()
+  load_builders
+  head="$(git -C "$1" rev-parse --verify -q HEAD 2>/dev/null)" || head=""
+  master="$(git -C "$3" rev-parse --verify -q refs/heads/master 2>/dev/null)" || master=""
+  branch="$(git -C "$1" symbolic-ref -q --short HEAD 2>/dev/null)" || branch=""
+  FACT[head]="$head"
+  FACT[branch]="$branch"
+  FACT[map]="${BUILDERS["$4"$'\t'"$branch"]:-}"
+  if ! git -C "$3" merge-base --is-ancestor "$head" "$master" 2>/dev/null; then
+    ahead="$(git -C "$3" rev-list --count "$master..$head" 2>/dev/null || echo '?')"
+  fi
+  FACT[ahead]="$ahead"
+  status="$(git --no-optional-locks -C "$1" status --porcelain --untracked-files=normal --ignore-submodules=none 2>/dev/null)" || status="failed"
+  FACT[dirty]="$status"
+  FACT[ignored]="$(git --no-optional-locks -C "$1" status --porcelain --untracked-files=normal --ignored 2>/dev/null | sed -n 's/^!! //p')" || FACT[ignored]="failed"
+  if worktree_last_use "$1" "$2"; then FACT[used]="$USE_AT"; else FACT[used]="unreadable"; fi
+  FACT[locked]=""; [ ! -e "$2/locked" ] || FACT[locked]="yes"
+  FACT[op]=""; if git_operation_in_progress "$2"; then FACT[op]="yes"; fi
+  FACT[activity]=""; FACT[activity_what]=""
+  if [ -n "${FACT[map]}" ]; then
+    hole_activity "${FACT[map]}"; FACT[activity]="$HOLE_AT"; FACT[activity_what]="$HOLE_WHAT"
+  fi
+}
+CHANGED=""
+facts_changed() { # sets CHANGED to what differs from SEEN, or empty
+  local key
+  CHANGED="$BUILDERS_ERROR"
+  [ -z "$CHANGED" ] || return 0
+  for key in map branch head ahead dirty ignored used locked op activity; do
+    [ "${SEEN[$key]:-}" != "${FACT[$key]:-}" ] || continue
+    case "$key" in
+      map) CHANGED="its PromptGolf entry changed" ;;
+      branch|head) CHANGED="HEAD moved" ;;
+      ahead) CHANGED="its landed state changed" ;;
+      dirty) CHANGED="its uncommitted files changed" ;;
+      ignored) CHANGED="its ignored files changed" ;;
+      used) CHANGED="it was used" ;;
+      locked) CHANGED="it was locked" ;;
+      op) CHANGED="a git operation started" ;;
+      activity) CHANGED="there was PromptGolf activity on its hole" ;;
+    esac
+    return 0
+  done
+}
+
+# Which trees had a process inside, and when. The janitor sees processes only while it runs,
+# so each --apply run notes them; a week is kept.
+SEEN_PROCESSES="$LOG_DIR/worktree-processes"
+note_trees_in_use() {
+  local repo wt now at path noted=0
+  local -A last=()
+  [ -d "$WORKTREE_ROOT" ] || return 0
+  now="$(date +%s)"
+  if [ -r "$SEEN_PROCESSES" ]; then
+    while IFS=$'\t' read -r at path; do
+      if [ -n "$path" ] && [ $(( now - at )) -le $(( 7 * DAY_SECONDS )) ]; then last["$path"]="$at"; fi
+    done <"$SEEN_PROCESSES"
+  fi
+  in_use_refresh
+  [ "$IN_USE_BROKEN" = 0 ] || return 0
+  for repo in "${JANITOR_REPOS[@]}"; do
+    [ -d "$repo" ] || continue
+    while IFS= read -r wt; do
+      if [ -d "$wt" ] && entry_in_use "$wt"; then last["$wt"]="$now"; noted=1; fi
+    done < <(git -C "$repo" worktree list --porcelain 2>/dev/null | awk '/^worktree /{ sub(/^worktree /, ""); print }' | tail -n +2)
+  done
+  [ "$noted" = 1 ] || return 0
+  mkdir -p "$LOG_DIR"
+  for path in "${!last[@]}"; do printf '%s\t%s\n' "${last["$path"]}" "$path"; done >"$SEEN_PROCESSES.new" &&
+    mv -f -- "$SEEN_PROCESSES.new" "$SEEN_PROCESSES"
+}
+process_seen() { # process_seen <path>: when a run last saw a process inside, or nothing
+  [ -r "$SEEN_PROCESSES" ] || return 0
+  P="$1" awk -F'\t' '$2 == ENVIRON["P"] { at = $1 } END { if (at) print at }' "$SEEN_PROCESSES"
+}
+
+# When PromptGolf last saw work on a hole. Sets HOLE_AT (epoch, or "unknown") and HOLE_WHAT.
+HOLE_AT=""; HOLE_WHAT=""
+hole_activity() { # hole_activity <hole>
+  local out name at what
+  HOLE_AT="unknown"; HOLE_WHAT="PromptGolf did not answer"
+  if ! out="$(prompt_golf activity "$1")"; then HOLE_WHAT="${out##*$'\n'}"; return 0; fi
+  while IFS=$'\t' read -r name at what; do
+    if [ "$name" = "$1" ]; then HOLE_AT="$at"; HOLE_WHAT="$what"; fi
+  done <<<"$out"
+}
+hole_quiet_block() { # hole_quiet_block <hole>: why the hole's state stops a move; uses HOLE_AT
+  if [ "$HOLE_AT" = unknown ]; then
+    echo "PromptGolf cannot tell when hole $1 was last used: $HOLE_WHAT"
+  elif [ $(( $(date +%s) - HOLE_AT )) -le $(( WORKTREE_OFFLOAD_IDLE_HOURS * 3600 )) ]; then
+    echo "hole $1 had PromptGolf activity $(age_text "$HOLE_AT") ($HOLE_WHAT)"
+  fi
+}
+
+# A tree switched away from a builder's branch no longer matches its entry, yet the builder is
+# still open: name the first such branch from the tree's own HEAD log.
+builder_branch_left() { # builder_branch_left <gitdir> <repo-name>
+  local branch
+  while IFS= read -r branch; do
+    if [ -n "$branch" ] && [ -n "${BUILDERS["$2"$'\t'"$branch"]:-}" ]; then
+      printf '%s, which has an open PromptGolf builder (hole %s)' "$branch" "${BUILDERS["$2"$'\t'"$branch"]}"; return 0
+    fi
+  done < <(awk -F'\t' '$2 ~ /^checkout: moving from / { line = $2; sub(/^checkout: moving from /, "", line)
+                        split(line, name, " to "); print name[1]; print name[2] }' "$1/logs/HEAD" 2>/dev/null)
+}
+
+# The one open hole named after a tree PromptGolf does not know. Sets ADOPT_COURSE and
+# ADOPT_HOLE, or ADOPT_WHY.
+ADOPT_COURSE=""; ADOPT_HOLE=""; ADOPT_WHY=""
+adoption_hole() { # adoption_hole <path> <branch>
+  local name course file taken
+  local -A found=()
+  ADOPT_COURSE=""; ADOPT_HOLE=""; ADOPT_WHY=""
+  for course in "$HELMCORTEX"/ROOTS/PromptGolf/courses/*; do
+    for name in "$(basename -- "$1")" "${2##*/}" "${2//\//-}"; do
+      [ -n "$name" ] || continue
+      for file in "$course"/holes/active/"$name".json "$course"/holes/queued/"$name".json; do
+        [ ! -f "$file" ] || found["${course##*/}/$name"]=1
+      done
+    done
+  done
+  if [ "${#found[@]}" -eq 0 ]; then
+    ADOPT_WHY="no open hole is named $(basename -- "$1")"; return 0
+  elif [ "${#found[@]}" -gt 1 ]; then
+    ADOPT_WHY="several open holes match its name (${!found[*]})"; return 0
+  fi
+  name="${!found[*]}"
+  ADOPT_COURSE="${name%%/*}"; ADOPT_HOLE="${name#*/}"
+  for taken in "${BUILDERS[@]}"; do
+    if [ "$taken" = "$ADOPT_HOLE" ]; then ADOPT_WHY="hole $name already has a builder"; fi
+  done
+}
+
+# One digest of every entry in a tree (name, mode, owner, size, times, link target) and, when a
+# git dir is given, of git's HEAD, index and log. Two equal digests: nothing changed in between.
+tree_state() { # tree_state <path> <gitdir or "">
+  python3 -I - "$1" "$2" 2>/dev/null <<'PY'
+import hashlib, os, stat, sys
+
+root, gitdir = os.fsencode(sys.argv[1]), os.fsencode(sys.argv[2])
+digest = hashlib.sha256()
+
+def add(*parts):
+    digest.update(b'\0'.join(p if isinstance(p, bytes) else str(p).encode() for p in parts) + b'\n')
+
+def walk(folder, prefix):
+    with os.scandir(folder) as found:
+        entries = sorted(found, key=lambda e: e.name)
+    for entry in entries:
+        # a digest of the files alone: git rewrites the tree's own pointer when it is repaired
+        if not gitdir and not prefix and entry.name == b'.git':
+            continue
+        info = entry.stat(follow_symlinks=False)
+        name = prefix + entry.name
+        add(name, info.st_mode, info.st_uid, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+            os.readlink(entry.path) if stat.S_ISLNK(info.st_mode) else b'')
+        if stat.S_ISDIR(info.st_mode):
+            walk(entry.path, name + b'/')
+
+info = os.lstat(root)
+add(info.st_mode, info.st_mtime_ns if gitdir else 0)   # not its ctime: renaming changes that
+walk(root, b'')
+for name in (b'HEAD', b'index', b'logs/HEAD') if gitdir else ():
+    try:
+        with open(os.path.join(gitdir, name), 'rb') as handle:
+            add(name, hashlib.sha256(handle.read()).hexdigest())
+    except FileNotFoundError:
+        add(name, 'absent')
+print(digest.hexdigest())
+PY
+}
+
+# Exactly what git status prints, plus the form that also lists ignored files. The one advice
+# left out reports how long git took, which differs from run to run.
+tree_status() { # tree_status <path>
+  git -c advice.statusUoption=false --no-optional-locks -C "$1" status 2>/dev/null &&
+    git --no-optional-locks -C "$1" status --porcelain=v2 --branch --ignored --untracked-files=all 2>/dev/null
+}
+
+# The first entry this user does not own: a copy made without root could not keep its owner.
+foreign_entry() { # foreign_entry <path>
+  find "$1" -xdev ! -uid "$(id -u)" -print -quit 2>/dev/null
+}
+
+# A relative link that leaves the tree would point somewhere else once the tree sits on
+# another disk. Prints the first one.
+outward_link() { # outward_link <path>
+  python3 -I - "$1" <<'PY'
+import os, sys
+
+root = sys.argv[1]
+for folder, dirs, files in os.walk(root):
+    for name in dirs + files:
+        path = os.path.join(folder, name)
+        if not os.path.islink(path):
+            continue
+        target = os.readlink(path)
+        if os.path.isabs(target):
+            continue
+        inside = os.path.relpath(folder, root)
+        lands = os.path.normpath(os.path.join(inside, target))
+        if lands == '..' or lands.startswith('../'):
+            sys.stdout.write(os.path.relpath(path, root))
+            sys.exit(0)
+PY
+}
+
+# A checked-out submodule's .git file names its git record relative to where the tree really
+# is. Behind a link that is the scratch disk, so write the full path into the copy.
+absolute_git_pointers() { # absolute_git_pointers <original> <copy>
+  python3 -I - "$1" "$2" <<'PY'
+import os, sys
+
+original, copy = sys.argv[1], sys.argv[2]
+for folder, dirs, files in os.walk(copy):
+    if '.git' not in files:
+        continue
+    path = os.path.join(folder, '.git')
+    if os.path.islink(path):
+        continue
+    with open(path, 'rb') as handle:
+        text = handle.read()
+    if not text.startswith(b'gitdir: '):
+        continue
+    named = os.fsdecode(text[8:].rstrip(b'\n'))
+    if os.path.isabs(named):
+        continue
+    was = os.path.normpath(os.path.join(original, os.path.relpath(folder, copy)))
+    lands = os.path.normpath(os.path.join(was, named))
+    if lands.startswith(original + '/'):
+        continue
+    info = os.stat(path)
+    with open(path, 'wb') as handle:
+        handle.write(b'gitdir: ' + os.fsencode(lands) + b'\n')
+    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+PY
+}
+
+worktree_destination() { # worktree_destination <path>: where it would go on the scratch disk
+  local dst
+  dst="$(canonical "$WORKTREE_OFFLOAD_ROOT")/$(basename -- "$1")"   # as git will record it
+  if [ -e "$dst" ] || [ -L "$dst" ]; then dst="$dst.$(date +%Y%m%d%H%M%S).$$"; fi
+  printf '%s\n' "$dst"
+}
+
+# Why this tree may not be moved right now, in ARRIVAL_WHY; empty when it may. Reads the
+# process list and the builder map afresh. Never call it in a command substitution: a subshell
+# would replace the process list the run goes on using.
+ARRIVAL_WHY=""
+arrival() { # arrival <path> <path-set-aside> <repo-name> <branch>
+  ARRIVAL_WHY=""
+  in_use_refresh
+  load_builders
+  if [ "$IN_USE_BROKEN" != 0 ]; then ARRIVAL_WHY="cannot read the process list"
+  elif entry_in_use "$1" || entry_in_use "$2"; then ARRIVAL_WHY="a process came into it"
+  elif [ -n "$BUILDERS_ERROR" ]; then ARRIVAL_WHY="$BUILDERS_ERROR"
+  elif [ "${BUILDERS["$3"$'\t'"$4"]:-}" != "${SEEN[map]:-}" ]; then ARRIVAL_WHY="its PromptGolf entry changed, it changed during the move"
+  fi
+}
+
+# move_worktree <path> <gitdir> <repo> <repo-name> <branch> <dest> <bytes> <reason>: see
+# "Moving a worktree". Sets MOVE_WHY and returns 1 when the tree stays where it was.
+MOVE_WHY=""
+move_worktree() {
+  local wt="$1" gitdir="$2" repo="$3" repo_name="$4" branch="$5" dst="$6" bytes="$7" reason="$8"
+  local aside="$1.janitor-moving-$$" real status0 status1 state0 copied spare diffs err why listed
+  MOVE_WHY=""
+  if [ -L "$wt" ]; then MOVE_WHY="it is already a link"; return 1; fi
+  real="$(canonical "$wt")"
+  status0="$(tree_status "$wt")" || { MOVE_WHY="git status failed; original kept"; return 1; }
+  state0="$(tree_state "$wt" "$gitdir")" || { MOVE_WHY="cannot read every file; original kept"; return 1; }
+  mkdir -p -- "$WORKTREE_OFFLOAD_ROOT" || { MOVE_WHY="cannot use $WORKTREE_OFFLOAD_ROOT; original kept"; return 1; }
+  if [ -e "$dst" ] || [ -L "$dst" ] || [ -e "$aside" ]; then MOVE_WHY="destination exists; original kept"; return 1; fi
+
+  if ! copy_starts "B:$(basename -- "$wt")" "$wt" "$dst" "$bytes"; then
+    MOVE_WHY="cannot write the manifest; original kept"; FAILURES=$(( FAILURES + 1 )); return 1
+  fi
+  if ! err="$(rsync -aHAX -- "$wt/" "$dst/" 2>&1 >/dev/null)"; then
+    abandon_copy "$dst" "copy failed (${err%%$'\n'*})"; FAILURES=$(( FAILURES + 1 )); return 1
+  fi
+  if ! diffs="$(rsync -aHAX --checksum --dry-run --delete --itemize-changes -- "$wt/" "$dst/" 2>/dev/null)"; then
+    abandon_copy "$dst" "the copy could not be verified"; FAILURES=$(( FAILURES + 1 )); return 1
+  fi
+  if [ -n "$diffs" ]; then abandon_copy "$dst" "it changed during the move"; return 1; fi
+
+  # directly before the switch, everything that decided is read again
+  read_facts "$wt" "$gitdir" "$repo" "$repo_name"
+  facts_changed
+  if [ -n "$CHANGED" ]; then
+    if [ -n "$BUILDERS_ERROR" ]; then abandon_copy "$dst" "$CHANGED"
+    else abandon_copy "$dst" "$CHANGED, it changed during the move"; fi
+    return 1
+  fi
+
+  SWITCH_WT="$wt"; SWITCH_ASIDE="$aside"
+  if ! mv -T -- "$wt" "$aside"; then SWITCH_WT=""; SWITCH_ASIDE=""; abandon_copy "$dst" "could not be set aside"; return 1; fi
+  arrival "$wt" "$aside" "$repo_name" "$branch"
+  why="$ARRIVAL_WHY"
+  if [ -z "$why" ] && [ "$(tree_state "$aside" "$gitdir")" != "$state0" ]; then why="it changed during the move"; fi
+  if [ -n "$why" ]; then put_back "$dst" "$why"; return 1; fi
+
+  if ! absolute_git_pointers "$real" "$dst" || ! copied="$(tree_state "$dst" "")" || ! spare="$(tree_state "$aside" "")"; then
+    put_back "$dst" "the copy could not be made ready"; FAILURES=$(( FAILURES + 1 )); return 1
+  fi
+  PARTIAL_DIGEST="$copied"   # from here the old path can lead to it
+  if ! ln -s -T -- "$dst" "$wt"; then
+    put_back "$dst" "the link could not be made"; FAILURES=$(( FAILURES + 1 )); return 1
+  fi
+  status1="$(tree_status "$wt")" || status1="git status failed"
+  if [ "$status1" != "$status0" ]; then
+    # the copy was reachable by the old path for a moment: remove it only if nothing wrote to it
+    if [ "$(tree_state "$dst" "")" = "$copied" ]; then
+      put_back "$dst" "git status differs from the old path"
+    else
+      restore_original || true
+      # it holds something the original does not: written up as kept, never as a half copy
+      manifest_row "$OFFLOAD_ROOT" "KEPT:$PARTIAL_ITEM" "$PARTIAL_SRC" "$dst" "$bytes" "-" \
+        "written to during a switch that was undone: compare with the original before removing" || true
+      PARTIAL_COPY=""; PARTIAL_DIGEST=""
+      MOVE_WHY="git status differs from the old path; original kept, and the copy at $dst was written to, so it stays too"
+    fi
+    FAILURES=$(( FAILURES + 1 )); return 1
+  fi
+
+  # git's record follows the tree, so that removing it later never goes through a link
+  SWITCH_REPO="$repo"; SWITCH_DST="$dst"
+  if ! git -C "$repo" worktree repair -- "$dst" >/dev/null 2>&1 ||
+     ! listed="$(git -C "$repo" worktree list --porcelain)" || ! grep -qxF -- "worktree $dst" <<<"$listed" ||
+     [ "$(tree_status "$wt")" != "$status0" ]; then
+    put_back "$dst" "git would not record its new place"; FAILURES=$(( FAILURES + 1 )); return 1
+  fi
+  # the move counts only once PromptGolf has it and it reads back
+  if ! err="$(prompt_golf record-move --from "$wt" --to "$dst" --by "$MOVER" --reason "$reason")"; then
+    put_back "$dst" "PromptGolf would not record the move (${err##*$'\n'})"; FAILURES=$(( FAILURES + 1 )); return 1
+  fi
+  load_builders
+  if [ "${MOVED_HOME["$dst"]:-}" != "$wt" ]; then
+    put_back "$dst" "the PromptGolf record does not read back"; FAILURES=$(( FAILURES + 1 )); return 1
+  fi
+
+  SWITCH_WT=""; SWITCH_ASIDE=""; SWITCH_REPO=""; SWITCH_DST=""   # the move stands
+  PARTIAL_COPY=""; PARTIAL_DIGEST=""
+  manifest_row "$OFFLOAD_ROOT" "B:$(basename -- "$wt")" "$wt" "$dst" "$bytes" "$(find "$dst" -xdev | wc -l)" \
+    "reason: $reason; rsync -aHAX --checksum: 0 differences; git status unchanged; recorded in PromptGolf; move back: \`$(move_back_command "$wt" "$dst" "$repo")\`"
+  log_action worktree-offload "$wt" "$bytes" "moved to $dst: $reason"
+  if [ "$(tree_state "$aside" "")" != "$spare" ]; then
+    say "  $wt was written to through an old handle during the switch: the original is kept at $aside"
+    FAILURES=$(( FAILURES + 1 ))
+  elif ! remove_tree "$aside"; then
+    say "  $wt moved, but the original could not be removed completely: $aside"
+    FAILURES=$(( FAILURES + 1 ))
+  fi
+  return 0
+}
+put_back() { # put_back <dst> <reason>: restore the original, then drop the copy
+  local aside="$SWITCH_ASIDE"
+  if restore_original; then abandon_copy "$1" "$2"
+  else MOVE_WHY="$2; the original is at $aside, and the copy at $1 stays"; fi
+}
+abandon_copy() { # abandon_copy <dst> <reason>
+  if remove_tree "$1"; then
+    copy_abandoned "$2"
+    MOVE_WHY="$2; original kept, copy removed"
+  else
+    PARTIAL_COPY=""
+    MOVE_WHY="$2; original kept (the copy at $1 could not be removed)"
+  fi
+}
+
+# The one command that brings a moved tree home: copy beside the link, then swap.
+move_back_command() { # move_back_command <path> <dest> <repo>
+  local wt dst repo back helm golf
+  printf -v wt '%q' "$1"; printf -v dst '%q' "$2"; printf -v repo '%q' "$3"; printf -v back '%q' "$1.restore"
+  printf -v helm '%q' "$HELMCORTEX"; printf -v golf '%q' "$PROMPT_GOLF"
+  printf 'rsync -aHAX -- %s/ %s/ && rm -- %s && mv -T -- %s %s && git -C %s worktree repair %s && HELMCORTEX_ROOT=%s %s record-move --from %s --to %s --by hand --reason "moved back" && rm -rf -- %s' \
+    "$dst" "$back" "$wt" "$back" "$wt" "$repo" "$wt" "$helm" "$golf" "$dst" "$wt" "$dst"
+}
+
+git_operation_in_progress() { # git_operation_in_progress <gitdir>
+  local f
+  for f in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG; do
+    [ -e "$1/$f" ] && return 0
+  done
+  return 1
 }
 
 # Landing reminders (Telegram 14187): MailCortex is where consorts are reminded to land their
 # worktrees. The daily routine run mails each lane, once, the unlanded or uncommitted worktrees it
-# has left idle for a day, before the 72-hour move to the scratch disk.
+# has left idle for a day, before the 72-hour move to the scratch disk, and those it moved.
 declare -A REMIND=()
 lane_address() { # lane_address <branch> <dir-name>: the seat that owns a worktree, by branch prefix, else dir prefix
   local key="${1%%/*}"
@@ -616,67 +1552,209 @@ send_reminders() {
 }
 
 run_worktrees() {
-  local repo wt gitdir head dirty master_ref name dst retire=0 moved=0 sum=0 why canon_root
+  local repo repo_name wt gitdir name branch canon_root dirty ahead bytes why hole home
+  local age dst reason aside line lane moved_note note out ignored can_record="" going seen left
+  local retire=0 retire_bytes=0 moved=0 moved_bytes=0 kept=0 kept_bytes=0
+  local -a blocks work
   [ -d "$WORKTREE_ROOT" ] || { say "target worktrees: none (no $WORKTREE_ROOT)"; return 0; }
   canon_root="$(canonical "$WORKTREE_ROOT")"
+  load_builders
+  in_use_refresh
   for repo in "${JANITOR_REPOS[@]}"; do
     [ -d "$repo" ] || continue
-    master_ref="$(git -C "$repo" rev-parse --verify -q refs/heads/master 2>/dev/null)" || { say "  $repo has no master; skipped"; continue; }
+    repo_name="$(basename -- "$(canonical "$repo")")"
+    git -C "$repo" rev-parse --verify -q refs/heads/master >/dev/null 2>&1 || { say "  $repo has no master; its worktrees are kept"; continue; }
     while IFS= read -r wt; do
-      case "$(canonical "$wt")" in "$canon_root"/*) ;; *) continue ;; esac
+      blocks=(); work=(); dirty=0; ahead=0; branch=""; gitdir=""; age=0; USE_AT=0; moved_note=""; hole=""; note=""
       name="$(basename -- "$wt")"
-      if [ -e "$wt/$WORKTREE_KEEP_MARKER" ] || on_keep_list "$wt"; then say "  held by $WORKTREE_KEEP_MARKER or the keep list (kept): $wt"; continue; fi
-      gitdir="$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null)" || { say "  unreadable worktree (kept): $wt"; continue; }
-      [ -e "$gitdir/locked" ] && { say "  locked (kept): $wt"; continue; }
-      if entry_in_use "$wt"; then say "  in use by a live process (kept): $wt"; continue; fi
-      # Idleness is read before any git status: status may refresh the index and make the tree look fresh.
-      worktree_idle_for "$wt" "$gitdir" "$WORKTREE_RETIRE_IDLE_HOURS" || continue
-      head="$(git -C "$wt" rev-parse HEAD 2>/dev/null)" || continue
-      dirty="$(git --no-optional-locks -C "$wt" status --porcelain 2>/dev/null | wc -l)"
-      if git -C "$repo" merge-base --is-ancestor "$head" "$master_ref" 2>/dev/null && [ "$dirty" -eq 0 ]; then
+      home="${MOVED_HOME["$wt"]:-}"
+      if [ -n "$home" ]; then
+        aside="$(compgen -G "$home.janitor-moving-*" | head -n 1 || true)"
+        if [ -d "$wt" ]; then
+          say "  keep $home: already moved to $wt (hole ${MOVED_HOLE["$wt"]}); never removed or moved again${aside:+; an interrupted run left the old copy at $aside}"
+        else
+          say "  keep $home: moved to $wt (hole ${MOVED_HOLE["$wt"]}), which cannot be reached (is the scratch drive mounted?)"
+        fi
+        kept=$(( kept + 1 )); continue
+      fi
+      if [ -L "$wt" ]; then
+        say "  keep $wt: a link to $(readlink -- "$wt"); not managed by the janitor"; kept=$(( kept + 1 )); continue
+      fi
+      if [ ! -d "$wt" ]; then
+        aside="$(compgen -G "$wt.janitor-moving-*" | head -n 1 || true)"
+        if [ -n "$aside" ]; then
+          say "  keep $wt: a move was interrupted and the tree is at $aside; put it back with: mv -T -- $(printf '%q %q' "$aside" "$wt")"
+        else
+          say "  keep $wt: its folder is missing; find it before any git worktree prune"
+        fi
+        kept=$(( kept + 1 )); continue
+      fi
+      case "$(canonical "$wt")" in
+        "$canon_root"/*) ;;
+        *) say "  keep $wt: outside $WORKTREE_ROOT, not managed by the janitor"; kept=$(( kept + 1 )); continue ;;
+      esac
+      SEEN=()
+      if [ -e "$wt/$WORKTREE_KEEP_MARKER" ] || on_keep_list "$wt"; then blocks+=("held by $WORKTREE_KEEP_MARKER or the keep list"); fi
+      if ! gitdir="$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null)" || ! git -C "$wt" rev-parse --verify -q HEAD >/dev/null 2>&1; then
+        blocks+=("unreadable worktree"); gitdir=""
+      else
+        read_facts "$wt" "$gitdir" "$repo" "$repo_name"
+        for why in "${!FACT[@]}"; do SEEN["$why"]="${FACT[$why]}"; done
+        branch="${FACT[branch]}"; ahead="${FACT[ahead]}"; hole="${FACT[map]}"
+        [ -z "${FACT[locked]}" ] || blocks+=("locked")
+        [ -z "${FACT[op]}" ] || blocks+=("git operation in progress")
+        if [ "${FACT[dirty]}" = failed ]; then blocks+=("git status failed")
+        elif [ -n "${FACT[dirty]}" ]; then dirty="$(printf '%s\n' "${FACT[dirty]}" | wc -l)"; work+=("$dirty uncommitted path(s)"); fi
+        [ "$ahead" = 0 ] || work+=("$ahead commit(s) not on master")
+        [ -z "$BUILDERS_ERROR" ] || blocks+=("$BUILDERS_ERROR")
+      fi
+      # work or an open builder: the tree can only move. Otherwise it can only be retired.
+      going=retire
+      if [ "${#work[@]}" -gt 0 ] || [ -n "$hole" ]; then going=move; fi
+      if entry_in_use "$wt"; then
+        if [ "$IN_USE_BROKEN" = 0 ]; then blocks+=("a live process is inside it"); else blocks+=("cannot read the process list"); fi
+      elif [ "$going" = move ]; then
+        seen="$(process_seen "$wt")"
+        if [ -n "$seen" ] && [ $(( $(date +%s) - seen )) -le $(( WORKTREE_OFFLOAD_IDLE_HOURS * 3600 )) ]; then
+          blocks+=("a process was inside it $(age_text "$seen")")
+        fi
+      fi
+      if [ -n "$gitdir" ] && [ "${FACT[used]}" != unreadable ]; then
+        USE_AT="${FACT[used]}"
+        age=$(( $(date +%s) - USE_AT ))
+        if [ "$age" -le $(( WORKTREE_IDLE_HOURS * 3600 )) ]; then
+          blocks+=("used $(age_text "$USE_AT"): $USE_WHAT")
+        elif [ "$going" = move ] && [ "$age" -le $(( WORKTREE_OFFLOAD_IDLE_HOURS * 3600 )) ]; then
+          blocks+=("moves after ${WORKTREE_OFFLOAD_IDLE_HOURS}h unused")
+        fi
+      else
+        blocks+=("cannot read every file in it")
+      fi
+      if [ -n "$hole" ] && [ -n "$gitdir" ]; then
+        HOLE_AT="${FACT[activity]}"; HOLE_WHAT="${FACT[activity_what]}"
+        why="$(hole_quiet_block "$hole")"
+        [ -z "$why" ] || blocks+=("$why")
+      fi
+      if [ "$going" = retire ] && [ -n "$gitdir" ]; then
+        left="$(builder_branch_left "$gitdir" "$repo_name")"
+        [ -z "$left" ] || blocks+=("it was on branch $left")
+      fi
+      bytes="$(path_bytes "$wt")"
+      # the last questions are asked only of a tree that could otherwise go
+      if [ "${#blocks[@]}" -eq 0 ]; then
+        if why="$(removal_blocker "$wt")"; then blocks+=("$why"); fi
+        if [ ! -w "$OFFLOAD_ROOT" ]; then blocks+=("no writable manifest folder at $OFFLOAD_ROOT"); fi
+        if [ "$going" = move ]; then
+          why="$(foreign_entry "$wt")"
+          [ -z "$why" ] || blocks+=("$why is owned by another user")
+          why="$(outward_link "$wt")" || why="(links could not be read)"
+          [ -z "$why" ] || blocks+=("relative link $why leaves the tree")
+          if ! why="$(offload_ready "$WORKTREE_OFFLOAD_ROOT" "$bytes")"; then blocks+=("$why"); fi
+        fi
+      fi
+      # which hole it belongs to, or what it would take for PromptGolf to know it
+      if [ -n "$gitdir" ] && [ -z "$BUILDERS_ERROR" ]; then
+        if [ -n "$hole" ]; then
+          note=" (hole $hole)"
+        elif [ "$going" = retire ]; then
+          note="; not in PromptGolf"
+        else
+          adoption_hole "$wt" "$branch"
+          if [ -n "$ADOPT_WHY" ]; then note="; not in PromptGolf, would need adopting: $ADOPT_WHY"
+          else note="; not in PromptGolf, needs adopting into $ADOPT_COURSE/$ADOPT_HOLE"; fi
+        fi
+      fi
+      reason="clean and landed, its builder stays open"
+      if [ "${#work[@]}" -gt 0 ]; then reason="$(printf '%s; ' "${work[@]}" | sed 's/; $//')"; fi
+
+      # a tree may move only if PromptGolf knows it, or can be made to
+      if [ "${#blocks[@]}" -eq 0 ] && [ "$going" = move ]; then
+        if [ -z "$can_record" ]; then
+          if prompt_golf record-move --help >/dev/null; then can_record=yes; else can_record=no; fi
+        fi
+        if [ "$can_record" = no ]; then
+          blocks+=("this PromptGolf cannot record a move ($PROMPT_GOLF)")
+        elif [ -z "$hole" ] && [ -n "$ADOPT_WHY" ]; then
+          blocks+=("not in PromptGolf, would need adopting: $ADOPT_WHY"); note=""
+        elif [ -z "$hole" ] && { hole_activity "$ADOPT_HOLE"; why="$(hole_quiet_block "$ADOPT_HOLE")"; [ -n "$why" ]; }; then
+          blocks+=("$why")
+        elif [ -z "$hole" ] && [ "$MODE" = apply ]; then
+          if ! out="$(prompt_golf adopt "$ADOPT_COURSE" "$ADOPT_HOLE" --worktree "$wt")"; then
+            blocks+=("PromptGolf refused to adopt it: ${out##*$'\n'}"); note=""
+          else
+            load_builders
+            hole="${BUILDERS["$repo_name"$'\t'"$branch"]:-}"
+            if [ "$hole" != "$ADOPT_HOLE" ]; then blocks+=("the adoption does not read back"); note=""
+            else SEEN[map]="$hole"; SEEN[activity]="$HOLE_AT"; note=" (hole $hole, adopted now)"; fi
+          fi
+        fi
+      fi
+
+      if [ "${#blocks[@]}" -eq 0 ] && [ "$going" = retire ]; then
+        why="all commits on master, nothing uncommitted, no builder, no process, last used $(age_text "$USE_AT")"
+        ignored="$(awk 'NR <= 12 { printf "%s%s", sep, $0; sep = " " } END { if (NR > 12) printf " and %d more", NR - 12 }' <<<"${SEEN[ignored]}")"
+        ignored="its git-ignored files are deleted too and cannot be brought back: ${ignored:-it has none}"
         if [ "$MODE" != apply ]; then
-          say "  would retire (all commits on master, nothing uncommitted, idle ${WORKTREE_RETIRE_IDLE_HOURS}h+; branch kept): $wt"
-          sum=$(( sum + $(path_bytes "$wt") )); retire=$(( retire + 1 )); continue
+          say "  would retire $wt ($bytes bytes): $why; branch kept$note; $ignored"
+          retire=$(( retire + 1 )); retire_bytes=$(( retire_bytes + bytes )); continue
         fi
-        local bytes; bytes="$(path_bytes "$wt")"
-        if git -C "$repo" worktree remove -- "$wt" >/dev/null 2>&1; then
-          log_action worktree-retire "$wt" "$bytes" "HEAD $head on master, clean, idle; branch kept"
-          TOTAL_FREED=$(( TOTAL_FREED + bytes )); ACTIONS=$(( ACTIONS + 1 )); retire=$(( retire + 1 ))
+        # directly before removing: processes, and everything that decided
+        in_use_refresh
+        read_facts "$wt" "$gitdir" "$repo" "$repo_name"
+        facts_changed
+        if [ -n "$CHANGED" ]; then
+          blocks+=("changed during the run: $CHANGED")
+        elif entry_in_use "$wt"; then
+          blocks+=("came into use during this run")
+        elif left="$(builder_branch_left "$gitdir" "$repo_name")"; [ -n "$left" ]; then
+          blocks+=("it was on branch $left")
         else
-          say "  git worktree remove refused (kept): $wt"; FAILURES=$(( FAILURES + 1 ))
+          # git deletes its record of the tree even when a read-only folder stops the removal
+          open_folders "$wt"
+          if git -C "$repo" worktree remove -- "$wt" >/dev/null 2>&1; then
+            manifest_row "$OFFLOAD_ROOT" "RETIRED:$name" "$wt" "(removed)" "$bytes" "-" \
+              "all commits on master, nothing uncommitted; branch ${branch:-(detached)} kept; $ignored"
+            log_action worktree-retire "$wt" "$bytes" "HEAD ${SEEN[head]} on master, clean, idle; branch kept; ignored files deleted"
+            say "  retired $wt ($bytes bytes): $why; branch kept; $ignored"
+            retire=$(( retire + 1 )); retire_bytes=$(( retire_bytes + bytes )); continue
+          fi
+          blocks+=("git worktree remove refused"); FAILURES=$(( FAILURES + 1 ))
         fi
-        continue
-      fi
-      local lane ahead
-      lane="$(lane_address "$(git -C "$wt" branch --show-current 2>/dev/null)" "$name")"
-      ahead="$(git -C "$repo" rev-list --count "$master_ref..$head" 2>/dev/null || echo '?')"
-      REMIND[$lane]+="- $wt: $ahead commit(s) not on master, $dirty uncommitted path(s)"$'\n'
-      worktree_idle_for "$wt" "$gitdir" "$WORKTREE_OFFLOAD_IDLE_HOURS" || continue
-      local bytes2 st0 st1; bytes2="$(path_bytes "$wt")"
-      if [ "$MODE" != apply ]; then
-        say "  would move to $WORKTREE_OFFLOAD_ROOT (unlanded or uncommitted work, idle ${WORKTREE_OFFLOAD_IDLE_HOURS}h+): $wt"
-        sum=$(( sum + bytes2 )); moved=$(( moved + 1 )); continue
-      fi
-      if ! why="$(offload_ready "$WORKTREE_OFFLOAD_ROOT" "$bytes2")"; then say "  skipped $wt ($why)"; continue; fi
-      st0="$(git --no-optional-locks -C "$wt" status --porcelain 2>/dev/null | md5sum)"
-      if offload_move worktree-offload "$wt" "$WORKTREE_OFFLOAD_ROOT" "$OFFLOAD_ROOT" "B:$name"; then
-        dst="$OFFLOAD_DST"
-        git -C "$repo" worktree repair -- "$dst" >/dev/null 2>&1 || true
-        st1="$(git --no-optional-locks -C "$dst" status --porcelain 2>/dev/null | md5sum)"
-        if [ "$(git -C "$dst" rev-parse HEAD 2>/dev/null)" = "$head" ] && [ "$st0" = "$st1" ]; then
-          moved=$(( moved + 1 ))
-        else
-          say "  moved $wt to $dst but HEAD or status differ after repair; check it by hand"; FAILURES=$(( FAILURES + 1 ))
+      elif [ "${#blocks[@]}" -eq 0 ]; then
+        reason="$reason$note; last used $(age_text "$USE_AT")"
+        dst="$(worktree_destination "$wt")"
+        if [ "$MODE" != apply ]; then
+          say "  would move $wt ($bytes bytes): $reason -> $dst"
+          moved=$(( moved + 1 )); moved_bytes=$(( moved_bytes + bytes )); continue
         fi
+        if move_worktree "$wt" "$gitdir" "$repo" "$repo_name" "$branch" "$dst" "$bytes" "$reason"; then
+          say "  moved $wt ($bytes bytes): $reason -> $dst"
+          moved=$(( moved + 1 )); moved_bytes=$(( moved_bytes + bytes ))
+          lane="$(lane_address "$branch" "$name")"
+          REMIND[$lane]+="- $wt: $reason; moved to $dst, the old path still works"$'\n'
+          continue
+        fi
+        blocks+=("$MOVE_WHY"); moved_note=1
+      fi
+
+      line="$(printf '%s; ' "${work[@]}" "${blocks[@]}" | sed 's/^; //; s/; $//')$note"
+      if [ "$age" -gt $(( WORKTREE_IDLE_HOURS * 3600 )) ]; then line="$line; last used $(age_text "$USE_AT")"; fi
+      say "  keep $wt ($bytes bytes): $line"
+      kept=$(( kept + 1 )); kept_bytes=$(( kept_bytes + bytes ))
+      # landing reminder: idle work that nobody is in and nobody holds
+      if [ -z "$moved_note" ] && [ "${#work[@]}" -gt 0 ] && [ "$age" -gt $(( WORKTREE_IDLE_HOURS * 3600 )) ] &&
+         [ ! -e "$gitdir/locked" ] && [ ! -e "$wt/$WORKTREE_KEEP_MARKER" ] && ! on_keep_list "$wt" && ! entry_in_use "$wt"; then
+        lane="$(lane_address "$branch" "$name")"
+        REMIND[$lane]+="- $wt: $ahead commit(s) not on master, $dirty uncommitted path(s)"$'\n'
       fi
     done < <(git -C "$repo" worktree list --porcelain 2>/dev/null | awk '/^worktree /{ sub(/^worktree /, ""); print }' | tail -n +2)
   done
   if [ "$MODE" = apply ]; then
-    say "target worktrees: retired $retire, moved $moved to $WORKTREE_OFFLOAD_ROOT"
+    say "target worktrees: retired $retire tree(s) and moved $moved to $WORKTREE_OFFLOAD_ROOT, freed $(( retire_bytes + moved_bytes )) bytes, keeping $kept ($kept_bytes bytes)"
   else
-    say "target worktrees: would retire $retire and move $moved ($sum bytes)"
-    TOTAL_FREED=$(( TOTAL_FREED + sum )); ACTIONS=$(( ACTIONS + retire + moved ))
+    say "target worktrees: would free $(( retire_bytes + moved_bytes )) bytes by retiring $retire tree(s) and moving $moved to $WORKTREE_OFFLOAD_ROOT, keeping $kept ($kept_bytes bytes)"
   fi
+  TOTAL_FREED=$(( TOTAL_FREED + retire_bytes + moved_bytes )); ACTIONS=$(( ACTIONS + retire + moved ))
 }
 
 run_guix_generations() {
@@ -776,6 +1854,25 @@ main() {
   free_gb=$(( free_bytes / 1073741824 ))
   if [ "$MODE" = apply ]; then
     umask 077
+    # One run at a time, whoever starts it: two runs would settle the same
+    # killed move together. Not the cron entry's run.lock, which its own flock
+    # already holds around this process.
+    mkdir -p "$LOG_DIR"
+    chmod 700 "$LOG_DIR"
+    if ! command -v flock >/dev/null 2>&1; then
+      echo "$TAG: flock is missing, so another run cannot be ruled out; nothing done" >&2
+      return 1
+    fi
+    exec 9>"$LOG_DIR/apply.lock"
+    if ! flock -n 9; then
+      echo "$TAG: another --apply run holds $LOG_DIR/apply.lock; nothing done"
+      return 0
+    fi
+    if ! is_skipped worktrees; then
+      recover_interrupted_moves
+      note_trees_in_use
+    fi
+    report_half_copies
     if [ "$ALWAYS" != 1 ] && [ "$free_bytes" -ge $(( MIN_FREE_GB * 1073741824 )) ]; then
       echo "$TAG: / has ${free_gb} GB free, at or above the ${MIN_FREE_GB} GB threshold; nothing to do"
       return 0
@@ -785,6 +1882,7 @@ main() {
     say "free on /: ${free_gb} GB (threshold ${MIN_FREE_GB} GB, always=$ALWAYS); applying"
   else
     say "free on /: ${free_gb} GB (apply threshold: ${MIN_FREE_GB} GB)"
+    report_half_copies
   fi
   local t
   for t in "${KNOWN_TARGETS[@]}"; do
@@ -796,6 +1894,7 @@ main() {
       npm-cache) run_npm_cache ;;
       npx-cache) sweep_dir "$t" "$HOME/.npm/_npx" "$NPX_MAX_AGE_DAYS" 0 ;;
       user-cache) sweep_dir "$t" "$HOME/.cache" "$CACHE_MAX_AGE_DAYS" 1 ;;
+      tmp-tests) run_tmp_tests ;;
       tmp-offload) run_tmp_offload ;;
       tmp-durability) run_tmp_durability ;;
       worktrees) run_worktrees; send_reminders ;;

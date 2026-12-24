@@ -111,6 +111,7 @@ class StartPre(unittest.TestCase):
 
     def tearDown(self):
         subprocess.run(['sudo', '-n', 'rm', '-rf', self.tmp], capture_output=True)
+        shutil.rmtree(self.tmp, ignore_errors=True)  # where sudo is not available
 
     def make_root(self, root_owned=True, mode='0755', relay=True):
         os.makedirs(self.root)
@@ -257,6 +258,7 @@ class RealOpenRC(unittest.TestCase):
             pid = read(self.pidfile).strip()
             subprocess.run(['sudo', '-n', 'kill', '-KILL', pid], capture_output=True)
         subprocess.run(['sudo', '-n', 'rm', '-rf', self.tmp], capture_output=True)
+        shutil.rmtree(self.tmp, ignore_errors=True)  # where sudo is not available
 
     def stand_in(self, binds):
         body = ('import socket, time\n'
@@ -450,6 +452,7 @@ class Installer(unittest.TestCase):
 
     def tearDown(self):
         subprocess.run(['sudo', '-n', 'rm', '-rf', self.prefix], capture_output=True)
+        shutil.rmtree(self.prefix, ignore_errors=True)
 
     def run_inst(self, *args, root=True, **env):
         env = dict(os.environ, HONEY_FCA_EGRESS_PREFIX=self.prefix, **env)

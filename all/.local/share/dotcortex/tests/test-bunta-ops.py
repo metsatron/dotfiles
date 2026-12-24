@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """bunta-ops refuses everything outside its verbs; no network, no mail is sent."""
+import shutil
 import importlib.machinery
 import importlib.util
 import tempfile
@@ -16,6 +17,7 @@ loader.exec_module(ops)
 class BuntaOpsTests(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(prefix='bunta-ops-test-'))
+        self.addCleanup(shutil.rmtree, self.dir, True)
         ops.SCRATCH = self.dir
         ops.AUDIT = self.dir / 'audit.jsonl'
         self.calls = []
@@ -91,6 +93,7 @@ class AttachmentTests(unittest.TestCase):
     def setUp(self):
         import email.message
         self.dir = Path(tempfile.mkdtemp(prefix='bunta-ops-att-'))
+        self.addCleanup(shutil.rmtree, self.dir, True)
         ops.SCRATCH = self.dir / 'scratch'; ops.SCRATCH.mkdir()
         ops.AUDIT = self.dir / 'audit.jsonl'
         ops.MAILDIR = self.dir / 'Maildir'

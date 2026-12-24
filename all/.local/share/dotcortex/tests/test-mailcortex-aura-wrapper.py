@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Tests for Aura's MailCortex forced-command wrapper (services-mailcortex.org)."""
+import shutil
 import importlib.machinery
 import importlib.util
 import io
@@ -67,6 +68,7 @@ def run(mod, fake, command, stdin=b""):
 class WrapperTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="aura-wrapper-test-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
         self.mod = load(self.tmp)
         self.mod.CONSORTS = os.path.join(self.tmp, "consorts")
         for name in ("aura", "bunta", "honey-badger"):
