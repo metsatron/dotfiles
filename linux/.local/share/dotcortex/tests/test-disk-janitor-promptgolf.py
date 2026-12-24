@@ -54,6 +54,9 @@ class RealPromptGolfTests(unittest.TestCase):
                         DISK_JANITOR_REPOS=str(self.home / "DotCortex"),
                         DISK_JANITOR_ALLOW_SAME_DEVICE="1")
         self.env.pop("DISK_JANITOR_WORKTREE_MAP", None)
+        # a killed run cannot remove its own scratch files: keep them inside the fixture
+        (root / "scratch-tmp").mkdir()
+        self.env["TMPDIR"] = str(root / "scratch-tmp")
         self.repo = self.home / "DotCortex"
         old = "@%d +0000" % (time.time() - 10 * 86400)
         self.env.update(GIT_AUTHOR_DATE=old, GIT_COMMITTER_DATE=old)
@@ -103,6 +106,42 @@ class RealPromptGolfTests(unittest.TestCase):
     def moves(self, branch: str) -> list:
         [entry] = [e for e in json.loads(self.map.read_text())["entries"] if e["branch"] == branch]
         return [(m["from"], m["to"]) for m in entry.get("moves", [])]
+
+    def killed_after_the_link(self) -> None:
+        """SIGKILL the janitor once git points at the copy and PromptGolf has heard nothing."""
+        self.golf("adopt", "HelmCortex", "idle-work", "--worktree", str(self.tree))
+        driver = self.home.parent / "driver.sh"
+        skip = " ".join("--skip " + target for target in OTHER_TARGETS)
+        driver.write_text("#!/usr/bin/env bash\nset -euo pipefail\nDISK_JANITOR_NO_MAIN=1\nsource %s\n"
+                          'git() { command git "$@"; case "$*" in *"worktree repair"*) kill -KILL $$ ;; esac; }\n'
+                          "main --apply %s\n" % (CLEANER, skip))
+        driver.chmod(0o755)
+        done = subprocess.run([str(driver)], env=self.env, text=True, capture_output=True, timeout=300)
+        self.assertEqual(done.returncode, -9, done.stderr)
+        self.assertTrue(self.tree.is_symlink())
+        self.assertEqual(self.moves("seat/idle-work"), [])
+
+    def test_a_killed_move_is_completed_by_the_next_run(self) -> None:
+        before = self.git(self.tree, "--no-optional-locks", "status")
+        self.killed_after_the_link()
+        out = self.janitor()
+        self.assertIn("completed the interrupted move", out)
+        place = self.scratch / "idle-work"
+        self.assertEqual(self.moves("seat/idle-work"), [(str(self.tree), str(place))])
+        self.assertIn("MOVED hole=idle-work DotCortex/seat/idle-work: now at %s" % place, self.doctor())
+        self.assertEqual(list(self.tree.parent.glob("*.janitor-moving-*")), [])
+        self.assertEqual(self.git(self.tree, "--no-optional-locks", "status"), before)
+
+    def test_a_move_promptgolf_refuses_is_put_back(self) -> None:
+        self.killed_after_the_link()
+        self.map.write_text('{"entries": []}')   # the builder is gone: record-move must refuse
+        out = self.janitor()
+        self.assertIn("put the original back", out)
+        self.assertIn("adopt it first", out)
+        self.assertEqual(list(self.tree.parent.glob("*.janitor-moving-*")), [])
+        # the same run then finds it idle, adopts it again and moves it, properly tracked
+        self.assertTrue(self.tree.is_symlink(), out)
+        self.assertEqual(len(self.moves("seat/idle-work")), 1)
 
     def test_swings_hold_builders_move_and_the_way_back(self) -> None:
         # a second builder whose work has landed: clean, on master, still open in PromptGolf

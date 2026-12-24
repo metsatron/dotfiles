@@ -79,13 +79,23 @@ elif args[0] == "record-move":
         refuse(branch + " is not bound to any hole: adopt it first")
     moves = found[0].setdefault("moves", [])
     moves.append({"from": opts["--from"], "to": now, "by": opts["--by"], "why": opts["--reason"], "at": "t"})
-    if now == moves[0]["from"]:
+    listed = git(now, "worktree", "list", "--porcelain")
+    if "locked promptgolf-moved from:" + moves[0]["from"] in listed.splitlines():
         git(now, "worktree", "unlock", now)
-    else:
+    if now != moves[0]["from"]:
         git(now, "worktree", "lock", "--reason", "promptgolf-moved from:" + moves[0]["from"], now)
 else:
     refuse("unknown verb")
+kill_at, _, nth = os.environ.get("FAKE_PG_KILL", "").partition(":")
+calls = [c for c in Path(os.environ["FAKE_PG_LOG"]).read_text().splitlines()
+         if c.startswith("record-move ") and "--help" not in c]
+dies = args[0] == "record-move" and len(calls) == int(nth or 1)
+if dies and kill_at == "before-write":
+    os.kill(int(os.environ["JANITOR_PID"]), 9)
+    sys.exit(1)
 map_path.write_text(json.dumps({"entries": entries}))
+if dies and kill_at == "after-write":
+    os.kill(int(os.environ["JANITOR_PID"]), 9)
 """
 BELOW_THRESHOLD_AVAIL_KB = 10_000_000   # ~9.5 GiB free on / -> below the 15 GiB default
 ABOVE_THRESHOLD_AVAIL_KB = 100_000_000  # ~95 GiB free on / -> above the threshold
@@ -1260,12 +1270,312 @@ class DiskJanitorTests(unittest.TestCase):
                 self.assert_not_moved(wt)
                 self.git(repo, "worktree", "remove", "--force", str(wt))
 
-    def run_with_override(self, override: str) -> subprocess.CompletedProcess[str]:
+    def run_with_override(self, override: str, **extra: str) -> subprocess.CompletedProcess[str]:
         driver = self.root / "driver.sh"
         driver.write_text("#!/usr/bin/env bash\nset -euo pipefail\nDISK_JANITOR_NO_MAIN=1\nsource %s\n%s\n"
                           "main %s\n" % (CLEANER, override, " ".join(self.WORKTREES_ONLY)))
         driver.chmod(0o755)
-        return subprocess.run([str(driver)], env=self.env(), text=True, capture_output=True)
+        return subprocess.run([str(driver)], env=dict(self.env(), **extra), text=True, capture_output=True)
+
+    # --- killed outright at every step of a switch (Hermes, R-0422) -----------
+
+    def killed(self, override: str = "", **extra: str) -> tuple[Path, Path, str]:
+        """A tree whose move is cut off with SIGKILL where the override (or the stand-in) says."""
+        repo = self.make_repo()
+        wt = self.work_tree(repo)
+        before = self.status_of(wt)
+        result = self.run_with_override("export JANITOR_PID=$$\n" + override, **extra)
+        self.assertEqual(result.returncode, -9, "the run was not killed: " + result.stderr)
+        return repo, wt, before
+
+    def set_aside(self, wt: Path) -> list[Path]:
+        return sorted(wt.parent.glob(wt.name + ".janitor-moving-*"))
+
+    def moved_to(self) -> list[tuple[str, str]]:
+        return [(m["from"], m["to"]) for m in self.entry("work").get("moves", [])]
+
+    def assert_settled(self, repo: Path, wt: Path, before: str, out: str) -> None:
+        """At its old place, or moved and tracked; and every other copy is named."""
+        listed = self.git(repo, "worktree", "list", "--porcelain").splitlines()
+        moves = self.moved_to()
+        live = None
+        if wt.is_symlink():
+            live = Path(os.path.realpath(wt))
+            self.assertIn("worktree %s" % live, listed, out)
+            self.assertEqual(moves[-1], (str(wt), str(live)), out)
+            self.assertIn("locked promptgolf-moved from:%s" % wt, listed, out)
+            rows = (self.offload / "MANIFEST.md").read_text().splitlines()
+            self.assertTrue([r for r in rows if "| B:work |" in r and "`%s`" % live in r], out)
+        else:
+            self.assertTrue(wt.is_dir(), out)
+            self.assertIn("worktree %s" % wt, listed, out)
+            self.assertTrue(not moves or moves[-1][1] == str(wt), "%s\n%s" % (moves, out))
+            self.assertFalse([l for l in listed if l.startswith("locked promptgolf-moved")], out)
+        self.assertEqual(self.status_of(wt), before, out)
+        for copy in self.offload_wt.iterdir():
+            if copy != live:
+                self.assertIn(str(copy), out, "a copy on scratch nobody is told about")
+        for aside in self.set_aside(wt):
+            self.assertIn(str(aside), out, "a copy set aside nobody is told about")
+
+    def next_run(self) -> str:
+        result = self.run_cleaner(*self.WORKTREES_ONLY)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout + result.stderr
+
+    # where the run dies: name -> (bash override, extra environment)
+    DIE = "kill -KILL $$"
+    THEN = 'eval "real_$(declare -f %s)"\n%s() { real_%s "$@"; %s; }'
+    ON_LINK = 'eval "real_$(declare -f tree_status)"\ntree_status() { %s }'
+    ROLLBACK = {"FAKE_PG_FAIL": "record-move"}
+    KILL_POINTS = {
+        "set_aside": ("arrival() { kill -KILL $$; }", {}),
+        "second_look_done": ("absolute_git_pointers() { kill -KILL $$; }", {}),
+        "copy_made_ready": (THEN % ("absolute_git_pointers", "absolute_git_pointers", "absolute_git_pointers", DIE), {}),
+        "link_made": (ON_LINK % 'if [ -L "$1" ]; then kill -KILL $$; fi; real_tree_status "$1";', {}),
+        "status_matched": (ON_LINK % 'real_tree_status "$1"; if [ -L "$1" ]; then kill -KILL $$; fi;', {}),
+        "git_repaired": ('git() { command git "$@"; case "$*" in *"worktree repair"*) kill -KILL $$ ;; esac; }', {}),
+        "locked_not_recorded": ("", {"FAKE_PG_KILL": "before-write"}),
+        "recorded_not_read_back": ("", {"FAKE_PG_KILL": "after-write"}),
+        "read_back": ('eval "real_$(declare -f load_builders)"\nload_builders() { real_load_builders; '
+                      'if [ -n "$SWITCH_DST" ] && [ "${#MOVED_HOME[@]}" -gt 0 ]; then kill -KILL $$; fi; }', {}),
+        "manifest_row_written": ("log_action() { kill -KILL $$; }", {}),
+        "removing_the_original": ('remove_tree() { case "$1" in *.janitor-moving-*) rm -f -- "$1/a.txt"; '
+                                  'kill -KILL $$ ;; esac; rm -rf -- "$1"; }', {}),
+        # and while a refused record is being undone
+        "undo_link_removed": ('mv() { case "$3" in *.janitor-moving-*) kill -KILL $$ ;; esac; command mv "$@"; }', ROLLBACK),
+        "undo_original_back": ('mv() { command mv "$@"; case "$3" in *.janitor-moving-*) kill -KILL $$ ;; esac; }', ROLLBACK),
+        "undo_git_repaired": ('git() { command git "$@"; case "$*" in *"worktree repair -- $WORK") kill -KILL $$ ;; esac; }', ROLLBACK),
+    }
+
+    def check_kill(self, point: str) -> None:
+        override, extra = self.KILL_POINTS[point]
+        wt_path = self.home / "worktrees" / "work"
+        repo, wt, before = self.killed("WORK=%s\n%s" % (wt_path, override), **extra)
+        self.assert_settled(repo, wt, before, self.next_run())
+
+    def test_a_kill_between_link_and_record_is_named_before_the_link(self) -> None:
+        repo, wt, before = self.killed(self.KILL_POINTS["link_made"][0])
+        (aside,) = self.set_aside(wt)
+        dst = self.offload_wt / "work"
+        self.assertTrue(wt.is_symlink() and self.moved_to() == [])
+        state = self.status_of(wt)
+        out = self.run_cleaner("--report").stdout
+        (line,) = [l for l in out.splitlines() if l.startswith("interrupted")]
+        self.assertIn(str(aside), line)
+        self.assertLess(line.index(str(aside)), line.index(str(dst)), "the set-aside copy comes first")
+        self.assertIn("PromptGolf has no record", line)
+        self.assertEqual((wt.is_symlink(), self.set_aside(wt), self.status_of(wt)), (True, [aside], state),
+                         "a dry run changes nothing")
+
+    def test_a_clean_unrecorded_move_is_completed_and_the_record_read_back_first(self) -> None:
+        repo, wt, before = self.killed(self.KILL_POINTS["git_repaired"][0])
+        seen = self.root / "at-removal"
+        result = self.run_with_override(
+            'eval "real_$(declare -f remove_tree)"\n'
+            'remove_tree() { case "$1" in *.janitor-moving-*) cp "$BUILDER_MAP" %s ;; esac; real_remove_tree "$1"; }' % seen)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("completed", result.stderr)
+        [recorded] = [e for e in json.loads(seen.read_text())["entries"] if e["branch"] == "b/work"]
+        self.assertEqual(recorded["moves"][-1]["to"], str(self.offload_wt / "work"))
+        self.assertEqual(self.set_aside(wt), [])
+        self.assert_settled(repo, wt, before, result.stderr)
+
+    def test_a_record_that_will_not_take_puts_the_original_back(self) -> None:
+        for fault in ("record-move", "record-silently"):
+            with self.subTest(fault=fault):
+                shutil.rmtree(self.home / "repo", ignore_errors=True)
+                for folder in (self.home / "worktrees", self.offload_wt):
+                    shutil.rmtree(folder, ignore_errors=True)
+                    folder.mkdir()
+                (self.offload / "MANIFEST.md").unlink(missing_ok=True)
+                self.write_builders()
+                repo, wt, before = self.killed(self.KILL_POINTS["link_made"][0])
+                (aside,) = self.set_aside(wt)
+                inode = aside.stat().st_ino
+                # record nothing, and keep the run from moving the tree again afterwards
+                result = self.run_with_override("move_worktree() { MOVE_WHY=held-for-the-test; return 1; }",
+                                                FAKE_PG_FAIL=fault)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse(wt.is_symlink(), result.stderr)
+                self.assertEqual(wt.stat().st_ino, inode, "the original itself is back, not a copy of it")
+                self.assert_settled(repo, wt, before, result.stderr)
+
+    def test_copies_that_differ_are_left_alone_and_both_named(self) -> None:
+        for where in ("copy", "original"):
+            with self.subTest(changed=where):
+                shutil.rmtree(self.home / "repo", ignore_errors=True)
+                for folder in (self.home / "worktrees", self.offload_wt):
+                    shutil.rmtree(folder, ignore_errors=True)
+                    folder.mkdir()
+                (self.offload / "MANIFEST.md").unlink(missing_ok=True)
+                self.write_builders()
+                repo, wt, before = self.killed(self.KILL_POINTS["link_made"][0])
+                (aside,) = self.set_aside(wt)
+                changed = (wt if where == "copy" else aside) / "ignored/late-note"
+                changed.write_text("written after the kill")
+                result = self.run_cleaner(*self.WORKTREES_ONLY)
+                self.assertEqual(result.returncode, 1, "it needs a person, and the run says so")
+                out = result.stderr
+                (line,) = [l for l in out.splitlines() if "nothing changed" in l]
+                for part in (str(wt), str(aside), str(self.offload_wt / "work"), "differ"):
+                    self.assertIn(part, line)
+                self.assertTrue(wt.is_symlink() and aside.is_dir() and changed.is_file(), out)
+                self.assertEqual(self.moved_to(), [])
+
+    def test_a_copy_being_made_by_a_live_run_is_left_alone(self) -> None:
+        repo, wt, before = self.killed(self.KILL_POINTS["set_aside"][0])
+        (aside,) = self.set_aside(wt)
+        live = subprocess.Popen(["bash", "-c", "exec -a disk-janitor sleep 60"])
+        try:
+            time.sleep(0.2)
+            renamed = aside.with_name("work.janitor-moving-%d" % live.pid)
+            aside.rename(renamed)
+            out = self.next_run()
+        finally:
+            live.kill()
+            live.wait()
+        self.assertTrue(renamed.is_dir() and not wt.exists(), out)
+        self.assertIn("another run", out)
+
+    def test_an_original_holding_something_the_live_tree_lacks_is_kept(self) -> None:
+        repo, wt, before = self.killed(self.KILL_POINTS["recorded_not_read_back"][0],
+                                       **self.KILL_POINTS["recorded_not_read_back"][1])
+        (aside,) = self.set_aside(wt)
+        (aside / "ignored/written-through-an-old-handle").write_text("only here")
+        out = self.next_run()
+        self.assertIn("holds something the live tree at %s does not: kept" % (self.offload_wt / "work"), out)
+        self.assertTrue((aside / "ignored/written-through-an-old-handle").is_file())
+        self.assert_settled(repo, wt, before, out)
+
+    def test_a_copy_holding_more_than_its_original_is_not_offered_for_removal(self) -> None:
+        repo = self.make_repo()
+        wt = self.work_tree(repo)
+        dst = self.offload_wt / "work"
+        shutil.copytree(wt, dst, symlinks=True)
+        (dst / "only-in-the-copy").write_text("x")
+        (self.offload / "MANIFEST.md").write_text(
+            "| 2026-01-01 | PENDING:B:work | `%s` | `%s` | 1 | - | copy started t by pid 999999999, not verified |\n"
+            % (wt, dst))
+        out = self.run_cleaner("--report").stdout
+        (line,) = [l for l in out.splitlines() if str(dst) in l and "half copy" in l]
+        self.assertIn("compare them before removing it", line)
+        self.assertNotIn("rm -rf", out)
+
+    def test_an_original_with_a_process_inside_is_not_removed(self) -> None:
+        repo, wt, before = self.killed(self.KILL_POINTS["git_repaired"][0])
+        (aside,) = self.set_aside(wt)
+        proc = subprocess.Popen(["sleep", "60"], cwd=aside)
+        try:
+            out = self.next_run()
+        finally:
+            proc.kill()
+            proc.wait()
+        self.assertTrue(aside.is_dir(), out)
+        self.assertTrue([l for l in out.splitlines() if str(aside) in l and "a process is inside" in l], out)
+        self.assert_settled(repo, wt, before, out)
+
+    def test_a_copy_still_being_made_is_never_offered_for_removal(self) -> None:
+        repo = self.make_repo()
+        wt = self.work_tree(repo)
+        dst = self.offload_wt / "work"
+        dst.mkdir()
+        live = subprocess.Popen(["bash", "-c", "exec -a disk-janitor sleep 60"])
+        try:
+            time.sleep(0.2)
+            (self.offload / "MANIFEST.md").write_text(
+                "| 2026-01-01 | PENDING:B:work | `%s` | `%s` | 1 | - | copy started t by pid %d, not verified |\n"
+                % (wt, dst, live.pid))
+            out = self.run_cleaner("--report").stdout
+        finally:
+            live.kill()
+            live.wait()
+        (line,) = [l for l in out.splitlines() if str(dst) in l and "pid %d" % live.pid in l]
+        self.assertIn("being copied", line)
+        self.assertNotIn("rm -rf", out)
+        self.assertIn("rm -rf -- %s" % dst, self.run_cleaner("--report").stdout, "once that run is gone")
+
+    def test_a_copy_kept_for_comparison_is_named_by_every_later_run(self) -> None:
+        repo = self.make_repo()
+        wt = self.work_tree(repo)
+        self.run_with_override(
+            'tree_status() { if [ -L "$1" ]; then echo late > "$1/written-through.txt"; echo different; else echo same; fi; }')
+        dst = self.offload_wt / "work"
+        self.write_builders()   # nothing moves it again in the report
+        for _ in range(2):
+            out = self.run_cleaner("--report").stdout
+            self.assertTrue([l for l in out.splitlines() if str(dst) in l and "kept for comparison" in l], out)
+        shutil.rmtree(dst)
+        self.assertNotIn("kept for comparison", self.run_cleaner("--report").stdout)
+
+    def test_killed_again_while_settling_is_settled_by_the_run_after(self) -> None:
+        for point, extra in (("record", {"FAKE_PG_KILL": "after-write"}), ("removing", {})):
+            with self.subTest(killed_while=point):
+                shutil.rmtree(self.home / "repo", ignore_errors=True)
+                for folder in (self.home / "worktrees", self.offload_wt):
+                    shutil.rmtree(folder, ignore_errors=True)
+                    folder.mkdir()
+                (self.offload / "MANIFEST.md").unlink(missing_ok=True)
+                self.golf_log.unlink(missing_ok=True)
+                self.write_builders()
+                repo, wt, before = self.killed(self.KILL_POINTS["git_repaired"][0])
+                override = "export JANITOR_PID=$$"
+                if point == "removing":
+                    override += "\n" + self.KILL_POINTS["removing_the_original"][0]
+                again = self.run_with_override(override, **extra)
+                self.assertEqual(again.returncode, -9, again.stderr)
+                self.assert_settled(repo, wt, before, self.next_run())
+
+    def test_a_lock_left_by_a_killed_record_goes_when_the_original_goes_back(self) -> None:
+        repo, wt, before = self.killed(self.KILL_POINTS["locked_not_recorded"][0],
+                                       **self.KILL_POINTS["locked_not_recorded"][1])
+        self.assertIn("locked promptgolf-moved", self.git(repo, "worktree", "list", "--porcelain"))
+        result = self.run_with_override("move_worktree() { MOVE_WHY=held-for-the-test; return 1; }",
+                                        FAKE_PG_FAIL="record-move")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(wt.is_symlink(), result.stderr)
+        self.assert_settled(repo, wt, before, result.stderr)   # includes: no lock left
+
+    def test_a_live_runs_own_undo_is_left_to_it(self) -> None:
+        # the live run has the original back and has not yet taken its record back
+        repo = self.make_repo()
+        wt = self.work_tree(repo)
+        dst = self.offload_wt / "work"
+        shutil.copytree(wt, dst, symlinks=True)
+        data = json.loads(self.builder_map.read_text())
+        data["entries"][0]["moves"] = [{"from": str(wt), "to": str(dst), "by": "t", "why": "t", "at": "t"}]
+        self.builder_map.write_text(json.dumps(data))
+        hold = "move_worktree() { MOVE_WHY=held-for-the-test; return 1; }"
+        live = subprocess.Popen(["bash", "-c", "exec -a disk-janitor sleep 60"])
+        try:
+            time.sleep(0.2)
+            (self.offload / "MANIFEST.md").write_text(
+                "| 2026-01-01 | PENDING:B:work | `%s` | `%s` | 1 | - | copy started t by pid %d, not verified |\n"
+                % (wt, dst, live.pid))
+            self.run_with_override(hold)
+            self.assertEqual(len(self.moved_to()), 1, "the record is the live run's to change")
+        finally:
+            live.kill()
+            live.wait()
+        result = self.run_with_override(hold)
+        self.assertEqual(self.moved_to()[-1], (str(dst), str(wt)), result.stderr)
+
+    def test_a_tree_set_aside_goes_home_while_the_scratch_drive_is_away(self) -> None:
+        # a power cut can leave the drive, and the manifest on it, unmounted at the next boot
+        repo, wt, before = self.killed(self.KILL_POINTS["set_aside"][0])
+        env = dict(self.env(), DISK_JANITOR_OFFLOAD_ROOT=str(self.root / "unplugged"),
+                   DISK_JANITOR_WORKTREE_OFFLOAD_ROOT=str(self.root / "unplugged-trees"))
+        result = subprocess.run([str(CLEANER), *self.WORKTREES_ONLY], env=env, text=True, capture_output=True)
+        self.assertTrue(wt.is_dir() and not wt.is_symlink(), result.stderr)
+        self.assertEqual(self.set_aside(wt), [])
+        self.assertEqual(self.status_of(wt), before)
+
+    def test_the_hourly_run_above_the_threshold_settles_it_too(self) -> None:
+        repo, wt, before = self.killed(self.KILL_POINTS["set_aside"][0])
+        result = self.run_cleaner("--apply", avail_kb=ABOVE_THRESHOLD_AVAIL_KB)
+        self.assertIn("nothing to do", result.stdout)
+        self.assertTrue(wt.is_dir() and not wt.is_symlink(), result.stderr)
+        self.assert_settled(repo, wt, before, result.stderr)
 
     def test_after_one_move_the_next_tree_is_still_checked_and_no_scratch_file_is_left(self) -> None:
         # the second look once ran in a subshell and deleted the list the run was still using
@@ -1777,6 +2087,11 @@ class DiskJanitorTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("refusing", result.stderr)
         self.assertFalse(target.exists())
+
+
+for _point in DiskJanitorTests.KILL_POINTS:
+    setattr(DiskJanitorTests, "test_killed_at_%s_then_a_normal_run" % _point,
+            lambda self, point=_point: self.check_kill(point))
 
 
 if __name__ == "__main__":
