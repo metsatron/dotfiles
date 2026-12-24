@@ -326,7 +326,8 @@ class DiskJanitorTests(unittest.TestCase):
         for path in self.all_fixture_paths(made):
             self.assertTrue(path.exists(), str(path))
         self.assertFalse(self.npm_log.exists())
-        self.assertFalse((self.home / ".local").exists())
+        left = [p for p in (self.home / ".local").rglob("*") if not p.is_dir()]
+        self.assertEqual([(p.name, p.stat().st_size) for p in left], [("apply.lock", 0)], "only the empty run lock")
 
     def test_an_old_dir_with_a_fresh_file_inside_is_kept(self) -> None:
         # Fable's review: ~/.cache/borg's top mtime was a month old while its chunk cache was fresh.
@@ -1507,6 +1508,34 @@ class DiskJanitorTests(unittest.TestCase):
             self.assertTrue([l for l in out.splitlines() if str(dst) in l and "kept for comparison" in l], out)
         shutil.rmtree(dst)
         self.assertNotIn("kept for comparison", self.run_cleaner("--report").stdout)
+
+    def test_two_runs_never_settle_the_same_move_together(self) -> None:
+        repo, wt, before = self.killed(self.KILL_POINTS["git_repaired"][0])
+        aside, inside, go = self.set_aside(wt), self.root / "inside", self.root / "go"
+        first = self.root / "first.sh"
+        first.write_text(
+            "#!/usr/bin/env bash\nset -euo pipefail\nDISK_JANITOR_NO_MAIN=1\nsource %s\n"
+            'eval "real_$(declare -f recover_interrupted_moves)"\n'
+            "recover_interrupted_moves() { touch %s; while [ ! -e %s ]; do sleep 0.05; done; real_recover_interrupted_moves; }\n"
+            "main %s\n" % (CLEANER, inside, go, " ".join(self.WORKTREES_ONLY)))
+        first.chmod(0o755)
+        run = subprocess.Popen([str(first)], env=self.env(), text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            deadline = time.time() + 30
+            while not inside.exists() and time.time() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(inside.exists(), "the first run never reached the settling")
+            second = self.run_cleaner(*self.WORKTREES_ONLY)
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertIn("another --apply run", second.stdout)
+            self.assertEqual((self.set_aside(wt), self.moved_to()), (aside, []), "the second run touched the move")
+        finally:
+            go.touch()
+            out, err = run.communicate(timeout=90)
+        self.assertEqual(run.returncode, 0, err)
+        self.assert_settled(repo, wt, before, out + err)
+        self.assertEqual(len(self.moved_to()), 1)
+        self.assertNotIn("another --apply run", self.next_run(), "the lock ends with its run")
 
     def test_killed_again_while_settling_is_settled_by_the_run_after(self) -> None:
         for point, extra in (("record", {"FAKE_PG_KILL": "after-write"}), ("removing", {})):
