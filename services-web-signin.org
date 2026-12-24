@@ -79,6 +79,24 @@ in the Centre's windows, also in the native ones, because the Centre and the app
 are the same site; WebKit and Chromium tests in HelmCortex prove it. One effect:
 following a link from another site to an app shows the sign-in page once more.
 
+** The page (R-0431)
+
+One page for every app: its icon and name, one field, one button, one line that says
+what is wrong, and a link to the Caddy Keyring. It has no script and loads nothing
+from another address; a Content-Security-Policy tells the browser so.
+
+- It wears the theme chosen in Caddy, read anew for every page. The service asks the
+  Centre, on this machine and like any visitor, for =/settings/settings.json=, for
+  the theme's published =resolved-theme.json= (for BeOS, Caddy's own style sheet,
+  light or dark) and for the app's icon.
+- The theme is the one of the desktop of the machine the apps run on: =kikin= for
+  =kikin-kushi=. The service cannot see which desktop a window stands on.
+- Only colours, a size and a font name that match a strict pattern get into the page.
+  If one value does not, or the Centre has not answered after a second and a half,
+  the page is plain. Signing in never depends on it.
+- A theme made of pictures gives its colours, not its pictures.
+- "Not reachable" means that the app's own program does not answer.
+
 ** What this does not protect against
 
 It protects against the network, not against programs of his own account. Such a
@@ -184,10 +202,12 @@ change made with passwd counts at once. In Caddy Keyring, a page of the Centre's
 can get a password of its own, kept here as a bcrypt hash. Passwords arrive in a request body only. They are never logged,
 echoed, or put on a command line or into the environment.
 """
+import base64
 import bcrypt
 import collections
 import contextlib
 import html
+import http.client
 import ipaddress
 import json
 import os
@@ -197,6 +217,7 @@ import resource
 import secrets
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -737,45 +758,168 @@ def settings_change(listed, client, wanted):
 
 # --- HTTP --------------------------------------------------------------------------------------------
 
-PAGE = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+# How the page looks: Caddy's own look, from files the Centre shows to everybody. This service asks for them like
+# a visitor, at the Centre's address but always on this machine, and tells nobody who is signing in.
+LOOK_SECONDS = 1.5
+COLOUR = re.compile(r'#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})')
+FONT = re.compile(r'[A-Za-z][A-Za-z0-9 -]{0,39}')
+THEME = re.compile(r'[a-z0-9][a-z0-9.-]{0,127}')
+PNG = b'\x89PNG\r\n\x1a\n'
+# The Centre's own names for the colours. Where the Centre may style a page, as in MailCortex's window, its live ones win.
+COLOURS = {'panel': ('surface', 'panel'), 'control': ('action', 'background'), 'document': ('surface', 'input'),
+           'text': ('text', 'primary'), 'muted': ('text', 'secondary'), 'shine': ('border', 'highlight'),
+           'shadow': ('border', 'shadow'), 'outline': ('border', 'strong')}
+CADDY_FONTS = '"Swiss721","Swis721 BT","Swiss 721",Helvetica,sans-serif'
+PLAIN = {'panel': '#d8d8d8', 'control': '#e8e8e8', 'document': '#ffffff', 'text': '#000000', 'muted': '#505050',
+         'shine': '#ffffff', 'shadow': '#606060', 'outline': '#000000', 'scheme': 'light', 'font': 'sans-serif', 'size': 12}
+
+
+def brightness(colour):
+    digits = colour[1:] if len(colour) == 7 else ''.join(digit * 2 for digit in colour[1:])
+    return sum(share * (int(digits[at:at + 2], 16) / 255) ** 2.2 for at, share in ((0, 0.2126), (2, 0.7152), (4, 0.0722)))
+
+
+def checked(look):
+    """This look, if every single value has the one form that is allowed in the page."""
+    size = look['size']
+    if (not all(isinstance(look[name], str) and COLOUR.fullmatch(look[name]) for name in COLOURS)
+            or look['scheme'] not in ('light', 'dark') or not isinstance(look['font'], str) or not FONT.fullmatch(look['font'])
+            or type(size) not in (int, float) or not 8 <= size <= 24):
+        raise ValueError('a value has an unknown form')
+    dark, bright = sorted((brightness(look['text']), brightness(look['control'])))
+    # In a few themes the text cannot be read on the button's colour. There the button takes that of the window.
+    return {**look, 'size': round(size), 'control': look['control'] if (bright + 0.05) / (dark + 0.05) >= 3 else look['panel']}
+
+
+def chosen_look(read, host):
+    """The theme chosen for the desktop of the machine the apps run on. `read` gets one file of the Centre."""
+    settings = json.loads(read('/settings/settings.json'))
+    chosen, label = settings.get('desktop_themes', {}), host.split('.')[0]
+    theme = (chosen.get(label) or chosen.get(label.split('-')[0]) or {'theme': 'beos-r5'})['theme']
+    if not THEME.fullmatch(theme):
+        raise ValueError('the theme has no proper name')
+    if theme == 'beos-r5':  # Caddy's own look has no theme file, but two style sheets, light and dark
+        scheme = 'dark' if settings.get('theme') == 'dark' else 'light'
+        sheet = read('/theme/beos-dark.css' if scheme == 'dark' else '/theme/beos.css').decode('utf-8')
+        found = dict(reversed(re.findall(r'(?m)^\s*--be-([a-z]+):\s*([^;\s]+);', sheet)))
+        return checked({**PLAIN, **{name: found[name] for name in COLOURS}, 'scheme': scheme})
+    theme = json.loads(read(f'/themes/{theme}/resolved-theme.json'))
+    tokens = theme['tokens']
+    return checked({**{name: tokens[group][key] for name, (group, key) in COLOURS.items()}, 'scheme': theme['scheme'],
+                    'font': tokens['metrics']['fontFamily'], 'size': tokens['metrics']['fontSizePx']})
+
+
+def fetch_look(centre, app, found):
+    """Put the app's icon and Caddy's look into `found`, as far as the Centre has them."""
+    address = urlsplit(centre)
+    connection = http.client.HTTPSConnection(address.hostname, address.port or 443, timeout=LOOK_SECONDS)
+    connection.auto_open = 0  # it would look the name up and leave this machine
+
+    def read(path, most=262144):
+        connection.request('GET', path)
+        with connection.getresponse() as response:
+            body = response.read(most + 1)
+            if response.status != 200 or len(body) > most:
+                connection.close()
+                raise ValueError('%s: answer %d, %d bytes' % (path, response.status, len(body)))
+            return body
+
+    def connect():
+        connection.sock = ssl.create_default_context().wrap_socket(
+            socket.create_connection(('127.0.0.1', connection.port), timeout=LOOK_SECONDS), server_hostname=address.hostname)
+
+    for name, work in (('look', lambda: chosen_look(read, address.hostname)), ('icon', lambda: read(f'/dock/icons/{app}.png', 32768))):
+        try:
+            if connection.sock is None:
+                connect()
+            found[name] = work()
+        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
+            connection.close()
+            sys.stderr.write("caddy-terminal-authd: the page has no %s from the Centre: %s\n" % (name, type(error).__name__))
+    connection.close()
+
+
+def look_of(listed, app):
+    """Caddy's look and the app's icon. Whatever is not here in time is left out: signing in never waits for it."""
+    found = {}
+    if app and listed['centre']:
+        worker = threading.Thread(target=fetch_look, args=(listed['centre'], app, found), daemon=True)
+        worker.start()
+        worker.join(LOOK_SECONDS)
+    look, icon = found.get('look', PLAIN), found.get('icon', b'')
+    return look, icon if icon.startswith(PNG) else b''
+
+
+# No script, and nothing from another address; the browser is told so as well. The front door adds who may frame it.
+PAGE_RULES = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'self'; base-uri 'none'"
+PAGE = """<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{name} — Sign In</title>
 <style>
-body{margin:0;min-height:100vh;display:grid;place-items:center;background:#161616;font:14px/1.4 "DejaVu Sans",sans-serif}
-main{background:#f0c878;border:1px solid #101010;border-top:2px solid #fffdf4;border-radius:8px 8px 0 0;padding:18px 22px;width:min(300px,86vw);box-sizing:border-box;color:#161616}
-h1{margin:0 0 12px;font-size:15px}
-label{display:block;margin-bottom:6px}
-input{width:100%;box-sizing:border-box;border:1px solid #101010;background:#fffdf4;padding:6px 8px;font:inherit;border-radius:3px}
-@media (pointer:coarse){input{font-size:16px}}
-button{margin-top:10px;width:100%;border:1px solid #101010;background:#fffdf4;padding:6px 10px;font:inherit;border-radius:3px;cursor:pointer}
-p{margin:10px 0 0;color:#8a2b0e;font-size:13px}
+:root{{look}}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;min-height:100dvh;padding:12px;display:grid;place-items:center;background:var(--be-panel);color:var(--be-text);font:var(--size)/1.45 var(--font)}
+main{width:100%;max-width:360px;padding:16px 18px;overflow-wrap:anywhere}
+main,button{border:2px solid;border-color:var(--be-shine) var(--be-outline) var(--be-outline) var(--be-shine);box-shadow:inset 1px 1px 0 var(--be-panel),inset -1px -1px 0 var(--be-shadow)}
+header{display:flex;align-items:center;gap:10px;margin-bottom:12px}
+img{width:32px;height:32px;flex:none;image-rendering:pixelated}
+h1{margin:0;font-size:1.25em}
+label{display:block;margin-bottom:5px}
+input,button{display:block;width:100%;min-height:30px;margin:0;border-radius:0;font:inherit;color:var(--be-text)}
+input{padding:4px 7px;background:var(--be-document);border:2px solid;border-color:var(--be-shadow) var(--be-shine) var(--be-shine) var(--be-shadow);box-shadow:inset 1px 1px 0 var(--be-outline)}
+button{margin-top:10px;padding:4px 10px;background:var(--be-control);cursor:pointer}
+button:active{border-color:var(--be-outline) var(--be-shine) var(--be-shine) var(--be-outline);box-shadow:inset 1px 1px 0 var(--be-shadow)}
+input:focus-visible,a:focus-visible{outline:2px solid var(--be-text);outline-offset:1px}
+button:focus-visible{outline:1px dotted var(--be-text);outline-offset:-5px}
+p{margin:12px 0 0}
+[role=status]{color:var(--be-muted)}
+[role=alert]{padding:7px 9px;background:var(--be-document);border:1px solid var(--be-shadow);border-left:5px solid #c62828;font-weight:700}
+a{color:inherit;text-underline-offset:3px}
+@media (pointer:coarse){input,button{min-height:44px}input{font-size:16px}a{display:inline-block;padding:10px 0}p:last-child{margin-top:4px}}
 </style>
-<main><h1>{name}</h1>
-<form method="post" action="/login">
+<main><header>{icon}<h1>{name}</h1></header>
+<form method="post" action="login">
 <label for="password">{which}</label>
-<input id="password" type="password" name="password" autocomplete="current-password" autofocus required>
+<input id="password" type="password" name="password" autocomplete="current-password" autofocus required{described}>
 <button type="submit">Open {name}</button>
-</form>{msg}</main>"""
+</form>{line}{keyring}</main></html>"""
 
-MESSAGES = {
+TROUBLES = {
     'error': 'Wrong password.',
+    'locked': 'Too many wrong passwords. Try again later. Your desktop login still works.',
     'unavailable': 'The password could not be checked just now. Try again.',
+}
+NOTES = {
     'auth': 'Sign in to continue.',
     'expired': 'Session expired — sign in again.',
     'loggedout': 'Signed out.',
 }
 
 
-def login_page(listed, ident, message=''):
+def login_page(listed, ident, trouble='', note=''):
     app, _ = door(listed, ident)
-    name = listed['apps'].get(app, {}).get('name', 'Terminal')
+    entry = listed['apps'].get(app, {})
+    name, program = entry.get('name', 'Terminal'), entry.get('program')
     try:
         own = bool(read_store().get(app, {}).get('hash'))
     except StoreError:
-        own, message = False, 'Nobody can sign in: Caddy\'s file with the own passwords is damaged.'
+        own, trouble = False, 'Nobody can sign in: Caddy\'s file with the own passwords is damaged.'
+    if program and not trouble and not program_alive(program):
+        trouble = f'{name} is not reachable just now. Its program does not answer.'
+    look, icon = look_of(listed, app)
     which = f'{name}’s own password, set in Caddy Keyring' if own else ' '.join(f"Your {listed['account']} user password".split())
-    fields = {'name': name, 'which': which}
-    page = PAGE.replace('{msg}', f'<p role="alert">{html.escape(message)}</p>' if message else '')
-    return re.sub(r'\{(name|which)\}', lambda found: html.escape(fields[found[1]]), page).encode('utf-8')
+    fonts = [f'"{look["font"]}"'] if look['font'] not in ('sans-serif', 'serif', 'monospace') else []
+    line = trouble or note
+    fields = {
+        'name': html.escape(name), 'which': html.escape(which),
+        'look': ''.join(f'--be-{colour}:{look[colour]};' for colour in COLOURS)
+                + f"--size:{look['size']}px;--font:{','.join([*fonts, CADDY_FONTS])};color-scheme:{look['scheme']}",
+        'icon': f'<img src="data:image/png;base64,{base64.b64encode(icon).decode("ascii")}" alt="">' if icon else '',
+        'described': ' aria-describedby="line"' if line else '',
+        'line': f'<p id="line" role="{"alert" if trouble else "status"}">{html.escape(line)}</p>' if line else '',
+        # An ordinary link: it opens in the app's own window, in a tab and on the phone alike, and Back returns here.
+        'keyring': f'<p><a href="{listed["centre"]}/apps/settings/keyring.html">Open Caddy Keyring</a></p>' if listed['centre'] else '',
+    }
+    return re.sub('{(%s)}' % '|'.join(fields), lambda found: fields[found[1]], PAGE).encode('utf-8')
 
 
 def program_alive(program):
@@ -844,12 +988,12 @@ class Handler(BaseHTTPRequestHandler):
         """Which app's door this is. The gate sets the header itself, over anything a caller sends."""
         return self.headers.get('X-Caddy-App')
 
-    def _login_page(self, status, listed, message='', headers=()):
+    def _login_page(self, status, listed, trouble='', note='', headers=()):
         # The Centre frames its apps with referrerPolicy 'no-referrer'. WebKit hands that policy
         # on to the framed page, whose form then sends "Origin: null". State our own policy so
         # that the browser names this page's true address.
-        self._respond(status, login_page(listed, self._app(), message),
-                      headers=[('Referrer-Policy', 'same-origin'), *headers])
+        self._respond(status, login_page(listed, self._app(), trouble, note),
+                      headers=[('Referrer-Policy', 'same-origin'), ('Content-Security-Policy', PAGE_RULES), *headers])
 
     def do_GET(self):  # noqa: N802 — stdlib naming
         self._serve()
@@ -871,7 +1015,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._respond(503, b'down\n', 'text/plain; charset=utf-8')
         elif path == '/login':
             query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
-            self._login_page(200, listed, next((MESSAGES[name] for name in query if name in MESSAGES), ''))
+            self._login_page(200, listed, *(next((lines[name] for name in query if name in lines), '') for lines in (TROUBLES, NOTES)))
         elif path == '/logout':
             self._redirect('/login?loggedout', [('Set-Cookie', end_session(cookies, app))] if app else [])
         elif path == '/check':
@@ -931,7 +1075,7 @@ class Handler(BaseHTTPRequestHandler):
         if wait:
             # Throttled: even a correct password is refused during lockout.
             self._login_page(429, listed, f'Too many wrong passwords. Try again in {minutes(wait)}. Your desktop login still works.',
-                             [('Retry-After', str(wait))])
+                             headers=[('Retry-After', str(wait))])
             return
         begun = time.monotonic()
         try:
