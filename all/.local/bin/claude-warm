@@ -862,10 +862,20 @@ LIFECYCLE_WAIT_SECONDS = env_int(
     "CLAUDE_IDLE_LIFECYCLE_WAIT_SECONDS", 180, 1
 )
 # A live seat that stays at status "starting" this long pages the operator
-# once (seat-stuck-starting): wakes are refused the whole time.
+# once (seat-stuck-starting): wakes are refused the whole time.  Nine minutes,
+# so that he has it within ten.
 STARTING_STALL_SECONDS = env_int(
-    "CLAUDE_IDLE_STARTING_STALL_SECONDS", 600, 60
+    "CLAUDE_IDLE_STARTING_STALL_SECONDS", 540, 60
 )
+# After a usage limit resets, Claude's own automatic continue (if it was left
+# on) gets this long before the supervisor speaks; if the seat cannot be told
+# for USAGE_LIMIT_RESUME_ALERT_SECONDS more, the operator is.
+USAGE_LIMIT_RESUME_GRACE_SECONDS = env_int(
+    "CLAUDE_IDLE_USAGE_RESUME_GRACE_SECONDS", 90, 0
+)
+USAGE_LIMIT_RESUME_ALERT_SECONDS = 600
+USAGE_LIMIT_RESUME_TEXT = ("The usage limit has reset. Continue the work it interrupted, "
+                           "then read any new mail.")
 CHANNEL_RECOVERY_COOLDOWN_SECONDS = env_int(
     "CLAUDE_IDLE_CHANNEL_RECOVERY_COOLDOWN_SECONDS", 3, 0
 )
@@ -923,6 +933,7 @@ def now() -> float:
 OPERATOR_STATUS_EVENTS = frozenset({"offline-compact:verified-success"})
 OPERATOR_ALERT_EVENTS = frozenset({
     "offline-compact:failed", "compaction-failed", "seat-stuck-starting",
+    "usage-limit-resume-failed",
     "decider-compact-backoff", "channel-attach-failed",
     "idle-compaction-settings-unreadable", "idle-compaction-settings-missing",
     "native-compaction-env-conflict",
@@ -1157,7 +1168,10 @@ class TerminalScreenModel:
     MAX_COLUMNS = 1024
     ESCAPE_RE = re.compile(
         r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|"
-        r"[P^_].*?\x1b\\|[()][0-2A-Z]|[78]|[@-OQ-Za-z\\])", re.DOTALL
+        # tmux passthrough doubles every inner ESC, so its first ESC-backslash
+        # pair is not yet its end.
+        r"Ptmux;(?:[^\x1b]|\x1b\x1b)*\x1b\\|"
+        r"(?!Ptmux;)[P^_].*?\x1b\\|[()][0-2A-Z]|[78]|[@-OQ-Za-z\\])", re.DOTALL
     )
 
     def __init__(self):
@@ -1172,9 +1186,28 @@ class TerminalScreenModel:
         self.pending = ""
         self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self.uncertain = False
+        self.blinded_by = None
         self.alternate_screen = False
 
     def _sgr(self, body):
+        if ":" in body:
+            # ISO sub-parameters: 4:3 is an underline style, 38:2::r:g:b a
+            # colour.  Rewrite them to the ";" forms below; a style that is
+            # not a colour changes no attribute this model keeps.
+            plain = []
+            for part in body.split(";"):
+                fields = part.split(":")
+                if len(fields) == 1:
+                    plain.append(part)
+                elif fields[0] in {"38", "48", "58"} and fields[1:2] in (["2"], ["5"]):
+                    size = 3 if fields[1] == "2" else 1
+                    plain += fields[:2] + fields[2:][-size:]
+                elif fields[0] != "4":
+                    self.uncertain = True
+                    return
+            if not plain:
+                return
+            body = ";".join(plain)
         try:
             values = [int(value or "0") for value in body.split(";")]
         except ValueError:
@@ -1225,8 +1258,13 @@ class TerminalScreenModel:
                 self.saved_cursor = (self.row, self.column)
             elif sequence == "\x1b8":
                 self.row, self.column = self.saved_cursor
-            elif not sequence.startswith(("\x1b]", "\x1b(", "\x1b)")):
-                # OSC metadata and charset selection do not paint cells.
+            elif (not sequence.startswith(("\x1b]", "\x1b(", "\x1b)", "\x1bP", "\x1b^", "\x1b_"))
+                    and sequence != "\x1b\\"):
+                # OSC metadata, charset selection and the control strings (DCS,
+                # PM, APC and their terminator: terminal queries, tmux
+                # passthrough, graphics) do not paint cells.  An unreadable
+                # screen is costly: from Claude 2.1.353 on no launch left
+                # "starting", and no dialog was seen or recorded (24 Dec 2026).
                 # Unknown non-CSI mutations (e.g. reverse index) must veto.
                 self.uncertain = True
             return
@@ -1277,10 +1315,14 @@ class TerminalScreenModel:
             if mode in {2, 3}:
                 self.cells.clear()
                 self.uncertain = False
+                self.blinded_by = None
             else:
                 self._erase(lambda row, column: (
                     mode == 0 and (row, column) >= (self.row, self.column)
                     or mode == 1 and (row, column) <= (self.row, self.column)))
+        elif final == "X":
+            self._erase(lambda row, column: row == self.row
+                        and self.column <= column < self.column + amount)
         elif final == "s":
             self.saved_cursor = (self.row, self.column)
         elif final == "u":
@@ -1309,6 +1351,11 @@ class TerminalScreenModel:
                         self.uncertain = True
                     break
                 self._escape(match.group())
+                if self.uncertain and self.blinded_by is None:
+                    # Name the kind of sequence, never a string's content.
+                    kind = match.group()[1:]
+                    self.blinded_by = ("CSI " + kind[1:][:16] if kind.startswith("[")
+                                       else "ESC " + kind[:1])
                 index = match.end()
                 continue
             index += 1
@@ -2106,10 +2153,11 @@ def _hold_gate_event(supervisor, profile, gate):
 # and the Desk queue.  Unknown cue-footered dialogs are never keyed, only
 # recorded once as dialog_unknown so the next one can be added here.
 DIALOG_SETTLE_SECONDS = 5.0
-DOWN_KEY = b"\x1b[B"
-# Enter confirms the highlighted entry; Down moves it one row, and only a
-# fingerprint that pins the highlighted row may use it.
-DIALOG_DISMISS_KEYS = (b"\r", DOWN_KEY)
+UP_KEY = b"\x1b[A"
+# Enter confirms the highlighted entry; Up moves it one row, and only a
+# fingerprint that pins the highlighted row may use it.  There is no Down: the
+# entries that cost money are below the only one we ever confirm.
+DIALOG_DISMISS_KEYS = (b"\r", UP_KEY)
 
 
 class BlockingDialog:
@@ -2146,6 +2194,59 @@ class BlockingDialog:
         return f"{digest}@{position}"
 
 
+def _squeeze(visible):
+    """Screen text without white space and side borders: the same at any width."""
+    return re.sub(r"[\s\u2502]+", "", visible).lower() if isinstance(visible, str) else ""
+
+
+USAGE_LIMIT_MENU_HEADING = "whatdoyouwanttodo?"
+USAGE_LIMIT_MENU_RE = re.compile(
+    r"whatdoyouwanttodo\?(❯?)1\.stopandwaitforlimittoreset"
+    r"(❯?)2\.[^❯]+?(?:(❯?)3\.[^❯]+?)?(?:(❯?)4\.[^❯]+?)?"
+    r"entertoconfirm·esctocancel[^❯]*")
+
+
+def usage_limit_menu_row(visible):
+    """The highlighted option (1-4) of Claude's live usage-limit menu, or None.
+
+    Exactly one highlight, the exact first option, and nothing selectable
+    below the footer: a menu quoted above a live prompt is not a menu."""
+    text = _squeeze(visible)
+    start = text.rfind(USAGE_LIMIT_MENU_HEADING)
+    match = USAGE_LIMIT_MENU_RE.fullmatch(text, start) if start >= 0 else None
+    rows = [row for row, glyph in enumerate(match.groups(), 1) if glyph] if match else []
+    return rows[0] if len(rows) == 1 else None
+
+
+def resembles_usage_limit_menu(visible):
+    """A menu that looks like it, worded or drawn in a way we do not key."""
+    text = _squeeze(visible)
+    start = text.rfind(USAGE_LIMIT_MENU_HEADING)
+    foot = text.find("entertoconfirm", start) if start >= 0 else -1
+    return bool(foot > start >= 0 and "❯" not in text[foot:]
+                and any(cue in text[start:foot] for cue in ("limittoreset", "addfunds", "upgradeyourplan")))
+
+
+class UsageLimitMenu(BlockingDialog):
+    """Claude's usage-limit menu with the highlight on one of `rows`."""
+    __slots__ = ("rows",)
+
+    def __init__(self, dialog_id, dismiss_key, rows):
+        super().__init__(dialog_id, (
+            "what do you want to do?", "1. stop and wait for limit to reset",
+            "enter to confirm", "esc to cancel"), dismiss_key, allow_blocked=True)
+        self.rows = frozenset(rows)
+
+    def matches(self, visible):
+        return usage_limit_menu_row(visible) in self.rows
+
+    def identity(self, visible):
+        row = usage_limit_menu_row(visible)
+        if row not in self.rows:
+            return None
+        return f"{hashlib.sha256(visible.encode('utf-8', 'replace')).hexdigest()}@row{row}"
+
+
 # The autocompact dialog (captured 2026-10-16): every rewording of heading,
 # question, default choice or footer makes it dialog_unknown instead of a
 # blind Enter.
@@ -2161,37 +2262,13 @@ KNOWN_BLOCKING_DIALOGS = (
         ),
         b"\r",
     ),
-    # The usage-limit picker (Telegram 10480) froze this seat for hours.  Its
-    # default "Stop and wait" strands the session, so walk to "Wait here, then
-    # continue automatically" in two verified steps, one key per exact screen:
-    # each marker pins the highlighted row, so nothing can reach "Add funds"
-    # or "Upgrade your plan", and a reworded picker falls to dialog_unknown.
-    BlockingDialog(
-        "usage-limit-select-wait",
-        (
-            "what do you want to do?",
-            "❯ 1. stop and wait for limit to reset",
-            "2. wait here, then continue automatically",
-            "add funds to continue with usage credits",
-            "enter to confirm",
-            "esc to cancel",
-        ),
-        DOWN_KEY,
-        allow_blocked=True,
-    ),
-    BlockingDialog(
-        "usage-limit-confirm-wait",
-        (
-            "what do you want to do?",
-            "1. stop and wait for limit to reset",
-            "❯ 2. wait here, then continue automatically",
-            "add funds to continue with usage credits",
-            "enter to confirm",
-            "esc to cancel",
-        ),
-        b"\r",
-        allow_blocked=True,
-    ),
+    # The usage-limit menu is always answered "1. Stop and wait for limit to
+    # reset" (R-0428, R-0429).  Enter exists for that row alone; from any other
+    # row the only key is Up, one verified step per screen, so "Add funds" and
+    # "Upgrade your plan" cannot be confirmed.  usage_limit_resume_tick wakes
+    # the seat when the limit resets.
+    UsageLimitMenu("usage-limit-stop-and-wait", b"\r", (1,)),
+    UsageLimitMenu("usage-limit-back-to-first", UP_KEY, (2, 3, 4)),
     # "Resume this conversation?" (captured 2026-12-03 on Auryn after an
     # offline relaunch): Claude asks before reloading a long idle session, and
     # nothing answered it (Bunta, R-0077).  The supervisor only ever launches
@@ -2241,17 +2318,37 @@ def dialog_cue_legend(visible):
     return None
 
 
+# These may be open while a seat starts.  Refusing one there left it to a person
+# (the resume prompt), or for good: the open usage-limit menu keeps the seat at
+# "starting", and "starting" kept the menu unanswered (24 Dec 2026).
+STARTUP_DIALOGS = frozenset({
+    "resume-conversation", "usage-limit-stop-and-wait", "usage-limit-back-to-first"})
+
+
+def _dialog_owner_refusal(owner, dialog_id=None):
+    """Why this owner may not answer a dialog now, or None."""
+    for field, default in (("compacting", False), ("recovery_pending", False),
+                           ("recovery_awaiting", False), ("mailcortex_input_dirty", True)):
+        if getattr(owner, field, default):
+            return field.replace("_", "-")
+    status = getattr(owner, "status", None)
+    if status in {"active", "idle"} or status == "starting" and dialog_id in STARTUP_DIALOGS:
+        return None
+    return f"status-{status}"
+
+
 def _dialog_owner_busy(owner, dialog_id=None):
-    allowed = {"active", "idle"}
-    if dialog_id == "resume-conversation":
-        # This prompt only ever appears at launch.  Refusing it there left it to
-        # a person, whose Enter then vetoed startup readiness until a message.
-        allowed.add("starting")
-    return bool(getattr(owner, "compacting", False)
-                or getattr(owner, "recovery_pending", False)
-                or getattr(owner, "recovery_awaiting", False)
-                or getattr(owner, "mailcortex_input_dirty", True)
-                or getattr(owner, "status", None) not in allowed)
+    return _dialog_owner_refusal(owner, dialog_id) is not None
+
+
+def _dialog_note_refusal(owner, dialog_id):
+    """Record once per dialog and reason why a known dialog stays unanswered."""
+    reason = _dialog_owner_refusal(owner, dialog_id) or "terminal-input-pending"
+    if getattr(owner, "dialog_refusal_logged", None) != (dialog_id, reason):
+        owner.dialog_refusal_logged = (dialog_id, reason)
+        logger = getattr(owner, "_guard_log", None)
+        if callable(logger):
+            logger("pty-hold-dialog-refused", dialog=dialog_id, reason=reason)
 
 
 def dismiss_expired_dialog(owner, timer, dialog, read_screen, now, ledger_write):
@@ -2276,6 +2373,7 @@ def dismiss_expired_dialog(owner, timer, dialog, read_screen, now, ledger_write)
                 timer.clear()
                 return False
             if _dialog_owner_busy(owner, dialog.dialog_id) or pending():
+                _dialog_note_refusal(owner, dialog.dialog_id)
                 timer.clear()
                 return False
             with barrier():
@@ -2292,7 +2390,9 @@ def dismiss_expired_dialog(owner, timer, dialog, read_screen, now, ledger_write)
                 if drain() or _dialog_owner_busy(owner, dialog.dialog_id) or pending():
                     timer.clear()
                     return False
-                if os.write(fd, dialog.dismiss_key) != len(dialog.dismiss_key):
+                sent = os.write(fd, dialog.dismiss_key)
+                owner.dialog_answered = expected  # one key per screen, never a replay
+                if sent != len(dialog.dismiss_key):
                     raise OSError("partial PTY dialog dismiss write")
                 written = True
                 timer.clear()
@@ -2311,6 +2411,54 @@ def dismiss_expired_dialog(owner, timer, dialog, read_screen, now, ledger_write)
             if callable(logger):
                 logger("dialog-dismiss-ledger-failed")
         return True
+
+
+def usage_limit_answered(owner, entry):
+    """A real answer proves the limit is over and the seat already went on."""
+    message = entry.get("message") if isinstance(entry, dict) else None
+    if (not isinstance(message, dict) or entry.get("type") != "assistant"
+            or entry.get("isApiErrorMessage") or entry.get("isSidechain") is True
+            or message.get("model") in (None, "<synthetic>")):
+        return
+    owner.usage_limit_until = None
+    owner.usage_limit_turn_pending = False
+    owner.usage_limit_resume_pending = False
+
+
+def usage_limit_mail_refusal(owner):
+    """Mail waits for the reset, then for the interrupted turn to go first."""
+    until = getattr(owner, "usage_limit_until", None)
+    if isinstance(until, (int, float)) and now() < until:
+        return "usage-limited"
+    if getattr(owner, "usage_limit_resume_pending", False):
+        return "usage-limit-resume-first"
+    return None
+
+
+def usage_limit_resume_tick(owner):
+    """Tell an interrupted turn to go on: once, and never before the reset.
+
+    "Stop and wait" ends Claude's own automatic continue, which once left a
+    seat stranded (Telegram 10480).  The owner delivers through its ordinary
+    wake path, so a busy, compacting or unreadable seat is simply tried again.
+    "unknown" means Enter may have landed: reported, never repeated."""
+    until = getattr(owner, "usage_limit_until", None)
+    if not getattr(owner, "usage_limit_resume_pending", False) or not isinstance(until, (int, float)):
+        return None
+    due = until + USAGE_LIMIT_RESUME_GRACE_SECONDS
+    if now() < due or now() <= until or monotonic() < getattr(owner, "usage_limit_resume_next", 0.0):
+        return "waiting"
+    owner.usage_limit_resume_next = monotonic() + 5.0
+    deliver = getattr(owner, "_usage_limit_deliver", None)
+    outcome = deliver(USAGE_LIMIT_RESUME_TEXT) if callable(deliver) else "unavailable"
+    if outcome in {"accepted", "unknown"}:
+        owner.usage_limit_resume_pending = False
+        owner._guard_log("usage-limit-resumed", outcome=outcome)
+    if outcome != "accepted" and not getattr(owner, "usage_limit_resume_alerted", False) and (
+            outcome == "unknown" or now() - due >= USAGE_LIMIT_RESUME_ALERT_SECONDS):
+        owner.usage_limit_resume_alerted = True
+        owner._guard_log("usage-limit-resume-failed", reason=str(outcome))
+    return outcome
 
 
 def _dialog_ledger_write(supervisor, action, dialog_id=None, identity=None, snippet=None):
@@ -4299,8 +4447,14 @@ class Supervisor:
         turn=True: a normal turn met the limit, so Claude's own automatic
         continue is pending and no pass may stop the child before the reset."""
         reset = parse_usage_limit_reset(text, at=now())
+        if (reset is not None and reset - now() > 23 * 3600
+                and "5-hour" in str(text)):
+            reset -= 24 * 3600  # read just after the hour it names, not a day early
         self.usage_limit_until = reset if reset is not None else now() + USAGE_LIMIT_UNPARSED_HOLD_SECONDS
         self.usage_limit_turn_pending = bool(turn)
+        if turn:
+            self.usage_limit_resume_pending = True
+            self.usage_limit_resume_alerted = False
         self._guard_log("usage-limit-hold", until=int(self.usage_limit_until),
                         parsed=reset is not None, source="turn" if turn else "compact")
 
@@ -4787,6 +4941,7 @@ class Supervisor:
                 record_type=entry.get("type"),
                 record_subtype=entry.get("subtype"),
             )
+            usage_limit_answered(self, entry)
             if classification in ("user-turn", "assistant-output"):
                 # Round 12 (R-0070): a turn record proves a turn is running
                 # NOW; the busy backstop counts from the newest one.
@@ -5144,7 +5299,10 @@ class Supervisor:
         if getattr(self, "starting_stall_alerted", False) or current - seen < STARTING_STALL_SECONDS:
             return
         self.starting_stall_alerted = True
-        self._guard_log("seat-stuck-starting", waited=int(current - seen))
+        screen = getattr(getattr(self, "screen_classifier", None), "screen", None)
+        self._guard_log("seat-stuck-starting", waited=int(current - seen),
+                        screen=getattr(self, "screen_state", None),
+                        blinded_by=getattr(screen, "blinded_by", None))
         self._notice("seat has stayed at status starting; wakes are refused until it settles")
 
     def _check_lifecycle_hooks(self) -> None:
@@ -5320,6 +5478,10 @@ class Supervisor:
             return "session-unbound"
         if purpose == "mailcortex" and self._idle_compaction_pending():
             return "idle-compaction-due"
+        if purpose == "mailcortex" and not getattr(self, "usage_limit_delivering", False):
+            limited = usage_limit_mail_refusal(self)
+            if limited:
+                return limited
         idle_boundary = self._injection_idle_boundary(purpose)
         if not idle_boundary:
             return "no-normal-stop"
@@ -7808,9 +7970,13 @@ class Supervisor:
         if not classifier.screen.complete():
             return None, None
         state = classifier._classify(visible)
+        dialog = match_known_dialog(visible)
+        if isinstance(dialog, UsageLimitMenu):
+            # Its own match proves it is live; on a very narrow terminal the
+            # classifier's footer cues wrap and it reads "unknown".
+            return (None, None) if state == "working" else (visible, dialog)
         if state not in {"idle", "blocked"}:
             return None, None
-        dialog = match_known_dialog(visible)
         if dialog is None or (state == "blocked" and not dialog.allow_blocked):
             return None, None
         return visible, dialog
@@ -7825,12 +7991,19 @@ class Supervisor:
         if module is None:
             return
         visible, dialog = self._dialog_screen()
+        if dialog is None:
+            self.dialog_answered = self.dialog_refusal_logged = None
+        elif dialog.identity(visible) == getattr(self, "dialog_answered", None):
+            return  # answered; wait for Claude to repaint
         if dialog is not None and not self.mailcortex_input_dirty:
             if self.dialog_timer is None:
                 self.dialog_timer = module.PtyHoldTimer(timeout=DIALOG_SETTLE_SECONDS)
             self.dialog_timer.record(visible, dialog, now=_hold_now())
-        elif self.dialog_timer is not None:
-            self.dialog_timer.clear()
+        else:
+            if dialog is not None:
+                _dialog_note_refusal(self, dialog.dialog_id)
+            if self.dialog_timer is not None:
+                self.dialog_timer.clear()
         if dialog is None:
             self._dialog_maybe_log_unknown()
 
@@ -7838,13 +8011,18 @@ class Supervisor:
         """Record an unidentified blocking dialog once per episode; never key it."""
         classifier = self.screen_classifier
         visible = classifier._visible_text()
+        limit_menu = resembles_usage_limit_menu(visible)
         if not classifier.screen.complete():
+            if limit_menu and not self.dialog_unknown_logged:
+                self.dialog_unknown_logged = _dialog_ledger_write(
+                    self, "dialog_unreadable", snippet=" ".join(visible[-400:].split()))
+                self._guard_log("pty-hold-dialog-unreadable", blinded_by=classifier.screen.blinded_by)
             return
         legend = dialog_cue_legend(visible)
-        if legend is None:
+        if legend is None and not limit_menu:
             self.dialog_unknown_logged = False
             return
-        if (classifier._classify(visible) != "idle"
+        if (classifier._classify(visible) != "idle" and not limit_menu
                 or match_known_dialog(visible) is not None):
             return
         profile = _hold_profile()
@@ -7958,6 +8136,10 @@ class Supervisor:
                 if monotonic() >= getattr(self, "next_hold_gate_poll", 0.0):
                     self.next_hold_gate_poll = monotonic() + 1.0
                     self._hold_maybe_record(self.screen_state)
+                    # A quiet dialog repaints nothing either: look again, so
+                    # one refused a moment ago is answered when it may be.
+                    self._dialog_maybe_record()
+                usage_limit_resume_tick(self)
                 restore = getattr(self, "_maybe_restore_draft", None)
                 if callable(restore):
                     restore()

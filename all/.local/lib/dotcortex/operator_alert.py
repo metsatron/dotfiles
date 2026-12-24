@@ -68,9 +68,13 @@ MESSAGES = {
         "Something has kept holding it back.",
         "Ask a coordinator to look."),
     "seat-stuck-starting": (
-        "\u23F3", "still waiting for its first turn",
+        "\u23F3", "started, but not ready for mail",
         "Launched, but no turn since, so it may not take mail. This says nothing about compaction.",
-        "One message wakes it. Check its size first if you are unsure it was compacted."),
+        "Open its terminal: a menu or question may be waiting. If not, send it one message."),
+    "usage-limit-resume-failed": (
+        "\U0001F7E0", "usage limit is over, seat not woken",
+        "The interrupted work was not confirmed as continued.",
+        "Open its terminal and tell it to continue."),
     "channel-attach-failed": (
         "\U0001F50C", "Telegram channel did not attach",
         "Messages may not reach this seat.",
@@ -220,6 +224,10 @@ def alert(owner: object, event: str, fields: dict) -> None:
     key = f"{event}|{reason}"
     if event == "offline-compact:verified-success":
         # Distinct derived sessions may succeed in the same Stop epoch.
+        key = f"{event}|{getattr(owner, 'session_id', '')}"
+    if event == "seat-stuck-starting":
+        # Every relaunch starts again at epoch 0, so the second stuck seat was
+        # "suppressed-repeat" and he never heard of it (24 Dec 2026, 00:24).
         key = f"{event}|{getattr(owner, 'session_id', '')}"
     epoch = getattr(owner, "completed_turn_epoch", 0)
     sent = getattr(owner, "operator_alert_sent", None)

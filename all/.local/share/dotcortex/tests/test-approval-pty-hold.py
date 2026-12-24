@@ -1173,23 +1173,20 @@ class BlockingDialogDismissTests(unittest.TestCase):
         glyphs = {name: ("❯" if index == row else " ") for index, name in enumerate("abcd")}
         return self.USAGE_PICKER.format(**glyphs)
 
-    def test_usage_limit_picker_walks_to_wait_and_never_to_money(self):
+    def test_usage_limit_picker_confirms_option_one_and_never_money(self):
+        # R-0428, R-0429; the widths and walks are in test-claude-usage-limit-menu.py.
         master, _pid = self.pty_owner()
         self.addCleanup(lambda: os.close(master))
-        first = self.supervisor(master, self.picker(0).encode())
-        visible = first.screen_classifier._visible_text()
-        # The picker's own footer classifies blocked; only these two entries may act there.
-        self.assertEqual(first.screen_classifier._classify(visible), "blocked")
-        _, dialog = first._dialog_screen()
-        self.assertEqual(dialog.dialog_id, "usage-limit-select-wait")
-        self.assertEqual(dialog.dismiss_key, b"\x1b[B")
-        second = self.supervisor(master, self.picker(1).encode())
-        _, dialog = second._dialog_screen()
-        self.assertEqual(dialog.dialog_id, "usage-limit-confirm-wait")
-        self.assertEqual(dialog.dismiss_key, b"\r")
-        for row in (2, 3):
+        for row, dialog_id, key in ((0, "usage-limit-stop-and-wait", b"\r"),
+                                    (1, "usage-limit-back-to-first", b"\x1b[A"),
+                                    (2, "usage-limit-back-to-first", b"\x1b[A"),
+                                    (3, "usage-limit-back-to-first", b"\x1b[A")):
             with self.subTest(row=row):
-                self.assertIsNone(self.warm.match_known_dialog(self.picker(row)))
+                seat = self.supervisor(master, self.picker(row).encode())
+                visible = seat.screen_classifier._visible_text()
+                self.assertEqual(seat.screen_classifier._classify(visible), "blocked")
+                _, dialog = seat._dialog_screen()
+                self.assertEqual((dialog.dialog_id, dialog.dismiss_key), (dialog_id, key))
         reworded = self.picker(0).replace("Stop and wait", "Pause")
         self.assertIsNone(self.warm.match_known_dialog(reworded))
 
@@ -1205,14 +1202,15 @@ class BlockingDialogDismissTests(unittest.TestCase):
         self.assertFalse(self.warm.is_usage_limit_text("Not enough messages to compact."))
 
     def test_dialog_table_is_deny_shape_and_small(self):
-        self.assertEqual(self.warm.DIALOG_DISMISS_KEYS, (b"\r", b"\x1b[B"))
+        self.assertEqual(self.warm.DIALOG_DISMISS_KEYS, (b"\r", b"\x1b[A"))
         ids = [dialog.dialog_id for dialog in self.warm.KNOWN_BLOCKING_DIALOGS]
         self.assertEqual(len(ids), len(set(ids)))
-        self.assertEqual(ids, ["autocompact-400k", "usage-limit-select-wait", "usage-limit-confirm-wait"])
+        self.assertEqual(ids, ["autocompact-400k", "usage-limit-stop-and-wait",
+                               "usage-limit-back-to-first", "resume-conversation"])
         for dialog in self.warm.KNOWN_BLOCKING_DIALOGS:
             self.assertGreaterEqual(len(dialog.required_markers), 4)
             self.assertIn(dialog.dismiss_key, self.warm.DIALOG_DISMISS_KEYS)
-        for bad in [b"y", b"\n", b" ", b"\x1b", b"\x1b[A", (b"\r", b"y")]:
+        for bad in [b"y", b"\n", b" ", b"\x1b", b"\x1b[B", (b"\r", b"y")]:
             with self.subTest(key=bad), self.assertRaises(ValueError):
                 self.warm.BlockingDialog("bad", ("marker",), bad)
         for bad_markers in [(), ("",), (1,)]:
