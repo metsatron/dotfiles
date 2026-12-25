@@ -377,6 +377,7 @@ class Setup:
             "forgejo.app.ini": ("/etc/forgejo/app.ini", 0o640, "root", "forgejo", ("server",)),
             "woodpecker-server.env": ("/etc/woodpecker/server.env", 0o640, "root", "woodpecker", ("server",)),
             "woodpecker-agent.env": ("/etc/woodpecker/agent.env", 0o640, "root", "woodpecker-agent", ("agent",)),
+            "agent-allowlist.txt": ("/etc/forge/agent-allowlist.txt", 0o644, "root", "root", ("agent",)),
         }
         for name, (dest, mode, owner, group, roles) in mapping.items():
             if self.role not in roles:
@@ -388,6 +389,26 @@ class Setup:
             if self.apply and b"YOUR_" in content:
                 die(f"REFUSED: unresolved YOUR_ placeholder remains in {dest}; pass the machine-local origin/host options or edit /etc/forge after review")
             self.ensure_file(dest, content, mode, owner, group)
+
+    def ensure_agent_net(self) -> None:
+        if self.role != "agent":
+            return
+        allow = self.path("/etc/forge/agent-allowlist.txt")
+        resolve = os.environ.get("FORGE_AGENT_NET_RESOLVE_FILE")
+        if not self.real_root and not resolve:
+            self.keep("agent egress nft rules (forge-agent-net runs against resolved hostnames in real apply)")
+            return
+        helper = Path(__file__).resolve().parent / "forge-agent-net"
+        if not helper.exists():
+            helper = self.path(INSTALL_DIR + "/forge-agent-net")
+        uid = self.user_ids("woodpecker-agent")[0]
+        cmd = [sys.executable, str(helper), "--allowlist", str(allow), "--uid", str(uid) if uid else "woodpecker-agent"]
+        result = subprocess.run(cmd, text=True, capture_output=True, check=False)
+        if result.returncode != 0:
+            die(f"forge-agent-net failed: {result.stderr.strip()}", 1)
+        self.ensure_file("/etc/forge/agent-egress.nft", result.stdout.encode("utf-8"), 0o644, "root", "root")
+        if self.real_root and self.apply and shutil.which("nft"):
+            subprocess.run(["nft", "-f", str(self.path("/etc/forge/agent-egress.nft"))], check=False)
 
     def publish_tailnet(self) -> None:
         if self.role != "server":
@@ -505,6 +526,7 @@ class Setup:
             self.ensure_dir(abs_path, mode, owner, group)
         self.install_scripts()
         self.install_templates()
+        self.ensure_agent_net()
         self.ensure_cron()
         self.publish_tailnet()
         self.ensure_cgroup()
@@ -2034,6 +2056,289 @@ def main(argv: list[str]) -> int:
             stop_one(item)
             start_one(item)
     return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))
+#+END_SRC
+
+* Agent sandbox, battery stop and egress allowlist
+
+The Woodpecker agent on =t480s= runs one workflow at a time (=WOODPECKER_MAX_WORKFLOWS=1=) inside a bubblewrap sandbox. The sandbox mounts only system binaries and certificates read-only plus a throwaway fresh tmpfs workspace of the configured size, never the operator's home, mail or vaults; the workspace is discarded with the sandbox and bounded by =FORGE_AGENT_DISK_BYTES=. Per-job time is bounded by the pipeline timeout and the Woodpecker server default pipeline timeout. The agent's own service user is the only uid allowed outbound network by the nftables table generated from the short allowlist of the forge and named build sources; all other traffic from that uid is dropped. The agent supervisor stops itself and the agent immediately when the laptop reports running on battery, and cron liveness does not restart it until AC is back.
+
+#+BEGIN_SRC text :tangle all/.local/share/dotcortex/forge/templates/agent-allowlist.txt :tangle-mode (identity #o644)
+# Named egress destinations for the Woodpecker agent; one hostname per line.
+# The first entry is the forge itself; the rest are the short build-source allowlist.
+@FORGE_DOMAIN@
+codeberg.org
+github.com
+crates.io
+static.crates.io
+index.crates.io
+registry.npmjs.org
+nodejs.org
+proxy.golang.org
+sum.golang.org
+deb.debian.org
+security.debian.org
+#+END_SRC
+
+#+BEGIN_SRC python :tangle all/.local/bin/forge-battery-check :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
+#!/usr/bin/env python3
+"""Return 3 while the laptop is running on battery, 0 when safe to run."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import sys
+
+
+def read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def main() -> int:
+    root = Path(os.environ.get("FORGE_BATTERY_ROOT", "/sys/class/power_supply"))
+    if not root.is_dir():
+        print("forge-battery-check: no power-supply information (not a laptop); allowed")
+        return 0
+    ac_online = False
+    batteries: list[str] = []
+    for entry in sorted(root.iterdir()):
+        kind = read_text(entry / "type").lower()
+        if kind in ("mains", "ac", "usb", "usb-c", "usb_c"):
+            if read_text(entry / "online") == "1":
+                ac_online = True
+        elif kind == "battery":
+            batteries.append(read_text(entry / "status").lower())
+    if not batteries:
+        print("forge-battery-check: no battery found; allowed")
+        return 0
+    discharging = any(status == "discharging" for status in batteries)
+    if discharging and not ac_online:
+        print("forge-battery-check: REFUSED: laptop is running on battery")
+        return 3
+    print("forge-battery-check: AC or non-discharging battery; allowed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+#+END_SRC
+
+#+BEGIN_SRC python :tangle all/.local/bin/forge-agent-net :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
+#!/usr/bin/env python3
+"""Render an nftables egress allowlist for the Woodpecker agent uid."""
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import os
+from pathlib import Path
+import pwd
+import subprocess
+import sys
+
+TAG = "forge-agent-net"
+
+
+def resolve_host(host: str, resolve_map: dict[str, list[str]]) -> list[str]:
+    if host in resolve_map:
+        return resolve_map[host]
+    try:
+        ipaddress.ip_address(host)
+        return [host]
+    except ValueError:
+        pass
+    result = subprocess.run(["getent", "ahosts", host], text=True, capture_output=True, check=False)
+    found = []
+    for line in result.stdout.splitlines():
+        parts = line.split()
+        if parts:
+            try:
+                ipaddress.ip_address(parts[0])
+                found.append(parts[0])
+            except ValueError:
+                pass
+    return sorted(set(found))
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Generate nftables rules allowing only the agent uid to reach the allowlist.")
+    parser.add_argument("--allowlist", default="/etc/forge/agent-allowlist.txt")
+    parser.add_argument("--output", default=None)
+    parser.add_argument("--uid", default="woodpecker-agent")
+    args = parser.parse_args(argv[1:])
+    resolve_map: dict[str, list[str]] = {}
+    fixture = os.environ.get("FORGE_AGENT_NET_RESOLVE_FILE")
+    if fixture:
+        for line in Path(fixture).read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and not parts[0].startswith("#"):
+                resolve_map[parts[0]] = parts[1:]
+    allow_path = Path(args.allowlist)
+    if not allow_path.is_file():
+        print(f"{TAG}: missing allowlist {allow_path}", file=sys.stderr)
+        return 2
+    hosts = []
+    for line in allow_path.read_text(encoding="utf-8").splitlines():
+        item = line.strip()
+        if item and not item.startswith("#") and item not in hosts:
+            hosts.append(item)
+    if not hosts:
+        print(f"{TAG}: empty allowlist", file=sys.stderr)
+        return 2
+    v4: set[str] = set()
+    v6: set[str] = set()
+    for host in hosts:
+        addresses = resolve_host(host, resolve_map)
+        if not addresses:
+            print(f"{TAG}: cannot resolve allowlisted host {host}", file=sys.stderr)
+            return 3
+        for address in addresses:
+            ip = ipaddress.ip_address(address)
+            (v4 if ip.version == 4 else v6).add(str(ip))
+    if args.uid.isdigit():
+        uid = args.uid
+    else:
+        try:
+            uid = str(pwd.getpwnam(args.uid).pw_uid)
+        except KeyError:
+            print(f"{TAG}: cannot resolve uid for {args.uid}", file=sys.stderr)
+            return 4
+    def set_block(name: str, kind: str, values: set[str]) -> str:
+        if values:
+            elems = ", ".join(sorted(values))
+            return f"  set {name} {{\n    type {kind};\n    elements = {{ {elems} }}\n  }}"
+        return f"  set {name} {{\n    type {kind};\n  }}"
+    rules = [
+        "table inet forge_agent {",
+        set_block("allowed_v4", "ipv4_addr", v4) + ";",
+        set_block("allowed_v6", "ipv6_addr", v6) + ";",
+        "  chain output {",
+        "    type filter hook output priority 0; policy accept;",
+        f"    meta skuid != {uid} accept",
+        f"    meta skuid {uid} oifname \"lo\" accept",
+        f"    meta skuid {uid} ct state established,related accept",
+        f"    meta skuid {uid} udp dport 53 accept",
+        f"    meta skuid {uid} tcp dport 53 accept",
+        f"    meta skuid {uid} ip daddr @allowed_v4 accept",
+        f"    meta skuid {uid} ip6 daddr @allowed_v6 accept",
+        f"    meta skuid {uid} drop",
+        "  }",
+        "}",
+    ]
+    output = "\n".join(rules) + "\n"
+    if args.output:
+        path = Path(args.output)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(output, encoding="utf-8")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    else:
+        sys.stdout.write(output)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))
+#+END_SRC
+
+#+BEGIN_SRC python :tangle all/.local/bin/forge-agent-sandbox :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
+#!/usr/bin/env python3
+"""Run the Woodpecker agent in a throwaway bubblewrap sandbox with disk/time/battery bounds."""
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+
+TAG = "forge-agent-sandbox"
+SIBLING = Path(__file__).resolve().parent
+
+
+def load_env_file() -> dict[str, str]:
+    path = Path(os.environ.get("FORGE_ENV_FILE", "/etc/forge/forge.env"))
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        values[key.strip()] = val.strip()
+    return values
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Run a command inside the throwaway agent sandbox.")
+    parser.add_argument("--print", dest="print_only", action="store_true", help="print the bwrap command and exit")
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    args = parser.parse_args(argv[1:])
+    command = args.command
+    if command and command[0] == "--":
+        command = command[1:]
+    if not command:
+        parser.error("a command after -- is required")
+    config = load_env_file()
+    def value(key: str, default: str) -> str:
+        return os.environ.get(key, config.get(key, default))
+    workspace = value("FORGE_AGENT_WORKSPACE", "/var/lib/forge-agent/workspace")
+    disk_limit = value("FORGE_AGENT_DISK_BYTES", "1073741824")
+    if not disk_limit.isdigit():
+        print(f"{TAG}: FORGE_AGENT_DISK_BYTES must be an integer", file=sys.stderr)
+        return 2
+    if not args.print_only:
+        battery = SIBLING / "forge-battery-check"
+        if battery.exists():
+            check = subprocess.run([sys.executable, str(battery)], text=True, capture_output=True, check=False)
+            if check.returncode != 0:
+                print(f"{TAG}: {check.stdout.strip() or check.stderr.strip()}", file=sys.stderr)
+                return check.returncode
+    bwrap = value("FORGE_BWRAP_BIN", "bwrap")
+    cmd = [
+        bwrap,
+        "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try",
+        "--new-session", "--die-with-parent", "--cap-drop", "ALL",
+    ]
+    for ro in ("/usr", "/bin", "/lib", "/lib64", "/usr/local", "/etc/ssl", "/etc/alternatives"):
+        if Path(ro).exists():
+            cmd.extend(["--ro-bind", ro, ro])
+    for item in ("/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/localtime", "/etc/timezone"):
+        if Path(item).exists():
+            cmd.extend(["--ro-bind", item, item])
+    cmd.extend(["--proc", "/proc", "--dev", "/dev"])
+    cmd.extend(["--size", "268435456", "--tmpfs", "/tmp"])
+    acc = Path("/")
+    for part in workspace.strip("/").split("/"):
+        acc = acc / part
+        cmd.extend(["--dir", str(acc)])
+    cmd.extend(["--size", disk_limit, "--tmpfs", workspace])
+    cmd.extend([
+        "--chdir", workspace,
+        "--setenv", "HOME", workspace,
+        "--setenv", "TMPDIR", "/tmp",
+        "--setenv", "PATH", "/usr/local/lib/forge-setup/bin:/usr/local/bin:/usr/bin:/bin",
+        "--setenv", "FORGE_AGENT_JOB_TIMEOUT", value("FORGE_AGENT_JOB_TIMEOUT", "30m"),
+        "--",
+    ])
+    cmd.extend(command)
+    if args.print_only:
+        print(" ".join(shlex.quote(part) for part in cmd))
+        return 0
+    try:
+        os.execvp(cmd[0], cmd)
+    except OSError as exc:
+        print(f"{TAG}: cannot execute sandbox: {exc}", file=sys.stderr)
+        return 127
 
 
 if __name__ == "__main__":

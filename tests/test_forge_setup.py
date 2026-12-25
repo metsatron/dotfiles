@@ -790,5 +790,108 @@ def pid_alive_pid(pid: int) -> bool:
         return False
 
 
+class AgentSandboxTests(unittest.TestCase):
+    def test_battery_check_blocks_only_when_discharging_without_ac(self):
+        with tmpdir() as td:
+            base = Path(td)
+            bat = base / "power"
+            (bat / "BAT0").mkdir(parents=True)
+            (bat / "BAT0" / "type").write_text("Battery\n", encoding="utf-8")
+            (bat / "BAT0" / "status").write_text("Discharging\n", encoding="utf-8")
+            (bat / "AC").mkdir()
+            (bat / "AC" / "type").write_text("Mains\n", encoding="utf-8")
+            (bat / "AC" / "online").write_text("0\n", encoding="utf-8")
+            env = {"FORGE_BATTERY_ROOT": str(bat)}
+            on_battery = run([str(script("forge-battery-check"))], env=env)
+            self.assertEqual(on_battery.returncode, 3)
+            self.assertIn("running on battery", on_battery.stdout)
+            (bat / "AC" / "online").write_text("1\n", encoding="utf-8")
+            ac = run([str(script("forge-battery-check"))], env=env)
+            self.assertEqual(ac.returncode, 0, ac.stdout)
+            (bat / "AC" / "online").write_text("0\n", encoding="utf-8")
+            (bat / "BAT0" / "status").write_text("Full\n", encoding="utf-8")
+            full = run([str(script("forge-battery-check"))], env=env)
+            self.assertEqual(full.returncode, 0)
+
+    def test_sandbox_command_has_no_home_and_enforces_disk_and_time_limits(self):
+        env = {"FORGE_AGENT_DISK_BYTES": "536870912", "FORGE_AGENT_WORKSPACE": "/var/lib/forge-agent/workspace"}
+        result = run([str(script("forge-agent-sandbox")), "--print", "--", "/bin/echo", "hello"], env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        cmd = result.stdout.strip()
+        self.assertIn("--unshare-user", cmd)
+        self.assertIn("--unshare-pid", cmd)
+        self.assertIn("--die-with-parent", cmd)
+        self.assertIn("--cap-drop ALL", cmd)
+        self.assertIn("--size 536870912 --tmpfs /var/lib/forge-agent/workspace", cmd)
+        self.assertIn("--size 268435456 --tmpfs /tmp", cmd)
+        self.assertIn("--chdir /var/lib/forge-agent/workspace", cmd)
+        self.assertIn("--setenv HOME /var/lib/forge-agent/workspace", cmd)
+        self.assertIn("--setenv FORGE_AGENT_JOB_TIMEOUT 30m", cmd)
+        self.assertNotIn("/home/", cmd)
+        self.assertNotIn("/root", cmd)
+        self.assertNotIn("--bind /home", cmd)
+        self.assertNotIn("--share-net", cmd)
+        self.assertTrue(cmd.rstrip().endswith("/bin/echo hello"))
+
+    def test_sandbox_refuses_to_start_on_battery(self):
+        with tmpdir() as td:
+            base = Path(td)
+            bat = base / "power"
+            (bat / "BAT0").mkdir(parents=True)
+            (bat / "BAT0" / "type").write_text("Battery\n", encoding="utf-8")
+            (bat / "BAT0" / "status").write_text("Discharging\n", encoding="utf-8")
+            (bat / "AC").mkdir()
+            (bat / "AC" / "type").write_text("Mains\n", encoding="utf-8")
+            (bat / "AC" / "online").write_text("0\n", encoding="utf-8")
+            result = run([str(script("forge-agent-sandbox")), "--", "/bin/true"], env={"FORGE_BATTERY_ROOT": str(bat), "FORGE_BWRAP_BIN": "/bin/true"})
+            self.assertEqual(result.returncode, 3)
+            self.assertIn("battery", result.stderr)
+
+    def test_agent_egress_rules_allow_only_allowlisted_hosts_for_agent_uid(self):
+        with tmpdir() as td:
+            base = Path(td)
+            allow = base / "allowlist.txt"
+            allow.write_text("# forge\nforge.test\nexample.com\n", encoding="utf-8")
+            resolve = base / "resolve.txt"
+            resolve.write_text("forge.test 203.0.113.10\nexample.com 203.0.113.20 2001:db8::20\n", encoding="utf-8")
+            result = run([str(script("forge-agent-net")), "--allowlist", str(allow), "--uid", "390"], env={"FORGE_AGENT_NET_RESOLVE_FILE": str(resolve)})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            rules = result.stdout
+            self.assertIn("table inet forge_agent", rules)
+            self.assertIn("203.0.113.10", rules)
+            self.assertIn("203.0.113.20", rules)
+            self.assertIn("2001:db8::20", rules)
+            self.assertIn("meta skuid 390 udp dport 53 accept", rules)
+            self.assertIn("meta skuid 390 ip daddr @allowed_v4 accept", rules)
+            self.assertIn("meta skuid 390 drop", rules)
+            self.assertIn("meta skuid != 390 accept", rules)
+            # unknown host fails closed instead of emitting a weak allowlist
+            allow.write_text("unknown.invalid\n", encoding="utf-8")
+            bad = run([str(script("forge-agent-net")), "--allowlist", str(allow), "--uid", "390"], env={"FORGE_AGENT_NET_RESOLVE_FILE": str(resolve)})
+            self.assertEqual(bad.returncode, 3)
+            self.assertIn("cannot resolve", bad.stderr)
+
+    def test_root_setup_installs_agent_allowlist_and_egress_rules(self):
+        with tmpdir() as td:
+            base = Path(td)
+            root, home = RootSetupTests.make_root(RootSetupTests(), base)
+            resolve = base / "resolve.txt"
+            hosts = ("forge.test", "codeberg.org", "github.com", "crates.io", "static.crates.io", "index.crates.io", "registry.npmjs.org", "nodejs.org", "proxy.golang.org", "sum.golang.org", "deb.debian.org", "security.debian.org")
+            resolve.write_text("\n".join(f"{h} 203.0.113.{i + 1}" for i, h in enumerate(hosts)) + "\n", encoding="utf-8")
+            args = RootSetupTests.base_args(RootSetupTests(), root, home, "t480s")
+            result = run(args + ["--apply"], env={"FORGE_AGENT_NET_RESOLVE_FILE": str(resolve)})
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            allow = (root / "etc/forge/agent-allowlist.txt").read_text(encoding="utf-8")
+            self.assertIn("forge.test", allow)
+            self.assertIn("crates.io", allow)
+            egress = (root / "etc/forge/agent-egress.nft").read_text(encoding="utf-8")
+            self.assertIn("203.0.113.1", egress)
+            self.assertIn("meta skuid", egress)
+            self.assertIn("drop", egress)
+            self.assertTrue((root / "usr/local/lib/forge-setup/bin/forge-agent-sandbox").is_file())
+            self.assertTrue((root / "usr/local/lib/forge-setup/bin/forge-battery-check").is_file())
+            self.assertTrue((root / "usr/local/lib/forge-setup/bin/forge-agent-net").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+#!/usr/bin/env python3
+"""Run the Woodpecker agent in a throwaway bubblewrap sandbox with disk/time/battery bounds."""
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+
+TAG = "forge-agent-sandbox"
+SIBLING = Path(__file__).resolve().parent
+
+
+def load_env_file() -> dict[str, str]:
+    path = Path(os.environ.get("FORGE_ENV_FILE", "/etc/forge/forge.env"))
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        values[key.strip()] = val.strip()
+    return values
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Run a command inside the throwaway agent sandbox.")
+    parser.add_argument("--print", dest="print_only", action="store_true", help="print the bwrap command and exit")
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    args = parser.parse_args(argv[1:])
+    command = args.command
+    if command and command[0] == "--":
+        command = command[1:]
+    if not command:
+        parser.error("a command after -- is required")
+    config = load_env_file()
+    def value(key: str, default: str) -> str:
+        return os.environ.get(key, config.get(key, default))
+    workspace = value("FORGE_AGENT_WORKSPACE", "/var/lib/forge-agent/workspace")
+    disk_limit = value("FORGE_AGENT_DISK_BYTES", "1073741824")
+    if not disk_limit.isdigit():
+        print(f"{TAG}: FORGE_AGENT_DISK_BYTES must be an integer", file=sys.stderr)
+        return 2
+    if not args.print_only:
+        battery = SIBLING / "forge-battery-check"
+        if battery.exists():
+            check = subprocess.run([sys.executable, str(battery)], text=True, capture_output=True, check=False)
+            if check.returncode != 0:
+                print(f"{TAG}: {check.stdout.strip() or check.stderr.strip()}", file=sys.stderr)
+                return check.returncode
+    bwrap = value("FORGE_BWRAP_BIN", "bwrap")
+    cmd = [
+        bwrap,
+        "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try",
+        "--new-session", "--die-with-parent", "--cap-drop", "ALL",
+    ]
+    for ro in ("/usr", "/bin", "/lib", "/lib64", "/usr/local", "/etc/ssl", "/etc/alternatives"):
+        if Path(ro).exists():
+            cmd.extend(["--ro-bind", ro, ro])
+    for item in ("/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/localtime", "/etc/timezone"):
+        if Path(item).exists():
+            cmd.extend(["--ro-bind", item, item])
+    cmd.extend(["--proc", "/proc", "--dev", "/dev"])
+    cmd.extend(["--size", "268435456", "--tmpfs", "/tmp"])
+    acc = Path("/")
+    for part in workspace.strip("/").split("/"):
+        acc = acc / part
+        cmd.extend(["--dir", str(acc)])
+    cmd.extend(["--size", disk_limit, "--tmpfs", workspace])
+    cmd.extend([
+        "--chdir", workspace,
+        "--setenv", "HOME", workspace,
+        "--setenv", "TMPDIR", "/tmp",
+        "--setenv", "PATH", "/usr/local/lib/forge-setup/bin:/usr/local/bin:/usr/bin:/bin",
+        "--setenv", "FORGE_AGENT_JOB_TIMEOUT", value("FORGE_AGENT_JOB_TIMEOUT", "30m"),
+        "--",
+    ])
+    cmd.extend(command)
+    if args.print_only:
+        print(" ".join(shlex.quote(part) for part in cmd))
+        return 0
+    try:
+        os.execvp(cmd[0], cmd)
+    except OSError as exc:
+        print(f"{TAG}: cannot execute sandbox: {exc}", file=sys.stderr)
+        return 127
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

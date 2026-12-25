@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+#!/usr/bin/env python3
+"""Render an nftables egress allowlist for the Woodpecker agent uid."""
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import os
+from pathlib import Path
+import pwd
+import subprocess
+import sys
+
+TAG = "forge-agent-net"
+
+
+def resolve_host(host: str, resolve_map: dict[str, list[str]]) -> list[str]:
+    if host in resolve_map:
+        return resolve_map[host]
+    try:
+        ipaddress.ip_address(host)
+        return [host]
+    except ValueError:
+        pass
+    result = subprocess.run(["getent", "ahosts", host], text=True, capture_output=True, check=False)
+    found = []
+    for line in result.stdout.splitlines():
+        parts = line.split()
+        if parts:
+            try:
+                ipaddress.ip_address(parts[0])
+                found.append(parts[0])
+            except ValueError:
+                pass
+    return sorted(set(found))
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Generate nftables rules allowing only the agent uid to reach the allowlist.")
+    parser.add_argument("--allowlist", default="/etc/forge/agent-allowlist.txt")
+    parser.add_argument("--output", default=None)
+    parser.add_argument("--uid", default="woodpecker-agent")
+    args = parser.parse_args(argv[1:])
+    resolve_map: dict[str, list[str]] = {}
+    fixture = os.environ.get("FORGE_AGENT_NET_RESOLVE_FILE")
+    if fixture:
+        for line in Path(fixture).read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and not parts[0].startswith("#"):
+                resolve_map[parts[0]] = parts[1:]
+    allow_path = Path(args.allowlist)
+    if not allow_path.is_file():
+        print(f"{TAG}: missing allowlist {allow_path}", file=sys.stderr)
+        return 2
+    hosts = []
+    for line in allow_path.read_text(encoding="utf-8").splitlines():
+        item = line.strip()
+        if item and not item.startswith("#") and item not in hosts:
+            hosts.append(item)
+    if not hosts:
+        print(f"{TAG}: empty allowlist", file=sys.stderr)
+        return 2
+    v4: set[str] = set()
+    v6: set[str] = set()
+    for host in hosts:
+        addresses = resolve_host(host, resolve_map)
+        if not addresses:
+            print(f"{TAG}: cannot resolve allowlisted host {host}", file=sys.stderr)
+            return 3
+        for address in addresses:
+            ip = ipaddress.ip_address(address)
+            (v4 if ip.version == 4 else v6).add(str(ip))
+    if args.uid.isdigit():
+        uid = args.uid
+    else:
+        try:
+            uid = str(pwd.getpwnam(args.uid).pw_uid)
+        except KeyError:
+            print(f"{TAG}: cannot resolve uid for {args.uid}", file=sys.stderr)
+            return 4
+    def set_block(name: str, kind: str, values: set[str]) -> str:
+        if values:
+            elems = ", ".join(sorted(values))
+            return f"  set {name} {{\n    type {kind};\n    elements = {{ {elems} }}\n  }}"
+        return f"  set {name} {{\n    type {kind};\n  }}"
+    rules = [
+        "table inet forge_agent {",
+        set_block("allowed_v4", "ipv4_addr", v4) + ";",
+        set_block("allowed_v6", "ipv6_addr", v6) + ";",
+        "  chain output {",
+        "    type filter hook output priority 0; policy accept;",
+        f"    meta skuid != {uid} accept",
+        f"    meta skuid {uid} oifname \"lo\" accept",
+        f"    meta skuid {uid} ct state established,related accept",
+        f"    meta skuid {uid} udp dport 53 accept",
+        f"    meta skuid {uid} tcp dport 53 accept",
+        f"    meta skuid {uid} ip daddr @allowed_v4 accept",
+        f"    meta skuid {uid} ip6 daddr @allowed_v6 accept",
+        f"    meta skuid {uid} drop",
+        "  }",
+        "}",
+    ]
+    output = "\n".join(rules) + "\n"
+    if args.output:
+        path = Path(args.output)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(output, encoding="utf-8")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    else:
+        sys.stdout.write(output)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))
