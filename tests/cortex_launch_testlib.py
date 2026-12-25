@@ -196,6 +196,20 @@ sys.exit(0)
 '''
 
 
+FAKE_SSH = r'''#!/usr/bin/env python3
+import json, os, sys
+log = os.environ["CORTEX_LAUNCH_TEST_SSH_LOG"]
+record = {"program": os.path.basename(sys.argv[0]), "argv": sys.argv[1:], "cwd": os.getcwd()}
+with open(log, "a", encoding="utf-8") as stream:
+    stream.write(json.dumps(record) + "\n")
+sys.exit(int(os.environ.get("CORTEX_LAUNCH_TEST_SSH_RC", "0")))
+'''
+
+
+def install_fake_ssh(bin_dir: Path, name="ssh"):
+    return write_executable(bin_dir / name, FAKE_SSH)
+
+
 def install_fake_tmux(bin_dir: Path, name="tmux"):
     return write_executable(bin_dir / name, FAKE_TMUX)
 

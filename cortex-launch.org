@@ -166,6 +166,10 @@ One JSON file, validated on every load. The schema is versioned so an older or m
 }
 #+END_SRC
 
+* Remote dispatch
+
+When the target machine is not the local machine, =run= validates the catalogue, the target machine and its role locally, then calls =cortex-launch run= on the target over the existing fleet SSH transport. The SSH options come from the tracked fleet-router transport (=ssh-exec=, batch public-key only, bounded connection attempts); the target receives only the fixed launcher path, the =run= subcommand and the action id — never the action's executable, argument list or a shell command string. The remote invocation runs the same validation again on the target, chooses the target's own terminal adapter and writes its own receipt; a failed SSH call or refused role never falls back to running locally or on another machine.
+
 * Terminal adapters
 
 The terminal sits behind one small adapter interface with two implementations. The desktop adapter uses whatever standard terminal the machine has, checked on PATH in the order the sources establish: kitty is the primary configured terminal (=term.org=, =style.org= emit-kitty, the XFCE Super+t launcher), xfce4-terminal is the XFCE TerminalEmulator helper (=defaults.org=, =desktop-xfce.org=), and wezterm or konsole cover the other =style.org= emitters. If the caller has no display variables, the adapter looks for a live local desktop process and copies only the display/session variables from it before opening the window; with no desktop session it refuses and starts nothing. The second adapter starts the same runner in a named tmux session (=cortex-launch-ID-timestamp-pid=) with the action's working directory, for machines without a desktop; it is chosen explicitly with =--adapter tmux= or =CORTEX_LAUNCH_ADAPTER=tmux= and is never a silent fallback. Tests replace both with stand-ins.
@@ -423,6 +427,55 @@ def check_role(action: dict, machine: dict) -> None:
         raise Refusal(
             f"wrong machine: action {action['id']} is not allowed on "
             f"{machine['key']} (role {role})", 67)
+
+
+def load_router_transport() -> dict:
+    router = read_json(router_registry_path(), "fleet router registry")
+    if not isinstance(router, dict) or router.get("schema") != "dotcortex.fleet-router.v2":
+        raise Refusal("stale or invalid fleet router registry", 67)
+    transport = router.get("transport")
+    if not isinstance(transport, dict) or transport.get("kind") != "ssh-exec":
+        raise Refusal("fleet router registry has no ssh-exec transport", 67)
+    options = transport.get("ssh_options")
+    if not isinstance(options, dict):
+        raise Refusal("fleet router registry has no ssh_options", 67)
+    return transport
+
+
+def ssh_command(target: dict, action_id: str, env: dict) -> list[str]:
+    alias = target.get("ssh_alias")
+    if not isinstance(alias, str) or not alias or any(ch.isspace() for ch in alias):
+        raise Refusal(f"machine {target.get('key')!r} has no usable ssh_alias", 67)
+    transport = load_router_transport()
+    options = transport["ssh_options"]
+    ssh = env.get("CORTEX_LAUNCH_SSH") or shutil.which("ssh", path=env.get("PATH", ""))
+    if not ssh or not os.path.isfile(ssh) or not os.access(ssh, os.X_OK):
+        raise Refusal("ssh executable not found", 70)
+    command = [ssh]
+    for key, value in options.items():
+        if (not isinstance(key, str) or not key or not isinstance(value, str)
+                or any(ch.isspace() for ch in key) or "\x00" in value):
+            raise Refusal("fleet router ssh_options has an invalid entry", 67)
+        command.extend(["-o", f"{key}={value}"])
+    remote_bin = env.get("CORTEX_LAUNCH_REMOTE_BIN", "~/.local/bin/cortex-launch")
+    if not re.fullmatch(r"[A-Za-z0-9_./~-]+", remote_bin):
+        raise Refusal("remote cortex-launch path is invalid", 64)
+    # The target receives only the subcommand, the action id and the fixed
+    # launcher path: never an action command, argument list or shell string.
+    command.extend([alias, remote_bin, "run", action_id])
+    return command
+
+
+def dispatch_remote(target: dict, action_id: str, env: dict) -> int:
+    command = ssh_command(target, action_id, env)
+    try:
+        completed = subprocess.run(command, env=env)
+    except OSError as exc:
+        raise Refusal(f"could not start ssh: {exc}", 70) from exc
+    if completed.returncode != 0:
+        raise Refusal(
+            f"remote run on {target['key']} failed (ssh exit {completed.returncode})", 70)
+    return 0
 
 
 def state_root() -> Path:
@@ -711,11 +764,9 @@ def cmd_run(rest: list[str]) -> int:
     else:
         target = machine_by_key(registry, target_key)
     check_role(action, target)
-    if target["key"] != here["key"]:
-        raise Refusal(
-            f"wrong machine: {action_id} must run on {target['key']}, "
-            f"not this machine ({here['key']}); remote dispatch is not enabled in this build", 67)
     env = dict(os.environ)
+    if target["key"] != here["key"]:
+        return dispatch_remote(target, action_id, env)
     adapter_obj = select_adapter(adapter, env, action_id)
     if adapter_obj.requires_desktop():
         env = desktop_session_env(env)

@@ -244,6 +244,55 @@ def check_role(action: dict, machine: dict) -> None:
             f"{machine['key']} (role {role})", 67)
 
 
+def load_router_transport() -> dict:
+    router = read_json(router_registry_path(), "fleet router registry")
+    if not isinstance(router, dict) or router.get("schema") != "dotcortex.fleet-router.v2":
+        raise Refusal("stale or invalid fleet router registry", 67)
+    transport = router.get("transport")
+    if not isinstance(transport, dict) or transport.get("kind") != "ssh-exec":
+        raise Refusal("fleet router registry has no ssh-exec transport", 67)
+    options = transport.get("ssh_options")
+    if not isinstance(options, dict):
+        raise Refusal("fleet router registry has no ssh_options", 67)
+    return transport
+
+
+def ssh_command(target: dict, action_id: str, env: dict) -> list[str]:
+    alias = target.get("ssh_alias")
+    if not isinstance(alias, str) or not alias or any(ch.isspace() for ch in alias):
+        raise Refusal(f"machine {target.get('key')!r} has no usable ssh_alias", 67)
+    transport = load_router_transport()
+    options = transport["ssh_options"]
+    ssh = env.get("CORTEX_LAUNCH_SSH") or shutil.which("ssh", path=env.get("PATH", ""))
+    if not ssh or not os.path.isfile(ssh) or not os.access(ssh, os.X_OK):
+        raise Refusal("ssh executable not found", 70)
+    command = [ssh]
+    for key, value in options.items():
+        if (not isinstance(key, str) or not key or not isinstance(value, str)
+                or any(ch.isspace() for ch in key) or "\x00" in value):
+            raise Refusal("fleet router ssh_options has an invalid entry", 67)
+        command.extend(["-o", f"{key}={value}"])
+    remote_bin = env.get("CORTEX_LAUNCH_REMOTE_BIN", "~/.local/bin/cortex-launch")
+    if not re.fullmatch(r"[A-Za-z0-9_./~-]+", remote_bin):
+        raise Refusal("remote cortex-launch path is invalid", 64)
+    # The target receives only the subcommand, the action id and the fixed
+    # launcher path: never an action command, argument list or shell string.
+    command.extend([alias, remote_bin, "run", action_id])
+    return command
+
+
+def dispatch_remote(target: dict, action_id: str, env: dict) -> int:
+    command = ssh_command(target, action_id, env)
+    try:
+        completed = subprocess.run(command, env=env)
+    except OSError as exc:
+        raise Refusal(f"could not start ssh: {exc}", 70) from exc
+    if completed.returncode != 0:
+        raise Refusal(
+            f"remote run on {target['key']} failed (ssh exit {completed.returncode})", 70)
+    return 0
+
+
 def state_root() -> Path:
     override = os.environ.get("CORTEX_LAUNCH_STATE")
     if override:
@@ -530,11 +579,9 @@ def cmd_run(rest: list[str]) -> int:
     else:
         target = machine_by_key(registry, target_key)
     check_role(action, target)
-    if target["key"] != here["key"]:
-        raise Refusal(
-            f"wrong machine: {action_id} must run on {target['key']}, "
-            f"not this machine ({here['key']}); remote dispatch is not enabled in this build", 67)
     env = dict(os.environ)
+    if target["key"] != here["key"]:
+        return dispatch_remote(target, action_id, env)
     adapter_obj = select_adapter(adapter, env, action_id)
     if adapter_obj.requires_desktop():
         env = desktop_session_env(env)
