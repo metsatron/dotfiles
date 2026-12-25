@@ -43,18 +43,18 @@ def script(name: str) -> Path:
 
 
 def org_tangle_paths():
-    text = (ROOT / "services-forge.org").read_text(encoding="utf-8")
     rows = []
-    for match in re.finditer(r"^#\+BEGIN_SRC\s+(\S+)\s+([^\n]*)$", text, re.M):
-        block = match.group(0)
-        line = match.group(0)
-        # The tangle target appears on the BEGIN line.
-        target = re.search(r":tangle\s+(\S+)", line)
-        if not target:
-            continue
-        shebang = re.search(r':shebang\s+"([^"]+)"', line)
-        executable = ":tangle-mode (identity #o755)" in line
-        rows.append((target.group(1), shebang.group(1) if shebang else None, executable))
+    for org_file in sorted(ROOT.glob("services-forge*.org")):
+        text = org_file.read_text(encoding="utf-8")
+        for match in re.finditer(r"^#\+BEGIN_SRC\s+(\S+)\s+([^\n]*)$", text, re.M):
+            line = match.group(0)
+            # The tangle target appears on the BEGIN line.
+            target = re.search(r":tangle\s+(\S+)", line)
+            if not target:
+                continue
+            shebang = re.search(r':shebang\s+"([^"]+)"', line)
+            executable = ":tangle-mode (identity #o755)" in line
+            rows.append((target.group(1), shebang.group(1) if shebang else None, executable))
     return rows
 
 
@@ -1042,6 +1042,47 @@ class BackupRestoreTests(unittest.TestCase):
             failed = run([str(script("forge-backup"))], env=env2)
             self.assertNotEqual(failed.returncode, 0)
             self.assertFalse((base2 / "receipt/backup-last.json").exists())
+
+
+class PipelineTests(unittest.TestCase):
+    def test_lighthouse_test_repo_pipeline_builds_both_extension_artifacts(self):
+        pipeline = (ROOT / "all/.local/share/dotcortex/forge/pipelines/lighthouse-extension.yml").read_text(encoding="utf-8")
+        self.assertIn("timeout: 20m", pipeline)
+        self.assertIn("wxt build -b chrome --mv3", (ROOT / "all/.local/share/dotcortex/forge/lighthouse-test-repo/package.json").read_text(encoding="utf-8"))
+        self.assertIn("wxt build -b firefox --mv3", (ROOT / "all/.local/share/dotcortex/forge/lighthouse-test-repo/package.json").read_text(encoding="utf-8"))
+        self.assertIn("npm ci --no-audit --no-fund", pipeline)
+        self.assertIn("npm run build:chromium", pipeline)
+        self.assertIn("npm run build:mozilla", pipeline)
+        self.assertIn("npm run package-extension", pipeline)
+        self.assertIn("test -s artifacts/caddy-extension-chromium.zip", pipeline)
+        self.assertIn("test -s artifacts/caddy-extension-mozilla.xpi", pipeline)
+        self.assertIn("sha256sum artifacts/caddy-extension-chromium.zip artifacts/caddy-extension-mozilla.xpi > artifacts/SHA256SUMS", pipeline)
+        self.assertIn("FAIL CLOSED: package-lock.json is missing", pipeline)
+        self.assertIn("FAIL CLOSED: replace YOUR_PINNED_WXT_VERSION", pipeline)
+        self.assertIn("branch: [master]", pipeline)
+        # One test repo fixture, local-first page with no remote asset fetches.
+        fixture = ROOT / "all/.local/share/dotcortex/forge/lighthouse-test-repo"
+        package = json.loads((fixture / "package.json").read_text(encoding="utf-8"))
+        self.assertEqual(package["name"], "caddy-lighthouse-test")
+        self.assertIn("build:chromium", package["scripts"])
+        self.assertIn("build:mozilla", package["scripts"])
+        self.assertIn("package-extension", package["scripts"])
+        self.assertEqual(package["devDependencies"]["wxt"], "YOUR_PINNED_WXT_VERSION")
+        html = (fixture / "entrypoints/newtab/index.html").read_text(encoding="utf-8")
+        self.assertIn("Lighthouse test package", html)
+        self.assertNotIn("http://", html)
+        self.assertNotIn("https://", html)
+        config = (fixture / "wxt.config.ts").read_text(encoding="utf-8")
+        self.assertIn("permissions: ['storage']", config)
+        self.assertTrue((fixture / "entrypoints/newtab/main.ts").is_file())
+        self.assertTrue((fixture / "README.md").is_file())
+
+    def test_helmastra_recipe_is_left_alone(self):
+        existing = ROOT / "all/.local/share/dotcortex/forgejo-woodpecker/pipeline.yml"
+        self.assertTrue(existing.is_file())
+        text = existing.read_text(encoding="utf-8")
+        self.assertIn("Woodpecker CI/CD pipeline", text)
+        self.assertNotIn("lighthouse-test-repo", text)
 
 
 if __name__ == "__main__":
