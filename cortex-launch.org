@@ -170,6 +170,10 @@ One JSON file, validated on every load. The schema is versioned so an older or m
 
 The validator is part of the local program and is called automatically by every command. It rejects stale schema versions, unknown or duplicate ids, non-list argv, unknown machine roles, malformed effects or booleans, non-positive time limits, a guix-search entry without exactly one checked search word, a Telegram export entry with arguments or without confirmation, and a work directory that is not public-safe or absolute. The available machine roles come from the tracked machine registry so the catalogue cannot admit a role the fleet does not define.
 
+* Local runner and receipts
+
+=run= re-validates the catalogue, resolves the id, checks the target machine's role and that the local program exists, refuses before starting anything when the id, catalogue, machine role, program, desktop session or terminal is wrong, and never falls back to another machine. The visible terminal runs an internal runner that reads the catalogue again, enforces the time limit, shows the action output and the final exit code, waits for Enter while the window is interactive, and writes one small receipt JSON per run with only id, machine, start, end and exit code — never the action output. A confirmation entry asks inside that visible terminal before its action starts, so the remote path can still transmit only the id.
+
 #+BEGIN_SRC python :tangle all/.local/bin/cortex-launch :tangle-mode (identity #o755)
 #!/usr/bin/env python3
 """cortex-launch — validate, resolve and run fixed fleet actions."""
@@ -179,7 +183,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
+import signal
+import socket
+import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 SCHEMA = "dotcortex.cortex-launch.catalogue.v1"
@@ -353,6 +362,300 @@ def emit_json(value) -> None:
     sys.stdout.write(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
 
 
+def utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def load_machine_registry() -> dict:
+    registry = read_json(machine_registry_path(), "machine registry")
+    if not isinstance(registry, dict) or not isinstance(registry.get("machines"), list):
+        raise Refusal("machine registry is invalid", 67)
+    if not registry["machines"]:
+        raise Refusal("machine registry has no machines", 67)
+    return registry
+
+
+def current_hostname() -> str:
+    override = os.environ.get("CORTEX_LAUNCH_HOSTNAME")
+    if override:
+        return override.split(".", 1)[0]
+    return socket.gethostname().split(".", 1)[0]
+
+
+def match_machine(registry: dict, hostname: str) -> dict | None:
+    wanted = hostname.lower()
+    for machine in registry["machines"]:
+        if not isinstance(machine, dict):
+            continue
+        names = {machine.get("key"), machine.get("ssh_alias")}
+        names.update(machine.get("hostnames") or [])
+        if any(isinstance(name, str) and name.lower() == wanted for name in names if name):
+            return machine
+    return None
+
+
+def machine_by_key(registry: dict, key: str) -> dict:
+    for machine in registry["machines"]:
+        if isinstance(machine, dict) and machine.get("key") == key:
+            if not isinstance(machine.get("role"), str) or not machine["role"]:
+                raise Refusal(f"machine {key!r} has no role in the registry", 67)
+            return machine
+    raise Refusal(f"unknown target machine: {key}", 67)
+
+
+def current_machine(registry: dict) -> dict:
+    hostname = current_hostname()
+    machine = match_machine(registry, hostname)
+    if machine is None:
+        raise Refusal(f"current machine {hostname!r} is not in the machine registry", 67)
+    if not isinstance(machine.get("role"), str) or not machine["role"]:
+        raise Refusal(f"machine {machine.get('key')!r} has no role in the registry", 67)
+    return machine
+
+
+def check_role(action: dict, machine: dict) -> None:
+    role = machine["role"]
+    if role not in action["roles"]:
+        raise Refusal(
+            f"wrong machine: action {action['id']} is not allowed on "
+            f"{machine['key']} (role {role})", 67)
+
+
+def state_root() -> Path:
+    override = os.environ.get("CORTEX_LAUNCH_STATE")
+    if override:
+        return Path(override)
+    base = os.environ.get("XDG_STATE_HOME")
+    if base:
+        return Path(base) / "cortex-launch"
+    return Path.home() / ".local/state/cortex-launch"
+
+
+def receipts_dir() -> Path:
+    return state_root() / "receipts"
+
+
+def new_receipt_path(action_id: str, machine_key: str) -> Path:
+    directory = receipts_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    safe_machine = re.sub(r"[^A-Za-z0-9._-]", "_", machine_key)
+    base = f"{stamp}-{action_id}-{safe_machine}-{os.getpid()}"
+    candidate = directory / f"{base}.json"
+    counter = 1
+    while candidate.exists():
+        candidate = directory / f"{base}-{counter}.json"
+        counter += 1
+    return candidate
+
+
+def write_receipt(path: Path, action_id: str, machine_key: str,
+                  start: str, end: str, exit_code: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    receipt = {
+        "id": action_id,
+        "machine": machine_key,
+        "start": start,
+        "end": end,
+        "exit_code": int(exit_code),
+    }
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(json.dumps(receipt, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(temp, path)
+
+
+def resolve_exec(action: dict) -> list[str]:
+    program = os.path.expanduser(action["argv"][0])
+    if "/" not in program:
+        found = shutil.which(program, path=os.environ.get("PATH", ""))
+        if not found:
+            raise Refusal(f"program missing from PATH: {action['argv'][0]}", 69)
+        program = found
+    if not os.path.isfile(program) or not os.access(program, os.X_OK):
+        raise Refusal(f"program missing or not executable: {program}", 69)
+    return [program, *action["argv"][1:]]
+
+
+def resolve_workdir(action: dict) -> Path:
+    workdir = Path(os.path.expanduser(action["workdir"]))
+    if not workdir.is_dir():
+        raise Refusal(f"working directory missing: {workdir}", 69)
+    return workdir
+
+
+def runner_command(action_id: str, machine_key: str, receipt: Path) -> list[str]:
+    return [str(Path(__file__).resolve()), "__run", action_id, machine_key, str(receipt)]
+
+
+def find_terminal(env: dict) -> tuple[str, str, callable]:
+    def builder_kitty(exe, workdir, runner):
+        return [exe, "--directory", str(workdir), *runner]
+
+    def builder_xfce(exe, workdir, runner):
+        return [exe, "--working-directory", str(workdir), "-x", *runner]
+
+    def builder_wezterm(exe, workdir, runner):
+        return [exe, "start", "--cwd", str(workdir), "--", *runner]
+
+    def builder_konsole(exe, workdir, runner):
+        return [exe, "--workdir", str(workdir), "-e", *runner]
+
+    builders = {
+        "kitty": builder_kitty,
+        "xfce4-terminal": builder_xfce,
+        "wezterm": builder_wezterm,
+        "konsole": builder_konsole,
+    }
+    override = env.get("CORTEX_LAUNCH_TERMINAL")
+    if override:
+        if "/" in override:
+            exe = override
+        else:
+            exe = shutil.which(override, path=env.get("PATH", ""))
+        if not exe or not os.path.isfile(exe) or not os.access(exe, os.X_OK):
+            raise Refusal(f"configured terminal not executable: {override}", 68)
+        name = Path(exe).name
+        builder = builders.get(name, builder_kitty)
+        return name, exe, builder
+    for name, builder in (
+        ("kitty", builder_kitty),
+        ("xfce4-terminal", builder_xfce),
+        ("wezterm", builder_wezterm),
+        ("konsole", builder_konsole),
+    ):
+        exe = shutil.which(name, path=env.get("PATH", ""))
+        if exe:
+            return name, exe, builder
+    raise Refusal("no supported terminal found on PATH", 68)
+
+
+def desktop_available(env: dict) -> bool:
+    return bool(env.get("DISPLAY") or env.get("WAYLAND_DISPLAY"))
+
+
+def parse_run_args(rest: list[str]) -> tuple[str, str | None, str]:
+    action_id = None
+    target = None
+    adapter = os.environ.get("CORTEX_LAUNCH_ADAPTER", "terminal")
+    index = 0
+    while index < len(rest):
+        arg = rest[index]
+        if arg in ("--target", "--adapter"):
+            if index + 1 >= len(rest):
+                raise Refusal(f"{arg} needs a value", 64)
+            value = rest[index + 1]
+            if arg == "--target":
+                target = value
+            else:
+                adapter = value
+            index += 2
+        elif arg.startswith("--"):
+            raise Refusal(f"unexpected option: {arg}", 64)
+        elif action_id is None:
+            action_id = arg
+            index += 1
+        elif target is None:
+            target = arg
+            index += 1
+        else:
+            raise Refusal(f"unexpected argument: {arg}", 64)
+    if action_id is None:
+        raise Refusal("usage: cortex-launch run ID [TARGET] [--adapter terminal|tmux]", 64)
+    return action_id, target, adapter
+
+
+def cmd_run(rest: list[str]) -> int:
+    action_id, target_key, adapter = parse_run_args(rest)
+    catalogue = load_catalogue()
+    action = find_action(catalogue, action_id)
+    registry = load_machine_registry()
+    here = current_machine(registry)
+    if target_key is None:
+        target = here
+    else:
+        target = machine_by_key(registry, target_key)
+    check_role(action, target)
+    if target["key"] != here["key"]:
+        raise Refusal(
+            f"wrong machine: {action_id} must run on {target['key']}, "
+            f"not this machine ({here['key']}); remote dispatch is not enabled in this build", 67)
+    if adapter != "terminal":
+        raise Refusal(f"unknown adapter: {adapter}", 64)
+    env = dict(os.environ)
+    if not desktop_available(env):
+        raise Refusal("no desktop session: DISPLAY and WAYLAND_DISPLAY are unset", 68)
+    terminal_name, terminal_exe, builder = find_terminal(env)
+    program_argv = resolve_exec(action)
+    workdir = resolve_workdir(action)
+    del program_argv  # the runner re-reads and resolves the catalogue again
+    receipt = new_receipt_path(action_id, target["key"])
+    runner = runner_command(action_id, target["key"], receipt)
+    command = builder(terminal_exe, workdir, runner)
+    try:
+        subprocess.Popen(command, cwd=str(workdir), env=env, start_new_session=True)
+    except OSError as exc:
+        raise Refusal(f"could not start terminal {terminal_name}: {exc}", 70) from exc
+    return 0
+
+
+def cmd_runner(rest: list[str]) -> int:
+    if len(rest) != 3:
+        raise Refusal("internal runner usage error", 64)
+    action_id, machine_key, receipt_arg = rest
+    receipt_path = Path(receipt_arg)
+    if receipt_path.parent.resolve() != receipts_dir().resolve():
+        raise Refusal("internal runner receipt path is outside the receipt directory", 64)
+    catalogue = load_catalogue()
+    action = find_action(catalogue, action_id)
+    registry = load_machine_registry()
+    here = current_machine(registry)
+    if here["key"] != machine_key:
+        raise Refusal(
+            f"wrong machine: requested {machine_key} but runner is on {here['key']}", 67)
+    check_role(action, here)
+    program_argv = resolve_exec(action)
+    workdir = resolve_workdir(action)
+    start = utc_now()
+    if action["confirm"]:
+        print(f"cortex-launch: {action_id} on {machine_key} will {action['effect']}"
+              f" ({action['label']})", flush=True)
+        print("Type 'yes' to continue: ", end="", flush=True)
+        try:
+            answer = sys.stdin.readline()
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+        if answer.strip().lower() not in ("yes", "y"):
+            end = utc_now()
+            write_receipt(receipt_path, action_id, machine_key, end, end, 125)
+            print("\ncortex-launch: not confirmed; nothing started", flush=True)
+            return 125
+    start = utc_now()
+    try:
+        process = subprocess.Popen(program_argv, cwd=str(workdir), start_new_session=True)
+        try:
+            exit_code = process.wait(timeout=action["time_limit_seconds"])
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+            exit_code = 124
+    except OSError as exc:
+        print(f"cortex-launch: could not execute {program_argv[0]}: {exc}", flush=True)
+        exit_code = 127
+    end = utc_now()
+    write_receipt(receipt_path, action_id, machine_key, start, end, exit_code)
+    print(f"\n[cortex-launch] {action_id} exit code: {exit_code}", flush=True)
+    if sys.stdin.isatty():
+        print("Press Enter to close...", end="", flush=True)
+        try:
+            sys.stdin.readline()
+        except (EOFError, KeyboardInterrupt):
+            pass
+    return exit_code if 0 <= exit_code <= 255 else 1
+
+
 def parse_catalogue_option(args: list[str]) -> Path | None:
     path = None
     index = 0
@@ -373,7 +676,7 @@ def parse_catalogue_option(args: list[str]) -> Path | None:
 
 def main(argv: list[str]) -> int:
     if not argv or argv[0] in ("-h", "--help", "help"):
-        print("Usage: cortex-launch validate [--catalogue PATH]")
+        print("Usage: cortex-launch list | validate | resolve ID | run ID [TARGET]")
         return 0 if argv else 64
     command, rest = argv[0], argv[1:]
     try:
@@ -384,6 +687,24 @@ def main(argv: list[str]) -> int:
                        "revision": catalogue["revision"],
                        "actions": len(catalogue["actions"])})
             return 0
+        if command == "list":
+            if rest:
+                path = parse_catalogue_option(rest)
+                catalogue = load_catalogue(path)
+            else:
+                catalogue = load_catalogue()
+            emit_json(catalogue)
+            return 0
+        if command == "resolve":
+            if len(rest) != 1:
+                raise Refusal("usage: cortex-launch resolve ID", 64)
+            catalogue = load_catalogue()
+            emit_json(find_action(catalogue, rest[0]))
+            return 0
+        if command == "run":
+            return cmd_run(rest)
+        if command == "__run":
+            return cmd_runner(rest)
         raise Refusal(f"unknown command: {command}", 64)
     except Refusal as exc:
         print(f"cortex-launch: {exc.message}", file=sys.stderr)

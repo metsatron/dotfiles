@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -64,3 +66,131 @@ def run_script(script: Path, *args, env=None, input_text=None, cwd=None):
 
 def which(env, name: str):
     return shutil.which(name, path=env.get("PATH", ""))
+
+
+def fixture_registry(keys=("fixture-client", "fixture-hub", "fixture-companion"),
+                     roles=("client", "hub", "companion")):
+    machines = []
+    for key, role in zip(keys, roles):
+        machines.append({"key": key, "hostnames": [key], "ssh_alias": key, "role": role})
+    return {"schema": "fixture.machine-registry.v1", "machines": machines}
+
+
+def fixture_router(options=None):
+    return {
+        "schema": "dotcortex.fleet-router.v2",
+        "transport": {
+            "kind": "ssh-exec",
+            "hub_machine_key": "fixture-hub",
+            "hub_ssh_alias": "fixture-hub",
+            "ssh_options": options or {
+                "BatchMode": "yes",
+                "PasswordAuthentication": "no",
+                "KbdInteractiveAuthentication": "no",
+                "PreferredAuthentications": "publickey",
+                "ConnectTimeout": "10",
+                "ConnectionAttempts": "1",
+            },
+        },
+    }
+
+
+def fixture_action(action_id, argv, *, label=None, group="test", workdir="~",
+                   roles=("client", "hub"), effect="look", confirm=False, limit=30):
+    return {
+        "id": action_id,
+        "label": label or f"Test: {action_id}",
+        "group": group,
+        "argv": [str(a) for a in argv],
+        "workdir": str(workdir),
+        "roles": list(roles),
+        "effect": effect,
+        "confirm": confirm,
+        "time_limit_seconds": limit,
+    }
+
+
+def fixture_catalogue(actions):
+    return {
+        "schema": "dotcortex.cortex-launch.catalogue.v1",
+        "revision": 1,
+        "actions": list(actions),
+    }
+
+
+FAKE_TERMINAL = r'''#!/usr/bin/env python3
+import json, os, subprocess, sys
+log = os.environ["CORTEX_LAUNCH_TEST_TERMINAL_LOG"]
+record = {"argv": sys.argv[1:], "cwd": os.getcwd(),
+          "display": os.environ.get("DISPLAY"),
+          "wayland": os.environ.get("WAYLAND_DISPLAY")}
+with open(log, "a", encoding="utf-8") as stream:
+    stream.write(json.dumps(record) + "\n")
+args = sys.argv[1:]
+workdir = None
+index = 0
+rest = []
+while index < len(args):
+    if args[index] == "--directory" and index + 1 < len(args):
+        workdir = args[index + 1]
+        index += 2
+    elif args[index] in ("--working-directory", "--workdir") and index + 1 < len(args):
+        workdir = args[index + 1]
+        index += 2
+    elif args[index] in ("--hold",):
+        index += 1
+    elif args[index] in ("-x", "-e"):
+        rest = args[index + 1:]
+        break
+    elif args[index] == "start":
+        index += 1
+        while index < len(args):
+            if args[index] == "--cwd" and index + 1 < len(args):
+                workdir = args[index + 1]
+                index += 2
+            elif args[index] == "--":
+                rest = args[index + 1:]
+                break
+            else:
+                index += 1
+        break
+    else:
+        rest = args[index:]
+        break
+if rest and os.environ.get("CORTEX_LAUNCH_TEST_NO_EXEC") != "1":
+    sys.exit(subprocess.run(rest, cwd=workdir or os.getcwd(), env=os.environ).returncode)
+sys.exit(0)
+'''
+
+
+def install_fake_terminal(bin_dir: Path, name="kitty"):
+    _ = bin_dir / name
+    path = write_executable(bin_dir / name, FAKE_TERMINAL)
+    return path
+
+
+def terminal_log(path: Path):
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def receipts(directory: Path):
+    if not directory.exists():
+        return []
+    return [json.loads(p.read_text()) for p in sorted(directory.glob("*.json"))]
+
+
+def wait_for_receipts(directory: Path, count=1, timeout=5.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        found = receipts(directory)
+        if len(found) >= count:
+            return found
+        time.sleep(0.02)
+    return receipts(directory)
+
+
+def write_json(path: Path, value):
+    path.write_text(json.dumps(value, indent=2, default=str) + "\n")
+    return path
