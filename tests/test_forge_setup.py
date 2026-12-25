@@ -1675,7 +1675,7 @@ class DocsTests(unittest.TestCase):
             self.assertIn(phrase, doc, phrase)
         self.assertNotIn("127.0.0.1:9090", doc)
         self.assertNotIn("systemctl", doc)
-        self.assertNotIn("root SSH access", doc)
+        self.assertNotIn("root ssh", doc.lower())
         self.assertNotIn("through the local tailnet URL", doc)
 
 
