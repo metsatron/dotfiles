@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import pwd
 import grp
+import shlex
 import shutil
 import subprocess
 import sys
@@ -35,7 +36,7 @@ def die(message: str, code: int = 1):
 
 
 class Setup:
-    def __init__(self, root: Path, role: str, host: str, apply: bool, operator: str, operator_home: str | None, purge_data: bool, forge_origin: str | None = None, woodpecker_origin: str | None = None, grpc_host: str | None = None, backup_repo: str | None = None, forge_admin: str | None = None):
+    def __init__(self, root: Path, role: str, host: str, apply: bool, operator: str, purge_data: bool, forge_origin: str | None = None, woodpecker_origin: str | None = None, grpc_host: str | None = None, backup_repo: str | None = None, forge_admin: str | None = None):
         self.root = root
         self.real_root = root == Path("/")
         self.role = role
@@ -48,15 +49,31 @@ class Setup:
         self.woodpecker_origin = (woodpecker_origin or "YOUR_WOODPECKER_ORIGIN").rstrip("/")
         self.grpc_host = grpc_host or "YOUR_GRPC_HOST"
         self.backup_repo = backup_repo or "ssh://x230/mnt/ironwolf02/backups/forgejo-woodpecker"
-        self.operator_home = Path(operator_home) if operator_home else (Path("/home") / operator)
-        if not self.real_root:
-            self.operator_home = Path(operator_home) if operator_home else self.path(f"/home/{operator}")
+        self.operator_home = self.resolve_operator_home()
         self.state_file = self.path(STATE_PATH)
         self.state = self.load_state()
         self.changed = False
         self._rendered_templates: dict[str, bytes] = {}
         self._egress_rules: str | None = None
         self._egress_need_uid = False
+
+    def resolve_operator_home(self) -> Path:
+        if self.real_root:
+            try:
+                return Path(pwd.getpwnam(self.operator).pw_dir)
+            except KeyError:
+                die(f"REFUSED: operator user {self.operator} is not in the password database", 3)
+        passwd = self.path("/etc/passwd")
+        if not passwd.is_file():
+            die(f"REFUSED: fixture password database missing: {passwd}", 3)
+        for line in passwd.read_text(encoding="utf-8").splitlines():
+            parts = line.split(":")
+            if len(parts) >= 6 and parts[0] == self.operator:
+                home = parts[5]
+                if not home.startswith("/"):
+                    die(f"REFUSED: operator {self.operator} has a non-absolute home path", 3)
+                return self.path(home)
+        die(f"REFUSED: operator user {self.operator} is not in the fixture password database", 3)
 
     def path(self, abs_path: str) -> Path:
         if self.real_root:
@@ -451,30 +468,18 @@ class Setup:
             self.save_state()
         self.changed = True
 
-    def isolate_operator_home(self) -> None:
+    def check_operator_home(self) -> None:
         home = self.operator_home
         if not home.exists() or not home.is_dir():
-            self.keep(f"operator home {home} not present in fixture")
-            return
-        st = home.stat()
-        old = st.st_mode & 0o777
-        new = old & ~0o007
-        if new == old:
-            self.keep(f"operator home {home} has no other-access bits (mode {oct(old)})")
-            return
-        self.log("protect operator home", f"{home} mode {oct(old)} -> {oct(new)}")
-        if self.apply:
-            self.state.setdefault("operator_home", {})
-            if str(home) not in self.state["operator_home"]:
-                self.state["operator_home"][str(home)] = {"old_mode": old, "new_mode": new}
-            self.save_state()
-            os.chmod(home, new)
-            self.save_state()
-        else:
-            self.state.setdefault("operator_home", {})
-            if str(home) not in self.state["operator_home"]:
-                self.state["operator_home"][str(home)] = {"old_mode": old, "new_mode": new}
-        self.changed = True
+            die(f"REFUSED: operator home {home} is not an existing directory; refusing because its mode cannot be checked", 3)
+        mode = home.stat().st_mode & 0o7777
+        if mode & 0o007:
+            die(
+                f"REFUSED: operator home {home} mode {oct(mode)} would let service users in; "
+                f"run this yourself: chmod o-rwx -- {shlex.quote(str(home))}",
+                3,
+            )
+        self.keep(f"operator home {home} has no other-access bits (mode {oct(mode)})")
 
     def ensure_cgroup(self) -> None:
         if not self.real_root:
@@ -514,6 +519,7 @@ class Setup:
         # Every refusal happens before the first mutation; the drive check comes first.
         if self.role == "server":
             self.assert_volume_mounted()
+        self.check_operator_home()
         source_dir = Path(__file__).resolve().parent
         scripts = [p for p in sorted(source_dir.glob("forge-*")) if p.is_file()]
         if not scripts:
@@ -575,7 +581,6 @@ class Setup:
         users = SERVER_USERS if self.role == "server" else AGENT_USERS
         for name in users:
             self.ensure_user(name, SERVICE_USERS[name]["home"])
-        self.isolate_operator_home()
 
         if self.role == "server":
             dirs = [
@@ -652,12 +657,6 @@ class Setup:
                     self.log("remove file", abs_path)
                     if self.apply:
                         path.unlink()
-        for home, meta in self.state.get("operator_home", {}).items():
-            path = Path(home)
-            if path.is_dir() and (path.stat().st_mode & 0o777) != meta.get("old_mode"):
-                self.log("restore operator home mode", f"{home} -> {oct(meta['old_mode'])}")
-                if self.apply:
-                    os.chmod(path, meta["old_mode"])
         for abs_path in reversed(self.state.get("created_dirs", [])):
             path = self.path(abs_path)
             if not path.exists():
@@ -707,7 +706,6 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--host", default=os.environ.get("FORGE_HOSTNAME") or os.uname().nodename.split(".")[0])
     parser.add_argument("--role", choices=("auto", "server", "agent"), default="auto")
     parser.add_argument("--operator", default=os.environ.get("SUDO_USER") or os.environ.get("FORGE_OPERATOR") or "")
-    parser.add_argument("--operator-home", default=os.environ.get("FORGE_OPERATOR_HOME"))
     parser.add_argument("--forge-origin", default=None)
     parser.add_argument("--woodpecker-origin", default=None)
     parser.add_argument("--grpc-host", default=None)
@@ -728,7 +726,7 @@ def main(argv: list[str]) -> int:
         die("--operator (or SUDO_USER) is required so the alert spool points at the operator's notifications directory")
     apply = bool(args.apply) and not args.dry_run
     root = Path(args.root)
-    setup = Setup(root, role, host, apply, args.operator, args.operator_home, args.purge_data, args.forge_origin, args.woodpecker_origin, args.grpc_host, args.backup_repo, args.forge_admin)
+    setup = Setup(root, role, host, apply, args.operator, args.purge_data, args.forge_origin, args.woodpecker_origin, args.grpc_host, args.backup_repo, args.forge_admin)
     if args.undo:
         return setup.undo()
     return setup.apply_all()

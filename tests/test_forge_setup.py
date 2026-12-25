@@ -208,12 +208,12 @@ class ManifestAndPinTests(unittest.TestCase):
 
 
 class RootSetupTests(unittest.TestCase):
-    def make_root(self, base: Path, home_mode: int = 0o755, mounted: bool = True):
+    def make_root(self, base: Path, home_mode: int = 0o750, mounted: bool = True):
         root = base / "root"
         (root / "etc").mkdir(parents=True)
         (root / "etc/passwd").write_text("root:x:0:0:root:/root:/bin/sh\noperator:x:1000:1000::/home/operator:/bin/bash\n", encoding="utf-8")
         (root / "etc/group").write_text("root:x:0:\noperator:x:1000:\n", encoding="utf-8")
-        home = base / "home/operator"
+        home = root / "home/operator"
         home.mkdir(parents=True)
         os.chmod(home, home_mode)
         (root / "proc/self").mkdir(parents=True)
@@ -229,7 +229,7 @@ class RootSetupTests(unittest.TestCase):
     def base_args(self, root: Path, home: Path, host: str):
         return [
             str(script("forge-root-setup")), "--root", str(root), "--host", host,
-            "--operator", "operator", "--operator-home", str(home),
+            "--operator", "operator",
             "--forge-origin", "https://forge.test", "--woodpecker-origin", "https://ci.test",
             "--grpc-host", "forge.test", "--forge-admin", "admin-test",
         ]
@@ -244,11 +244,43 @@ class RootSetupTests(unittest.TestCase):
             self.assertIn("DRY-RUN: ensure user: woodpecker", result.stdout)
             self.assertIn("DRY-RUN: create directory: /srv/scratch/forge/forgejo", result.stdout)
             self.assertIn("DRY-RUN: install file: /etc/cron.d/helmcortex-forge", result.stdout)
-            self.assertIn("DRY-RUN: protect operator home", result.stdout)
+            self.assertIn("KEEP: operator home", result.stdout)
             self.assertNotIn("forgejo:", (root / "etc/passwd").read_text(encoding="utf-8"))
             self.assertFalse((root / "srv/scratch/forge").exists())
             self.assertFalse((root / "etc/cron.d/helmcortex-forge").exists())
+            self.assertEqual(home.stat().st_mode & 0o777, 0o750)
+
+    def test_operator_home_option_is_gone_and_home_is_never_changed(self):
+        with tmpdir() as td:
+            base = Path(td)
+            root, home = self.make_root(base, home_mode=0o750)
+            args = self.base_args(root, home, "kikin-kushi")
+            rejected = run(args + ["--operator-home", str(base / "elsewhere"), "--apply"])
+            self.assertEqual(rejected.returncode, 2)
+            self.assertIn("unrecognized arguments", rejected.stderr)
+            applied = run(args + ["--apply"])
+            self.assertEqual(applied.returncode, 0, applied.stderr + applied.stdout)
+            self.assertEqual(home.stat().st_mode & 0o777, 0o750)
+            self.assertEqual(home.stat().st_uid, os.getuid())
+            os.chmod(home, 0o700)
+            undo = run(args + ["--undo", "--apply"])
+            self.assertEqual(undo.returncode, 0, undo.stderr + undo.stdout)
+            self.assertEqual(home.stat().st_mode & 0o777, 0o700, "undo must never re-open the operator home")
+
+    def test_operator_home_that_lets_service_users_in_refuses_before_changes(self):
+        with tmpdir() as td:
+            base = Path(td)
+            root, home = self.make_root(base, home_mode=0o755)
+            args = self.base_args(root, home, "kikin-kushi")
+            before_passwd = (root / "etc/passwd").read_text(encoding="utf-8")
+            result = run(args + ["--apply"])
+            self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+            self.assertIn("REFUSED: operator home", result.stderr)
+            self.assertIn("chmod o-rwx --", result.stderr)
             self.assertEqual(home.stat().st_mode & 0o777, 0o755)
+            self.assertEqual((root / "etc/passwd").read_text(encoding="utf-8"), before_passwd)
+            self.assertFalse((root / "var/lib/forge-setup/state.json").exists())
+            self.assertFalse((root / "etc/cron.d/helmcortex-forge").exists())
 
     def test_apply_is_idempotent_and_undo_reverses_it(self):
         with tmpdir() as td:
@@ -306,7 +338,7 @@ class RootSetupTests(unittest.TestCase):
             self.assertFalse((root / "usr/local/lib/forge-setup/bin/forge-root-setup").exists())
             self.assertFalse((root / "srv/scratch/forge").exists())
             self.assertFalse((root / "etc/forgejo").exists())
-            self.assertEqual(home.stat().st_mode & 0o777, 0o755)
+            self.assertEqual(home.stat().st_mode & 0o777, 0o750)
             self.assertFalse((root / "var/lib/forge-setup/state.json").exists())
 
     def test_agent_role_creates_only_agent_user(self):
@@ -378,7 +410,7 @@ class VolumeAndStorageTests(unittest.TestCase):
             spec = importlib.util.spec_from_loader("forge_root_setup_mod", importlib.machinery.SourceFileLoader("forge_root_setup_mod", str(script("forge-root-setup"))))
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
-            setup = mod.Setup(root, "server", "kikin-kushi", True, "operator", str(home), True,
+            setup = mod.Setup(root, "server", "kikin-kushi", True, "operator", True,
                               "https://forge.test", "https://ci.test", "forge.test", None, "admin-test")
             original_add = setup.fixture_add_user
             observed = {}
@@ -431,7 +463,7 @@ class VolumeAndStorageTests(unittest.TestCase):
         with tmpdir() as td:
             base = Path(td)
             root, home = RootSetupTests.make_root(RootSetupTests(), base, mounted=False)
-            result = run([str(script("forge-root-setup")), "--root", str(root), "--host", "kikin-kushi", "--operator", "operator", "--operator-home", str(home), "--apply"])
+            result = run([str(script("forge-root-setup")), "--root", str(root), "--host", "kikin-kushi", "--operator", "operator", "--apply"])
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("not mounted", result.stderr)
             self.assertFalse((root / "srv/scratch/forge").exists())
@@ -440,7 +472,7 @@ class VolumeAndStorageTests(unittest.TestCase):
         with tmpdir() as td:
             base = Path(td)
             root, home = RootSetupTests.make_root(RootSetupTests(), base)
-            result = run([str(script("forge-root-setup")), "--root", str(root), "--host", "kikin-kushi", "--operator", "operator", "--operator-home", str(home), "--forge-origin", "https://forge.test", "--woodpecker-origin", "https://ci.test", "--grpc-host", "forge.test", "--apply"])
+            result = run([str(script("forge-root-setup")), "--root", str(root), "--host", "kikin-kushi", "--operator", "operator", "--forge-origin", "https://forge.test", "--woodpecker-origin", "https://ci.test", "--grpc-host", "forge.test", "--apply"])
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
             env_text = (root / "etc/forge/forge.env").read_text(encoding="utf-8")
             self.assertIn("FORGE_FORGEJO_PORT=8010", env_text)

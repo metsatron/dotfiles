@@ -33,7 +33,7 @@ Forgejo has public registration disabled, anonymous repository reading disabled,
 
 To stop the services without removing anything, run `sudo /usr/local/lib/forge-setup/bin/forge-ctl stop` on `kikin-kushi` and on `t480s`; `--role forgejo`, `--role woodpecker` or `--role agent` selects one role, and cron liveness will not restart a stopped role until you run `forge-ctl start` again. Scripts remain installed but inactive after stopping.
 
-To remove the installed services, cron entries, users, configs and cgroup directories, run `sudo /path/to/DotCortex/all/.local/bin/forge-root-setup --operator YOUR_OPERATOR --undo --apply` on each host with the same host and role options used for apply. Data under `/srv/scratch/forge` is kept by default; add `--purge-data` only if you really intend to delete it. Restore your operator home permissions if you changed them; undo reverses the exact recorded changes.
+To remove the installed services, cron entries, users, configs and cgroup directories, run `sudo /path/to/DotCortex/all/.local/bin/forge-root-setup --operator YOUR_OPERATOR --undo --apply` on each host with the same host and role options used for apply. Data under `/srv/scratch/forge` is kept by default; add `--purge-data` only if you really intend to delete it. The setup never changes your home directory or its mode; undo reverses the exact recorded changes.
 
 ## What to check when something is wrong
 
