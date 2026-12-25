@@ -250,6 +250,76 @@ class RootSetupTests(unittest.TestCase):
             self.assertFalse((root / "etc/cron.d/helmcortex-forge").exists())
             self.assertEqual(home.stat().st_mode & 0o777, 0o750)
 
+    def test_refuses_existing_user_directory_and_file_of_the_same_name_before_changes(self):
+        with tmpdir() as td:
+            base = Path(td)
+            # Pre-existing user with the service name.
+            root, home = self.make_root(base / "u")
+            passwd = root / "etc/passwd"
+            passwd.write_text(passwd.read_text(encoding="utf-8") + "forgejo:x:390:390::/var/lib/forgejo:/bin/bash\n", encoding="utf-8")
+            group = root / "etc/group"
+            group.write_text(group.read_text(encoding="utf-8") + "forgejo:x:390:\n", encoding="utf-8")
+            args = self.base_args(root, home, "kikin-kushi")
+            before = passwd.read_text(encoding="utf-8")
+            res = run(args + ["--apply"])
+            self.assertEqual(res.returncode, 3, res.stdout + res.stderr)
+            self.assertIn("REFUSED: user forgejo", res.stderr)
+            self.assertEqual(passwd.read_text(encoding="utf-8"), before)
+            self.assertFalse((root / "var/lib/forge-setup/state.json").exists())
+            self.assertFalse((root / "etc/forgejo").exists())
+
+            # Pre-existing managed directory keeps its mode.
+            root2, home2 = self.make_root(base / "d")
+            (root2 / "etc/forge").mkdir(mode=0o777)
+            os.chmod(root2 / "etc/forge", 0o777)
+            res2 = run(self.base_args(root2, home2, "kikin-kushi") + ["--apply"])
+            self.assertEqual(res2.returncode, 3, res2.stdout + res2.stderr)
+            self.assertIn("REFUSED: directory /etc/forge", res2.stderr)
+            self.assertEqual((root2 / "etc/forge").stat().st_mode & 0o777, 0o777)
+            self.assertNotIn("forgejo:", (root2 / "etc/passwd").read_text(encoding="utf-8"))
+            self.assertFalse((root2 / "var/lib/forge-setup/state.json").exists())
+
+            # Pre-existing managed file is never taken over.
+            root3, home3 = self.make_root(base / "f")
+            cron = root3 / "etc/cron.d/helmcortex-forge"
+            cron.parent.mkdir(parents=True)
+            cron.write_text("EXISTING=1\n", encoding="utf-8")
+            res3 = run(self.base_args(root3, home3, "kikin-kushi") + ["--apply"])
+            self.assertEqual(res3.returncode, 3, res3.stdout + res3.stderr)
+            self.assertIn("REFUSED: file /etc/cron.d/helmcortex-forge", res3.stderr)
+            self.assertEqual(cron.read_text(encoding="utf-8"), "EXISTING=1\n")
+            self.assertNotIn("forgejo:", (root3 / "etc/passwd").read_text(encoding="utf-8"))
+
+    def test_operator_edit_after_install_is_kept_and_new_version_is_written_beside_it(self):
+        with tmpdir() as td:
+            base = Path(td)
+            root, home = self.make_root(base)
+            args = self.base_args(root, home, "kikin-kushi")
+            first = run(args + ["--apply"])
+            self.assertEqual(first.returncode, 0, first.stderr + first.stdout)
+            managed = root / "etc/forge/forge.env"
+            original = managed.read_text(encoding="utf-8")
+            edited = original + "OPERATOR_LOCAL_EDIT=keepme\n"
+            managed.write_text(edited, encoding="utf-8")
+            changed_mode = 0o600
+            os.chmod(managed, changed_mode)
+            second = run(args + ["--apply"])
+            self.assertEqual(second.returncode, 0, second.stderr + second.stdout)
+            self.assertEqual(managed.read_text(encoding="utf-8").splitlines()[-1], "OPERATOR_LOCAL_EDIT=keepme")
+            self.assertEqual(managed.stat().st_mode & 0o777, changed_mode)
+            sidecar = root / "etc/forge/forge.env.new"
+            self.assertTrue(sidecar.is_file(), second.stdout + second.stderr)
+            self.assertIn("KEEP-SIDE: /etc/forge/forge.env", second.stdout)
+            side_text = sidecar.read_text(encoding="utf-8")
+            self.assertIn("FORGE_HOST=kikin-kushi", side_text)
+            self.assertNotIn("OPERATOR_LOCAL_EDIT", side_text)
+            undo = run(args + ["--undo", "--apply"])
+            self.assertEqual(undo.returncode, 0, undo.stderr + undo.stdout)
+            self.assertIn("KEEP: file /etc/forge/forge.env", undo.stdout)
+            self.assertTrue(managed.is_file(), "operator-edited file must survive undo")
+            self.assertIn("OPERATOR_LOCAL_EDIT=keepme", managed.read_text(encoding="utf-8"))
+            self.assertFalse(sidecar.exists())
+
     def test_operator_home_option_is_gone_and_home_is_never_changed(self):
         with tmpdir() as td:
             base = Path(td)

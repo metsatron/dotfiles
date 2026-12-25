@@ -104,6 +104,10 @@ class Setup:
         if not self.apply:
             return
         import json
+        state_dir_abs = "/" + STATE_PATH.lstrip("/").rsplit("/", 1)[0]
+        if not self.state_file.parent.exists():
+            if state_dir_abs not in self.state.setdefault("created_dirs", []):
+                self.state["created_dirs"].append(state_dir_abs)
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.state_file.with_suffix(".tmp")
         data = json.dumps(self.state, indent=2, sort_keys=True) + "\n"
@@ -177,6 +181,18 @@ class Setup:
                 gid = int(parts[3])
         return uid, gid
 
+    def user_exists(self, name: str) -> bool:
+        if self.real_root:
+            try:
+                pwd.getpwnam(name)
+                return True
+            except KeyError:
+                return False
+        passwd = self.path("/etc/passwd")
+        if not passwd.is_file():
+            return False
+        return any(line.split(":", 1)[0] == name for line in passwd.read_text(encoding="utf-8").splitlines())
+
     def ensure_user(self, name: str, home: str) -> None:
         if self.real_root:
             try:
@@ -186,14 +202,14 @@ class Setup:
                     if self.apply:
                         subprocess.run(["usermod", "-s", "/usr/sbin/nologin", name], check=True)
                 if name not in self.state["created_users"]:
-                    self.keep(f"user {name} already present")
+                    die(f"REFUSED: user {name} already exists and was not created by this setup", 3)
                 return
             except KeyError:
                 pass
         else:
             if self.fixture_user_exists(name):
                 if name not in self.state["created_users"]:
-                    self.keep(f"user {name} already present")
+                    die(f"REFUSED: user {name} already exists and was not created by this setup", 3)
                 return
         self.log("ensure user", f"{name} (system, no login, home {home}, own group)")
         if self.apply:
@@ -218,9 +234,11 @@ class Setup:
         path = self.path(abs_path)
         desired_owner = self.user_ids(owner)[0] if owner else None
         desired_group = self.user_ids(group)[1] if group else None
-        if path.exists():
-            if not path.is_dir():
-                die(f"not a directory: {abs_path}")
+        if path.exists() or path.is_symlink():
+            if path.is_symlink() or not path.is_dir():
+                die(f"REFUSED: {abs_path} exists and is not a directory", 3)
+            if abs_path not in self.state["created_dirs"]:
+                die(f"REFUSED: directory {abs_path} already exists and was not created by this setup", 3)
             st = path.stat()
             if oct(st.st_mode & 0o7777) != oct(mode):
                 self.log("set mode", f"{abs_path} {oct(st.st_mode & 0o7777)} -> {oct(mode)}")
@@ -244,22 +262,64 @@ class Setup:
             self.save_state()
         self.changed = True
 
+    def write_managed_file(self, path: Path, content: bytes, mode: int, owner: str, group: str) -> None:
+        with tempfile.NamedTemporaryFile(dir=str(path.parent), prefix=".forge-", delete=False) as handle:
+            handle.write(content)
+            tmp = Path(handle.name)
+        os.chmod(tmp, mode)
+        if self.real_root:
+            uid, gid = 0, 0
+            try:
+                if owner != "root":
+                    uid = self.user_ids(owner)[0]
+                if group != "root":
+                    gid = self.user_ids(group)[1]
+            except Exception:
+                uid, gid = 0, 0
+            os.chown(tmp, uid, gid)
+        os.replace(tmp, path)
+
     def ensure_file(self, abs_path: str, content: bytes, mode: int, owner: str = "root", group: str = "root") -> None:
         import hashlib
         path = self.path(abs_path)
         digest = hashlib.sha256(content).hexdigest()
-        if path.exists() and path.is_file():
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            die(f"REFUSED: {abs_path} exists and is not a regular file", 3)
+        if path.exists():
+            if abs_path not in self.state["files"]:
+                die(f"REFUSED: file {abs_path} already exists and was not created by this setup", 3)
+            meta = self.state["files"][abs_path]
             old = path.read_bytes()
             old_mode = path.stat().st_mode & 0o7777
+            disk_digest = hashlib.sha256(old).hexdigest()
+            installed = meta.get("installed_sha256")
+            if installed is None or disk_digest != installed:
+                # Somebody changed this file after installation: never overwrite it.
+                sidecar = Path(str(path) + ".new")
+                side_abs = abs_path + ".new"
+                print(f"KEEP-SIDE: {abs_path} was changed after installation; left unchanged; new version at {side_abs}")
+                if sidecar.exists():
+                    if side_abs not in self.state.setdefault("sidecars", {}):
+                        die(f"REFUSED: side-by-side file {side_abs} already exists and was not created by this setup", 3)
+                    side_meta = self.state["sidecars"][side_abs]
+                    side_disk = sidecar.read_bytes()
+                    side_digest = hashlib.sha256(side_disk).hexdigest()
+                    if side_digest != side_meta.get("installed_sha256") and side_disk != content:
+                        die(f"REFUSED: side-by-side file {side_abs} was changed after installation", 3)
+                    if side_disk == content:
+                        self.keep(f"side-by-side file {side_abs}")
+                        return
+                else:
+                    self.state.setdefault("sidecars", {})[side_abs] = {"installed_sha256": digest, "target": abs_path}
+                if self.apply:
+                    self.save_state()
+                    self.write_managed_file(sidecar, content, mode, owner, group)
+                    self.save_state()
+                self.changed = True
+                return
             if old == content and old_mode == mode:
                 self.keep(f"file {abs_path}")
                 return
-            if abs_path not in self.state["files"]:
-                self.state["files"][abs_path] = {
-                    "existed": True,
-                    "old_b64": base64.b64encode(old).decode("ascii"),
-                    "old_mode": old_mode,
-                }
             self.state["files"][abs_path]["installed_sha256"] = digest
             self.state["files"][abs_path]["mode"] = mode
             self.log("update file", f"{abs_path} mode {oct(mode)}")
@@ -270,7 +330,6 @@ class Setup:
             self.state["files"][abs_path]["mode"] = mode
             self.log("install file", f"{abs_path} mode {oct(mode)} owner {owner}:{group}")
         if self.apply:
-            # Write-ahead: state already records this file and its intended content.
             self.save_state()
             missing_parents = []
             cur = path.parent
@@ -285,23 +344,7 @@ class Setup:
                         self.state["created_dirs"].append(abs_parent)
                 self.save_state()
             path.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(dir=str(path.parent), prefix=".forge-", delete=False) as handle:
-                handle.write(content)
-                tmp = Path(handle.name)
-            os.chmod(tmp, mode)
-            if self.real_root:
-                uid, gid = 0, 0
-                try:
-                    if owner != "root":
-                        uid = self.user_ids(owner)[0]
-                    elif owner == "root":
-                        uid = 0
-                    if group != "root":
-                        gid = self.user_ids(group)[1]
-                except Exception:
-                    uid, gid = 0, 0
-                os.chown(tmp, uid, gid)
-            os.replace(tmp, path)
+            self.write_managed_file(path, content, mode, owner, group)
             self.save_state()
         self.changed = True
 
@@ -515,6 +558,98 @@ class Setup:
                 (cg / "memory.swap.max").write_text("0\n", encoding="utf-8")
             self.keep(f"cgroup memory limit {role} {limits[role]}")
 
+    def managed_dirs(self) -> list[tuple[str, int, str, str]]:
+        if self.role == "server":
+            return [
+                ("/srv/scratch/forge", 0o750, "root", "root"),
+                ("/srv/scratch/forge/forgejo", 0o750, "forgejo", "forgejo"),
+                ("/srv/scratch/forge/forgejo/data", 0o700, "forgejo", "forgejo"),
+                ("/srv/scratch/forge/forgejo/repos", 0o700, "forgejo", "forgejo"),
+                ("/srv/scratch/forge/forgejo/lfs", 0o700, "forgejo", "forgejo"),
+                ("/srv/scratch/forge/forgejo/attachments", 0o700, "forgejo", "forgejo"),
+                ("/srv/scratch/forge/forgejo/custom", 0o700, "forgejo", "forgejo"),
+                ("/srv/scratch/forge/woodpecker", 0o700, "woodpecker", "woodpecker"),
+                ("/srv/scratch/forge/woodpecker/logs", 0o700, "woodpecker", "woodpecker"),
+                ("/etc/forge", 0o755, "root", "root"),
+                ("/etc/forge/backup", 0o700, "root", "root"),
+                ("/etc/forgejo", 0o750, "root", "forgejo"),
+                ("/etc/forgejo/secrets", 0o700, "forgejo", "forgejo"),
+                ("/etc/woodpecker", 0o750, "root", "woodpecker"),
+                ("/etc/woodpecker/secrets", 0o700, "woodpecker", "woodpecker"),
+                ("/var/lib/forge-setup", 0o700, "root", "root"),
+                ("/var/lib/forgejo", 0o700, "forgejo", "forgejo"),
+                ("/var/lib/woodpecker", 0o700, "woodpecker", "woodpecker"),
+                ("/var/log/forge", 0o750, "root", "root"),
+            ]
+        return [
+            ("/etc/forge", 0o755, "root", "root"),
+            ("/etc/woodpecker", 0o750, "root", "woodpecker-agent"),
+            ("/etc/woodpecker/secrets", 0o700, "woodpecker-agent", "woodpecker-agent"),
+            ("/var/lib/forge-setup", 0o700, "root", "root"),
+            ("/var/lib/woodpecker-agent", 0o700, "woodpecker-agent", "woodpecker-agent"),
+            ("/var/lib/forge-agent", 0o700, "woodpecker-agent", "woodpecker-agent"),
+            ("/var/lib/forge-agent/workspace", 0o700, "woodpecker-agent", "woodpecker-agent"),
+            ("/var/log/forge", 0o750, "root", "root"),
+        ]
+
+    def managed_file_paths(self) -> list[str]:
+        source_dir = Path(__file__).resolve().parent
+        paths = [f"{INSTALL_DIR}/{p.name}" for p in sorted(source_dir.glob("forge-*")) if p.is_file()]
+        paths.append("/usr/local/lib/forge-setup/manifest.ssv")
+        template_map = {
+            "forge.env": ("/etc/forge/forge.env", ("server", "agent")),
+            "volume.env": ("/etc/forge/volume.env", ("server",)),
+            "forgejo.app.ini": ("/etc/forgejo/app.ini", ("server",)),
+            "woodpecker-server.env": ("/etc/woodpecker/server.env", ("server",)),
+            "woodpecker-agent.env": ("/etc/woodpecker/agent.env", ("agent",)),
+            "agent-allowlist.txt": ("/etc/forge/agent-allowlist.txt", ("agent",)),
+        }
+        for _name, (dest, roles) in template_map.items():
+            if self.role in roles:
+                paths.append(dest)
+        paths.append(CRON_PATH)
+        if self.role == "agent" and self._egress_rules is not None:
+            paths.append("/etc/forge/agent-egress.nft")
+        return paths
+
+    def preflight_collisions(self) -> None:
+        import hashlib
+        users = SERVER_USERS if self.role == "server" else AGENT_USERS
+        for name in users:
+            if self.user_exists(name) and name not in self.state["created_users"]:
+                die(f"REFUSED: user {name} already exists and was not created by this setup", 3)
+        for abs_path, _mode, _owner, _group in self.managed_dirs():
+            path = self.path(abs_path)
+            if path.is_symlink():
+                die(f"REFUSED: {abs_path} is a symlink, not a directory", 3)
+            if path.exists():
+                if not path.is_dir():
+                    die(f"REFUSED: {abs_path} exists and is not a directory", 3)
+                if abs_path not in self.state["created_dirs"]:
+                    die(f"REFUSED: directory {abs_path} already exists and was not created by this setup", 3)
+        for abs_path in self.managed_file_paths():
+            path = self.path(abs_path)
+            if path.is_symlink():
+                die(f"REFUSED: {abs_path} is a symlink, not a regular file", 3)
+            if path.exists():
+                if not path.is_file():
+                    die(f"REFUSED: {abs_path} exists and is not a regular file", 3)
+                if abs_path not in self.state["files"]:
+                    die(f"REFUSED: file {abs_path} already exists and was not created by this setup", 3)
+                meta = self.state["files"][abs_path]
+                disk_digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                installed = meta.get("installed_sha256")
+                if installed is None or disk_digest != installed:
+                    sidecar = Path(str(path) + ".new")
+                    side_abs = abs_path + ".new"
+                    if sidecar.exists():
+                        if side_abs not in self.state.get("sidecars", {}):
+                            die(f"REFUSED: side-by-side file {side_abs} already exists and was not created by this setup", 3)
+                        side_meta = self.state["sidecars"][side_abs]
+                        side_digest = hashlib.sha256(sidecar.read_bytes()).hexdigest()
+                        if side_digest != side_meta.get("installed_sha256"):
+                            die(f"REFUSED: side-by-side file {side_abs} was changed after installation", 3)
+
     def preflight(self) -> None:
         # Every refusal happens before the first mutation; the drive check comes first.
         if self.role == "server":
@@ -573,6 +708,7 @@ class Setup:
                         os.unlink(allow_tmp)
                     except OSError:
                         pass
+        self.preflight_collisions()
 
     def apply_all(self) -> int:
         if self.real_root and self.apply and os.geteuid() != 0:
@@ -582,39 +718,7 @@ class Setup:
         for name in users:
             self.ensure_user(name, SERVICE_USERS[name]["home"])
 
-        if self.role == "server":
-            dirs = [
-                ("/srv/scratch/forge", 0o750, "root", "root"),
-                ("/srv/scratch/forge/forgejo", 0o750, "forgejo", "forgejo"),
-                ("/srv/scratch/forge/forgejo/data", 0o700, "forgejo", "forgejo"),
-                ("/srv/scratch/forge/forgejo/repos", 0o700, "forgejo", "forgejo"),
-                ("/srv/scratch/forge/forgejo/lfs", 0o700, "forgejo", "forgejo"),
-                ("/srv/scratch/forge/forgejo/attachments", 0o700, "forgejo", "forgejo"),
-                ("/srv/scratch/forge/forgejo/custom", 0o700, "forgejo", "forgejo"),
-                ("/srv/scratch/forge/woodpecker", 0o700, "woodpecker", "woodpecker"),
-                ("/srv/scratch/forge/woodpecker/logs", 0o700, "woodpecker", "woodpecker"),
-                ("/etc/forge", 0o755, "root", "root"),
-                ("/etc/forge/backup", 0o700, "root", "root"),
-                ("/etc/forgejo", 0o750, "root", "forgejo"),
-                ("/etc/forgejo/secrets", 0o700, "forgejo", "forgejo"),
-                ("/etc/woodpecker", 0o750, "root", "woodpecker"),
-                ("/etc/woodpecker/secrets", 0o700, "woodpecker", "woodpecker"),
-                ("/var/lib/forge-setup", 0o700, "root", "root"),
-                ("/var/lib/forgejo", 0o700, "forgejo", "forgejo"),
-                ("/var/lib/woodpecker", 0o700, "woodpecker", "woodpecker"),
-                ("/var/log/forge", 0o750, "root", "root"),
-            ]
-        else:
-            dirs = [
-                ("/etc/forge", 0o755, "root", "root"),
-                ("/etc/woodpecker", 0o750, "root", "woodpecker-agent"),
-                ("/etc/woodpecker/secrets", 0o700, "woodpecker-agent", "woodpecker-agent"),
-                ("/var/lib/forge-setup", 0o700, "root", "root"),
-                ("/var/lib/woodpecker-agent", 0o700, "woodpecker-agent", "woodpecker-agent"),
-                ("/var/lib/forge-agent", 0o700, "woodpecker-agent", "woodpecker-agent"),
-                ("/var/lib/forge-agent/workspace", 0o700, "woodpecker-agent", "woodpecker-agent"),
-                ("/var/log/forge", 0o750, "root", "root"),
-            ]
+        dirs = self.managed_dirs()
         for abs_path, mode, owner, group in dirs:
             self.ensure_dir(abs_path, mode, owner, group)
         self.install_scripts()
@@ -643,20 +747,41 @@ class Setup:
             subprocess.run(["nft", "delete", "table", "inet", "forge_agent"], check=False, capture_output=True)
             for port in ("8220", "8221", "8222"):
                 subprocess.run(["tailscale", "serve", "--https=" + port, "off"], check=False, capture_output=True)
-        # Restore or remove managed files.
+        # Remove our side-by-side copies, then restore or remove managed files.
+        for side_abs, side_meta in sorted(self.state.get("sidecars", {}).items(), key=lambda kv: -len(kv[0])):
+            path = self.path(side_abs)
+            if not (path.exists() or path.is_symlink()):
+                continue
+            import hashlib
+            if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == side_meta.get("installed_sha256"):
+                self.log("remove side-by-side file", side_abs)
+                if self.apply:
+                    path.unlink()
+            else:
+                print(f"KEEP: side-by-side file {side_abs} was changed; left in place")
         for abs_path, meta in sorted(self.state.get("files", {}).items(), key=lambda kv: -len(kv[0])):
+            import hashlib
             path = self.path(abs_path)
-            if meta.get("existed"):
+            if not (path.exists() or path.is_symlink()):
+                continue
+            installed = meta.get("installed_sha256")
+            on_disk = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+            if meta.get("existed") and meta.get("old_b64") is not None:
+                if installed is not None and on_disk is not None and on_disk != installed:
+                    print(f"KEEP: file {abs_path} was changed after installation; left in place")
+                    continue
                 content = base64.b64decode(meta.get("old_b64", ""))
                 self.log("restore file", abs_path)
                 if self.apply and path.exists():
                     path.write_bytes(content)
                     os.chmod(path, meta.get("old_mode", 0o644))
             else:
-                if path.exists() or path.is_symlink():
-                    self.log("remove file", abs_path)
-                    if self.apply:
-                        path.unlink()
+                if installed is not None and on_disk is not None and on_disk != installed:
+                    print(f"KEEP: file {abs_path} was changed after installation; left in place")
+                    continue
+                self.log("remove file", abs_path)
+                if self.apply:
+                    path.unlink()
         for abs_path in reversed(self.state.get("created_dirs", [])):
             path = self.path(abs_path)
             if not path.exists():
