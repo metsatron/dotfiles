@@ -893,5 +893,156 @@ class AgentSandboxTests(unittest.TestCase):
             self.assertTrue((root / "usr/local/lib/forge-setup/bin/forge-agent-net").is_file())
 
 
+class BackupRestoreTests(unittest.TestCase):
+    def make_backup_fixture(self, base: Path):
+        data = base / "data"
+        forgejo_data = data / "forgejo"
+        (forgejo_data / "data").mkdir(parents=True)
+        (forgejo_data / "repos/org/repo.git").mkdir(parents=True)
+        (forgejo_data / "repos/org/repo.git/HEAD").write_text("ref: refs/heads/master\n", encoding="utf-8")
+        (forgejo_data / "repos/org/repo.git/refs/heads").mkdir(parents=True)
+        (forgejo_data / "repos/org/repo.git/refs/heads/master").write_text("a" * 40 + "\n", encoding="utf-8")
+        (forgejo_data / "lfs").mkdir()
+        (forgejo_data / "lfs/object1").write_text("lfs-data\n", encoding="utf-8")
+        (forgejo_data / "attachments").mkdir()
+        (forgejo_data / "attachments/note.txt").write_text("attachment\n", encoding="utf-8")
+        woodpecker_data = data / "woodpecker"
+        woodpecker_data.mkdir(parents=True)
+        for db_path, label in ((forgejo_data / "data/forgejo.db", "forgejo-row"), (woodpecker_data / "woodpecker.db", "woodpecker-row")):
+            conn = sqlite3.connect(db_path)
+            conn.execute("CREATE TABLE t (v TEXT)")
+            conn.execute("INSERT INTO t (v) VALUES (?)", (label,))
+            conn.commit()
+            conn.close()
+        etc = base / "etc"
+        (etc / "forgejo/secrets").mkdir(parents=True)
+        (etc / "forgejo/app.ini").write_text("; app\nHTTP_ADDR = 127.0.0.1\n", encoding="utf-8")
+        (etc / "forgejo/secrets/forgejo.env").write_text("FORGEJO__security__SECRET_KEY=secret-value\n", encoding="utf-8")
+        os.chmod(etc / "forgejo/secrets/forgejo.env", 0o600)
+        (etc / "woodpecker").mkdir(parents=True)
+        (etc / "woodpecker/server.env").write_text("WOODPECKER_OPEN=false\n", encoding="utf-8")
+        (etc / "forge").mkdir(parents=True)
+        (etc / "forge/forge.env").write_text("FORGE_ROLE=server\n", encoding="utf-8")
+        scratch = base / "scratch"
+        scratch.mkdir()
+        (scratch / ".forge-volume").write_text("forge-scratch-v1\n", encoding="utf-8")
+        mountinfo = base / "mountinfo"
+        mountinfo.write_text(f"1 0 8:1 / {scratch} rw - ext4 /dev/loop0 rw\n", encoding="utf-8")
+        fake_borg = base / "fake-borg"
+        fake_borg.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, shutil, sys\n"
+            "args = sys.argv[1:]\n"
+            "with open(os.environ['FAKE_BORG_LOG'], 'a') as handle:\n"
+            "    handle.write(json.dumps({'args': args, 'passcommand': os.environ.get('BORG_PASSCOMMAND')}) + '\\n')\n"
+            "cmd = args[0]\n"
+            "if cmd == 'list':\n"
+            "    sys.exit(0 if os.path.exists(os.environ['FAKE_BORG_MARKER']) else 1)\n"
+            "if cmd == 'init':\n"
+            "    open(os.environ['FAKE_BORG_MARKER'], 'w').write('x')\n"
+            "    sys.exit(0)\n"
+            "if cmd == 'create':\n"
+            "    if os.environ.get('FAKE_BORG_FAIL') == 'create': sys.exit(9)\n"
+            "    shutil.copytree(args[-1], os.environ['FAKE_BORG_ARCHIVE'])\n"
+            "    sys.exit(0)\n"
+            "if cmd in ('prune', 'compact'):\n"
+            "    sys.exit(0)\n"
+            "sys.exit(2)\n"
+        )
+        fake_borg.chmod(0o755)
+        env = {
+            "FORGE_ROLE": "server",
+            "FORGE_SCRATCH_MOUNT": str(scratch),
+            "FORGE_SCRATCH_MARKER": str(scratch / ".forge-volume"),
+            "FORGE_MOUNTINFO_FILE": str(mountinfo),
+            "FORGE_FORGEJO_DATA": str(forgejo_data),
+            "FORGE_FORGEJO_DB": str(forgejo_data / "data/forgejo.db"),
+            "FORGE_WOODPECKER_DATA": str(woodpecker_data),
+            "FORGE_WOODPECKER_DB": str(woodpecker_data / "woodpecker.db"),
+            "FORGE_ETC_DIRS": f"/etc/forgejo={etc / 'forgejo'}:/etc/woodpecker={etc / 'woodpecker'}:/etc/forge={etc / 'forge'}",
+            "FORGE_BACKUP_STAGE_ROOT": str(base / "stage"),
+            "FORGE_BACKUP_PASS_FILE": str(base / "secret/borg.pass"),
+            "FORGE_BACKUP_REPO": "fake://x230/backups/forgejo-woodpecker",
+            "FORGE_BACKUP_RECEIPT": str(base / "receipt/backup-last.json"),
+            "FORGE_BACKUP_KEEP_DAYS": "14",
+            "FORGE_BORG_BIN": str(fake_borg),
+            "FAKE_BORG_LOG": str(base / "borg.log"),
+            "FAKE_BORG_MARKER": str(base / "repo.init"),
+            "FAKE_BORG_ARCHIVE": str(base / "archive-copy"),
+            "FORGE_NOW": "2026-12-26T03:00:00Z",
+        }
+        return env
+
+    def test_nightly_encrypted_backup_keeps_14_days_and_restores_made_up_data(self):
+        with tmpdir() as td:
+            base = Path(td)
+            env = self.make_backup_fixture(base)
+            result = run([str(script("forge-backup"))], env=env)
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            pass_file = base / "secret/borg.pass"
+            self.assertTrue(pass_file.is_file())
+            self.assertEqual(pass_file.stat().st_mode & 0o777, 0o600)
+            passphrase = pass_file.read_text(encoding="utf-8").strip()
+            self.assertNotIn(passphrase, result.stdout + result.stderr)
+            receipt = json.loads((base / "receipt/backup-last.json").read_text(encoding="utf-8"))
+            self.assertEqual(receipt["status"], "ok")
+            self.assertEqual(receipt["archive"], "forgejo-woodpecker-20261226T030000Z")
+            self.assertEqual(receipt["keep_days"], 14)
+            self.assertEqual(receipt["finished_at"], "2026-12-26T03:00:00+00:00")
+            self.assertEqual(list((base / "stage").iterdir()), [])
+            calls = [json.loads(line) for line in (base / "borg.log").read_text(encoding="utf-8").splitlines()]
+            commands = [entry["args"] for entry in calls]
+            self.assertTrue(any(cmd[0] == "init" and "--encryption=repokey-blake2" in cmd for cmd in commands))
+            self.assertTrue(any(cmd[0] == "create" and cmd[-2] == "fake://x230/backups/forgejo-woodpecker::forgejo-woodpecker-20261226T030000Z" for cmd in commands))
+            prune = next(cmd for cmd in commands if cmd[0] == "prune")
+            self.assertIn("--keep-within=14d", prune)
+            self.assertIn("--keep-daily=14", prune)
+            self.assertTrue(any(cmd[0] == "compact" for cmd in commands))
+            for call in calls:
+                self.assertTrue(call["passcommand"])
+                self.assertIn(str(pass_file), call["passcommand"])
+                self.assertNotIn(passphrase, " ".join(call["args"]))
+
+            restored = base / "restored"
+            restore = run([str(script("forge-restore")), "--snapshot", str(base / "archive-copy"), "--target", str(restored)])
+            self.assertEqual(restore.returncode, 0, restore.stderr + restore.stdout)
+            forgejo_db = restored / "srv/scratch/forge/forgejo/data/forgejo.db"
+            woodpecker_db = restored / "srv/scratch/forge/woodpecker/woodpecker.db"
+            for db, expected in ((forgejo_db, "forgejo-row"), (woodpecker_db, "woodpecker-row")):
+                conn = sqlite3.connect(db)
+                try:
+                    row = conn.execute("SELECT v FROM t").fetchone()
+                finally:
+                    conn.close()
+                self.assertEqual(row, (expected,))
+            self.assertEqual((restored / "srv/scratch/forge/forgejo/repos/org/repo.git/HEAD").read_text(encoding="utf-8"), "ref: refs/heads/master\n")
+            self.assertEqual((restored / "srv/scratch/forge/forgejo/lfs/object1").read_text(encoding="utf-8"), "lfs-data\n")
+            self.assertEqual((restored / "etc/forgejo/app.ini").read_text(encoding="utf-8"), "; app\nHTTP_ADDR = 127.0.0.1\n")
+            self.assertEqual((restored / "etc/forgejo/secrets/forgejo.env").stat().st_mode & 0o777, 0o600)
+            self.assertEqual((restored / "etc/woodpecker/server.env").read_text(encoding="utf-8"), "WOODPECKER_OPEN=false\n")
+
+    def test_restore_refuses_corrupt_database_and_failed_backup_sets_no_receipt(self):
+        with tmpdir() as td:
+            base = Path(td)
+            env = self.make_backup_fixture(base)
+            result = run([str(script("forge-backup"))], env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            bad_snapshot = base / "bad-snapshot"
+            shutil.copytree(base / "archive-copy", bad_snapshot)
+            (bad_snapshot / "db/forgejo.db").write_bytes(b"broken sqlite" * 50)
+            bad_target = base / "bad-target"
+            bad = run([str(script("forge-restore")), "--snapshot", str(bad_snapshot), "--target", str(bad_target)])
+            self.assertEqual(bad.returncode, 5)
+            self.assertIn("restored database", bad.stderr.lower())
+
+            # A failed backup must not write a success receipt.
+            base2 = base / "second"
+            env2 = self.make_backup_fixture(base2)
+            env2["FAKE_BORG_FAIL"] = "create"
+            failed = run([str(script("forge-backup"))], env=env2)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertFalse((base2 / "receipt/backup-last.json").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
