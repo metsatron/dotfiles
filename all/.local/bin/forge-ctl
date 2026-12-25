@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+#!/usr/bin/env python3
+"""Root control for cron-supervised Forgejo/Woodpecker services: start, stop, restart, status."""
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+TAG = "forge-ctl"
+SIBLING = Path(__file__).resolve().parent
+
+
+def load_env(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        values[key.strip()] = val.strip()
+    return values
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def read_pid(path: Path) -> int | None:
+    try:
+        return int(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Start, stop, restart or report Forgejo/Woodpecker services.")
+    parser.add_argument("action", choices=("start", "stop", "restart", "status"))
+    parser.add_argument("--role", default="auto", choices=("auto", "forgejo", "woodpecker", "agent", "all"))
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv[1:])
+    config = load_env(Path(os.environ.get("FORGE_ENV_FILE", "/etc/forge/forge.env")))
+    state_dir = Path(os.environ.get("FORGE_STATE_DIR", config.get("FORGE_STATE_DIR", "/run/forge")))
+    supervise_bin = Path(os.environ.get("FORGE_SUPERVISE_BIN", str(SIBLING / "forge-supervise")))
+    if args.action == "status":
+        status_bin = SIBLING / "forge-status"
+        if args.dry_run:
+            print(f"{TAG}: would run {status_bin}")
+            return 0
+        result = subprocess.run([sys.executable, str(status_bin)])
+        return result.returncode
+    if os.geteuid() != 0 and not args.dry_run:
+        print(f"{TAG}: {args.action} must run as root (use --dry-run to inspect)", file=sys.stderr)
+        return 1
+    role = args.role
+    if role == "auto":
+        setting = os.environ.get("FORGE_ROLE") or config.get("FORGE_ROLE")
+        if not setting:
+            host = os.uname().nodename.split(".")[0]
+            setting = "server" if host in ("kikin-kushi", "t1700") else "agent"
+        roles = ["forgejo", "woodpecker"] if setting == "server" else ["agent"]
+    elif role == "all":
+        roles = ["forgejo", "woodpecker", "agent"]
+    else:
+        roles = [role]
+
+    def start_one(item: str) -> None:
+        stop_flag = state_dir / f"{item}.stop"
+        sup_pid_file = state_dir / f"{item}.supervisor.pid"
+        cmd = [str(supervise_bin), "--role", item]
+        if args.dry_run:
+            print(f"{TAG}: would remove {stop_flag}")
+            print(f"{TAG}: would start {' '.join(shlex.quote(part) for part in cmd)}")
+            return
+        state_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            stop_flag.unlink()
+        except OSError:
+            pass
+        if pid_alive(read_pid(sup_pid_file) or 0):
+            print(f"{TAG}: {item} supervisor already running pid {read_pid(sup_pid_file)}")
+            return
+        log_dir = Path(os.environ.get("FORGE_LOG_DIR", "/var/log/forge"))
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log = open(log_dir / f"{item}.log", "a", encoding="utf-8")
+        proc = subprocess.Popen(cmd, start_new_session=True, stdout=log, stderr=subprocess.STDOUT)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if pid_alive(read_pid(sup_pid_file) or 0) or pid_alive(read_pid(state_dir / f"{item}.pid") or 0):
+                break
+            time.sleep(0.05)
+        print(f"{TAG}: started {item} (supervisor pid {proc.pid})")
+
+    def stop_one(item: str) -> None:
+        stop_flag = state_dir / f"{item}.stop"
+        sup_pid_file = state_dir / f"{item}.supervisor.pid"
+        pid_file = state_dir / f"{item}.pid"
+        if args.dry_run:
+            print(f"{TAG}: would create {stop_flag}")
+            print(f"{TAG}: would terminate supervisor and child for {item}")
+            return
+        state_dir.mkdir(parents=True, exist_ok=True)
+        stop_flag.write_text("stopped by forge-ctl\n", encoding="utf-8")
+        for pid_path in (sup_pid_file, pid_file):
+            pid = read_pid(pid_path)
+            if pid and pid_alive(pid):
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            alive = [p for p in (read_pid(sup_pid_file), read_pid(pid_file)) if p and pid_alive(p)]
+            if not alive:
+                break
+            time.sleep(0.1)
+        for pid_path in (sup_pid_file, pid_file):
+            pid = read_pid(pid_path)
+            if pid and pid_alive(pid):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            try:
+                pid_path.unlink()
+            except OSError:
+                pass
+        print(f"{TAG}: stopped {item}")
+
+    for item in roles:
+        if args.action == "start":
+            start_one(item)
+        elif args.action == "stop":
+            stop_one(item)
+        else:
+            stop_one(item)
+            start_one(item)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

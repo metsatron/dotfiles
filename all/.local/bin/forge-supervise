@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+#!/usr/bin/env python3
+"""Cron-safe singleton supervisor for Forgejo/Woodpecker with mount, DB, battery and memory rules."""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import json
+import os
+from pathlib import Path
+import pwd
+import signal
+import subprocess
+import sys
+import time
+
+TAG = "forge-supervise"
+SIBLING = Path(__file__).resolve().parent
+ROLES = ("forgejo", "woodpecker", "agent")
+SERVICE_USER = {"forgejo": "forgejo", "woodpecker": "woodpecker", "agent": "woodpecker-agent"}
+SERVICE_HOME = {"forgejo": "/var/lib/forgejo", "woodpecker": "/var/lib/woodpecker", "agent": "/var/lib/woodpecker-agent"}
+GOMEM = {"forgejo": "768MiB", "woodpecker": "384MiB", "agent": "1GiB"}
+MEM_BYTES = {"forgejo": "1073741824", "woodpecker": "536870912", "agent": "1610612736"}
+DEFAULT_SECRETS = {
+    "forgejo": Path("/etc/forgejo/secrets/forgejo.env"),
+    "woodpecker": Path("/etc/woodpecker/secrets/woodpecker.env"),
+    "agent": Path("/etc/woodpecker/secrets/agent.env"),
+}
+ROLE_ENV = {
+    "woodpecker": Path("/etc/woodpecker/server.env"),
+    "agent": Path("/etc/woodpecker/agent.env"),
+}
+
+
+def load_env(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        values[key.strip()] = val.strip()
+    return values
+
+
+class Supervisor:
+    def __init__(self, role: str):
+        self.role = role
+        config_path = Path(os.environ.get("FORGE_ENV_FILE", "/etc/forge/forge.env"))
+        self.config = load_env(config_path)
+        self.state_dir = Path(self.value("FORGE_STATE_DIR", "/run/forge"))
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        if os.geteuid() == 0:
+            try:
+                os.chmod(self.state_dir, 0o700)
+            except OSError:
+                pass
+        self.state_file = self.state_dir / f"{role}.state.json"
+        self.pid_file = self.state_dir / f"{role}.pid"
+        self.stop_flag = self.state_dir / f"{role}.stop"
+        self.state = self.load_state()
+        self.stop_requested = False
+
+    def value(self, key: str, default: str = "") -> str:
+        return os.environ.get(key, self.config.get(key, default))
+
+    def load_state(self) -> dict:
+        if self.state_file.is_file():
+            try:
+                value = json.loads(self.state_file.read_text(encoding="utf-8"))
+                if isinstance(value, dict):
+                    return value
+            except (OSError, ValueError):
+                pass
+        return {}
+
+    def save_state(self) -> None:
+        tmp = self.state_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, self.state_file)
+
+    def alert(self, kind: str, severity: str, title: str, body: str, payload: dict) -> None:
+        spool = self.value("FORGE_ALERT_SPOOL", "")
+        if not spool:
+            print(f"{TAG}: no FORGE_ALERT_SPOOL configured; alert not published", file=sys.stderr)
+            return
+        cmd = [
+            sys.executable, str(SIBLING / "forge-alert"),
+            "--spool", spool, "--kind", kind, "--severity", severity,
+            "--title", title, "--body", body,
+            "--audience", self.value("FORGE_ALERT_AUDIENCE", "YOUR_OPERATOR"),
+            "--payload-json", json.dumps(payload, sort_keys=True),
+        ]
+        subprocess.run(cmd, check=False)
+
+    def volume_ok(self) -> bool:
+        if self.role == "agent":
+            return True
+        mount = self.value("FORGE_SCRATCH_MOUNT", "/srv/scratch")
+        marker = self.value("FORGE_SCRATCH_MARKER", mount + "/.forge-volume")
+        env = os.environ.copy()
+        env["FORGE_MOUNTINFO_FILE"] = self.value("FORGE_MOUNTINFO_FILE", "/proc/self/mountinfo")
+        result = subprocess.run(
+            [sys.executable, str(SIBLING / "forge-volume-check"), "--mount", mount, "--marker", marker],
+            env=env, text=True, capture_output=True, check=False,
+        )
+        if result.returncode != 0:
+            print(f"{TAG}: {result.stderr.strip()}", file=sys.stderr)
+            return False
+        return True
+
+    def db_ok(self) -> bool:
+        if self.role != "server" and self.role == "agent":
+            return True
+        forgejo_db = self.value("FORGE_FORGEJO_DB", "/srv/scratch/forge/forgejo/data/forgejo.db")
+        woodpecker_db = self.value("FORGE_WOODPECKER_DB", "/srv/scratch/forge/woodpecker/woodpecker.db")
+        cmd = [
+            sys.executable, str(SIBLING / "forge-db-check"),
+            "--db", forgejo_db, "--db", woodpecker_db,
+        ]
+        if self.value("FORGE_DB_REQUIRE_EXISTING", "0") == "1":
+            cmd.append("--require-existing")
+        result = subprocess.run(cmd, text=True, capture_output=True, check=False)
+        if result.returncode != 0:
+            print(f"{TAG}: {result.stderr.strip()}", file=sys.stderr)
+            return False
+        return True
+
+    def battery_ok(self) -> bool:
+        if self.role != "agent":
+            return True
+        helper = SIBLING / "forge-battery-check"
+        if not helper.exists():
+            return True
+        result = subprocess.run([sys.executable, str(helper)], text=True, capture_output=True, check=False)
+        return result.returncode == 0
+
+    def read_pid(self, path: Path | None = None) -> int | None:
+        target = path or self.pid_file
+        if not target.is_file():
+            return None
+        try:
+            return int(target.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            return None
+
+    def pid_alive(self, pid: int | None = None) -> bool:
+        if pid is None:
+            pid = self.read_pid()
+        if not pid:
+            return False
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+
+    def stop_child(self) -> None:
+        pid = self.read_pid()
+        if not pid:
+            try:
+                self.pid_file.unlink()
+            except OSError:
+                pass
+            return
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        wait = float(self.value("FORGE_STOP_WAIT_SECONDS", "3"))
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline and self.pid_alive(pid):
+            time.sleep(0.1)
+        if self.pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            self.pid_file.unlink()
+        except OSError:
+            pass
+
+    def secrets_path(self) -> Path:
+        override = self.value("FORGE_SECRETS_FILE", "")
+        if override:
+            return Path(override)
+        return DEFAULT_SECRETS[self.role]
+
+    def ensure_secrets(self) -> Path:
+        path = self.secrets_path()
+        if path.is_file():
+            return path
+        directory = Path(self.value("FORGE_SECRETS_DIR", str(path.parent)))
+        cmd = [sys.executable, str(SIBLING / "forge-secrets-init"), "--role", self.role, "--secrets-dir", str(directory)]
+        if os.geteuid() == 0:
+            cmd.extend(["--owner", SERVICE_USER[self.role]])
+        result = subprocess.run(cmd, text=True, capture_output=True, check=False)
+        if result.returncode != 0:
+            print(f"{TAG}: secrets init failed: {result.stderr.strip()}", file=sys.stderr)
+        return path
+
+    def child_env(self) -> dict[str, str]:
+        env = {
+            "PATH": "/usr/local/lib/forge-setup/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "HOME": SERVICE_HOME[self.role],
+            "GOMEMLIMIT": self.value("FORGE_GOMEMLIMIT", GOMEM[self.role]),
+            "FORGE_MEMORY_MAX_BYTES": self.value("FORGE_MEMORY_MAX_BYTES", MEM_BYTES[self.role]),
+            "LANG": "C.UTF-8",
+        }
+        override = self.value("FORGE_ROLE_ENV_FILE", "")
+        role_env = Path(override) if override else ROLE_ENV.get(self.role)
+        if role_env and role_env.is_file():
+            env.update(load_env(role_env))
+        secrets_path = self.ensure_secrets()
+        if secrets_path.is_file():
+            env.update(load_env(secrets_path))
+        return env
+
+    def service_command(self) -> list[str]:
+        override = self.value("FORGE_SERVICE_BINARY", "")
+        bindir = Path(self.value("FORGE_BIN_DIR", "/usr/local/lib/forge-setup/bin"))
+        if override:
+            binary = override
+        else:
+            binary = str(bindir / {"forgejo": "forgejo", "woodpecker": "woodpecker-server", "agent": "woodpecker-agent"}[self.role])
+        if self.role == "forgejo":
+            return [
+                binary, "web",
+                "--config", self.value("FORGE_FORGEJO_CONFIG", "/etc/forgejo/app.ini"),
+                "--work-path", self.value("FORGE_FORGEJO_DATA", "/srv/scratch/forge/forgejo"),
+            ]
+        if self.role == "agent":
+            sandbox = SIBLING / "forge-agent-sandbox"
+            if sandbox.exists() and os.environ.get("FORGE_AGENT_NO_SANDBOX", "0") != "1":
+                return [sys.executable, str(sandbox), "--", binary]
+        return [binary]
+
+    def launch(self) -> bool:
+        env = self.child_env()
+        cmd = self.service_command()
+        if os.geteuid() == 0:
+            try:
+                entry = pwd.getpwnam(SERVICE_USER[self.role])
+                cmd = [
+                    "setpriv", "--reuid", str(entry.pw_uid), "--regid", str(entry.pw_gid),
+                    "--clear-groups", "--inh-caps=-all", "--bounding-set=-all", "--",
+                ] + cmd
+            except KeyError:
+                pass
+        try:
+            log_dir = Path(self.value("FORGE_LOG_DIR", "/var/log/forge" if os.geteuid() == 0 else str(self.state_dir)))
+            log_dir.mkdir(parents=True, exist_ok=True)
+            log_path = log_dir / f"{self.role}.log"
+            with log_path.open("ab") as log:
+                proc = subprocess.Popen(cmd, env=env, start_new_session=True, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+        except OSError as exc:
+            print(f"{TAG}: failed to start {self.role}: {exc}", file=sys.stderr)
+            self.alert("service_start_failed", "critical", f"{self.role} failed to start", str(exc), {"role": self.role})
+            return False
+        self.pid_file.write_text(str(proc.pid) + "\n", encoding="utf-8")
+        if os.geteuid() == 0:
+            cgroup = Path(self.value("FORGE_CGROUP_BASE", "/sys/fs/cgroup/forge")) / self.role / "cgroup.procs"
+            if cgroup.parent.is_dir():
+                try:
+                    cgroup.write_text(str(proc.pid) + "\n", encoding="utf-8")
+                except OSError as exc:
+                    print(f"{TAG}: cgroup attach failed: {exc}", file=sys.stderr)
+        self.state["supervised_pid"] = proc.pid
+        self.state["started_at"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+        return True
+
+    def one_iteration(self) -> int:
+        if self.role != "agent" and not self.volume_ok():
+            was_alerted = bool(self.state.get("volume_alerted"))
+            if self.pid_alive() or self.pid_file.exists():
+                self.stop_child()
+            self.state["volume"] = "missing"
+            self.state["db_ok"] = False
+            self.state["needs_db_check"] = True
+            if not was_alerted:
+                self.alert(
+                    "volume_lost", "critical",
+                    f"Scratch volume lost: {self.role} stopped",
+                    "The USB-backed scratch image is no longer mounted; the service was stopped before any write.",
+                    {"role": self.role, "host": self.value("FORGE_HOST", "unknown")},
+                )
+                self.state["volume_alerted"] = True
+            self.save_state()
+            return 3
+        if self.role != "agent" and self.state.get("volume_alerted"):
+            self.state["volume_alerted"] = False
+            self.state["volume"] = "mounted"
+            self.state["needs_db_check"] = True
+            self.state["db_ok"] = False
+        if self.role != "agent" and (self.state.get("needs_db_check") or not self.state.get("db_ok") or not self.pid_alive()):
+            if not self.db_ok():
+                if not self.state.get("db_alerted"):
+                    self.alert(
+                        "db_corrupt", "critical",
+                        f"{self.role} database check failed",
+                        "SQLite integrity_check refused the database after the scratch volume returned; service not started.",
+                        {"role": self.role, "host": self.value("FORGE_HOST", "unknown")},
+                    )
+                    self.state["db_alerted"] = True
+                self.state["db_ok"] = False
+                self.state["needs_db_check"] = True
+                self.save_state()
+                return 5
+            self.state["db_ok"] = True
+            self.state["needs_db_check"] = False
+            self.state["db_alerted"] = False
+        if self.role == "agent" and not self.battery_ok():
+            if self.pid_alive() or self.pid_file.exists():
+                self.stop_child()
+            self.state["battery"] = "discharging"
+            self.save_state()
+            return 4
+        if self.role == "agent":
+            self.state["battery"] = "ok"
+        if not self.pid_alive():
+            if not self.launch():
+                self.save_state()
+                return 6
+        self.save_state()
+        return 0
+
+    def run_forever(self) -> int:
+        lock_path = self.state_dir / f"{self.role}.lock"
+        lock = open(lock_path, "a+")
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return 0
+        sup_pid_file = self.state_dir / f"{self.role}.supervisor.pid"
+        sup_pid_file.write_text(str(os.getpid()) + "\n", encoding="utf-8")
+        def request_stop(_signum, _frame):
+            self.stop_requested = True
+        signal.signal(signal.SIGTERM, request_stop)
+        signal.signal(signal.SIGINT, request_stop)
+        interval = float(self.value("FORGE_LOOP_SECONDS", "15"))
+        rc = 0
+        try:
+            while not self.stop_requested:
+                if self.stop_flag.exists():
+                    self.stop_child()
+                    break
+                try:
+                    rc = self.one_iteration()
+                except Exception as exc:
+                    print(f"{TAG}: iteration error: {type(exc).__name__}: {exc}", file=sys.stderr)
+                    rc = 7
+                if self.role == "agent" and rc == 4:
+                    break
+                time.sleep(interval)
+        finally:
+            self.stop_child()
+            try:
+                sup_pid_file.unlink()
+            except OSError:
+                pass
+            try:
+                lock.close()
+            except OSError:
+                pass
+        return rc
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Singleton supervisor for a Forgejo/Woodpecker role.")
+    parser.add_argument("--role", choices=ROLES, required=True)
+    parser.add_argument("--once", action="store_true", help="run one iteration and exit")
+    args = parser.parse_args(argv[1:])
+    sup = Supervisor(args.role)
+    if args.once:
+        return sup.one_iteration()
+    return sup.run_forever()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

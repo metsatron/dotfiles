@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -618,6 +619,175 @@ class NetworkSurfaceTests(unittest.TestCase):
             self.assertIn("WOODPECKER_SERVER=forge.test:8222", agent_env)
             self.assertFalse((root2 / "etc/forgejo/app.ini").exists())
             self.assertFalse((root2 / "etc/woodpecker/server.env").exists())
+
+
+class SupervisionTests(unittest.TestCase):
+    def make_supervisor_fixture(self, base: Path):
+        scratch = base / "scratch"
+        scratch.mkdir()
+        (scratch / ".forge-volume").write_text("forge-scratch-v1\n", encoding="utf-8")
+        mountinfo = base / "mountinfo"
+        mountinfo.write_text(f"1 0 8:1 / {scratch} rw - ext4 /dev/loop0 rw\n", encoding="utf-8")
+        db_dir = base / "db"
+        db_dir.mkdir()
+        good_db = db_dir / "forgejo.db"
+        conn = sqlite3.connect(good_db)
+        conn.execute("CREATE TABLE t (id INTEGER)")
+        conn.commit()
+        conn.close()
+        env = {
+            "FORGE_ROLE": "server",
+            "FORGE_HOST": "kikin-kushi",
+            "FORGE_STATE_DIR": str(base / "run"),
+            "FORGE_SCRATCH_MOUNT": str(scratch),
+            "FORGE_SCRATCH_MARKER": str(scratch / ".forge-volume"),
+            "FORGE_MOUNTINFO_FILE": str(mountinfo),
+            "FORGE_FORGEJO_DB": str(good_db),
+            "FORGE_WOODPECKER_DB": str(db_dir / "woodpecker.db"),
+            "FORGE_ALERT_SPOOL": str(base / "spool"),
+            "FORGE_ALERT_AUDIENCE": "operator-test",
+            "FORGE_SECRETS_DIR": str(base / "secrets"),
+            "FORGE_STOP_WAIT_SECONDS": "0.3",
+        }
+        return env, scratch, mountinfo, db_dir
+
+    def test_supervisor_stops_on_volume_loss_alerts_once_and_checks_db_before_restart(self):
+        with tmpdir() as td:
+            base = Path(td)
+            env, scratch, mountinfo, db_dir = self.make_supervisor_fixture(base)
+            child = base / "fake-service"
+            marker = base / "child-env.txt"
+            child.write_text("#!/bin/sh\nprintf 'GOMEMLIMIT=%s\\n' \"$GOMEMLIMIT\" > '" + str(marker) + "'\nsleep 30\n")
+            child.chmod(0o755)
+            env.update({"FORGE_SERVICE_BINARY": str(child), "FORGE_AGENT_NO_SANDBOX": "1"})
+            # Simulate a running service under the supervisor before the volume disappears.
+            run_dir = base / "run"
+            run_dir.mkdir()
+            sleeper = subprocess.Popen(["sleep", "30"])
+            (run_dir / "forgejo.pid").write_text(str(sleeper.pid), encoding="utf-8")
+            try:
+                mountinfo.write_text("1 0 8:1 / / rw - ext4 /dev/sda1 rw\n", encoding="utf-8")
+                lost = run([str(script("forge-supervise")), "--role", "forgejo", "--once"], env=env)
+                self.assertEqual(lost.returncode, 3, lost.stderr + lost.stdout)
+                self.assertFalse((run_dir / "forgejo.pid").exists())
+                try:
+                    sleeper.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    sleeper.kill()
+                    sleeper.wait()
+                spool = base / "spool"
+                alerts = list(spool.glob("*.json"))
+                self.assertEqual(len(alerts), 1, alerts)
+                event = json.loads(alerts[0].read_text(encoding="utf-8"))
+                self.assertEqual(event["kind"], "volume_lost")
+                self.assertEqual(event["schema"], "helmcortex.notification.v1")
+                self.assertIn("stopped", event["title"])
+                again = run([str(script("forge-supervise")), "--role", "forgejo", "--once"], env=env)
+                self.assertEqual(again.returncode, 3)
+                self.assertEqual(len(list(spool.glob("*.json"))), 1)
+
+                # Volume returns but the database is corrupt: must check and refuse before start.
+                mountinfo.write_text(f"1 0 8:1 / {scratch} rw - ext4 /dev/loop0 rw\n", encoding="utf-8")
+                corrupt = db_dir / "forgejo.db"
+                corrupt.write_bytes(b"corrupt db" * 100)
+                bad = run([str(script("forge-supervise")), "--role", "forgejo", "--once"], env=env)
+                self.assertEqual(bad.returncode, 5, bad.stderr + bad.stdout)
+                self.assertFalse((run_dir / "forgejo.pid").exists())
+                self.assertTrue(any(json.loads(p.read_text(encoding="utf-8"))["kind"] == "db_corrupt" for p in spool.glob("*.json")))
+
+                # Fix the database: start happens and GOMEMLIMIT is set.
+                corrupt.unlink()
+                conn = sqlite3.connect(corrupt)
+                conn.execute("CREATE TABLE t (id INTEGER)")
+                conn.commit()
+                conn.close()
+                started = run([str(script("forge-supervise")), "--role", "forgejo", "--once"], env=env)
+                self.assertEqual(started.returncode, 0, started.stderr + started.stdout)
+                pid = int((run_dir / "forgejo.pid").read_text(encoding="utf-8"))
+                try:
+                    deadline = time.monotonic() + 2
+                    while time.monotonic() < deadline and not marker.exists():
+                        time.sleep(0.05)
+                    self.assertTrue(marker.exists())
+                    self.assertIn("GOMEMLIMIT=768MiB", marker.read_text(encoding="utf-8"))
+                    secret_file = base / "secrets" / "forgejo.env"
+                    self.assertTrue(secret_file.is_file())
+                    self.assertEqual(secret_file.stat().st_mode & 0o777, 0o600)
+                finally:
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except OSError:
+                        pass
+                    deadline = time.monotonic() + 2
+                    while time.monotonic() < deadline and pid_alive_pid(pid):
+                        time.sleep(0.05)
+                    if pid_alive_pid(pid):
+                        os.kill(pid, signal.SIGKILL)
+            finally:
+                if sleeper.poll() is None:
+                    sleeper.kill()
+                    sleeper.wait()
+
+    def test_agent_supervisor_stops_itself_on_battery(self):
+        with tmpdir() as td:
+            base = Path(td)
+            env, _scratch, _mountinfo, _db = self.make_supervisor_fixture(base)
+            bat = base / "power_supply"
+            (bat / "BAT0").mkdir(parents=True)
+            (bat / "BAT0" / "type").write_text("Battery\n", encoding="utf-8")
+            (bat / "BAT0" / "status").write_text("Discharging\n", encoding="utf-8")
+            (bat / "AC").mkdir()
+            (bat / "AC" / "type").write_text("Mains\n", encoding="utf-8")
+            (bat / "AC" / "online").write_text("0\n", encoding="utf-8")
+            env.update({
+                "FORGE_ROLE": "agent",
+                "FORGE_BATTERY_ROOT": str(bat),
+                "FORGE_STATE_DIR": str(base / "agent-run"),
+            })
+            # forge-battery-check is added in the next commit; if absent, simulate directly later.
+            if not (ROOT / "all/.local/bin/forge-battery-check").exists():
+                self.skipTest("battery helper not present yet")
+            result = run([str(script("forge-supervise")), "--role", "agent", "--once"], env=env)
+            self.assertEqual(result.returncode, 4, result.stderr + result.stdout)
+            self.assertFalse((base / "agent-run" / "agent.pid").exists())
+            self.assertEqual(json.loads((base / "agent-run" / "agent.state.json").read_text(encoding="utf-8"))["battery"], "discharging")
+
+    def test_cron_supervision_memory_limits_and_ctl_dry_run(self):
+        with tmpdir() as td:
+            base = Path(td)
+            root, home = RootSetupTests.make_root(RootSetupTests(), base)
+            applied = run(RootSetupTests.base_args(RootSetupTests(), root, home, "kikin-kushi") + ["--apply"])
+            self.assertEqual(applied.returncode, 0, applied.stderr + applied.stdout)
+            self.assertIn("cgroup v2 memory limits: forgejo=1073741824 woodpecker=536870912 agent=1610612736", applied.stdout)
+            env_text = (root / "etc/forge/forge.env").read_text(encoding="utf-8")
+            self.assertIn("FORGE_MEMORY_FORGEJO_BYTES=1073741824", env_text)
+            self.assertIn("FORGE_MEMORY_WOODPECKER_BYTES=536870912", env_text)
+            cron = (root / "etc/cron.d/helmcortex-forge").read_text(encoding="utf-8")
+            self.assertEqual(cron.count("--role forgejo"), 2)
+            self.assertEqual(cron.count("--role woodpecker"), 2)
+            state_dir = base / "ctl-state"
+            env = {"FORGE_STATE_DIR": str(state_dir), "FORGE_ROLE": "server"}
+            start = run([str(script("forge-ctl")), "start", "--dry-run"], env=env)
+            self.assertEqual(start.returncode, 0, start.stderr)
+            self.assertIn("would start", start.stdout)
+            self.assertIn(str(script("forge-supervise")), start.stdout)
+            stop = run([str(script("forge-ctl")), "stop", "--dry-run"], env=env)
+            self.assertIn(str(state_dir / "forgejo.stop"), stop.stdout)
+            restart = run([str(script("forge-ctl")), "restart", "--dry-run"], env=env)
+            self.assertIn("would start", restart.stdout)
+            self.assertIn("would create", restart.stdout)
+            denied = run([str(script("forge-ctl")), "start"], env=env)
+            if os.geteuid() != 0:
+                self.assertEqual(denied.returncode, 1)
+                self.assertIn("must run as root", denied.stderr)
+
+
+def pid_alive_pid(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
 
 
 if __name__ == "__main__":
