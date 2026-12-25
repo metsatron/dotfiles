@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-#!/usr/bin/env python3
 """Restore a forge backup snapshot or borg archive into a target directory and verify databases."""
 from __future__ import annotations
 
@@ -10,6 +9,7 @@ from pathlib import Path
 import shlex
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -35,6 +35,52 @@ def check_sqlite(path: Path) -> None:
         die(f"restored database integrity_check failed for {path}: {rows!r}", 5)
 
 
+def apply_metadata(path: Path, meta: dict | None) -> None:
+    if not meta or path.is_symlink():
+        return
+    if "mode" in meta:
+        os.chmod(path, meta["mode"])
+    if os.geteuid() == 0 and "uid" in meta:
+        os.chown(path, meta["uid"], meta["gid"])
+
+
+def apply_tree_owner(path: Path, meta: dict | None) -> None:
+    if not meta:
+        return
+    apply_metadata(path, meta)
+    if os.geteuid() != 0 or "uid" not in meta:
+        return
+    for dirpath, dirnames, filenames in os.walk(path):
+        for name in dirnames + filenames:
+            child = Path(dirpath) / name
+            try:
+                os.lchown(child, meta["uid"], meta["gid"])
+            except OSError:
+                pass
+
+
+def check_repositories(target: Path, paths: dict) -> None:
+    repos_dir = target / paths.get("forgejo_repos", "srv/scratch/forge/forgejo/repos")
+    if not repos_dir.is_dir():
+        return
+    git = shutil.which("git")
+    if not git:
+        die("git is required to check restored repositories", 6)
+    candidates = [repos_dir] + [p for p in repos_dir.rglob("*") if p.is_dir()]
+    found = 0
+    for repo in candidates:
+        if (repo / "HEAD").is_file() and (repo / "objects").is_dir():
+            found += 1
+            result = subprocess.run(
+                [git, "--git-dir", str(repo), "fsck", "--no-progress", "--no-dangling"],
+                text=True, capture_output=True, check=False,
+            )
+            if result.returncode != 0:
+                die(f"restored repository check failed for {repo}: {result.stderr.strip()[-400:]}", 6)
+    if candidates and found == 0 and any(repos_dir.iterdir()):
+        die(f"restored repositories directory has content but no checkable bare repository: {repos_dir}", 6)
+
+
 def restore_snapshot(snapshot: Path, target: Path, force: bool) -> int:
     manifest_path = snapshot / "manifest.json"
     if not manifest_path.is_file():
@@ -47,9 +93,12 @@ def restore_snapshot(snapshot: Path, target: Path, force: bool) -> int:
         databases = manifest["databases"]
     except (OSError, ValueError, KeyError, TypeError) as exc:
         die(f"invalid snapshot manifest: {exc}", 2)
+    if target.resolve() == Path("/"):
+        die("REFUSED: restore target must not be /", 2)
     if target.exists() and any(target.iterdir()) and not force:
         die(f"target {target} is not empty; pass --force to overwrite", 2)
     target.mkdir(parents=True, exist_ok=True)
+    ownership = manifest.get("ownership", {})
 
     for key, db_key, path_key in (
         ("forgejo", "forgejo", "forgejo_db"),
@@ -61,7 +110,9 @@ def restore_snapshot(snapshot: Path, target: Path, force: bool) -> int:
             die(f"snapshot database missing: {source}", 2)
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, destination)
-        os.chmod(destination, 0o600)
+        apply_metadata(destination, ownership.get(path_key))
+        if "mode" not in ownership.get(path_key, {}):
+            os.chmod(destination, 0o600)
         check_sqlite(destination)
 
     for folder, path_key in (
@@ -76,7 +127,9 @@ def restore_snapshot(snapshot: Path, target: Path, force: bool) -> int:
                 shutil.rmtree(destination)
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copytree(source, destination, symlinks=True)
+            apply_tree_owner(destination, ownership.get(path_key))
 
+    settings_metadata = manifest.get("settings_metadata", {})
     for item in manifest.get("settings", []):
         source = snapshot / item["snapshot"]
         if not source.is_dir():
@@ -86,8 +139,21 @@ def restore_snapshot(snapshot: Path, target: Path, force: bool) -> int:
             shutil.rmtree(destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(source, destination, symlinks=True)
+        entries = settings_metadata.get(item["canonical"], {}).get("entries", {})
+        for rel in sorted(entries, key=lambda value: (-len(value), value)):
+            meta = entries[rel]
+            path = destination if rel == "." else destination / rel
+            if path.is_symlink():
+                if os.geteuid() == 0 and "uid" in meta:
+                    try:
+                        os.lchown(path, meta["uid"], meta["gid"])
+                    except OSError:
+                        pass
+                continue
+            apply_metadata(path, meta)
 
-    print(f"{TAG}: restored snapshot into {target} (databases verified)")
+    check_repositories(target, paths)
+    print(f"{TAG}: restored snapshot into {target} (databases verified, repositories checked)")
     return 0
 
 
@@ -115,7 +181,10 @@ def main(argv: list[str]) -> int:
         result = subprocess.run([args.borg, "extract", "--list", f"{args.repo}::{args.archive}"], cwd=tmp, env=env, text=True, capture_output=True, check=False)
         if result.returncode != 0:
             die(f"borg extract failed (exit {result.returncode}): {result.stderr.strip()[-400:]}", 4)
-        return restore_snapshot(Path(tmp), target, args.force)
+        manifests = sorted(p for p in Path(tmp).rglob("manifest.json") if p.is_file())
+        if not manifests:
+            die(f"snapshot manifest missing under extracted archive {args.archive}", 2)
+        return restore_snapshot(manifests[0].parent, target, args.force)
 
 
 if __name__ == "__main__":

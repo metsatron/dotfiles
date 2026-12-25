@@ -9,7 +9,6 @@
 The backup destination is =x230=, chosen from the tracked machine files: =ThinkPad X230= records the external IronWolf pair with =/mnt/ironwolf02= holding 4.8 TB free, far more room than any other non-kikin host (t480s reports about 90 GB free and Honey belongs to another owner and runs her clinical stack). Borg writes an encrypted =repokey-blake2= repository at =ssh://x230/mnt/ironwolf02/backups/forgejo-woodpecker= with its passphrase generated at first backup into a root-only 0600 file; the passphrase is never on a command line and never printed. Each nightly run makes a consistent SQLite copy of both databases by SQLite's online backup API, copies the repositories and the =/etc= settings, and keeps archives for 14 days. The restore script was tested in /tmp against made-up data and checks both SQLite databases again after restoring.
 
 #+BEGIN_SRC python :tangle all/.local/bin/forge-backup :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
-#!/usr/bin/env python3
 """Consistent nightly SQLite + repositories + settings snapshot encrypted with borg to x230."""
 from __future__ import annotations
 
@@ -20,6 +19,7 @@ from pathlib import Path
 import shlex
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -65,6 +65,31 @@ def backup_sqlite(src: Path, dst: Path) -> None:
     os.chmod(dst, 0o600)
 
 
+def stat_info(path: Path) -> dict:
+    st = path.stat()
+    return {"uid": st.st_uid, "gid": st.st_gid, "mode": stat.S_IMODE(st.st_mode)}
+
+
+def tree_metadata(root: Path) -> dict:
+    entries: dict[str, dict] = {}
+
+    def record(path: Path, rel: str) -> None:
+        st = path.lstat()
+        entries[rel] = {
+            "uid": st.st_uid,
+            "gid": st.st_gid,
+            "mode": stat.S_IMODE(st.st_mode),
+            "symlink": stat.S_ISLNK(st.st_mode),
+        }
+
+    record(root, ".")
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in dirnames + filenames:
+            path = Path(dirpath) / name
+            record(path, path.relative_to(root).as_posix())
+    return entries
+
+
 def main() -> int:
     config = load_env(Path(os.environ.get("FORGE_ENV_FILE", "/etc/forge/forge.env")))
     def value(key: str, default: str = "") -> str:
@@ -89,12 +114,17 @@ def main() -> int:
         forgejo_db = Path(value("FORGE_FORGEJO_DB", str(forgejo_data / "data/forgejo.db")))
         woodpecker_data = Path(value("FORGE_WOODPECKER_DATA", "/srv/scratch/forge/woodpecker"))
         woodpecker_db = Path(value("FORGE_WOODPECKER_DB", str(woodpecker_data / "woodpecker.db")))
+        ownership = {
+            "forgejo_db": stat_info(forgejo_db),
+            "woodpecker_db": stat_info(woodpecker_db),
+        }
         backup_sqlite(forgejo_db, stage / "db/forgejo.db")
         backup_sqlite(woodpecker_db, stage / "db/woodpecker.db")
 
         repos_src = Path(value("FORGE_FORGEJO_REPOS", str(forgejo_data / "repos")))
         if not repos_src.is_dir():
             die(f"missing repositories directory {repos_src}")
+        ownership["forgejo_repos"] = stat_info(repos_src)
         shutil.copytree(repos_src, stage / "repos", symlinks=True)
         copied = {"repos": "repos"}
         for name, default_path in (
@@ -103,11 +133,13 @@ def main() -> int:
         ):
             source = Path(value("FORGE_FORGEJO_" + name.upper(), default_path))
             if source.is_dir():
+                ownership["forgejo_" + name] = stat_info(source)
                 shutil.copytree(source, stage / name, symlinks=True)
                 copied[name] = name
 
         raw_settings = value("FORGE_ETC_DIRS", "/etc/forgejo:/etc/woodpecker:/etc/forge")
         settings = []
+        settings_metadata = {}
         for item in raw_settings.split(":"):
             if not item:
                 continue
@@ -119,6 +151,7 @@ def main() -> int:
             if not source.is_dir():
                 die(f"missing settings directory {source}")
             rel = "settings/" + canonical.lstrip("/")
+            settings_metadata[canonical] = {"entries": tree_metadata(source)}
             shutil.copytree(source, stage / rel, symlinks=True)
             settings.append({"canonical": canonical, "snapshot": rel})
 
@@ -141,6 +174,8 @@ def main() -> int:
             },
             "copied": copied,
             "settings": settings,
+            "ownership": ownership,
+            "settings_metadata": settings_metadata,
         }
         (stage / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
@@ -155,17 +190,20 @@ def main() -> int:
         repo = value("FORGE_BACKUP_REPO", "ssh://x230/mnt/ironwolf02/backups/forgejo-woodpecker")
         keep_days = value("FORGE_BACKUP_KEEP_DAYS", "14")
 
-        def run_borg(args: list[str], check: bool = True):
-            result = subprocess.run([borg] + args, env=borg_env, text=True, capture_output=True, check=False)
+        def run_borg(args: list[str], check: bool = True, cwd: Path | None = None):
+            result = subprocess.run([borg] + args, env=borg_env, cwd=str(cwd) if cwd else None, text=True, capture_output=True, check=False)
             if check and result.returncode != 0:
                 die(f"borg {' '.join(args[:2])} failed (exit {result.returncode}): {result.stderr.strip()[-400:]}")
             return result
 
         listed = run_borg(["list", repo], check=False)
         if listed.returncode != 0:
+            if value("FORGE_BACKUP_ALLOW_INIT", "0") != "1":
+                die("repository missing or unreachable; refusing to initialise a new backup repository automatically")
             run_borg(["init", "--encryption=repokey-blake2", repo])
         archive = "forgejo-woodpecker-" + now.strftime("%Y%m%dT%H%M%SZ")
-        run_borg(["create", "--stats", "--compression", "zstd,3", "--exclude-caches", f"{repo}::{archive}", str(stage)])
+        # Archive from inside the stage so extract recreates manifest.json at the archive root.
+        run_borg(["create", "--stats", "--compression", "zstd,3", "--exclude-caches", f"{repo}::{archive}", "."], cwd=stage)
         run_borg(["prune", "--list", f"--keep-within={keep_days}d", f"--keep-daily={keep_days}", repo])
         run_borg(["compact", repo])
 
@@ -195,7 +233,6 @@ if __name__ == "__main__":
 #+END_SRC
 
 #+BEGIN_SRC python :tangle all/.local/bin/forge-restore :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
-#!/usr/bin/env python3
 """Restore a forge backup snapshot or borg archive into a target directory and verify databases."""
 from __future__ import annotations
 
@@ -206,6 +243,7 @@ from pathlib import Path
 import shlex
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -231,6 +269,52 @@ def check_sqlite(path: Path) -> None:
         die(f"restored database integrity_check failed for {path}: {rows!r}", 5)
 
 
+def apply_metadata(path: Path, meta: dict | None) -> None:
+    if not meta or path.is_symlink():
+        return
+    if "mode" in meta:
+        os.chmod(path, meta["mode"])
+    if os.geteuid() == 0 and "uid" in meta:
+        os.chown(path, meta["uid"], meta["gid"])
+
+
+def apply_tree_owner(path: Path, meta: dict | None) -> None:
+    if not meta:
+        return
+    apply_metadata(path, meta)
+    if os.geteuid() != 0 or "uid" not in meta:
+        return
+    for dirpath, dirnames, filenames in os.walk(path):
+        for name in dirnames + filenames:
+            child = Path(dirpath) / name
+            try:
+                os.lchown(child, meta["uid"], meta["gid"])
+            except OSError:
+                pass
+
+
+def check_repositories(target: Path, paths: dict) -> None:
+    repos_dir = target / paths.get("forgejo_repos", "srv/scratch/forge/forgejo/repos")
+    if not repos_dir.is_dir():
+        return
+    git = shutil.which("git")
+    if not git:
+        die("git is required to check restored repositories", 6)
+    candidates = [repos_dir] + [p for p in repos_dir.rglob("*") if p.is_dir()]
+    found = 0
+    for repo in candidates:
+        if (repo / "HEAD").is_file() and (repo / "objects").is_dir():
+            found += 1
+            result = subprocess.run(
+                [git, "--git-dir", str(repo), "fsck", "--no-progress", "--no-dangling"],
+                text=True, capture_output=True, check=False,
+            )
+            if result.returncode != 0:
+                die(f"restored repository check failed for {repo}: {result.stderr.strip()[-400:]}", 6)
+    if candidates and found == 0 and any(repos_dir.iterdir()):
+        die(f"restored repositories directory has content but no checkable bare repository: {repos_dir}", 6)
+
+
 def restore_snapshot(snapshot: Path, target: Path, force: bool) -> int:
     manifest_path = snapshot / "manifest.json"
     if not manifest_path.is_file():
@@ -243,9 +327,12 @@ def restore_snapshot(snapshot: Path, target: Path, force: bool) -> int:
         databases = manifest["databases"]
     except (OSError, ValueError, KeyError, TypeError) as exc:
         die(f"invalid snapshot manifest: {exc}", 2)
+    if target.resolve() == Path("/"):
+        die("REFUSED: restore target must not be /", 2)
     if target.exists() and any(target.iterdir()) and not force:
         die(f"target {target} is not empty; pass --force to overwrite", 2)
     target.mkdir(parents=True, exist_ok=True)
+    ownership = manifest.get("ownership", {})
 
     for key, db_key, path_key in (
         ("forgejo", "forgejo", "forgejo_db"),
@@ -257,7 +344,9 @@ def restore_snapshot(snapshot: Path, target: Path, force: bool) -> int:
             die(f"snapshot database missing: {source}", 2)
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, destination)
-        os.chmod(destination, 0o600)
+        apply_metadata(destination, ownership.get(path_key))
+        if "mode" not in ownership.get(path_key, {}):
+            os.chmod(destination, 0o600)
         check_sqlite(destination)
 
     for folder, path_key in (
@@ -272,7 +361,9 @@ def restore_snapshot(snapshot: Path, target: Path, force: bool) -> int:
                 shutil.rmtree(destination)
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copytree(source, destination, symlinks=True)
+            apply_tree_owner(destination, ownership.get(path_key))
 
+    settings_metadata = manifest.get("settings_metadata", {})
     for item in manifest.get("settings", []):
         source = snapshot / item["snapshot"]
         if not source.is_dir():
@@ -282,8 +373,21 @@ def restore_snapshot(snapshot: Path, target: Path, force: bool) -> int:
             shutil.rmtree(destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(source, destination, symlinks=True)
+        entries = settings_metadata.get(item["canonical"], {}).get("entries", {})
+        for rel in sorted(entries, key=lambda value: (-len(value), value)):
+            meta = entries[rel]
+            path = destination if rel == "." else destination / rel
+            if path.is_symlink():
+                if os.geteuid() == 0 and "uid" in meta:
+                    try:
+                        os.lchown(path, meta["uid"], meta["gid"])
+                    except OSError:
+                        pass
+                continue
+            apply_metadata(path, meta)
 
-    print(f"{TAG}: restored snapshot into {target} (databases verified)")
+    check_repositories(target, paths)
+    print(f"{TAG}: restored snapshot into {target} (databases verified, repositories checked)")
     return 0
 
 
@@ -311,7 +415,10 @@ def main(argv: list[str]) -> int:
         result = subprocess.run([args.borg, "extract", "--list", f"{args.repo}::{args.archive}"], cwd=tmp, env=env, text=True, capture_output=True, check=False)
         if result.returncode != 0:
             die(f"borg extract failed (exit {result.returncode}): {result.stderr.strip()[-400:]}", 4)
-        return restore_snapshot(Path(tmp), target, args.force)
+        manifests = sorted(p for p in Path(tmp).rglob("manifest.json") if p.is_file())
+        if not manifests:
+            die(f"snapshot manifest missing under extracted archive {args.archive}", 2)
+        return restore_snapshot(manifests[0].parent, target, args.force)
 
 
 if __name__ == "__main__":

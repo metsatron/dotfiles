@@ -1219,10 +1219,9 @@ class BackupRestoreTests(unittest.TestCase):
         data = base / "data"
         forgejo_data = data / "forgejo"
         (forgejo_data / "data").mkdir(parents=True)
-        (forgejo_data / "repos/org/repo.git").mkdir(parents=True)
-        (forgejo_data / "repos/org/repo.git/HEAD").write_text("ref: refs/heads/master\n", encoding="utf-8")
-        (forgejo_data / "repos/org/repo.git/refs/heads").mkdir(parents=True)
-        (forgejo_data / "repos/org/repo.git/refs/heads/master").write_text("a" * 40 + "\n", encoding="utf-8")
+        bare_repo = forgejo_data / "repos/org/repo.git"
+        bare_repo.parent.mkdir(parents=True)
+        subprocess.run(["git", "init", "--bare", "--initial-branch=master", str(bare_repo)], check=True, capture_output=True)
         (forgejo_data / "lfs").mkdir()
         (forgejo_data / "lfs/object1").write_text("lfs-data\n", encoding="utf-8")
         (forgejo_data / "attachments").mkdir()
@@ -1235,6 +1234,7 @@ class BackupRestoreTests(unittest.TestCase):
             conn.execute("INSERT INTO t (v) VALUES (?)", (label,))
             conn.commit()
             conn.close()
+            os.chmod(db_path, 0o600)
         etc = base / "etc"
         (etc / "forgejo/secrets").mkdir(parents=True)
         (etc / "forgejo/app.ini").write_text("; app\nHTTP_ADDR = 127.0.0.1\n", encoding="utf-8")
@@ -1286,6 +1286,7 @@ class BackupRestoreTests(unittest.TestCase):
             "FORGE_BACKUP_REPO": "fake://x230/backups/forgejo-woodpecker",
             "FORGE_BACKUP_RECEIPT": str(base / "receipt/backup-last.json"),
             "FORGE_BACKUP_KEEP_DAYS": "14",
+            "FORGE_BACKUP_ALLOW_INIT": "1",
             "FORGE_BORG_BIN": str(fake_borg),
             "FAKE_BORG_LOG": str(base / "borg.log"),
             "FAKE_BORG_MARKER": str(base / "repo.init"),
@@ -1363,6 +1364,76 @@ class BackupRestoreTests(unittest.TestCase):
             failed = run([str(script("forge-backup"))], env=env2)
             self.assertNotEqual(failed.returncode, 0)
             self.assertFalse((base2 / "receipt/backup-last.json").exists())
+
+
+    def test_backup_refuses_to_initialise_a_missing_repository(self):
+        with tmpdir() as td:
+            base = Path(td)
+            env = self.make_backup_fixture(base)
+            env["FORGE_BACKUP_ALLOW_INIT"] = "0"
+            env["FAKE_BORG_MARKER"] = str(base / "does-not-exist")
+            result = run([str(script("forge-backup"))], env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("refusing to initialise", result.stderr)
+            self.assertFalse((base / "receipt/backup-last.json").exists())
+            calls = [json.loads(line)["args"] for line in (base / "borg.log").read_text(encoding="utf-8").splitlines()]
+            self.assertFalse(any(cmd[0] == "init" for cmd in calls))
+
+
+@unittest.skipUnless(shutil.which("borg"), "real borg is required for this test")
+class RealBorgBackupRestoreTests(unittest.TestCase):
+    def test_real_borg_archive_restores_into_empty_folder_with_owners_modes_databases_and_repositories(self):
+        with tmpdir() as td:
+            base = Path(td)
+            env = BackupRestoreTests().make_backup_fixture(base)
+            env["FORGE_BORG_BIN"] = shutil.which("borg")
+            env["FORGE_BACKUP_REPO"] = str(base / "real-borg-repo")
+            env["FORGE_BACKUP_ALLOW_INIT"] = "1"
+            env["FORGE_BACKUP_PASS_FILE"] = str(base / "real-secret/borg.pass")
+            for key in ("FAKE_BORG_LOG", "FAKE_BORG_MARKER", "FAKE_BORG_ARCHIVE"):
+                env.pop(key, None)
+            source_db = base / "data/forgejo/data/forgejo.db"
+            source_secret = base / "etc/forgejo/secrets/forgejo.env"
+            os.chmod(base / "etc/forgejo/app.ini", 0o644)
+            source_db_stat = source_db.stat()
+            source_secret_stat = source_secret.stat()
+            backup = run([str(script("forge-backup"))], env=env, timeout=90)
+            self.assertEqual(backup.returncode, 0, backup.stderr + backup.stdout)
+            receipt = json.loads((base / "receipt/backup-last.json").read_text(encoding="utf-8"))
+            archive = receipt["archive"]
+            self.assertTrue(archive.startswith("forgejo-woodpecker-"))
+
+            restored = base / "empty-restore-folder"
+            restore = run([
+                str(script("forge-restore")), "--archive", archive,
+                "--repo", str(base / "real-borg-repo"),
+                "--pass-file", str(base / "real-secret/borg.pass"),
+                "--target", str(restored),
+            ], timeout=90)
+            self.assertEqual(restore.returncode, 0, restore.stderr + restore.stdout)
+            self.assertIn("repositories checked", restore.stdout)
+            for rel, expected in (
+                ("srv/scratch/forge/forgejo/data/forgejo.db", "forgejo-row"),
+                ("srv/scratch/forge/woodpecker/woodpecker.db", "woodpecker-row"),
+            ):
+                path = restored / rel
+                conn = sqlite3.connect(path)
+                try:
+                    self.assertEqual(conn.execute("SELECT v FROM t").fetchone(), (expected,))
+                finally:
+                    conn.close()
+            restored_db = restored / "srv/scratch/forge/forgejo/data/forgejo.db"
+            restored_secret = restored / "etc/forgejo/secrets/forgejo.env"
+            self.assertEqual(restored_db.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(restored_secret.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(restored_secret.stat().st_uid, source_secret_stat.st_uid)
+            self.assertEqual(restored_secret.stat().st_gid, source_secret_stat.st_gid)
+            self.assertEqual(restored_db.stat().st_uid, source_db_stat.st_uid)
+            self.assertEqual((restored / "etc/forgejo/app.ini").stat().st_mode & 0o777, 0o644)
+            repo = restored / "srv/scratch/forge/forgejo/repos/org/repo.git"
+            fsck = subprocess.run(["git", "--git-dir", str(repo), "fsck", "--no-progress", "--no-dangling"], text=True, capture_output=True)
+            self.assertEqual(fsck.returncode, 0, fsck.stderr)
+            self.assertEqual((repo / "HEAD").read_text(encoding="utf-8"), "ref: refs/heads/master\n")
 
 
 class PipelineTests(unittest.TestCase):
