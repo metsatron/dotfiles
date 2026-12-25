@@ -1085,5 +1085,24 @@ class PipelineTests(unittest.TestCase):
         self.assertNotIn("lighthouse-test-repo", text)
 
 
+class DocsTests(unittest.TestCase):
+    def test_operator_page_is_plain_complete_and_safe(self):
+        doc = (ROOT / "docs/forge-setup.md").read_text(encoding="utf-8")
+        self.assertTrue(doc.startswith("# Forgejo and Woodpecker setup"))
+        for phrase in (
+            "kikin-kushi", "t480s", "x230", "/srv/scratch/forge", "/etc/forgejo",
+            "/etc/woodpecker", "/etc/forge", "/etc/cron.d/helmcortex-forge",
+            "0600", "TO_BE_VERIFIED", "forge-root-setup", "--apply", "--undo",
+            "forge-install-pins", "forge-ctl stop", "forge-ctl status", "forge-status",
+            "forge-backup", "forge-restore", "battery", "14-day", "loopback",
+            "tailscale serve", "registration disabled", "YOUR_OPERATOR",
+            "YOUR_FORGE_ORIGIN", "YOUR_WOODPECKER_ORIGIN", "YOUR_GRPC_HOST",
+            "lighthouse-extension.yml", "helmastra recipe",
+        ):
+            self.assertIn(phrase, doc, phrase)
+        self.assertNotIn("127.0.0.1:9090", doc)
+        self.assertNotIn("systemctl", doc)
+
+
 if __name__ == "__main__":
     unittest.main()
