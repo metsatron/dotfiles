@@ -906,6 +906,85 @@ class SupervisionTests(unittest.TestCase):
                     sleeper.kill()
                     sleeper.wait()
 
+    def test_agent_does_not_start_without_egress_rules_and_loads_them_first(self):
+        with tmpdir() as td:
+            base = Path(td)
+            env, _scratch, _mountinfo, _db = self.make_supervisor_fixture(base)
+            allow = base / "allowlist.txt"
+            allow.write_text("forge.test 8222\n", encoding="utf-8")
+            resolve = base / "resolve.txt"
+            resolve.write_text("forge.test 203.0.113.10\n", encoding="utf-8")
+            dns = base / "resolv.conf"
+            dns.write_text("nameserver 203.0.113.53\n", encoding="utf-8")
+            nft_log = base / "nft.log"
+            nft_ok = base / "nft.ok"
+            nft = base / "fake-nft"
+            nft.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, sys\n"
+                "with open(os.environ['FAKE_NFT_LOG'], 'a') as handle: handle.write(' '.join(sys.argv[1:]) + '\\n')\n"
+                "if os.environ.get('FAKE_NFT_FAIL') == '1': sys.exit(9)\n"
+                "if sys.argv[1:2] == ['-f']: open(os.environ['FAKE_NFT_OK'], 'w').write('ok')\n"
+                "sys.exit(0)\n"
+            )
+            nft.chmod(0o755)
+            marker = base / "child-ran"
+            child = base / "fake-agent"
+            child.write_text(
+                "#!/bin/sh\n"
+                "if grep -q '^list table inet forge_agent' '" + str(nft_log) + "' 2>/dev/null; then echo nft-first > '" + str(marker) + "'; fi\n"
+                "exec sleep 30\n"
+            )
+            child.chmod(0o755)
+            env.update({
+                "FORGE_ROLE": "agent",
+                "FORGE_HOST": "t480s",
+                "FORGE_AGENT_UID": "390",
+                "FORGE_AGENT_ALLOWLIST": str(allow),
+                "FORGE_AGENT_NET_RESOLVE_FILE": str(resolve),
+                "FORGE_AGENT_DNS_FILE": str(dns),
+                "FORGE_NFT_BIN": str(nft),
+                "FAKE_NFT_LOG": str(nft_log),
+                "FAKE_NFT_OK": str(nft_ok),
+                "FORGE_SERVICE_BINARY": str(child),
+                "FORGE_AGENT_NO_SANDBOX": "1",
+                "FORGE_STATE_DIR": str(base / "agent-run"),
+            })
+            failed_env = dict(env, FAKE_NFT_FAIL="1")
+            failed = run([str(script("forge-supervise")), "--role", "agent", "--once"], env=failed_env)
+            self.assertEqual(failed.returncode, 8, failed.stderr + failed.stdout)
+            self.assertFalse(marker.exists(), "agent child must not start when egress rules fail")
+            self.assertFalse((base / "agent-run/agent.pid").exists())
+            alerts = list((base / "spool").glob("*.json"))
+            self.assertTrue(any(json.loads(p.read_text(encoding="utf-8"))["kind"] == "agent_net_failed" for p in alerts))
+
+            started = run([str(script("forge-supervise")), "--role", "agent", "--once"], env=env)
+            self.assertEqual(started.returncode, 0, started.stderr + started.stdout)
+            pid = int((base / "agent-run/agent.pid").read_text(encoding="utf-8"))
+            try:
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline and not marker.exists():
+                    time.sleep(0.05)
+                self.assertTrue(marker.exists(), "egress rules must be loaded before the child starts")
+                self.assertEqual(marker.read_text(encoding="utf-8").strip(), "nft-first")
+                calls = nft_log.read_text(encoding="utf-8").splitlines()
+                self.assertTrue(any(call.startswith("delete table inet forge_agent") for call in calls))
+                self.assertTrue(any(call.startswith("-f ") for call in calls))
+                self.assertTrue(any(call.startswith("list table inet forge_agent") for call in calls))
+            finally:
+                try:
+                    os.killpg(pid, signal.SIGTERM)
+                except OSError:
+                    pass
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline and pid_alive_pid(pid):
+                    time.sleep(0.05)
+                if pid_alive_pid(pid):
+                    try:
+                        os.killpg(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+
     def test_agent_supervisor_stops_itself_on_battery(self):
         with tmpdir() as td:
             base = Path(td)
@@ -1070,29 +1149,48 @@ class AgentSandboxTests(unittest.TestCase):
             self.assertEqual(result.returncode, 3)
             self.assertIn("battery", result.stderr)
 
-    def test_agent_egress_rules_allow_only_allowlisted_hosts_for_agent_uid(self):
+    def test_agent_egress_rules_allow_only_named_addresses_and_ports_for_agent_uid(self):
         with tmpdir() as td:
             base = Path(td)
             allow = base / "allowlist.txt"
-            allow.write_text("# forge\nforge.test\nexample.com\n", encoding="utf-8")
+            allow.write_text("# forge\nforge.test 8222\nexample.com 443\n", encoding="utf-8")
             resolve = base / "resolve.txt"
             resolve.write_text("forge.test 203.0.113.10\nexample.com 203.0.113.20 2001:db8::20\n", encoding="utf-8")
-            result = run([str(script("forge-agent-net")), "--allowlist", str(allow), "--uid", "390"], env={"FORGE_AGENT_NET_RESOLVE_FILE": str(resolve)})
+            dns = base / "resolv.conf"
+            dns.write_text("nameserver 203.0.113.53\n", encoding="utf-8")
+            env = {"FORGE_AGENT_NET_RESOLVE_FILE": str(resolve), "FORGE_AGENT_DNS_FILE": str(dns)}
+            result = run([str(script("forge-agent-net")), "--allowlist", str(allow), "--uid", "390"], env=env)
             self.assertEqual(result.returncode, 0, result.stderr)
             rules = result.stdout
             self.assertIn("table inet forge_agent", rules)
+            self.assertIn("set allowed_v4_8222", rules)
             self.assertIn("203.0.113.10", rules)
+            self.assertIn("set allowed_v4_443", rules)
+            self.assertIn("set allowed_v6_443", rules)
             self.assertIn("203.0.113.20", rules)
             self.assertIn("2001:db8::20", rules)
-            self.assertIn("meta skuid 390 udp dport 53 accept", rules)
-            self.assertIn("meta skuid 390 ip daddr @allowed_v4 accept", rules)
+            self.assertIn("meta skuid 390 ip daddr @allowed_v4_8222 tcp dport 8222 accept", rules)
+            self.assertIn("meta skuid 390 ip daddr @allowed_v4_443 tcp dport 443 accept", rules)
+            self.assertIn("meta skuid 390 ip6 daddr @allowed_v6_443 tcp dport 443 accept", rules)
+            self.assertIn("set dns_v4", rules)
+            self.assertIn("203.0.113.53", rules)
+            self.assertIn("meta skuid 390 ip daddr @dns_v4 udp dport 53 accept", rules)
+            self.assertNotIn('oifname "lo" accept', rules)
+            self.assertNotIn("ip daddr @allowed_v4 accept", rules)
+            self.assertNotIn("meta skuid 390 udp dport 53 accept", rules)
             self.assertIn("meta skuid 390 drop", rules)
             self.assertIn("meta skuid != 390 accept", rules)
             # unknown host fails closed instead of emitting a weak allowlist
             allow.write_text("unknown.invalid\n", encoding="utf-8")
-            bad = run([str(script("forge-agent-net")), "--allowlist", str(allow), "--uid", "390"], env={"FORGE_AGENT_NET_RESOLVE_FILE": str(resolve)})
+            bad = run([str(script("forge-agent-net")), "--allowlist", str(allow), "--uid", "390"], env=env)
             self.assertEqual(bad.returncode, 3)
             self.assertIn("cannot resolve", bad.stderr)
+            # missing DNS resolver information also fails closed.
+            allow.write_text("forge.test 8222\n", encoding="utf-8")
+            dns.write_text("# no nameserver\n", encoding="utf-8")
+            no_dns = run([str(script("forge-agent-net")), "--allowlist", str(allow), "--uid", "390"], env=env)
+            self.assertEqual(no_dns.returncode, 3)
+            self.assertIn("DNS resolver", no_dns.stderr)
 
     def test_root_setup_installs_agent_allowlist_and_egress_rules(self):
         with tmpdir() as td:

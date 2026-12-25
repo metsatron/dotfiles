@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-#!/usr/bin/env python3
-"""Render an nftables egress allowlist for the Woodpecker agent uid."""
+"""Render and load an nftables egress allowlist for the Woodpecker agent uid."""
 from __future__ import annotations
 
 import argparse
@@ -10,6 +9,7 @@ from pathlib import Path
 import pwd
 import subprocess
 import sys
+import tempfile
 
 TAG = "forge-agent-net"
 
@@ -35,11 +35,134 @@ def resolve_host(host: str, resolve_map: dict[str, list[str]]) -> list[str]:
     return sorted(set(found))
 
 
+def parse_allowlist(allow_path: Path, resolve_map: dict[str, list[str]]) -> dict[int, tuple[set[str], set[str]]]:
+    entries: list[tuple[str, list[int]]] = []
+    for raw in allow_path.read_text(encoding="utf-8").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split()
+        host = parts[0]
+        if len(parts) > 1:
+            ports = []
+            for token in parts[1:]:
+                if not token.isdigit() or not (0 < int(token) < 65536):
+                    raise ValueError(f"invalid port {token!r} for {host}")
+                ports.append(int(token))
+        else:
+            ports = [443]
+        entries.append((host, sorted(set(ports))))
+    by_port: dict[int, tuple[set[str], set[str]]] = {}
+    for host, ports in entries:
+        addresses = resolve_host(host, resolve_map)
+        if not addresses:
+            raise LookupError(host)
+        for address in addresses:
+            ip = ipaddress.ip_address(address)
+            for port in ports:
+                v4, v6 = by_port.setdefault(port, (set(), set()))
+                (v4 if ip.version == 4 else v6).add(str(ip))
+    return by_port
+
+
+def dns_resolvers(explicit: list[str] | None) -> tuple[set[str], set[str]]:
+    values: list[str] = list(explicit or [])
+    if not values:
+        path = Path(os.environ.get("FORGE_AGENT_DNS_FILE", "/etc/resolv.conf"))
+        try:
+            for line in path.read_text(encoding="utf-8").splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] == "nameserver":
+                    values.append(parts[1])
+        except OSError:
+            pass
+    v4: set[str] = set()
+    v6: set[str] = set()
+    for item in values:
+        try:
+            ip = ipaddress.ip_address(item)
+        except ValueError:
+            continue
+        (v4 if ip.version == 4 else v6).add(str(ip))
+    return v4, v6
+
+
+def render_rules(by_port: dict[int, tuple[set[str], set[str]]], dns_v4: set[str], dns_v6: set[str], uid: str) -> str:
+    sets: list[str] = []
+    rules: list[str] = []
+
+    def set_block(name: str, kind: str, values: set[str]) -> str:
+        if values:
+            elems = ", ".join(sorted(values))
+            return f"  set {name} {{\n    type {kind};\n    elements = {{ {elems} }}\n  }};"
+        return f"  set {name} {{\n    type {kind};\n  }};"
+
+    if dns_v4:
+        sets.append(set_block("dns_v4", "ipv4_addr", dns_v4))
+        rules.append(f"    meta skuid {uid} ip daddr @dns_v4 udp dport 53 accept")
+        rules.append(f"    meta skuid {uid} ip daddr @dns_v4 tcp dport 53 accept")
+    if dns_v6:
+        sets.append(set_block("dns_v6", "ipv6_addr", dns_v6))
+        rules.append(f"    meta skuid {uid} ip6 daddr @dns_v6 udp dport 53 accept")
+        rules.append(f"    meta skuid {uid} ip6 daddr @dns_v6 tcp dport 53 accept")
+    for port in sorted(by_port):
+        v4, v6 = by_port[port]
+        if v4:
+            sets.append(set_block(f"allowed_v4_{port}", "ipv4_addr", v4))
+            rules.append(f"    meta skuid {uid} ip daddr @allowed_v4_{port} tcp dport {port} accept")
+        if v6:
+            sets.append(set_block(f"allowed_v6_{port}", "ipv6_addr", v6))
+            rules.append(f"    meta skuid {uid} ip6 daddr @allowed_v6_{port} tcp dport {port} accept")
+    lines = [
+        "table inet forge_agent {",
+        *sets,
+        "  chain output {",
+        "    type filter hook output priority 0; policy accept;",
+        f"    meta skuid != {uid} accept",
+        f"    meta skuid {uid} ct state established,related accept",
+        *rules,
+        f"    meta skuid {uid} drop",
+        "  }",
+        "}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def apply_rules(rules: str) -> int:
+    nft = os.environ.get("FORGE_NFT_BIN", "nft")
+    if not (os.path.sep in nft and Path(nft).is_file()) and not any(
+        os.access(Path(directory) / nft, os.X_OK) for directory in os.environ.get("PATH", "/usr/sbin:/usr/bin:/sbin:/bin").split(":")
+    ):
+        print(f"{TAG}: nft not found; refusing to start the agent without egress rules", file=sys.stderr)
+        return 4
+    subprocess.run([nft, "delete", "table", "inet", "forge_agent"], text=True, capture_output=True, check=False)
+    with tempfile.NamedTemporaryFile("w", prefix="forge-nft-", suffix=".rules", delete=False) as handle:
+        handle.write(rules)
+        path = handle.name
+    try:
+        loaded = subprocess.run([nft, "-f", path], text=True, capture_output=True, check=False)
+        if loaded.returncode != 0:
+            print(f"{TAG}: nft load failed (exit {loaded.returncode}): {loaded.stderr.strip()}", file=sys.stderr)
+            return 5
+        verified = subprocess.run([nft, "list", "table", "inet", "forge_agent"], text=True, capture_output=True, check=False)
+        if verified.returncode != 0:
+            print(f"{TAG}: nft table missing after load: {verified.stderr.strip()}", file=sys.stderr)
+            return 5
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    return 0
+
+
 def main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(description="Generate nftables rules allowing only the agent uid to reach the allowlist.")
+    parser = argparse.ArgumentParser(description="Generate and load nftables rules allowing only the agent uid to reach named addresses and ports.")
     parser.add_argument("--allowlist", default="/etc/forge/agent-allowlist.txt")
     parser.add_argument("--output", default=None)
     parser.add_argument("--uid", default="woodpecker-agent")
+    parser.add_argument("--dns", action="append", default=[])
+    parser.add_argument("--apply", action="store_true", help="load the rules into nftables before succeeding")
     args = parser.parse_args(argv[1:])
     resolve_map: dict[str, list[str]] = {}
     fixture = os.environ.get("FORGE_AGENT_NET_RESOLVE_FILE")
@@ -52,24 +175,21 @@ def main(argv: list[str]) -> int:
     if not allow_path.is_file():
         print(f"{TAG}: missing allowlist {allow_path}", file=sys.stderr)
         return 2
-    hosts = []
-    for line in allow_path.read_text(encoding="utf-8").splitlines():
-        item = line.strip()
-        if item and not item.startswith("#") and item not in hosts:
-            hosts.append(item)
-    if not hosts:
+    try:
+        by_port = parse_allowlist(allow_path, resolve_map)
+    except LookupError as exc:
+        print(f"{TAG}: cannot resolve allowlisted host {exc}", file=sys.stderr)
+        return 3
+    except ValueError as exc:
+        print(f"{TAG}: {exc}", file=sys.stderr)
+        return 2
+    if not by_port:
         print(f"{TAG}: empty allowlist", file=sys.stderr)
         return 2
-    v4: set[str] = set()
-    v6: set[str] = set()
-    for host in hosts:
-        addresses = resolve_host(host, resolve_map)
-        if not addresses:
-            print(f"{TAG}: cannot resolve allowlisted host {host}", file=sys.stderr)
-            return 3
-        for address in addresses:
-            ip = ipaddress.ip_address(address)
-            (v4 if ip.version == 4 else v6).add(str(ip))
+    dns_v4, dns_v6 = dns_resolvers(args.dns)
+    if not dns_v4 and not dns_v6:
+        print(f"{TAG}: cannot determine any DNS resolver address; refusing weak DNS rule", file=sys.stderr)
+        return 3
     if args.uid.isdigit():
         uid = args.uid
     else:
@@ -78,29 +198,7 @@ def main(argv: list[str]) -> int:
         except KeyError:
             print(f"{TAG}: cannot resolve uid for {args.uid}", file=sys.stderr)
             return 4
-    def set_block(name: str, kind: str, values: set[str]) -> str:
-        if values:
-            elems = ", ".join(sorted(values))
-            return f"  set {name} {{\n    type {kind};\n    elements = {{ {elems} }}\n  }}"
-        return f"  set {name} {{\n    type {kind};\n  }}"
-    rules = [
-        "table inet forge_agent {",
-        set_block("allowed_v4", "ipv4_addr", v4) + ";",
-        set_block("allowed_v6", "ipv6_addr", v6) + ";",
-        "  chain output {",
-        "    type filter hook output priority 0; policy accept;",
-        f"    meta skuid != {uid} accept",
-        f"    meta skuid {uid} oifname \"lo\" accept",
-        f"    meta skuid {uid} ct state established,related accept",
-        f"    meta skuid {uid} udp dport 53 accept",
-        f"    meta skuid {uid} tcp dport 53 accept",
-        f"    meta skuid {uid} ip daddr @allowed_v4 accept",
-        f"    meta skuid {uid} ip6 daddr @allowed_v6 accept",
-        f"    meta skuid {uid} drop",
-        "  }",
-        "}",
-    ]
-    output = "\n".join(rules) + "\n"
+    output = render_rules(by_port, dns_v4, dns_v6, uid)
     if args.output:
         path = Path(args.output)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -108,8 +206,10 @@ def main(argv: list[str]) -> int:
         tmp.write_text(output, encoding="utf-8")
         os.chmod(tmp, 0o644)
         os.replace(tmp, path)
-    else:
+    elif not args.apply:
         sys.stdout.write(output)
+    if args.apply:
+        return apply_rules(output)
     return 0
 
 

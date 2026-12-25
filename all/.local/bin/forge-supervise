@@ -62,6 +62,7 @@ class Supervisor:
         self.stop_flag = self.state_dir / f"{role}.stop"
         self.state = self.load_state()
         self.stop_requested = False
+        self.agent_net_ready = False
 
     def value(self, key: str, default: str = "") -> str:
         return os.environ.get(key, self.config.get(key, default))
@@ -126,6 +127,23 @@ class Supervisor:
         result = subprocess.run(cmd, text=True, capture_output=True, check=False)
         if result.returncode != 0:
             print(f"{TAG}: {result.stderr.strip()}", file=sys.stderr)
+            return False
+        return True
+
+    def ensure_agent_net(self) -> bool:
+        helper = SIBLING / "forge-agent-net"
+        if not helper.exists():
+            print(f"{TAG}: missing egress helper {helper}", file=sys.stderr)
+            return False
+        allowlist = self.value("FORGE_AGENT_ALLOWLIST", "/etc/forge/agent-allowlist.txt")
+        uid = self.value("FORGE_AGENT_UID", SERVICE_USER["agent"])
+        cmd = [
+            sys.executable, str(helper), "--apply",
+            "--allowlist", allowlist, "--uid", uid,
+        ]
+        result = subprocess.run(cmd, text=True, capture_output=True, check=False)
+        if result.returncode != 0:
+            print(f"{TAG}: {result.stderr.strip() or 'agent egress rules failed'}", file=sys.stderr)
             return False
         return True
 
@@ -276,6 +294,32 @@ class Supervisor:
         return True
 
     def one_iteration(self) -> int:
+        if self.role == "agent" and not self.battery_ok():
+            if self.pid_alive() or self.pid_file.exists():
+                self.stop_child()
+            self.state["battery"] = "discharging"
+            self.save_state()
+            return 4
+        if self.role == "agent":
+            self.state["battery"] = "ok"
+        if self.role == "agent" and (not self.agent_net_ready or not self.pid_alive()):
+            if not self.ensure_agent_net():
+                if self.pid_alive() or self.pid_file.exists():
+                    self.stop_child()
+                self.state["agent_net"] = "failed"
+                if not self.state.get("agent_net_alerted"):
+                    self.alert(
+                        "agent_net_failed", "critical",
+                        "Agent egress rules not loaded; agent not started",
+                        "The nftables allowlist could not be loaded, so the build agent was not started.",
+                        {"role": self.role, "host": self.value("FORGE_HOST", "unknown")},
+                    )
+                    self.state["agent_net_alerted"] = True
+                self.save_state()
+                return 8
+            self.agent_net_ready = True
+            self.state["agent_net"] = "loaded"
+            self.state["agent_net_alerted"] = False
         if self.role != "agent" and not self.volume_ok():
             was_alerted = bool(self.state.get("volume_alerted"))
             if self.pid_alive() or self.pid_file.exists():
@@ -315,14 +359,6 @@ class Supervisor:
             self.state["db_ok"] = True
             self.state["needs_db_check"] = False
             self.state["db_alerted"] = False
-        if self.role == "agent" and not self.battery_ok():
-            if self.pid_alive() or self.pid_file.exists():
-                self.stop_child()
-            self.state["battery"] = "discharging"
-            self.save_state()
-            return 4
-        if self.role == "agent":
-            self.state["battery"] = "ok"
         if not self.pid_alive():
             if not self.launch():
                 self.save_state()
