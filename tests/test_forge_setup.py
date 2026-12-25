@@ -205,7 +205,7 @@ class ManifestAndPinTests(unittest.TestCase):
 
 
 class RootSetupTests(unittest.TestCase):
-    def make_root(self, base: Path, home_mode: int = 0o755):
+    def make_root(self, base: Path, home_mode: int = 0o755, mounted: bool = True):
         root = base / "root"
         (root / "etc").mkdir(parents=True)
         (root / "etc/passwd").write_text("root:x:0:0:root:/root:/bin/sh\noperator:x:1000:1000::/home/operator:/bin/bash\n", encoding="utf-8")
@@ -213,6 +213,14 @@ class RootSetupTests(unittest.TestCase):
         home = base / "home/operator"
         home.mkdir(parents=True)
         os.chmod(home, home_mode)
+        (root / "proc/self").mkdir(parents=True)
+        if mounted:
+            (root / "proc/self/mountinfo").write_text("1 0 8:1 / /srv/scratch rw - ext4 /dev/loop0 rw\n", encoding="utf-8")
+            scratch = root / "srv/scratch"
+            scratch.mkdir(parents=True)
+            (scratch / ".forge-volume").write_text("forge-scratch-v1\n", encoding="utf-8")
+        else:
+            (root / "proc/self/mountinfo").write_text("1 0 8:1 / / rw - ext4 /dev/sda1 rw\n", encoding="utf-8")
         return root, home
 
     def base_args(self, root: Path, home: Path, host: str):
@@ -313,6 +321,200 @@ class RootSetupTests(unittest.TestCase):
             undo = run(self.base_args(root, home, "t480s") + ["--undo", "--apply"])
             self.assertEqual(undo.returncode, 0, undo.stderr + undo.stdout)
             self.assertNotIn("woodpecker-agent:", (root / "etc/passwd").read_text(encoding="utf-8"))
+
+
+class VolumeAndStorageTests(unittest.TestCase):
+    def test_volume_check_refuses_unmounted_or_wrong_marker(self):
+        with tmpdir() as td:
+            base = Path(td)
+            scratch = base / "scratch"
+            scratch.mkdir()
+            mountinfo = base / "mountinfo"
+            mountinfo.write_text(f"1 0 8:1 / {scratch} rw - ext4 /dev/loop0 rw\n", encoding="utf-8")
+            marker = scratch / ".forge-volume"
+            marker.write_text("forge-scratch-v1\n", encoding="utf-8")
+            env = {"FORGE_MOUNTINFO_FILE": str(mountinfo)}
+            ok = run([str(script("forge-volume-check")), "--mount", str(scratch)], env=env)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            marker.write_text("wrong\n", encoding="utf-8")
+            bad = run([str(script("forge-volume-check")), "--mount", str(scratch)], env=env)
+            self.assertEqual(bad.returncode, 4)
+            self.assertIn("marker", bad.stderr)
+
+            missing_scratch = base / "empty-scratch"
+            mountinfo.write_text("1 0 8:1 / / rw - ext4 /dev/sda1 rw\n", encoding="utf-8")
+            unmounted = run([str(script("forge-volume-check")), "--mount", str(missing_scratch)], env=env)
+            self.assertEqual(unmounted.returncode, 3)
+            self.assertIn("not a mounted filesystem", unmounted.stderr)
+            self.assertFalse(missing_scratch.exists())
+
+    def test_root_setup_refuses_server_apply_when_scratch_unmounted(self):
+        with tmpdir() as td:
+            base = Path(td)
+            root, home = RootSetupTests.make_root(RootSetupTests(), base, mounted=False)
+            result = run([str(script("forge-root-setup")), "--root", str(root), "--host", "kikin-kushi", "--operator", "operator", "--operator-home", str(home), "--apply"])
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("not mounted", result.stderr)
+            self.assertFalse((root / "srv/scratch/forge").exists())
+
+    def test_root_setup_installs_mounted_volume_and_renders_common_env(self):
+        with tmpdir() as td:
+            base = Path(td)
+            root, home = RootSetupTests.make_root(RootSetupTests(), base)
+            result = run([str(script("forge-root-setup")), "--root", str(root), "--host", "kikin-kushi", "--operator", "operator", "--operator-home", str(home), "--forge-origin", "https://forge.test", "--woodpecker-origin", "https://ci.test", "--grpc-host", "forge.test", "--apply"])
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            env_text = (root / "etc/forge/forge.env").read_text(encoding="utf-8")
+            self.assertIn("FORGE_FORGEJO_PORT=8010", env_text)
+            self.assertIn("FORGE_WOODPECKER_PORT=8011", env_text)
+            self.assertIn("FORGE_GRPC_PORT=8012", env_text)
+            self.assertIn("FORGE_ALERT_SPOOL=" + str(home) + "/.local/state/helmcortex-notifications/spool", env_text)
+            self.assertIn("FORGE_BACKUP_REPO=ssh://x230/mnt/ironwolf02/backups/forgejo-woodpecker", env_text)
+            self.assertTrue((root / "etc/forge/volume.env").is_file())
+
+    def test_db_check_accepts_good_sqlite_and_refuses_corrupt(self):
+        with tmpdir() as td:
+            base = Path(td)
+            good = base / "good.db"
+            conn = sqlite3.connect(good)
+            conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+            conn.execute("INSERT INTO t (v) VALUES ('ok')")
+            conn.commit()
+            conn.close()
+            result = run([str(script("forge-db-check")), "--db", str(good), "--require-existing"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            corrupt = base / "corrupt.db"
+            corrupt.write_bytes(b"this is not a sqlite database" * 100)
+            bad = run([str(script("forge-db-check")), "--db", str(corrupt), "--require-existing"])
+            self.assertEqual(bad.returncode, 5)
+            self.assertIn("REFUSED", bad.stderr)
+            missing = run([str(script("forge-db-check")), "--db", str(base / "missing.db"), "--require-existing"])
+            self.assertEqual(missing.returncode, 5)
+
+
+class SecretsAndAlertTests(unittest.TestCase):
+    def test_first_start_secrets_are_0600_idempotent_and_never_printed(self):
+        with tmpdir() as td:
+            base = Path(td)
+            expected_keys = {
+                "forgejo": ["FORGEJO__security__SECRET_KEY", "FORGEJO__security__INTERNAL_TOKEN", "FORGEJO__oauth2__JWT_SECRET", "FORGEJO__server__LFS_JWT_SECRET"],
+                "woodpecker": ["WOODPECKER_AGENT_SECRET", "WOODPECKER_FORGEJO_SECRET"],
+                "agent": ["WOODPECKER_AGENT_SECRET"],
+                "backup": [],
+            }
+            for role in ("forgejo", "woodpecker", "agent", "backup"):
+                directory = base / role
+                result = run([str(script("forge-secrets-init")), "--role", role, "--secrets-dir", str(directory)])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                files = [p for p in directory.iterdir() if p.is_file()]
+                self.assertEqual(len(files), 1, files)
+                path = files[0]
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+                content = path.read_text(encoding="utf-8")
+                if role == "backup":
+                    self.assertGreaterEqual(len(content.strip()), 32)
+                    self.assertNotIn(content.strip(), result.stdout)
+                else:
+                    for key in expected_keys[role]:
+                        self.assertIn(key + "=", content)
+                        value = next(line.split("=", 1)[1] for line in content.splitlines() if line.startswith(key + "="))
+                        self.assertGreaterEqual(len(value), 32)
+                        self.assertNotIn(value, result.stdout)
+                before = path.read_bytes()
+                again = run([str(script("forge-secrets-init")), "--role", role, "--secrets-dir", str(directory)])
+                self.assertEqual(again.returncode, 0)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertIn("already present", again.stdout)
+
+    def test_alert_publishes_schema_event_atomically(self):
+        with tmpdir() as td:
+            base = Path(td)
+            spool = base / "spool"
+            result = run([str(script("forge-alert")), "--spool", str(spool), "--audience", "operator-test", "--kind", "volume_lost", "--severity", "critical", "--title", "Scratch volume lost", "--body", "Forgejo and Woodpecker stopped", "--payload-json", json.dumps({"host": "kikin-kushi"})])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            files = list(spool.iterdir())
+            self.assertEqual(len(files), 1)
+            path = files[0]
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertTrue(path.name.startswith("forge_services-"))
+            self.assertFalse(any(p.name.startswith(".tmp-") for p in spool.iterdir()))
+            event = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(event["schema"], "helmcortex.notification.v1")
+            self.assertEqual(event["source"], "forge_services")
+            self.assertEqual(event["kind"], "volume_lost")
+            self.assertEqual(event["severity"], "critical")
+            self.assertEqual(event["audience"], ["operator-test"])
+            self.assertEqual(event["payload"], {"host": "kikin-kushi"})
+            self.assertIn("occurred_at", event)
+
+
+class StatusTests(unittest.TestCase):
+    def fixture(self, base: Path, receipt: dict | None, now: str = "2026-12-26T00:00:00Z"):
+        scratch = base / "scratch"
+        scratch.mkdir(exist_ok=True)
+        (scratch / ".forge-volume").write_text("forge-scratch-v1\n", encoding="utf-8")
+        mountinfo = base / "mountinfo"
+        mountinfo.write_text(f"1 0 8:1 / {scratch} rw - ext4 /dev/loop0 rw\n", encoding="utf-8")
+        state = base / "run"
+        state.mkdir(exist_ok=True)
+        (state / "forgejo.pid").write_text(str(os.getpid()), encoding="utf-8")
+        (state / "woodpecker.pid").write_text(str(os.getpid()), encoding="utf-8")
+        db_dir = base / "data"
+        db_dir.mkdir(exist_ok=True)
+        for name in ("forgejo.db", "woodpecker.db"):
+            conn = sqlite3.connect(db_dir / name)
+            conn.execute("CREATE TABLE IF NOT EXISTS t (id INTEGER)")
+            conn.commit()
+            conn.close()
+        receipt_path = base / "backup-last.json"
+        if receipt is not None:
+            receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+        env_file = base / "forge.env"
+        env_file.write_text(
+            "FORGE_ROLE=server\nFORGE_HOST=kikin-kushi\n" +
+            f"FORGE_FORGEJO_DB={db_dir / 'forgejo.db'}\n" +
+            f"FORGE_WOODPECKER_DB={db_dir / 'woodpecker.db'}\n",
+            encoding="utf-8",
+        )
+        env = {
+            "FORGE_ENV_FILE": str(env_file),
+            "FORGE_STATE_DIR": str(state),
+            "FORGE_BACKUP_RECEIPT": str(receipt_path),
+            "FORGE_MOUNTINFO_FILE": str(mountinfo),
+            "FORGE_VOLUME_MOUNT": str(scratch),
+            "FORGE_VOLUME_MARKER": str(scratch / ".forge-volume"),
+            "FORGE_NOW": now,
+        }
+        return env
+
+    def test_status_red_without_recent_good_backup(self):
+        with tmpdir() as td:
+            base = Path(td)
+            env = self.fixture(base, None)
+            result = run([str(script("forge-status"))], env=env)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("backup: RED", result.stdout)
+            self.assertIn("no good backup receipt", result.stdout)
+
+            env2 = self.fixture(base, {"status": "ok", "finished_at": "2026-12-21T00:00:00Z"})
+            stale = run([str(script("forge-status"))], env=env2)
+            self.assertEqual(stale.returncode, 1)
+            self.assertIn("backup: RED", stale.stdout)
+            self.assertIn("stale", stale.stdout)
+
+            env3 = self.fixture(base, {"status": "failed", "finished_at": "2026-12-25T23:00:00Z"})
+            failed = run([str(script("forge-status"))], env=env3)
+            self.assertEqual(failed.returncode, 1)
+            self.assertIn("backup: RED", failed.stdout)
+
+    def test_status_green_with_backup_inside_three_days(self):
+        with tmpdir() as td:
+            base = Path(td)
+            env = self.fixture(base, {"status": "ok", "finished_at": "2026-12-25T12:00:00Z"})
+            result = run([str(script("forge-status"))], env=env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("backup: GREEN", result.stdout)
+            self.assertIn("overall=GREEN", result.stdout)
 
 
 if __name__ == "__main__":

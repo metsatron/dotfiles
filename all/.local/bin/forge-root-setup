@@ -36,7 +36,7 @@ def die(message: str, code: int = 1):
 
 
 class Setup:
-    def __init__(self, root: Path, role: str, host: str, apply: bool, operator: str, operator_home: str | None, purge_data: bool):
+    def __init__(self, root: Path, role: str, host: str, apply: bool, operator: str, operator_home: str | None, purge_data: bool, forge_origin: str | None = None, woodpecker_origin: str | None = None, grpc_host: str | None = None, backup_repo: str | None = None):
         self.root = root
         self.real_root = root == Path("/")
         self.role = role
@@ -44,6 +44,10 @@ class Setup:
         self.apply = apply
         self.operator = operator
         self.purge_data = purge_data
+        self.forge_origin = (forge_origin or "YOUR_FORGE_ORIGIN").rstrip("/")
+        self.woodpecker_origin = (woodpecker_origin or "YOUR_WOODPECKER_ORIGIN").rstrip("/")
+        self.grpc_host = grpc_host or "YOUR_GRPC_HOST"
+        self.backup_repo = backup_repo or "ssh://x230/mnt/ironwolf02/backups/forgejo-woodpecker"
         self.operator_home = Path(operator_home) if operator_home else (Path("/home") / operator)
         if not self.real_root:
             self.operator_home = Path(operator_home) if operator_home else self.path(f"/home/{operator}")
@@ -293,6 +297,73 @@ class Setup:
     def ensure_cron(self) -> None:
         self.ensure_file(CRON_PATH, self.cron_content().encode("utf-8"), 0o644, "root", "root")
 
+    def assert_volume_mounted(self) -> None:
+        mount = "/srv/scratch"
+        env_mi = os.environ.get("FORGE_MOUNTINFO_FILE")
+        if self.real_root:
+            mountinfo = Path(env_mi) if env_mi else Path("/proc/self/mountinfo")
+        else:
+            candidate = self.path("/proc/self/mountinfo")
+            mountinfo = Path(env_mi) if env_mi else candidate
+        try:
+            lines = mountinfo.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            die(f"REFUSED: cannot read mount table {mountinfo}; scratch volume mount cannot be verified", 3)
+        mounts = set()
+        for line in lines:
+            fields = line.split()
+            if len(fields) >= 5:
+                item = fields[4].replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
+                mounts.add(item)
+        if mount not in mounts:
+            die(f"REFUSED: {mount} is not mounted; refusing to write into the empty mountpoint", 3)
+        marker = self.path(mount + "/.forge-volume")
+        if marker.is_symlink() or not marker.is_file():
+            die(f"REFUSED: scratch volume marker {mount}/.forge-volume is missing", 3)
+        try:
+            content = marker.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            die(f"REFUSED: scratch volume marker unreadable: {exc}", 3)
+        if content != "forge-scratch-v1":
+            die("REFUSED: scratch volume marker content mismatch", 3)
+        print(f"VERIFY: scratch volume {mount} mounted with forge-scratch-v1 marker")
+
+    def render_template(self, text: str) -> bytes:
+        forge_domain = urlparse(self.forge_origin).hostname or "YOUR_FORGE_HOST"
+        woodpecker_domain = urlparse(self.woodpecker_origin).hostname or "YOUR_WOODPECKER_HOST"
+        replacements = {
+            "@FORGE_HOST@": self.host,
+            "@ROLE@": self.role,
+            "@OPERATOR@": self.operator,
+            "@OPERATOR_HOME@": str(self.operator_home),
+            "@BACKUP_REPO@": self.backup_repo,
+            "@FORGE_ORIGIN@": self.forge_origin,
+            "@FORGE_DOMAIN@": forge_domain,
+            "@WOODPECKER_ORIGIN@": self.woodpecker_origin,
+            "@WOODPECKER_DOMAIN@": woodpecker_domain,
+            "@GRPC_HOST@": self.grpc_host,
+        }
+        for key, val in replacements.items():
+            text = text.replace(key, val)
+        return text.encode("utf-8")
+
+    def install_templates(self) -> None:
+        template_dir = Path(__file__).resolve().parent.parent / "share/dotcortex/forge/templates"
+        mapping = {
+            "forge.env": ("/etc/forge/forge.env", 0o644, "root", "root", ("server", "agent")),
+            "volume.env": ("/etc/forge/volume.env", 0o644, "root", "root", ("server",)),
+        }
+        for name, (dest, mode, owner, group, roles) in mapping.items():
+            if self.role not in roles:
+                continue
+            source = template_dir / name
+            if not source.is_file():
+                die(f"missing template {source}")
+            content = self.render_template(source.read_text(encoding="utf-8"))
+            if self.apply and b"YOUR_" in content:
+                die(f"REFUSED: unresolved YOUR_ placeholder remains in {dest}; pass the machine-local origin/host options or edit /etc/forge after review")
+            self.ensure_file(dest, content, mode, owner, group)
+
     def isolate_operator_home(self) -> None:
         home = self.operator_home
         if not home.exists() or not home.is_dir():
@@ -353,6 +424,8 @@ class Setup:
         for name in users:
             self.ensure_user(name, SERVICE_USERS[name]["home"])
         self.isolate_operator_home()
+        if self.role == "server":
+            self.assert_volume_mounted()
 
         if self.role == "server":
             dirs = [
@@ -390,6 +463,7 @@ class Setup:
         for abs_path, mode, owner, group in dirs:
             self.ensure_dir(abs_path, mode, owner, group)
         self.install_scripts()
+        self.install_templates()
         self.ensure_cron()
         self.ensure_cgroup()
         if self.changed:
@@ -500,7 +574,7 @@ def main(argv: list[str]) -> int:
         die("--operator (or SUDO_USER) is required so the alert spool points at the operator's notifications directory")
     apply = bool(args.apply) and not args.dry_run
     root = Path(args.root)
-    setup = Setup(root, role, host, apply, args.operator, args.operator_home, args.purge_data)
+    setup = Setup(root, role, host, apply, args.operator, args.operator_home, args.purge_data, args.forge_origin, args.woodpecker_origin, args.grpc_host, args.backup_repo)
     if args.undo:
         return setup.undo()
     return setup.apply_all()

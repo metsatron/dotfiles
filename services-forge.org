@@ -56,7 +56,7 @@ def die(message: str, code: int = 1):
 
 
 class Setup:
-    def __init__(self, root: Path, role: str, host: str, apply: bool, operator: str, operator_home: str | None, purge_data: bool):
+    def __init__(self, root: Path, role: str, host: str, apply: bool, operator: str, operator_home: str | None, purge_data: bool, forge_origin: str | None = None, woodpecker_origin: str | None = None, grpc_host: str | None = None, backup_repo: str | None = None):
         self.root = root
         self.real_root = root == Path("/")
         self.role = role
@@ -64,6 +64,10 @@ class Setup:
         self.apply = apply
         self.operator = operator
         self.purge_data = purge_data
+        self.forge_origin = (forge_origin or "YOUR_FORGE_ORIGIN").rstrip("/")
+        self.woodpecker_origin = (woodpecker_origin or "YOUR_WOODPECKER_ORIGIN").rstrip("/")
+        self.grpc_host = grpc_host or "YOUR_GRPC_HOST"
+        self.backup_repo = backup_repo or "ssh://x230/mnt/ironwolf02/backups/forgejo-woodpecker"
         self.operator_home = Path(operator_home) if operator_home else (Path("/home") / operator)
         if not self.real_root:
             self.operator_home = Path(operator_home) if operator_home else self.path(f"/home/{operator}")
@@ -313,6 +317,73 @@ class Setup:
     def ensure_cron(self) -> None:
         self.ensure_file(CRON_PATH, self.cron_content().encode("utf-8"), 0o644, "root", "root")
 
+    def assert_volume_mounted(self) -> None:
+        mount = "/srv/scratch"
+        env_mi = os.environ.get("FORGE_MOUNTINFO_FILE")
+        if self.real_root:
+            mountinfo = Path(env_mi) if env_mi else Path("/proc/self/mountinfo")
+        else:
+            candidate = self.path("/proc/self/mountinfo")
+            mountinfo = Path(env_mi) if env_mi else candidate
+        try:
+            lines = mountinfo.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            die(f"REFUSED: cannot read mount table {mountinfo}; scratch volume mount cannot be verified", 3)
+        mounts = set()
+        for line in lines:
+            fields = line.split()
+            if len(fields) >= 5:
+                item = fields[4].replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
+                mounts.add(item)
+        if mount not in mounts:
+            die(f"REFUSED: {mount} is not mounted; refusing to write into the empty mountpoint", 3)
+        marker = self.path(mount + "/.forge-volume")
+        if marker.is_symlink() or not marker.is_file():
+            die(f"REFUSED: scratch volume marker {mount}/.forge-volume is missing", 3)
+        try:
+            content = marker.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            die(f"REFUSED: scratch volume marker unreadable: {exc}", 3)
+        if content != "forge-scratch-v1":
+            die("REFUSED: scratch volume marker content mismatch", 3)
+        print(f"VERIFY: scratch volume {mount} mounted with forge-scratch-v1 marker")
+
+    def render_template(self, text: str) -> bytes:
+        forge_domain = urlparse(self.forge_origin).hostname or "YOUR_FORGE_HOST"
+        woodpecker_domain = urlparse(self.woodpecker_origin).hostname or "YOUR_WOODPECKER_HOST"
+        replacements = {
+            "@FORGE_HOST@": self.host,
+            "@ROLE@": self.role,
+            "@OPERATOR@": self.operator,
+            "@OPERATOR_HOME@": str(self.operator_home),
+            "@BACKUP_REPO@": self.backup_repo,
+            "@FORGE_ORIGIN@": self.forge_origin,
+            "@FORGE_DOMAIN@": forge_domain,
+            "@WOODPECKER_ORIGIN@": self.woodpecker_origin,
+            "@WOODPECKER_DOMAIN@": woodpecker_domain,
+            "@GRPC_HOST@": self.grpc_host,
+        }
+        for key, val in replacements.items():
+            text = text.replace(key, val)
+        return text.encode("utf-8")
+
+    def install_templates(self) -> None:
+        template_dir = Path(__file__).resolve().parent.parent / "share/dotcortex/forge/templates"
+        mapping = {
+            "forge.env": ("/etc/forge/forge.env", 0o644, "root", "root", ("server", "agent")),
+            "volume.env": ("/etc/forge/volume.env", 0o644, "root", "root", ("server",)),
+        }
+        for name, (dest, mode, owner, group, roles) in mapping.items():
+            if self.role not in roles:
+                continue
+            source = template_dir / name
+            if not source.is_file():
+                die(f"missing template {source}")
+            content = self.render_template(source.read_text(encoding="utf-8"))
+            if self.apply and b"YOUR_" in content:
+                die(f"REFUSED: unresolved YOUR_ placeholder remains in {dest}; pass the machine-local origin/host options or edit /etc/forge after review")
+            self.ensure_file(dest, content, mode, owner, group)
+
     def isolate_operator_home(self) -> None:
         home = self.operator_home
         if not home.exists() or not home.is_dir():
@@ -373,6 +444,8 @@ class Setup:
         for name in users:
             self.ensure_user(name, SERVICE_USERS[name]["home"])
         self.isolate_operator_home()
+        if self.role == "server":
+            self.assert_volume_mounted()
 
         if self.role == "server":
             dirs = [
@@ -410,6 +483,7 @@ class Setup:
         for abs_path, mode, owner, group in dirs:
             self.ensure_dir(abs_path, mode, owner, group)
         self.install_scripts()
+        self.install_templates()
         self.ensure_cron()
         self.ensure_cgroup()
         if self.changed:
@@ -520,7 +594,7 @@ def main(argv: list[str]) -> int:
         die("--operator (or SUDO_USER) is required so the alert spool points at the operator's notifications directory")
     apply = bool(args.apply) and not args.dry_run
     root = Path(args.root)
-    setup = Setup(root, role, host, apply, args.operator, args.operator_home, args.purge_data)
+    setup = Setup(root, role, host, apply, args.operator, args.operator_home, args.purge_data, args.forge_origin, args.woodpecker_origin, args.grpc_host, args.backup_repo)
     if args.undo:
         return setup.undo()
     return setup.apply_all()
@@ -734,4 +808,497 @@ def main(argv: list[str]) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main(sys.argv))
+#+END_SRC
+
+* Scratch volume, databases, secrets, alerts and status
+
+The scratch volume is a mounted image file on the external USB drive at =/srv/scratch=. Starting any server role first proves that path is a real mount point in the mount table and that the volume marker file is present and correct; the check is read-only and never creates the directory below an absent mount, so an empty mountpoint can never receive a write. The supervisor repeats the same check while services run, stops the service when the mount disappears, publishes a =helmcortex.notification.v1= event into the fleet alert spool and checks both SQLite databases before starting again after the volume returns. Status is red whenever no successful encrypted backup receipt exists in the last three days.
+
+** Common settings templates
+
+#+BEGIN_SRC text :tangle all/.local/share/dotcortex/forge/templates/forge.env :tangle-mode (identity #o644)
+# Forge common machine-local settings; rendered by forge-root-setup.
+FORGE_HOST=@FORGE_HOST@
+FORGE_ROLE=@ROLE@
+FORGE_DATA_ROOT=/srv/scratch/forge
+FORGE_FORGEJO_DATA=/srv/scratch/forge/forgejo
+FORGE_FORGEJO_DB=/srv/scratch/forge/forgejo/data/forgejo.db
+FORGE_WOODPECKER_DATA=/srv/scratch/forge/woodpecker
+FORGE_WOODPECKER_DB=/srv/scratch/forge/woodpecker/woodpecker.db
+FORGE_FORGEJO_PORT=8010
+FORGE_WOODPECKER_PORT=8011
+FORGE_GRPC_PORT=8012
+FORGE_FORGEJO_TAILNET_PORT=8220
+FORGE_WOODPECKER_TAILNET_PORT=8221
+FORGE_GRPC_TAILNET_PORT=8222
+FORGE_OPERATOR=@OPERATOR@
+FORGE_OPERATOR_HOME=@OPERATOR_HOME@
+FORGE_ALERT_SPOOL=@OPERATOR_HOME@/.local/state/helmcortex-notifications/spool
+FORGE_ALERT_AUDIENCE=@OPERATOR@
+FORGE_BACKUP_REPO=@BACKUP_REPO@
+FORGE_BACKUP_KEEP_DAYS=14
+FORGE_BACKUP_STALE_DAYS=3
+FORGE_BACKUP_RECEIPT=/var/lib/forge-setup/backup-last.json
+FORGE_MEMORY_FORGEJO_BYTES=1073741824
+FORGE_MEMORY_WOODPECKER_BYTES=536870912
+FORGE_MEMORY_AGENT_BYTES=1610612736
+FORGE_AGENT_DISK_BYTES=1073741824
+FORGE_AGENT_JOB_TIMEOUT=30m
+FORGE_SCRATCH_MOUNT=/srv/scratch
+FORGE_SCRATCH_MARKER=/srv/scratch/.forge-volume
+#+END_SRC
+
+#+BEGIN_SRC text :tangle all/.local/share/dotcortex/forge/templates/volume.env :tangle-mode (identity #o644)
+# Scratch volume identity; rendered by forge-root-setup.
+FORGE_VOLUME_MOUNT=/srv/scratch
+FORGE_VOLUME_MARKER=/srv/scratch/.forge-volume
+FORGE_VOLUME_MARKER_CONTENT=forge-scratch-v1
+#+END_SRC
+
+** Volume check
+
+#+BEGIN_SRC python :tangle all/.local/bin/forge-volume-check :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
+#!/usr/bin/env python3
+"""Read-only mount and marker check for the scratch image volume."""
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import sys
+
+
+def unescape_mount(value: str) -> str:
+    out = value.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
+    return out
+
+
+def mountpoints_from(path: Path) -> set[str]:
+    mounts: set[str] = set()
+    for line in path.read_text(encoding="utf-8").splitlines():
+        fields = line.split()
+        if len(fields) >= 5:
+            mounts.add(unescape_mount(fields[4]))
+    return mounts
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Refuse to proceed unless the scratch mount and marker are present.")
+    parser.add_argument("--mount", default=os.environ.get("FORGE_VOLUME_MOUNT", "/srv/scratch"))
+    parser.add_argument("--marker", default=None)
+    parser.add_argument("--expect", default=os.environ.get("FORGE_VOLUME_MARKER_CONTENT", "forge-scratch-v1"))
+    parser.add_argument("--mountinfo", default=os.environ.get("FORGE_MOUNTINFO_FILE", "/proc/self/mountinfo"))
+    args = parser.parse_args(argv[1:])
+    mount = args.mount.rstrip("/") or "/"
+    marker = Path(args.marker) if args.marker else Path(mount) / ".forge-volume"
+    mountinfo = Path(args.mountinfo)
+    try:
+        mounts = mountpoints_from(mountinfo)
+    except OSError as exc:
+        print(f"forge-volume-check: cannot read mount table {mountinfo}: {exc}", file=sys.stderr)
+        return 4
+    if "/" not in mounts and len(mounts) == 0:
+        print(f"forge-volume-check: empty mount table {mountinfo}", file=sys.stderr)
+        return 4
+    if mount not in mounts:
+        print(f"forge-volume-check: REFUSED: {mount} is not a mounted filesystem (empty mountpoint must stay untouched)", file=sys.stderr)
+        return 3
+    if marker.is_symlink() or not marker.is_file():
+        print(f"forge-volume-check: REFUSED: marker {marker} missing or not a regular file", file=sys.stderr)
+        return 4
+    try:
+        content = marker.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        print(f"forge-volume-check: REFUSED: marker unreadable: {exc}", file=sys.stderr)
+        return 4
+    if content != args.expect:
+        print(f"forge-volume-check: REFUSED: marker {marker} content mismatch", file=sys.stderr)
+        return 4
+    print(f"forge-volume-check: {mount} mounted, marker ok")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))
+#+END_SRC
+
+** Database integrity check
+
+#+BEGIN_SRC python :tangle all/.local/bin/forge-db-check :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
+#!/usr/bin/env python3
+"""Check SQLite databases with PRAGMA integrity_check before service start or restore."""
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import sqlite3
+import sys
+
+
+def check_one(path: Path, allow_missing: bool) -> bool:
+    if not path.exists():
+        if allow_missing:
+            print(f"forge-db-check: {path} not created yet (allowed before first start)")
+            return True
+        print(f"forge-db-check: REFUSED: missing database {path}", file=sys.stderr)
+        return False
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+        try:
+            rows = conn.execute("PRAGMA integrity_check").fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        print(f"forge-db-check: REFUSED: {path}: {exc}", file=sys.stderr)
+        return False
+    if rows != [("ok",)] and rows != [("ok",)]:
+        print(f"forge-db-check: REFUSED: {path}: integrity_check returned {rows!r}", file=sys.stderr)
+        return False
+    print(f"forge-db-check: ok {path}")
+    return True
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Verify SQLite database integrity.")
+    parser.add_argument("--db", action="append", default=[], help="database path; repeatable")
+    parser.add_argument("--require-existing", action="store_true")
+    args = parser.parse_args(argv[1:])
+    if not args.db:
+        parser.error("at least one --db PATH is required")
+    ok = True
+    for item in args.db:
+        ok = check_one(Path(item), not args.require_existing) and ok
+    return 0 if ok else 5
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))
+#+END_SRC
+
+** First-start secrets
+
+#+BEGIN_SRC python :tangle all/.local/bin/forge-secrets-init :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
+#!/usr/bin/env python3
+"""Create first-start secret files with mode 0600; never print secret values."""
+from __future__ import annotations
+
+import argparse
+import grp
+import os
+from pathlib import Path
+import pwd
+import secrets
+import sys
+
+TAG = "forge-secrets-init"
+DEFAULTS = {
+    "forgejo": ("/etc/forgejo/secrets", "forgejo.env"),
+    "woodpecker": ("/etc/woodpecker/secrets", "woodpecker.env"),
+    "agent": ("/etc/woodpecker/secrets", "agent.env"),
+    "backup": ("/etc/forge/backup", "borg.pass"),
+}
+KEYS = {
+    "forgejo": (
+        "FORGEJO__security__SECRET_KEY",
+        "FORGEJO__security__INTERNAL_TOKEN",
+        "FORGEJO__oauth2__JWT_SECRET",
+        "FORGEJO__server__LFS_JWT_SECRET",
+    ),
+    "woodpecker": ("WOODPECKER_AGENT_SECRET", "WOODPECKER_FORGEJO_SECRET"),
+    "agent": ("WOODPECKER_AGENT_SECRET",),
+    "backup": (),
+}
+
+
+def chown_if_root(path: Path, owner: str | None) -> None:
+    if not owner or os.geteuid() != 0:
+        return
+    try:
+        entry = pwd.getpwnam(owner)
+        os.chown(path, entry.pw_uid, entry.pw_gid)
+    except KeyError:
+        pass
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Generate first-start secret files at mode 0600.")
+    parser.add_argument("--role", choices=sorted(DEFAULTS), required=True)
+    parser.add_argument("--secrets-dir", default=None)
+    parser.add_argument("--owner", default=None)
+    args = parser.parse_args(argv[1:])
+    default_dir, filename = DEFAULTS[args.role]
+    directory = Path(args.secrets_dir) if args.secrets_dir else Path(default_dir)
+    if directory.exists():
+        if not directory.is_dir():
+            print(f"{TAG}: {directory} is not a directory", file=sys.stderr)
+            return 2
+        if directory.stat().st_mode & 0o077:
+            os.chmod(directory, 0o700)
+    else:
+        directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+        os.chmod(directory, 0o700)
+    if args.role == "backup":
+        # Borg passphrase file defaults to /etc/forge/backup/borg.pass, not inside a nested backup dir.
+        filename = "borg.pass"
+    path = directory / filename
+    if path.exists():
+        if path.is_symlink() or not path.is_file():
+            print(f"{TAG}: {path} is not a regular file", file=sys.stderr)
+            return 2
+        if path.stat().st_mode & 0o777 != 0o600:
+            os.chmod(path, 0o600)
+        chown_if_root(path, args.owner)
+        print(f"{TAG}: {args.role} secrets already present at {path} (0600)")
+        return 0
+    if args.role == "backup":
+        content = secrets.token_hex(32)
+    else:
+        lines = [f"{key}={secrets.token_hex(32)}" for key in KEYS[args.role]]
+        content = "\n".join(lines) + "\n"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+    os.chmod(path, 0o600)
+    chown_if_root(path, args.owner)
+    print(f"{TAG}: generated {args.role} secrets at {path} (0600)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))
+#+END_SRC
+
+** Fleet alert publisher
+
+#+BEGIN_SRC python :tangle all/.local/bin/forge-alert :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
+#!/usr/bin/env python3
+"""Publish one helmcortex.notification.v1 event to the fleet alert spool."""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+import tempfile
+import uuid
+
+TAG = "forge-alert"
+SCHEMA = "helmcortex.notification.v1"
+SOURCE = "forge_services"
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Publish a Forgejo/Woodpecker alert into the notification spool.")
+    parser.add_argument("--kind", required=True)
+    parser.add_argument("--severity", choices=("info", "warning", "critical"), default="critical")
+    parser.add_argument("--title", required=True)
+    parser.add_argument("--body", required=True)
+    parser.add_argument("--dedupe-key", default=None)
+    parser.add_argument("--spool", default=os.environ.get("FORGE_ALERT_SPOOL"))
+    parser.add_argument("--audience", default=os.environ.get("FORGE_ALERT_AUDIENCE", "YOUR_OPERATOR"))
+    parser.add_argument("--payload-json", default="{}")
+    args = parser.parse_args(argv[1:])
+    if not args.spool:
+        print(f"{TAG}: FORGE_ALERT_SPOOL is not configured", file=sys.stderr)
+        return 2
+    try:
+        payload = json.loads(args.payload_json)
+        if not isinstance(payload, dict):
+            raise ValueError("payload must be an object")
+    except ValueError as exc:
+        print(f"{TAG}: invalid payload-json: {exc}", file=sys.stderr)
+        return 2
+    now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+    spool = Path(args.spool)
+    existed = spool.exists()
+    spool.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not existed and os.geteuid() == 0:
+        uid = os.environ.get("FORGE_ALERT_UID")
+        gid = os.environ.get("FORGE_ALERT_GID")
+        if uid and gid:
+            os.chown(spool, int(uid), int(gid))
+    event = {
+        "schema": SCHEMA,
+        "source": SOURCE,
+        "kind": args.kind,
+        "severity": args.severity,
+        "dedupe_key": args.dedupe_key or f"forge:{args.kind}",
+        "title": args.title,
+        "body": args.body,
+        "link": None,
+        "audience": [args.audience],
+        "occurred_at": now.isoformat(timespec="seconds"),
+        "expires_at": None,
+        "payload": payload,
+    }
+    token = uuid.uuid4().hex
+    tmp = spool / f".tmp-{token}.json"
+    final = spool / f"{SOURCE}-{now.strftime('%Y%m%dT%H%M%SZ')}-{token}.json"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, 0o600)
+        if os.geteuid() == 0:
+            st = spool.stat()
+            try:
+                os.chown(tmp, st.st_uid, st.st_gid)
+            except OSError:
+                pass
+        os.replace(tmp, final)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    print(f"{TAG}: published {args.kind} to {spool}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))
+#+END_SRC
+
+** Read-only status
+
+#+BEGIN_SRC python :tangle all/.local/bin/forge-status :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
+#!/usr/bin/env python3
+"""Read-only status for Forgejo/Woodpecker services, scratch mount and backup freshness."""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+
+TAG = "forge-status"
+
+
+def load_env(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        values[key.strip()] = value.strip()
+    return values
+
+
+def main() -> int:
+    env_file = Path(os.environ.get("FORGE_ENV_FILE", "/etc/forge/forge.env"))
+    config = load_env(env_file)
+
+    def value(key: str, default: str = "") -> str:
+        return os.environ.get(key, config.get(key, default))
+
+    role = value("FORGE_ROLE", "server")
+    host = value("FORGE_HOST", "unknown")
+    state_dir = Path(value("FORGE_STATE_DIR", "/run/forge"))
+    receipt_path = Path(value("FORGE_BACKUP_RECEIPT", "/var/lib/forge-setup/backup-last.json"))
+    stale_days = int(value("FORGE_BACKUP_STALE_DAYS", "3"))
+    now_text = os.environ.get("FORGE_NOW")
+    if now_text:
+        if now_text.isdigit() or (now_text.startswith("-") and now_text[1:].isdigit()):
+            now = dt.datetime.fromtimestamp(int(now_text), tz=dt.timezone.utc)
+        else:
+            now = dt.datetime.fromisoformat(now_text.replace("Z", "+00:00"))
+            if now.tzinfo is None:
+                now = now.replace(tzinfo=dt.timezone.utc)
+    else:
+        now = dt.datetime.now(dt.timezone.utc)
+    red = False
+
+    def emit(label: str, ok: bool, detail: str) -> None:
+        nonlocal red
+        if not ok:
+            red = True
+        print(f"{label}: {'GREEN' if ok else 'RED'} ({detail})")
+
+    # Volume check: delegate to the sibling read-only checker.
+    sibling = Path(__file__).resolve().parent / "forge-volume-check"
+    if role == "server":
+        vol_env = os.environ.copy()
+        vol_env.setdefault("FORGE_VOLUME_MOUNT", value("FORGE_SCRATCH_MOUNT", "/srv/scratch"))
+        vol_env.setdefault("FORGE_VOLUME_MARKER", value("FORGE_SCRATCH_MARKER", "/srv/scratch/.forge-volume"))
+        vol = subprocess.run([sys.executable, str(sibling)], env=vol_env, text=True, capture_output=True, check=False)
+        emit("volume", vol.returncode == 0, vol.stderr.strip().splitlines()[-1] if vol.returncode != 0 and vol.stderr.strip() else (vol.stdout.strip() or "key"))
+    else:
+        emit("volume", True, "not used by agent host")
+
+    roles = ["forgejo", "woodpecker"] if role == "server" else ["agent"]
+    for item in roles:
+        pid_file = state_dir / f"{item}.pid"
+        alive = False
+        detail = f"no pid file at {pid_file}"
+        if pid_file.is_file():
+            try:
+                pid = int(pid_file.read_text(encoding="utf-8").strip())
+                os.kill(pid, 0)
+                alive = True
+                detail = f"pid {pid}"
+            except (ValueError, OSError):
+                detail = "stale pid file"
+        emit(item, alive, detail)
+
+    if role == "server":
+        for label, key in (("forgejo-db", "FORGE_FORGEJO_DB"), ("woodpecker-db", "FORGE_WOODPECKER_DB")):
+            path = Path(value(key))
+            if not path.is_file():
+                emit(label, False, f"missing {path}")
+                continue
+            try:
+                conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+                try:
+                    rows = conn.execute("PRAGMA integrity_check").fetchall()
+                finally:
+                    conn.close()
+                emit(label, rows == [("ok",)], f"{path} intact" if rows == [("ok",)] else f"{path} integrity failed")
+            except sqlite3.Error as exc:
+                emit(label, False, f"{path}: {exc}")
+
+    if not receipt_path.is_file():
+        emit("backup", False, f"no good backup receipt at {receipt_path}")
+    else:
+        try:
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            if receipt.get("status") != "ok":
+                emit("backup", False, f"last receipt status {receipt.get('status')!r}")
+            else:
+                stamp = dt.datetime.fromisoformat(str(receipt.get("finished_at", "")).replace("Z", "+00:00"))
+                if stamp.tzinfo is None:
+                    stamp = stamp.replace(tzinfo=dt.timezone.utc)
+                age = (now - stamp).total_seconds()
+                if age > stale_days * 86400:
+                    emit("backup", False, f"stale: last good backup {age / 86400:.1f} days old (limit {stale_days} days)")
+                else:
+                    emit("backup", True, f"last good backup {max(0.0, age) / 3600:.1f} hours old")
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+            emit("backup", False, f"unreadable receipt: {type(exc).__name__}")
+    print(f"forge-status: host={host} role={role} overall={'GREEN' if not red else 'RED'}")
+    return 0 if not red else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
 #+END_SRC

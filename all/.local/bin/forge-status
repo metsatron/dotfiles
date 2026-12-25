@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+#!/usr/bin/env python3
+"""Read-only status for Forgejo/Woodpecker services, scratch mount and backup freshness."""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+
+TAG = "forge-status"
+
+
+def load_env(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        values[key.strip()] = value.strip()
+    return values
+
+
+def main() -> int:
+    env_file = Path(os.environ.get("FORGE_ENV_FILE", "/etc/forge/forge.env"))
+    config = load_env(env_file)
+
+    def value(key: str, default: str = "") -> str:
+        return os.environ.get(key, config.get(key, default))
+
+    role = value("FORGE_ROLE", "server")
+    host = value("FORGE_HOST", "unknown")
+    state_dir = Path(value("FORGE_STATE_DIR", "/run/forge"))
+    receipt_path = Path(value("FORGE_BACKUP_RECEIPT", "/var/lib/forge-setup/backup-last.json"))
+    stale_days = int(value("FORGE_BACKUP_STALE_DAYS", "3"))
+    now_text = os.environ.get("FORGE_NOW")
+    if now_text:
+        if now_text.isdigit() or (now_text.startswith("-") and now_text[1:].isdigit()):
+            now = dt.datetime.fromtimestamp(int(now_text), tz=dt.timezone.utc)
+        else:
+            now = dt.datetime.fromisoformat(now_text.replace("Z", "+00:00"))
+            if now.tzinfo is None:
+                now = now.replace(tzinfo=dt.timezone.utc)
+    else:
+        now = dt.datetime.now(dt.timezone.utc)
+    red = False
+
+    def emit(label: str, ok: bool, detail: str) -> None:
+        nonlocal red
+        if not ok:
+            red = True
+        print(f"{label}: {'GREEN' if ok else 'RED'} ({detail})")
+
+    # Volume check: delegate to the sibling read-only checker.
+    sibling = Path(__file__).resolve().parent / "forge-volume-check"
+    if role == "server":
+        vol_env = os.environ.copy()
+        vol_env.setdefault("FORGE_VOLUME_MOUNT", value("FORGE_SCRATCH_MOUNT", "/srv/scratch"))
+        vol_env.setdefault("FORGE_VOLUME_MARKER", value("FORGE_SCRATCH_MARKER", "/srv/scratch/.forge-volume"))
+        vol = subprocess.run([sys.executable, str(sibling)], env=vol_env, text=True, capture_output=True, check=False)
+        emit("volume", vol.returncode == 0, vol.stderr.strip().splitlines()[-1] if vol.returncode != 0 and vol.stderr.strip() else (vol.stdout.strip() or "key"))
+    else:
+        emit("volume", True, "not used by agent host")
+
+    roles = ["forgejo", "woodpecker"] if role == "server" else ["agent"]
+    for item in roles:
+        pid_file = state_dir / f"{item}.pid"
+        alive = False
+        detail = f"no pid file at {pid_file}"
+        if pid_file.is_file():
+            try:
+                pid = int(pid_file.read_text(encoding="utf-8").strip())
+                os.kill(pid, 0)
+                alive = True
+                detail = f"pid {pid}"
+            except (ValueError, OSError):
+                detail = "stale pid file"
+        emit(item, alive, detail)
+
+    if role == "server":
+        for label, key in (("forgejo-db", "FORGE_FORGEJO_DB"), ("woodpecker-db", "FORGE_WOODPECKER_DB")):
+            path = Path(value(key))
+            if not path.is_file():
+                emit(label, False, f"missing {path}")
+                continue
+            try:
+                conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+                try:
+                    rows = conn.execute("PRAGMA integrity_check").fetchall()
+                finally:
+                    conn.close()
+                emit(label, rows == [("ok",)], f"{path} intact" if rows == [("ok",)] else f"{path} integrity failed")
+            except sqlite3.Error as exc:
+                emit(label, False, f"{path}: {exc}")
+
+    if not receipt_path.is_file():
+        emit("backup", False, f"no good backup receipt at {receipt_path}")
+    else:
+        try:
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            if receipt.get("status") != "ok":
+                emit("backup", False, f"last receipt status {receipt.get('status')!r}")
+            else:
+                stamp = dt.datetime.fromisoformat(str(receipt.get("finished_at", "")).replace("Z", "+00:00"))
+                if stamp.tzinfo is None:
+                    stamp = stamp.replace(tzinfo=dt.timezone.utc)
+                age = (now - stamp).total_seconds()
+                if age > stale_days * 86400:
+                    emit("backup", False, f"stale: last good backup {age / 86400:.1f} days old (limit {stale_days} days)")
+                else:
+                    emit("backup", True, f"last good backup {max(0.0, age) / 3600:.1f} hours old")
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+            emit("backup", False, f"unreadable receipt: {type(exc).__name__}")
+    print(f"forge-status: host={host} role={role} overall={'GREEN' if not red else 'RED'}")
+    return 0 if not red else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
