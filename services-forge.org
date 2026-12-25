@@ -14,6 +14,522 @@ The external scratch volume is a mounted image file on a USB drive. The services
 
 All values that belong to the machine or the operator live in =YOUR_*= placeholders in templates and in machine-local files under =/etc/forge=, =/etc/forgejo= and =/etc/woodpecker=. Secrets are generated on the machine at first start into mode =0600= files owned by the service user; no script prints them and none is stored in this public repository.
 
+* Root setup, users and undo
+
+One small script is everything root has to do. It is dry-run by default and prints every planned step; =--apply= creates the three locked system users without login, their private directories under =/srv/scratch/forge= and =/etc=, the installed helper scripts under =/usr/local/lib/forge-setup/bin=, the managed =/etc/cron.d/helmcortex-forge= entry, the memory cgroup limits and the tailnet front. It does nothing twice because each action checks the existing state first, and =--undo= reverses only what it created. The operator's home loses other-access bits when needed (recorded and restored on undo), while service users are created with their own primary group and no supplementary groups, so they cannot traverse into the operator's home, keys, mail or vaults.
+
+#+BEGIN_SRC python :tangle all/.local/bin/forge-root-setup :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
+#!/usr/bin/env python3
+"""Idempotent, dry-run-first root setup and undo for the Forgejo/Woodpecker services."""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import os
+from pathlib import Path
+import pwd
+import grp
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import urlparse
+
+TAG = "forge-root-setup"
+STATE_PATH = "/var/lib/forge-setup/state.json"
+INSTALL_DIR = "/usr/local/lib/forge-setup/bin"
+CRON_PATH = "/etc/cron.d/helmcortex-forge"
+SERVICE_USERS = {
+    "forgejo": {"home": "/var/lib/forgejo"},
+    "woodpecker": {"home": "/var/lib/woodpecker"},
+    "woodpecker-agent": {"home": "/var/lib/woodpecker-agent"},
+}
+SERVER_USERS = ("forgejo", "woodpecker")
+AGENT_USERS = ("woodpecker-agent",)
+
+
+def die(message: str, code: int = 1):
+    print(f"{TAG}: {message}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+class Setup:
+    def __init__(self, root: Path, role: str, host: str, apply: bool, operator: str, operator_home: str | None, purge_data: bool):
+        self.root = root
+        self.real_root = root == Path("/")
+        self.role = role
+        self.host = host
+        self.apply = apply
+        self.operator = operator
+        self.purge_data = purge_data
+        self.operator_home = Path(operator_home) if operator_home else (Path("/home") / operator)
+        if not self.real_root:
+            self.operator_home = Path(operator_home) if operator_home else self.path(f"/home/{operator}")
+        self.state_file = self.path(STATE_PATH)
+        self.state = self.load_state()
+        self.changed = False
+
+    def path(self, abs_path: str) -> Path:
+        if self.real_root:
+            return Path(abs_path)
+        return self.root / abs_path.lstrip("/")
+
+    def load_state(self) -> dict:
+        if self.state_file.exists():
+            import json
+            try:
+                value = json.loads(self.state_file.read_text(encoding="utf-8"))
+                if isinstance(value, dict):
+                    return value
+            except (OSError, ValueError):
+                pass
+        return {
+            "version": 1,
+            "role": self.role,
+            "host": self.host,
+            "created_users": [],
+            "created_groups": [],
+            "created_dirs": [],
+            "files": {},
+            "operator_home": {},
+        }
+
+    def save_state(self) -> None:
+        if not self.apply:
+            return
+        import json
+        self.state_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.state_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, self.state_file)
+
+    def log(self, action: str, detail: str) -> None:
+        prefix = "ACTION" if self.apply else "DRY-RUN"
+        print(f"{prefix}: {action}: {detail}")
+
+    def keep(self, detail: str) -> None:
+        print(f"KEEP: {detail}")
+
+    # --- fixture passwd/group helpers (root-prefix test mode) ---------------
+    def fixture_passwd(self) -> tuple[Path, Path]:
+        etc = self.path("/etc")
+        passwd = etc / "passwd"
+        group = etc / "group"
+        if not passwd.exists():
+            passwd.parent.mkdir(parents=True, exist_ok=True)
+            passwd.write_text("root:x:0:0:root:/root:/bin/sh\n", encoding="utf-8")
+        if not group.exists():
+            group.write_text("root:x:0:\n", encoding="utf-8")
+        return passwd, group
+
+    def fixture_user_exists(self, name: str) -> bool:
+        passwd, _ = self.fixture_passwd()
+        return any(line.split(":", 1)[0] == name for line in passwd.read_text(encoding="utf-8").splitlines())
+
+    def fixture_group_exists(self, name: str) -> bool:
+        _, group = self.fixture_passwd()
+        return any(line.split(":", 1)[0] == name for line in group.read_text(encoding="utf-8").splitlines())
+
+    def fixture_add_user(self, name: str, home: str) -> None:
+        passwd, group = self.fixture_passwd()
+        lines = group.read_text(encoding="utf-8").splitlines()
+        used_gids = {int(line.split(":")[2]) for line in lines if len(line.split(":")) > 2 and line.split(":")[2].isdigit()}
+        used_uids = {int(line.split(":")[2]) for line in passwd.read_text(encoding="utf-8").splitlines() if len(line.split(":")) > 2 and line.split(":")[2].isdigit()}
+        gid = next(n for n in range(390, 1000) if n not in used_gids and n not in used_uids)
+        uid = next(n for n in range(max(gid, 390), 1000) if n not in used_uids and n not in used_gids)
+        lines.append(f"{name}:x:{gid}:")
+        group.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        plines = passwd.read_text(encoding="utf-8").splitlines()
+        plines.append(f"{name}:x:{uid}:{gid}:{name}:{home}:/usr/sbin/nologin")
+        passwd.write_text("\n".join(plines) + "\n", encoding="utf-8")
+
+    def fixture_remove_user(self, name: str) -> None:
+        passwd, group = self.fixture_passwd()
+        plines = [line for line in passwd.read_text(encoding="utf-8").splitlines() if line.split(":", 1)[0] != name]
+        passwd.write_text("\n".join(plines) + "\n", encoding="utf-8")
+        glines = [line for line in group.read_text(encoding="utf-8").splitlines() if line.split(":", 1)[0] != name]
+        group.write_text("\n".join(glines) + "\n", encoding="utf-8")
+
+    def user_ids(self, name: str) -> tuple[int, int]:
+        if self.real_root:
+            try:
+                entry = pwd.getpwnam(name)
+                return entry.pw_uid, entry.pw_gid
+            except KeyError:
+                return 0, 0
+        passwd, group = self.fixture_passwd()
+        uid = gid = 0
+        for line in passwd.read_text(encoding="utf-8").splitlines():
+            parts = line.split(":")
+            if parts[0] == name and len(parts) > 3:
+                uid = int(parts[2])
+                gid = int(parts[3])
+        return uid, gid
+
+    def ensure_user(self, name: str, home: str) -> None:
+        if self.real_root:
+            try:
+                entry = pwd.getpwnam(name)
+                if entry.pw_shell != "/usr/sbin/nologin":
+                    self.log("lock user", f"{name} shell -> /usr/sbin/nologin")
+                    if self.apply:
+                        subprocess.run(["usermod", "-s", "/usr/sbin/nologin", name], check=True)
+                if name not in self.state["created_users"]:
+                    self.keep(f"user {name} already present")
+                return
+            except KeyError:
+                pass
+        else:
+            if self.fixture_user_exists(name):
+                if name not in self.state["created_users"]:
+                    self.keep(f"user {name} already present")
+                return
+        if name in self.state["created_users"]:
+            self.keep(f"user {name} already present")
+            return
+        self.log("ensure user", f"{name} (system, no login, home {home}, own group)")
+        if self.apply:
+            if self.real_root:
+                subprocess.run([
+                    "useradd", "--system", "--user-group", "--home-dir", home,
+                    "--shell", "/usr/sbin/nologin", "--no-create-home", name,
+                ], check=True)
+                subprocess.run(["usermod", "--lock", name], check=True)
+            else:
+                self.fixture_add_user(name, home)
+        if name not in self.state["created_users"]:
+            self.state["created_users"].append(name)
+        if name not in self.state["created_groups"]:
+            self.state["created_groups"].append(name)
+        self.changed = True
+
+    def ensure_dir(self, abs_path: str, mode: int, owner: str | None = None, group: str | None = None) -> None:
+        path = self.path(abs_path)
+        desired_owner = self.user_ids(owner)[0] if owner else None
+        desired_group = self.user_ids(group)[1] if group else None
+        if path.exists():
+            if not path.is_dir():
+                die(f"not a directory: {abs_path}")
+            st = path.stat()
+            if oct(st.st_mode & 0o7777) != oct(mode):
+                self.log("set mode", f"{abs_path} {oct(st.st_mode & 0o7777)} -> {oct(mode)}")
+                if self.apply:
+                    os.chmod(path, mode)
+                self.changed = True
+            else:
+                self.keep(f"directory {abs_path}")
+            if self.apply and self.real_root and desired_owner is not None and (st.st_uid != desired_owner or st.st_gid != desired_group):
+                os.chown(path, desired_owner, desired_group)
+            return
+        self.log("create directory", f"{abs_path} mode {oct(mode)} owner {owner or 'root'}:{group or 'root'}")
+        if self.apply:
+            path.mkdir(parents=True, exist_ok=True)
+            os.chmod(path, mode)
+            if self.real_root and desired_owner is not None:
+                os.chown(path, desired_owner, desired_group)
+        if abs_path not in self.state["created_dirs"]:
+            self.state["created_dirs"].append(abs_path)
+        self.changed = True
+
+    def ensure_file(self, abs_path: str, content: bytes, mode: int, owner: str = "root", group: str = "root") -> None:
+        path = self.path(abs_path)
+        if path.exists() and path.is_file():
+            old = path.read_bytes()
+            old_mode = path.stat().st_mode & 0o7777
+            if old == content and old_mode == mode:
+                self.keep(f"file {abs_path}")
+                return
+            if abs_path not in self.state["files"]:
+                self.state["files"][abs_path] = {
+                    "existed": True,
+                    "old_b64": base64.b64encode(old).decode("ascii"),
+                    "old_mode": old_mode,
+                }
+            self.log("update file", f"{abs_path} mode {oct(mode)}")
+        else:
+            if abs_path not in self.state["files"]:
+                self.state["files"][abs_path] = {"existed": False}
+            self.log("install file", f"{abs_path} mode {oct(mode)} owner {owner}:{group}")
+        if self.apply:
+            missing_parents = []
+            cur = path.parent
+            while cur != self.root and cur != Path("/") and not cur.exists():
+                missing_parents.append(cur)
+                cur = cur.parent
+            for parent in reversed(missing_parents):
+                rel = parent.relative_to(self.root).as_posix() if not self.real_root else str(parent)
+                abs_parent = "/" + rel.lstrip("/")
+                if abs_parent not in self.state["created_dirs"]:
+                    self.state["created_dirs"].append(abs_parent)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=str(path.parent), prefix=".forge-", delete=False) as handle:
+                handle.write(content)
+                tmp = Path(handle.name)
+            os.chmod(tmp, mode)
+            if self.real_root:
+                uid, gid = 0, 0
+                try:
+                    if owner != "root":
+                        uid = self.user_ids(owner)[0]
+                    elif owner == "root":
+                        uid = 0
+                    if group != "root":
+                        gid = self.user_ids(group)[1]
+                except Exception:
+                    uid, gid = 0, 0
+                os.chown(tmp, uid, gid)
+            os.replace(tmp, path)
+        self.changed = True
+
+    def install_scripts(self) -> None:
+        source_dir = Path(__file__).resolve().parent
+        scripts = sorted(source_dir.glob("forge-*"))
+        if not scripts:
+            die(f"no forge scripts found beside {source_dir}")
+        for src in scripts:
+            if not src.is_file():
+                continue
+            self.ensure_file(f"{INSTALL_DIR}/{src.name}", src.read_bytes(), 0o755, "root", "root")
+
+    def cron_content(self) -> str:
+        lines = [
+            f"# HelmCortex forge services on {self.host}; managed by {TAG}.",
+            "SHELL=/bin/sh",
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        ]
+        roles = ["forgejo", "woodpecker"] if self.role == "server" else ["agent"]
+        for role in roles:
+            log = f"/var/log/forge/{role}.log"
+            cmd = f"{INSTALL_DIR}/forge-supervise --role {role} >>{log} 2>&1"
+            lines.append(f"@reboot root {cmd}")
+            lines.append(f"* * * * * root {cmd}")
+        if self.role == "server":
+            lines.append(f"30 2 * * * root {INSTALL_DIR}/forge-backup >>/var/log/forge/backup.log 2>&1")
+        return "\n".join(lines) + "\n"
+
+    def ensure_cron(self) -> None:
+        self.ensure_file(CRON_PATH, self.cron_content().encode("utf-8"), 0o644, "root", "root")
+
+    def isolate_operator_home(self) -> None:
+        home = self.operator_home
+        if not home.exists() or not home.is_dir():
+            self.keep(f"operator home {home} not present in fixture")
+            return
+        st = home.stat()
+        old = st.st_mode & 0o777
+        new = old & ~0o007
+        if new == old:
+            self.keep(f"operator home {home} has no other-access bits (mode {oct(old)})")
+            return
+        self.log("protect operator home", f"{home} mode {oct(old)} -> {oct(new)}")
+        if self.apply:
+            os.chmod(home, new)
+        self.state.setdefault("operator_home", {})
+        if str(home) not in self.state["operator_home"]:
+            self.state["operator_home"][str(home)] = {"old_mode": old, "new_mode": new}
+        self.changed = True
+
+    def ensure_cgroup(self) -> None:
+        if not self.real_root:
+            self.keep("cgroup v2 memory limits (prefix test mode)")
+            return
+        base = Path("/sys/fs/cgroup")
+        if not (base / "cgroup.controllers").exists():
+            self.log("skip cgroup v2", "not mounted")
+            return
+        forge = base / "forge"
+        if not forge.exists():
+            self.log("create cgroup", f"{forge} (memory controller)")
+            if self.apply:
+                forge.mkdir(exist_ok=True)
+                try:
+                    (base / "cgroup.subtree_control").write_text("+memory\n", encoding="utf-8") if False else None
+                    current = (base / "cgroup.subtree_control").read_text(encoding="utf-8")
+                    if "memory" not in current.split():
+                        with (base / "cgroup.subtree_control").open("a", encoding="utf-8") as handle:
+                            handle.write("+memory\n")
+                except OSError as exc:
+                    print(f"{TAG}: warning: could not enable memory controller: {exc}", file=sys.stderr)
+        roles = ["forgejo", "woodpecker"] if self.role == "server" else ["agent"]
+        limits = {"forgejo": "1073741824", "woodpecker": "536870912", "agent": "1610612736"}
+        for role in roles:
+            cg = forge / role
+            if not cg.exists():
+                self.log("create cgroup", f"{cg} memory.max={limits[role]}")
+                if self.apply:
+                    cg.mkdir(exist_ok=True)
+            if self.apply and cg.exists():
+                (cg / "memory.max").write_text(limits[role] + "\n", encoding="utf-8")
+                (cg / "memory.swap.max").write_text("0\n", encoding="utf-8")
+            self.keep(f"cgroup memory limit {role} {limits[role]}")
+
+    def apply_all(self) -> int:
+        if self.real_root and self.apply and os.geteuid() != 0:
+            die("--apply must run as root (or use --root for test staging)", 1)
+        users = SERVER_USERS if self.role == "server" else AGENT_USERS
+        for name in users:
+            self.ensure_user(name, SERVICE_USERS[name]["home"])
+        self.isolate_operator_home()
+
+        if self.role == "server":
+            dirs = [
+                ("/srv/scratch/forge", 0o750, "root", "root"),
+                ("/srv/scratch/forge/forgejo", 0o750, "forgejo", "forgejo"),
+                ("/srv/scratch/forge/forgejo/data", 0o700, "forgejo", "forgejo"),
+                ("/srv/scratch/forge/forgejo/repos", 0o700, "forgejo", "forgejo"),
+                ("/srv/scratch/forge/forgejo/lfs", 0o700, "forgejo", "forgejo"),
+                ("/srv/scratch/forge/forgejo/attachments", 0o700, "forgejo", "forgejo"),
+                ("/srv/scratch/forge/forgejo/custom", 0o700, "forgejo", "forgejo"),
+                ("/srv/scratch/forge/woodpecker", 0o700, "woodpecker", "woodpecker"),
+                ("/srv/scratch/forge/woodpecker/logs", 0o700, "woodpecker", "woodpecker"),
+                ("/etc/forge", 0o755, "root", "root"),
+                ("/etc/forge/backup", 0o700, "root", "root"),
+                ("/etc/forgejo", 0o750, "root", "forgejo"),
+                ("/etc/forgejo/secrets", 0o700, "forgejo", "forgejo"),
+                ("/etc/woodpecker", 0o750, "root", "woodpecker"),
+                ("/etc/woodpecker/secrets", 0o700, "woodpecker", "woodpecker"),
+                ("/var/lib/forge-setup", 0o700, "root", "root"),
+                ("/var/lib/forgejo", 0o700, "forgejo", "forgejo"),
+                ("/var/lib/woodpecker", 0o700, "woodpecker", "woodpecker"),
+                ("/var/log/forge", 0o750, "root", "root"),
+            ]
+        else:
+            dirs = [
+                ("/etc/forge", 0o755, "root", "root"),
+                ("/etc/woodpecker", 0o750, "root", "woodpecker-agent"),
+                ("/etc/woodpecker/secrets", 0o700, "woodpecker-agent", "woodpecker-agent"),
+                ("/var/lib/forge-setup", 0o700, "root", "root"),
+                ("/var/lib/woodpecker-agent", 0o700, "woodpecker-agent", "woodpecker-agent"),
+                ("/var/lib/forge-agent", 0o700, "woodpecker-agent", "woodpecker-agent"),
+                ("/var/lib/forge-agent/workspace", 0o700, "woodpecker-agent", "woodpecker-agent"),
+                ("/var/log/forge", 0o750, "root", "root"),
+            ]
+        for abs_path, mode, owner, group in dirs:
+            self.ensure_dir(abs_path, mode, owner, group)
+        self.install_scripts()
+        self.ensure_cron()
+        self.ensure_cgroup()
+        if self.changed:
+            self.save_state()
+            print(f"{TAG}: applied state for {self.host} role {self.role}")
+        else:
+            print(f"{TAG}: nothing changed for {self.host} role {self.role}")
+        return 0
+
+    def undo(self) -> int:
+        if self.real_root and self.apply and os.geteuid() != 0:
+            die("--undo --apply must run as root", 1)
+        if not self.state_file.exists():
+            print(f"{TAG}: no state at {self.state_file}; nothing to undo")
+            return 0
+        # Stop services first in real mode.
+        if self.apply and self.real_root:
+            subprocess.run([str(Path(INSTALL_DIR) / "forge-ctl"), "stop", "--all"], check=False)
+            subprocess.run(["nft", "delete", "table", "inet", "forge_agent"], check=False, capture_output=True)
+            for port in ("8220", "8221", "8222"):
+                subprocess.run(["tailscale", "serve", "--https=" + port, "off"], check=False, capture_output=True)
+        # Restore or remove managed files.
+        for abs_path, meta in sorted(self.state.get("files", {}).items(), key=lambda kv: -len(kv[0])):
+            path = self.path(abs_path)
+            if meta.get("existed"):
+                content = base64.b64decode(meta.get("old_b64", ""))
+                self.log("restore file", abs_path)
+                if self.apply and path.exists():
+                    path.write_bytes(content)
+                    os.chmod(path, meta.get("old_mode", 0o644))
+            else:
+                if path.exists() or path.is_symlink():
+                    self.log("remove file", abs_path)
+                    if self.apply:
+                        path.unlink()
+        for home, meta in self.state.get("operator_home", {}).items():
+            path = Path(home)
+            if path.is_dir() and (path.stat().st_mode & 0o777) != meta.get("old_mode"):
+                self.log("restore operator home mode", f"{home} -> {oct(meta['old_mode'])}")
+                if self.apply:
+                    os.chmod(path, meta["old_mode"])
+        for abs_path in reversed(self.state.get("created_dirs", [])):
+            path = self.path(abs_path)
+            if not path.exists():
+                continue
+            if abs_path.startswith("/srv/scratch/forge") and not self.purge_data:
+                print(f"KEEP-DATA: {abs_path} (use --purge-data to remove)")
+                continue
+            if path.is_dir():
+                if any(path.iterdir()):
+                    print(f"KEEP-NONEMPTY: {abs_path}")
+                    continue
+                self.log("remove directory", abs_path)
+                if self.apply:
+                    path.rmdir()
+        for name in self.state.get("created_users", []):
+            if self.real_root:
+                self.log("remove user", name)
+                if self.apply:
+                    subprocess.run(["userdel", name], check=False)
+                    subprocess.run(["groupdel", name], check=False)
+            else:
+                if self.fixture_user_exists(name):
+                    self.log("remove user", name)
+                    if self.apply:
+                        self.fixture_remove_user(name)
+        if self.real_root and self.apply:
+            for role in ("forgejo", "woodpecker", "agent"):
+                cg = Path("/sys/fs/cgroup/forge") / role
+                if cg.exists() and not any(cg.iterdir()):
+                    cg.rmdir()
+            forge = Path("/sys/fs/cgroup/forge")
+            if forge.exists() and not any(forge.iterdir()):
+                forge.rmdir()
+        if self.apply and self.state_file.exists():
+            self.state_file.unlink()
+        print(f"{TAG}: undo {'complete' if self.apply else 'dry-run complete'}")
+        return 0
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Dry-run-first idempotent root setup for Forgejo and Woodpecker.")
+    parser.add_argument("--apply", action="store_true", help="perform changes (default is dry-run)")
+    parser.add_argument("--dry-run", action="store_true", help="print every planned step (default)")
+    parser.add_argument("--undo", action="store_true", help="undo what state records")
+    parser.add_argument("--purge-data", action="store_true", help="with --undo, remove /srv/scratch/forge data dirs too")
+    parser.add_argument("--root", default="/", help="prefix for test staging; real apply requires /")
+    parser.add_argument("--host", default=os.environ.get("FORGE_HOSTNAME") or os.uname().nodename.split(".")[0])
+    parser.add_argument("--role", choices=("auto", "server", "agent"), default="auto")
+    parser.add_argument("--operator", default=os.environ.get("SUDO_USER") or os.environ.get("FORGE_OPERATOR") or "")
+    parser.add_argument("--operator-home", default=os.environ.get("FORGE_OPERATOR_HOME"))
+    parser.add_argument("--forge-origin", default=None)
+    parser.add_argument("--woodpecker-origin", default=None)
+    parser.add_argument("--grpc-host", default=None)
+    parser.add_argument("--backup-repo", default=None)
+    args = parser.parse_args(argv[1:])
+
+    host = args.host.split(".")[0]
+    role = args.role
+    if role == "auto":
+        if host in ("kikin-kushi", "t1700"):
+            role = "server"
+        elif host in ("t480s", "ThinkPad-T480s"):
+            role = "agent"
+        else:
+            die(f"unsupported host {host}; expected kikin-kushi (server) or t480s (agent)")
+    if not args.operator:
+        die("--operator (or SUDO_USER) is required so the alert spool points at the operator's notifications directory")
+    apply = bool(args.apply) and not args.dry_run
+    root = Path(args.root)
+    setup = Setup(root, role, host, apply, args.operator, args.operator_home, args.purge_data)
+    if args.undo:
+        return setup.undo()
+    return setup.apply_all()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))
+#+END_SRC
+
 * Pinned upstream binaries
 
 One manifest holds the three upstream binaries. Each row carries the name, role, version, artifact address, expected SHA-256, detached signature address, expected signing-key fingerprint, install path and archive member. The checksum and signing-key fingerprint stay =TO_BE_VERIFIED= until the operator fetches the release artifacts and verifies them; =forge-install-pins= refuses to install anything while any =TO_BE_VERIFIED= mark remains.

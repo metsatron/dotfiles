@@ -204,5 +204,116 @@ class ManifestAndPinTests(unittest.TestCase):
             self.assertNotIn("wget ", text)
 
 
+class RootSetupTests(unittest.TestCase):
+    def make_root(self, base: Path, home_mode: int = 0o755):
+        root = base / "root"
+        (root / "etc").mkdir(parents=True)
+        (root / "etc/passwd").write_text("root:x:0:0:root:/root:/bin/sh\noperator:x:1000:1000::/home/operator:/bin/bash\n", encoding="utf-8")
+        (root / "etc/group").write_text("root:x:0:\noperator:x:1000:\n", encoding="utf-8")
+        home = base / "home/operator"
+        home.mkdir(parents=True)
+        os.chmod(home, home_mode)
+        return root, home
+
+    def base_args(self, root: Path, home: Path, host: str):
+        return [
+            str(script("forge-root-setup")), "--root", str(root), "--host", host,
+            "--operator", "operator", "--operator-home", str(home),
+        ]
+
+    def test_dry_run_prints_steps_and_changes_nothing(self):
+        with tmpdir() as td:
+            base = Path(td)
+            root, home = self.make_root(base)
+            result = run(self.base_args(root, home, "kikin-kushi"))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("DRY-RUN: ensure user: forgejo", result.stdout)
+            self.assertIn("DRY-RUN: ensure user: woodpecker", result.stdout)
+            self.assertIn("DRY-RUN: create directory: /srv/scratch/forge/forgejo", result.stdout)
+            self.assertIn("DRY-RUN: install file: /etc/cron.d/helmcortex-forge", result.stdout)
+            self.assertIn("DRY-RUN: protect operator home", result.stdout)
+            self.assertNotIn("forgejo:", (root / "etc/passwd").read_text(encoding="utf-8"))
+            self.assertFalse((root / "srv/scratch/forge").exists())
+            self.assertFalse((root / "etc/cron.d/helmcortex-forge").exists())
+            self.assertEqual(home.stat().st_mode & 0o777, 0o755)
+
+    def test_apply_is_idempotent_and_undo_reverses_it(self):
+        with tmpdir() as td:
+            base = Path(td)
+            root, home = self.make_root(base)
+            args = self.base_args(root, home, "kikin-kushi")
+            first = run(args + ["--apply"])
+            self.assertEqual(first.returncode, 0, first.stderr + first.stdout)
+            passwd = (root / "etc/passwd").read_text(encoding="utf-8")
+            self.assertEqual(sum(1 for line in passwd.splitlines() if line.startswith("forgejo:")), 1)
+            self.assertEqual(sum(1 for line in passwd.splitlines() if line.startswith("woodpecker:")), 1)
+            self.assertFalse(any(line.startswith("woodpecker-agent:") for line in passwd.splitlines()))
+            for name in ("forgejo", "woodpecker"):
+                line = next(line for line in passwd.splitlines() if line.startswith(name + ":"))
+                self.assertTrue(line.endswith(":/usr/sbin/nologin"), line)
+                self.assertIn("/var/lib/" + name, line)
+            group = (root / "etc/group").read_text(encoding="utf-8")
+            self.assertIn("forgejo:x:", group)
+            self.assertIn("woodpecker:x:", group)
+            for rel in (
+                "srv/scratch/forge/forgejo/data",
+                "srv/scratch/forge/forgejo/repos",
+                "srv/scratch/forge/forgejo/lfs",
+                "srv/scratch/forge/woodpecker",
+                "etc/forgejo/secrets",
+                "etc/woodpecker/secrets",
+                "usr/local/lib/forge-setup/bin/forge-root-setup",
+                "usr/local/lib/forge-setup/bin/forge-install-pins",
+            ):
+                self.assertTrue((root / rel).exists(), rel)
+            self.assertEqual((root / "srv/scratch/forge/forgejo/data").stat().st_mode & 0o777, 0o700)
+            self.assertEqual((root / "etc/forgejo/secrets").stat().st_mode & 0o777, 0o700)
+            cron = (root / "etc/cron.d/helmcortex-forge").read_text(encoding="utf-8")
+            self.assertIn("@reboot root /usr/local/lib/forge-setup/bin/forge-supervise --role forgejo", cron)
+            self.assertIn("* * * * * root /usr/local/lib/forge-setup/bin/forge-supervise --role forgejo", cron)
+            self.assertIn("--role woodpecker", cron)
+            self.assertIn("forge-backup", cron)
+            self.assertEqual(home.stat().st_mode & 0o777, 0o750)
+            self.assertTrue((root / "var/lib/forge-setup/state.json").exists())
+
+            second = run(args + ["--apply"])
+            self.assertEqual(second.returncode, 0, second.stderr + second.stdout)
+            self.assertIn("nothing changed", second.stdout)
+            self.assertNotIn("ACTION: ensure user", second.stdout)
+            self.assertEqual(sum(1 for line in (root / "etc/passwd").read_text(encoding="utf-8").splitlines() if line.startswith("forgejo:")), 1)
+            self.assertEqual((root / "etc/cron.d/helmcortex-forge").read_text(encoding="utf-8"), cron)
+
+            undo = run(args + ["--undo", "--apply", "--purge-data"])
+            self.assertEqual(undo.returncode, 0, undo.stderr + undo.stdout)
+            passwd_after = (root / "etc/passwd").read_text(encoding="utf-8")
+            self.assertNotIn("forgejo:", passwd_after)
+            self.assertNotIn("woodpecker:", passwd_after)
+            self.assertFalse((root / "etc/cron.d/helmcortex-forge").exists())
+            self.assertFalse((root / "usr/local/lib/forge-setup/bin/forge-root-setup").exists())
+            self.assertFalse((root / "srv/scratch/forge").exists())
+            self.assertFalse((root / "etc/forgejo").exists())
+            self.assertEqual(home.stat().st_mode & 0o777, 0o755)
+            self.assertFalse((root / "var/lib/forge-setup/state.json").exists())
+
+    def test_agent_role_creates_only_agent_user(self):
+        with tmpdir() as td:
+            base = Path(td)
+            root, home = self.make_root(base)
+            result = run(self.base_args(root, home, "t480s") + ["--apply"])
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            passwd = (root / "etc/passwd").read_text(encoding="utf-8")
+            self.assertIn("woodpecker-agent:", passwd)
+            self.assertNotIn("forgejo:", passwd)
+            self.assertNotIn("woodpecker:", passwd.replace("woodpecker-agent:", ""))
+            cron = (root / "etc/cron.d/helmcortex-forge").read_text(encoding="utf-8")
+            self.assertIn("--role agent", cron)
+            self.assertNotIn("--role forgejo", cron)
+            self.assertNotIn("forge-backup", cron)
+            self.assertTrue((root / "var/lib/forge-agent/workspace").is_dir())
+            undo = run(self.base_args(root, home, "t480s") + ["--undo", "--apply"])
+            self.assertEqual(undo.returncode, 0, undo.stderr + undo.stdout)
+            self.assertNotIn("woodpecker-agent:", (root / "etc/passwd").read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()
