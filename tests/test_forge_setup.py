@@ -1011,6 +1011,51 @@ class AgentSandboxTests(unittest.TestCase):
         self.assertNotIn("--share-net", cmd)
         self.assertTrue(cmd.rstrip().endswith("/bin/echo hello"))
 
+    def test_real_job_in_sandbox_cannot_read_the_agent_secret(self):
+        with tmpdir() as td:
+            base = Path(td)
+            secret = "TOPSECRET_AGENT_KEY_9f3c2b"
+            env = {
+                "FORGE_AGENT_WORKSPACE": "/var/lib/forge-agent/workspace",
+                "FORGE_AGENT_JOB_TIMEOUT": "30m",
+                "FORGE_BATTERY_ROOT": str(base / "no-battery"),
+                "WOODPECKER_AGENT_SECRET": secret,
+                "WOODPECKER_SERVER": "forge.test:8222",
+                "WOODPECKER_BACKEND": "local",
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            }
+            job_script = (
+                "echo ENV_START; env; echo ENV_END; "
+                "echo PROC_START; "
+                "for p in /proc/[0-9]*; do tr '\\0' '\\n' < \"$p/environ\" 2>/dev/null; done; "
+                "echo PROC_END; "
+                "echo FILE_START; "
+                "find /etc /var /tmp -xdev -maxdepth 4 -type f 2>/dev/null | head -80; "
+                "echo FILE_END"
+            )
+            result = run([str(script("forge-agent-sandbox")), "--", "/bin/sh", "-c", job_script], env=env, timeout=40)
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn("ENV_START", result.stdout)
+            self.assertNotIn(secret, output, "the job found the agent secret in env, /proc, or files")
+            self.assertNotIn("WOODPECKER_AGENT_SECRET=" + secret, output)
+
+            # A simulated agent keeps its secret; its child job (through /bin/sh) still cannot read it.
+            agent_code = (
+                "import os, subprocess; "
+                "print('AGENT_HAS_SECRET=' + str(os.environ.get('WOODPECKER_AGENT_SECRET') == " + repr(secret) + ")); "
+                "r = subprocess.run(['/bin/sh', '-c', 'env; cat /proc/[0-9]*/environ; ls -l /proc'], capture_output=True); "
+                "print(r.stdout.decode('utf-8', 'replace')); print(r.stderr.decode('utf-8', 'replace'))"
+            )
+            agent = run(
+                [str(script("forge-agent-sandbox")), "--agent", "--", "/usr/bin/python3", "-c", agent_code],
+                env=env, timeout=40,
+            )
+            agent_out = agent.stdout + agent.stderr
+            self.assertEqual(agent.returncode, 0, agent_out)
+            self.assertIn("AGENT_HAS_SECRET=True", agent.stdout)
+            self.assertNotIn(secret, agent_out, "a job spawned by the agent read the agent secret")
+
     def test_sandbox_refuses_to_start_on_battery(self):
         with tmpdir() as td:
             base = Path(td)

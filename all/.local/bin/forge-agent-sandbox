@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-#!/usr/bin/env python3
 """Run the Woodpecker agent in a throwaway bubblewrap sandbox with disk/time/battery bounds."""
 from __future__ import annotations
 
@@ -7,11 +6,13 @@ import argparse
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 
 TAG = "forge-agent-sandbox"
 SIBLING = Path(__file__).resolve().parent
+SECRET_MARKERS = ("SECRET", "TOKEN", "PASSWORD", "PASSWD", "PRIVATE_KEY", "BORG_PASSCOMMAND")
 
 
 def load_env_file() -> dict[str, str]:
@@ -28,9 +29,47 @@ def load_env_file() -> dict[str, str]:
     return values
 
 
+def outer_environment(agent_mode: bool, workspace: str, timeout: str, disk_limit: str) -> dict[str, str]:
+    env: dict[str, str] = {
+        "PATH": "/usr/local/lib/forge-setup/bin:/usr/local/bin:/usr/bin:/bin",
+        "HOME": workspace,
+        "TMPDIR": "/tmp",
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+        "FORGE_AGENT_WORKSPACE": workspace,
+        "FORGE_AGENT_JOB_TIMEOUT": timeout,
+        "FORGE_AGENT_DISK_BYTES": disk_limit,
+        "FORGE_JOB_REAL_SH": "/run/forge-job/real-sh",
+        "FORGE_JOB_REAL_BASH": "/run/forge-job/real-bash",
+        "FORGE_JOB_SYSROOT": "/run/forge-job/sys",
+    }
+    if agent_mode:
+        for key, value in os.environ.items():
+            if key.startswith("WOODPECKER_") or key.startswith("FORGE_"):
+                if key in env and key != "FORGE_AGENT_WORKSPACE":
+                    continue
+                env[key] = value
+            elif key in ("GOMEMLIMIT", "FORGE_MEMORY_MAX_BYTES"):
+                env[key] = value
+        # The agent needs its secret; nothing else from the operator's environment crosses.
+        for key, value in os.environ.items():
+            if key.startswith("FORGE_") and key not in env and "SECRET" not in key.upper():
+                env[key] = value
+    else:
+        for key, value in os.environ.items():
+            upper = key.upper()
+            if any(marker in upper for marker in SECRET_MARKERS):
+                continue
+            if key.startswith("WOODPECKER_") or key.startswith("FORGE_"):
+                if key in env and key != "FORGE_AGENT_WORKSPACE":
+                    continue
+                env[key] = value
+    return env
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Run a command inside the throwaway agent sandbox.")
     parser.add_argument("--print", dest="print_only", action="store_true", help="print the bwrap command and exit")
+    parser.add_argument("--agent", dest="agent_mode", action="store_true", help="the command is the Woodpecker agent itself")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv[1:])
     command = args.command
@@ -38,11 +77,13 @@ def main(argv: list[str]) -> int:
         command = command[1:]
     if not command:
         parser.error("a command after -- is required")
+    agent_mode = args.agent_mode or Path(command[0]).name == "woodpecker-agent"
     config = load_env_file()
     def value(key: str, default: str) -> str:
         return os.environ.get(key, config.get(key, default))
     workspace = value("FORGE_AGENT_WORKSPACE", "/var/lib/forge-agent/workspace")
     disk_limit = value("FORGE_AGENT_DISK_BYTES", "1073741824")
+    timeout = value("FORGE_AGENT_JOB_TIMEOUT", "30m")
     if not disk_limit.isdigit():
         print(f"{TAG}: FORGE_AGENT_DISK_BYTES must be an integer", file=sys.stderr)
         return 2
@@ -54,6 +95,14 @@ def main(argv: list[str]) -> int:
                 print(f"{TAG}: {check.stdout.strip() or check.stderr.strip()}", file=sys.stderr)
                 return check.returncode
     bwrap = value("FORGE_BWRAP_BIN", "bwrap")
+    helper = SIBLING / "forge-job-shell"
+    if not helper.is_file():
+        print(f"{TAG}: missing job shell helper {helper}", file=sys.stderr)
+        return 127
+    sh_path = shutil.which("sh") or "/bin/sh"
+    bash_path = shutil.which("bash") or sh_path
+    real_sh = os.path.realpath(sh_path)
+    real_bash = os.path.realpath(bash_path)
     cmd = [
         bwrap,
         "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try",
@@ -65,6 +114,28 @@ def main(argv: list[str]) -> int:
     for item in ("/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/localtime", "/etc/timezone"):
         if Path(item).exists():
             cmd.extend(["--ro-bind", item, item])
+    cmd.extend(["--dir", "/run", "--dir", "/run/forge-job", "--dir", "/run/forge-job/sys"])
+    for sys_name in ("usr", "lib", "lib64", "bin", "sbin"):
+        if Path("/" + sys_name).exists():
+            cmd.extend(["--ro-bind", "/" + sys_name, "/run/forge-job/sys/" + sys_name])
+    cmd.extend(["--ro-bind", real_sh, "/run/forge-job/real-sh"])
+    cmd.extend(["--ro-bind", real_bash, "/run/forge-job/real-bash"])
+    helper_bytes = helper.read_bytes()
+    helper_fds: list[int] = []
+
+    def bind_helper(dest: str) -> None:
+        fd = os.memfd_create("forge-job-shell")
+        os.write(fd, helper_bytes)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.set_inheritable(fd, True)
+        helper_fds.append(fd)
+        cmd.extend(["--perms", "0755", "--ro-bind-data", str(fd), dest])
+
+    bind_helper("/run/forge-job/helper")
+    # Intercept shell calls by the agent so every job step runs in a separate clean namespace.
+    for target in ("/usr/bin/dash", "/bin/dash", "/usr/bin/bash", "/bin/bash"):
+        if Path(target).is_file() and not Path(target).is_symlink():
+            bind_helper(target)
     cmd.extend(["--proc", "/proc", "--dev", "/dev"])
     cmd.extend(["--size", "268435456", "--tmpfs", "/tmp"])
     acc = Path("/")
@@ -77,15 +148,24 @@ def main(argv: list[str]) -> int:
         "--setenv", "HOME", workspace,
         "--setenv", "TMPDIR", "/tmp",
         "--setenv", "PATH", "/usr/local/lib/forge-setup/bin:/usr/local/bin:/usr/bin:/bin",
-        "--setenv", "FORGE_AGENT_JOB_TIMEOUT", value("FORGE_AGENT_JOB_TIMEOUT", "30m"),
-        "--",
+        "--setenv", "FORGE_AGENT_JOB_TIMEOUT", timeout,
+        "--setenv", "FORGE_AGENT_WORKSPACE", workspace,
+        "--setenv", "FORGE_JOB_REAL_SH", "/run/forge-job/real-sh",
+        "--setenv", "FORGE_JOB_REAL_BASH", "/run/forge-job/real-bash",
+        "--setenv", "FORGE_JOB_SYSROOT", "/run/forge-job/sys",
     ])
-    cmd.extend(command)
+    if agent_mode:
+        inner_command = command
+    else:
+        inner_command = ["/run/forge-job/helper", "--"] + command
+    cmd.extend(["--"] + inner_command)
     if args.print_only:
         print(" ".join(shlex.quote(part) for part in cmd))
         return 0
+    env = outer_environment(agent_mode, workspace, timeout, disk_limit)
     try:
-        os.execvp(cmd[0], cmd)
+        result = subprocess.run(cmd, env=env, pass_fds=tuple(helper_fds))
+        return result.returncode
     except OSError as exc:
         print(f"{TAG}: cannot execute sandbox: {exc}", file=sys.stderr)
         return 127

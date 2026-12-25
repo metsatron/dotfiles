@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Run one build job in its own PID/user namespace with a secret-free environment."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+SECRET_MARKERS = ("SECRET", "TOKEN", "PASSWORD", "PASSWD", "PRIVATE_KEY", "BORG_PASSCOMMAND")
+
+
+def safe_env(workspace: str) -> dict[str, str]:
+    env: dict[str, str] = {}
+    for key, value in os.environ.items():
+        upper = key.upper()
+        if any(marker in upper for marker in SECRET_MARKERS):
+            continue
+        env[key] = value
+    env.setdefault("PATH", "/usr/local/lib/forge-setup/bin:/usr/local/bin:/usr/bin:/bin")
+    env["HOME"] = workspace
+    env["TMPDIR"] = "/tmp"
+    env.setdefault("LANG", "C.UTF-8")
+    return env
+
+
+def build_nested(command: list[str], workspace: str) -> list[str]:
+    bwrap = os.environ.get("FORGE_JOB_BWRAP", "bwrap")
+    real_sh = os.environ.get("FORGE_JOB_REAL_SH", "/run/forge-job/real-sh")
+    real_bash = os.environ.get("FORGE_JOB_REAL_BASH", "/run/forge-job/real-bash")
+    cmd = [
+        bwrap,
+        "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try",
+        "--new-session", "--die-with-parent", "--cap-drop", "ALL",
+    ]
+    sysroot = os.environ.get("FORGE_JOB_SYSROOT", "")
+    sys_dirs = ("/usr", "/bin", "/lib", "/lib64", "/usr/local", "/etc/ssl", "/etc/alternatives")
+    if sysroot and os.path.isdir(sysroot):
+        for name in ("usr", "lib", "lib64", "bin", "sbin"):
+            source = os.path.join(sysroot, name)
+            if os.path.exists(source):
+                cmd.extend(["--ro-bind", source, "/" + name])
+        if os.path.isdir(os.path.join(sysroot, "usr", "local")):
+            cmd.extend(["--ro-bind", os.path.join(sysroot, "usr", "local"), "/usr/local"])
+        for extra in ("/etc/ssl", "/etc/alternatives"):
+            if os.path.exists(extra):
+                cmd.extend(["--ro-bind", extra, extra])
+    else:
+        for ro in sys_dirs:
+            if os.path.exists(ro):
+                cmd.extend(["--ro-bind", ro, ro])
+    for item in ("/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/localtime", "/etc/timezone"):
+        if os.path.exists(item):
+            cmd.extend(["--ro-bind", item, item])
+    # Restore the real shells inside the job namespace so a job's own shell calls stay normal.
+    shell_targets = [
+        (real_sh, ("/usr/bin/dash", "/bin/dash")),
+        (real_bash, ("/usr/bin/bash", "/bin/bash")),
+    ]
+    for source, targets in shell_targets:
+        if source and os.path.exists(source):
+            for target in targets:
+                if os.path.exists(target) and not os.path.islink(target):
+                    cmd.extend(["--ro-bind", source, target])
+    cmd.extend(["--proc", "/proc", "--dev", "/dev"])
+    cmd.extend(["--size", "268435456", "--tmpfs", "/tmp"])
+    acc = Path("/")
+    for part in workspace.strip("/").split("/"):
+        acc = acc / part
+        cmd.extend(["--dir", str(acc)])
+    cmd.extend(["--bind", workspace, workspace])
+    cmd.extend([
+        "--chdir", workspace,
+        "--clearenv",
+    ])
+    for key, value in sorted(safe_env(workspace).items()):
+        if key.startswith("FORGE_JOB_"):
+            continue
+        cmd.extend(["--setenv", key, value])
+    cmd.append("--")
+    cmd.extend(command)
+    return cmd
+
+
+def main(argv: list[str]) -> int:
+    invoked = Path(argv[0]).name
+    input_data = None
+    if invoked in ("sh", "dash", "ash", "bash"):
+        real = os.environ.get("FORGE_JOB_REAL_BASH" if invoked == "bash" else "FORGE_JOB_REAL_SH")
+        if not real:
+            print("forge-job-shell: real shell path is not configured", file=sys.stderr)
+            return 127
+        args = argv[1:]
+        if "-c" in args:
+            index = args.index("-c")
+            if index + 1 < len(args):
+                input_data = args[index + 1].encode("utf-8")
+                args = args[:index] + ["-s"] + args[index + 2:]
+        command = [real] + args
+    else:
+        args = argv[1:]
+        if args and args[0] == "--":
+            args = args[1:]
+        if not args:
+            print("forge-job-shell: a command is required", file=sys.stderr)
+            return 2
+        command = args
+    workspace = os.environ.get("FORGE_AGENT_WORKSPACE", "/var/lib/forge-agent/workspace")
+    cmd = build_nested(command, workspace)
+    env = safe_env(workspace)
+    try:
+        if input_data is not None:
+            result = subprocess.run(cmd, env=env, input=input_data)
+        else:
+            result = subprocess.run(cmd, env=env)
+    except OSError as exc:
+        print(f"forge-job-shell: cannot execute nested sandbox: {exc}", file=sys.stderr)
+        return 127
+    return result.returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))
