@@ -227,6 +227,8 @@ class RootSetupTests(unittest.TestCase):
         return [
             str(script("forge-root-setup")), "--root", str(root), "--host", host,
             "--operator", "operator", "--operator-home", str(home),
+            "--forge-origin", "https://forge.test", "--woodpecker-origin", "https://ci.test",
+            "--grpc-host", "forge.test", "--forge-admin", "admin-test",
         ]
 
     def test_dry_run_prints_steps_and_changes_nothing(self):
@@ -515,6 +517,107 @@ class StatusTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("backup: GREEN", result.stdout)
             self.assertIn("overall=GREEN", result.stdout)
+
+
+class NetworkSurfaceTests(unittest.TestCase):
+    def test_chosen_ports_are_free_of_tracked_listeners(self):
+        ours = {8010, 8011, 8012, 8220, 8221, 8222}
+        tracked_kikin = {
+            22, 25, 111, 139, 445, 631, 1716, 1995, 1996, 1997, 1999, 2049,
+            3003, 3004, 3080, 4000, 4096, 5222, 5281, 5347, 6566, 7680, 7681,
+            7682, 8073, 8098, 8384, 8642, 8741, 8765, 8799, 9090, 9091, 9119, 9222,
+            3977, 3978, 3979, 4017, 4019,
+        }
+        self.assertFalse(ours & tracked_kikin)
+
+    def test_forgejo_settings_lock_down_network_and_surface(self):
+        ini = (ROOT / "all/.local/share/dotcortex/forge/templates/forgejo.app.ini").read_text(encoding="utf-8")
+        self.assertIn("HTTP_ADDR = 127.0.0.1", ini)
+        self.assertIn("HTTP_PORT = 8010", ini)
+        self.assertIn("ROOT_URL = @FORGE_ORIGIN@/", ini)
+        self.assertIn("DISABLE_REGISTRATION = true", ini)
+        self.assertIn("ALLOW_ONLY_INTERNAL_REGISTRATION = true", ini)
+        self.assertIn("REQUIRE_SIGNIN_VIEW = true", ini)
+        self.assertIn("DISABLE_SSH = true", ini)
+        self.assertIn("START_SSH_SERVER = false", ini)
+        self.assertIn("FORCE_PRIVATE = true", ini)
+        self.assertIn("OFFLINE_MODE = true", ini)
+        self.assertIn("DISABLE_MIGRATIONS = true", ini)
+        self.assertIn("DISABLE_MIRRORS = true", ini)
+        for section in ("mailer", "actions", "cron", "update_checker", "mirror", "metrics", "telemetry", "federation"):
+            match = re.search(rf"\[{section}\](.*?)(?=\n\[|\Z)", ini, re.S)
+            self.assertIsNotNone(match, section)
+            self.assertIn("ENABLED = false", match.group(1), section)
+        self.assertIn("[cron.update_checker]\nENABLED = false\nRUN_AT_START = false", ini)
+
+    def test_woodpecker_server_and_agent_settings(self):
+        server = (ROOT / "all/.local/share/dotcortex/forge/templates/woodpecker-server.env").read_text(encoding="utf-8")
+        self.assertIn("WOODPECKER_OPEN=false", server)
+        self.assertIn("WOODPECKER_SERVER_ADDR=127.0.0.1:8011", server)
+        self.assertIn("WOODPECKER_GRPC_ADDR=127.0.0.1:8012", server)
+        self.assertIn("WOODPECKER_DISABLE_VERSION_CHECK=true", server)
+        self.assertIn("WOODPECKER_TELEMETRY=false", server)
+        self.assertIn("WOODPECKER_FORGEJO=true", server)
+        self.assertIn("WOODPECKER_FORGEJO_URL=@FORGE_ORIGIN@", server)
+        self.assertIn("WOODPECKER_DATABASE_DATASOURCE=/srv/scratch/forge/woodpecker/woodpecker.db", server)
+        self.assertNotIn("SMTP", server.upper())
+        self.assertNotIn("HOME", server)
+        agent = (ROOT / "all/.local/share/dotcortex/forge/templates/woodpecker-agent.env").read_text(encoding="utf-8")
+        self.assertIn("WOODPECKER_SERVER=@GRPC_HOST@:8222", agent)
+        self.assertIn("WOODPECKER_BACKEND=local", agent)
+        self.assertIn("WOODPECKER_MAX_WORKFLOWS=1", agent)
+        self.assertIn("WOODPECKER_GRPC_SECURE=true", agent)
+        self.assertIn("WOODPECKER_GRPC_SKIP_VERIFY=false", agent)
+        self.assertIn("WOODPECKER_BACKEND_LOCAL_TEMP_DIR=/var/lib/forge-agent/workspace", agent)
+        self.assertNotIn("/home", agent)
+        self.assertNotIn("FORGEJO_SECRET", agent)
+
+    def test_tailnet_publish_prints_applies_and_undoes_loopback_fronts(self):
+        result = run([str(script("forge-tailnet-publish")), "--print"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("tailscale serve --bg --https=8220 http://127.0.0.1:8010", result.stdout)
+        self.assertIn("tailscale serve --bg --https=8221 http://127.0.0.1:8011", result.stdout)
+        self.assertIn("tailscale serve --bg --https=8222 http://127.0.0.1:8012", result.stdout)
+        with tmpdir() as td:
+            base = Path(td)
+            log = base / "tailscale.log"
+            fake = base / "tailscale"
+            fake.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FAKE_LOG\"\n")
+            fake.chmod(0o755)
+            env = {"FORGE_TAILSCALE_BIN": str(fake), "FAKE_LOG": str(log)}
+            applied = run([str(script("forge-tailnet-publish")), "--apply"], env=env)
+            self.assertEqual(applied.returncode, 0, applied.stderr)
+            undone = run([str(script("forge-tailnet-publish")), "--undo"], env=env)
+            self.assertEqual(undone.returncode, 0, undone.stderr)
+            calls = log.read_text(encoding="utf-8").splitlines()
+            self.assertTrue(any("--https=8220 http://127.0.0.1:8010" in call for call in calls))
+            self.assertTrue(any("--https=8222 http://127.0.0.1:8012" in call for call in calls))
+            self.assertTrue(any("--https=8221 off" in call for call in calls))
+
+    def test_root_setup_renders_network_templates_per_role(self):
+        with tmpdir() as td:
+            base = Path(td)
+            root, home = RootSetupTests.make_root(RootSetupTests(), base)
+            server = run(RootSetupTests.base_args(RootSetupTests(), root, home, "kikin-kushi") + ["--apply"])
+            self.assertEqual(server.returncode, 0, server.stderr + server.stdout)
+            app_ini = (root / "etc/forgejo/app.ini").read_text(encoding="utf-8")
+            self.assertIn("ROOT_URL = https://forge.test/", app_ini)
+            self.assertIn("DOMAIN = forge.test", app_ini)
+            self.assertEqual((root / "etc/forgejo/app.ini").stat().st_mode & 0o777, 0o640)
+            server_env = (root / "etc/woodpecker/server.env").read_text(encoding="utf-8")
+            self.assertIn("WOODPECKER_HOST=https://ci.test", server_env)
+            self.assertIn("WOODPECKER_ADMIN=admin-test", server_env)
+            self.assertFalse((root / "etc/woodpecker/agent.env").exists())
+            self.assertTrue((root / "usr/local/lib/forge-setup/bin/forge-tailnet-publish").is_file())
+            self.assertFalse((root / "etc/forge/agent-allowlist.txt").exists())
+
+            root2, home2 = RootSetupTests.make_root(RootSetupTests(), base / "agent")
+            agent = run(RootSetupTests.base_args(RootSetupTests(), root2, home2, "t480s") + ["--apply"])
+            self.assertEqual(agent.returncode, 0, agent.stderr + agent.stdout)
+            agent_env = (root2 / "etc/woodpecker/agent.env").read_text(encoding="utf-8")
+            self.assertIn("WOODPECKER_SERVER=forge.test:8222", agent_env)
+            self.assertFalse((root2 / "etc/forgejo/app.ini").exists())
+            self.assertFalse((root2 / "etc/woodpecker/server.env").exists())
 
 
 if __name__ == "__main__":

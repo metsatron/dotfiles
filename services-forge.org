@@ -56,7 +56,7 @@ def die(message: str, code: int = 1):
 
 
 class Setup:
-    def __init__(self, root: Path, role: str, host: str, apply: bool, operator: str, operator_home: str | None, purge_data: bool, forge_origin: str | None = None, woodpecker_origin: str | None = None, grpc_host: str | None = None, backup_repo: str | None = None):
+    def __init__(self, root: Path, role: str, host: str, apply: bool, operator: str, operator_home: str | None, purge_data: bool, forge_origin: str | None = None, woodpecker_origin: str | None = None, grpc_host: str | None = None, backup_repo: str | None = None, forge_admin: str | None = None):
         self.root = root
         self.real_root = root == Path("/")
         self.role = role
@@ -64,6 +64,7 @@ class Setup:
         self.apply = apply
         self.operator = operator
         self.purge_data = purge_data
+        self.forge_admin = forge_admin or operator
         self.forge_origin = (forge_origin or "YOUR_FORGE_ORIGIN").rstrip("/")
         self.woodpecker_origin = (woodpecker_origin or "YOUR_WOODPECKER_ORIGIN").rstrip("/")
         self.grpc_host = grpc_host or "YOUR_GRPC_HOST"
@@ -362,6 +363,7 @@ class Setup:
             "@WOODPECKER_ORIGIN@": self.woodpecker_origin,
             "@WOODPECKER_DOMAIN@": woodpecker_domain,
             "@GRPC_HOST@": self.grpc_host,
+            "@FORGE_ADMIN@": self.forge_admin,
         }
         for key, val in replacements.items():
             text = text.replace(key, val)
@@ -372,6 +374,9 @@ class Setup:
         mapping = {
             "forge.env": ("/etc/forge/forge.env", 0o644, "root", "root", ("server", "agent")),
             "volume.env": ("/etc/forge/volume.env", 0o644, "root", "root", ("server",)),
+            "forgejo.app.ini": ("/etc/forgejo/app.ini", 0o640, "root", "forgejo", ("server",)),
+            "woodpecker-server.env": ("/etc/woodpecker/server.env", 0o640, "root", "woodpecker", ("server",)),
+            "woodpecker-agent.env": ("/etc/woodpecker/agent.env", 0o640, "root", "woodpecker-agent", ("agent",)),
         }
         for name, (dest, mode, owner, group, roles) in mapping.items():
             if self.role not in roles:
@@ -383,6 +388,22 @@ class Setup:
             if self.apply and b"YOUR_" in content:
                 die(f"REFUSED: unresolved YOUR_ placeholder remains in {dest}; pass the machine-local origin/host options or edit /etc/forge after review")
             self.ensure_file(dest, content, mode, owner, group)
+
+    def publish_tailnet(self) -> None:
+        if self.role != "server":
+            return
+        if self.state.get("tailnet_published"):
+            self.keep("tailnet HTTPS front 8220/8221/8222")
+            return
+        self.log("publish tailnet HTTPS front", "tailscale serve https 8220->8010, 8221->8011, 8222->8012")
+        if self.apply:
+            if self.real_root:
+                helper = self.path(INSTALL_DIR + "/forge-tailnet-publish")
+                result = subprocess.run([str(helper), "--apply"], check=False)
+                if result.returncode != 0:
+                    die(f"tailscale serve failed; fix the tailnet front before starting services (exit {result.returncode})", 1)
+            self.state["tailnet_published"] = True
+        self.changed = True
 
     def isolate_operator_home(self) -> None:
         home = self.operator_home
@@ -485,6 +506,7 @@ class Setup:
         self.install_scripts()
         self.install_templates()
         self.ensure_cron()
+        self.publish_tailnet()
         self.ensure_cgroup()
         if self.changed:
             self.save_state()
@@ -579,6 +601,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--woodpecker-origin", default=None)
     parser.add_argument("--grpc-host", default=None)
     parser.add_argument("--backup-repo", default=None)
+    parser.add_argument("--forge-admin", default=None)
     args = parser.parse_args(argv[1:])
 
     host = args.host.split(".")[0]
@@ -594,7 +617,7 @@ def main(argv: list[str]) -> int:
         die("--operator (or SUDO_USER) is required so the alert spool points at the operator's notifications directory")
     apply = bool(args.apply) and not args.dry_run
     root = Path(args.root)
-    setup = Setup(root, role, host, apply, args.operator, args.operator_home, args.purge_data, args.forge_origin, args.woodpecker_origin, args.grpc_host, args.backup_repo)
+    setup = Setup(root, role, host, apply, args.operator, args.operator_home, args.purge_data, args.forge_origin, args.woodpecker_origin, args.grpc_host, args.backup_repo, args.forge_admin)
     if args.undo:
         return setup.undo()
     return setup.apply_all()
@@ -1301,4 +1324,171 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+#+END_SRC
+
+* Network surface and settings
+
+The chosen ports are free on =kikin-kushi= against the tracked listeners and configured Tailscale routes: loopback Forgejo =127.0.0.1:8010=, Woodpecker web =127.0.0.1:8011=, Woodpecker gRPC =127.0.0.1:8012=; tailnet HTTPS front ports =8220=, =8221= and =8222= via =tailscale serve= pointing at those loopback listeners. Nothing binds a LAN or tailnet interface directly. Registration, anonymous reads, SSH serving, outgoing mail, update checks, the Actions scheduler, external mirrors and telemetry are all switched off in the templates. The agent on =t480s= carries no repository credentials and talks only to the configured forge/gRPC origin and its short allowlist.
+
+#+BEGIN_SRC text :tangle all/.local/share/dotcortex/forge/templates/forgejo.app.ini :tangle-mode (identity #o644)
+; Forgejo app.ini rendered by forge-root-setup.
+APP_NAME = Forgejo
+RUN_USER = forgejo
+RUN_MODE = prod
+WORK_PATH = /srv/scratch/forge/forgejo
+
+[server]
+PROTOCOL = http
+HTTP_ADDR = 127.0.0.1
+HTTP_PORT = 8010
+DOMAIN = @FORGE_DOMAIN@
+ROOT_URL = @FORGE_ORIGIN@/
+OFFLINE_MODE = true
+DISABLE_SSH = true
+START_SSH_SERVER = false
+LFS_START_SERVER = true
+LFS_PATH = /srv/scratch/forge/forgejo/lfs
+LANDING_PAGE = login
+
+[repository]
+ROOT = /srv/scratch/forge/forgejo/repos
+DEFAULT_PRIVATE = private
+FORCE_PRIVATE = true
+DISABLE_MIGRATIONS = true
+DISABLE_MIRRORS = true
+
+[service]
+DISABLE_REGISTRATION = true
+ALLOW_ONLY_INTERNAL_REGISTRATION = true
+REQUIRE_SIGNIN_VIEW = true
+ENABLE_NOTIFY_MAIL = false
+
+[security]
+INSTALL_LOCK = true
+
+[mailer]
+ENABLED = false
+
+[actions]
+ENABLED = false
+
+[cron]
+ENABLED = false
+
+[cron.update_checker]
+ENABLED = false
+RUN_AT_START = false
+
+[update_checker]
+ENABLED = false
+
+[mirror]
+ENABLED = false
+
+[metrics]
+ENABLED = false
+
+[telemetry]
+ENABLED = false
+
+[federation]
+ENABLED = false
+
+[log]
+LEVEL = Info
+ROOT_PATH = /srv/scratch/forge/forgejo/log
+
+[other]
+SHOW_FOOTER_VERSION = false
+#+END_SRC
+
+#+BEGIN_SRC text :tangle all/.local/share/dotcortex/forge/templates/woodpecker-server.env :tangle-mode (identity #o644)
+# Woodpecker server settings rendered by forge-root-setup; secrets are loaded from the 0600 file.
+WOODPECKER_HOST=@WOODPECKER_ORIGIN@
+WOODPECKER_FORGEJO=true
+WOODPECKER_FORGEJO_URL=@FORGE_ORIGIN@
+WOODPECKER_FORGEJO_CLIENT=woodpecker
+WOODPECKER_OPEN=false
+WOODPECKER_ADMIN=@FORGE_ADMIN@
+WOODPECKER_ORGS=fleet
+WOODPECKER_REPO_OWNERS=fleet
+WOODPECKER_DATABASE_DRIVER=sqlite3
+WOODPECKER_DATABASE_DATASOURCE=/srv/scratch/forge/woodpecker/woodpecker.db
+WOODPECKER_SERVER_ADDR=127.0.0.1:8011
+WOODPECKER_GRPC_ADDR=127.0.0.1:8012
+WOODPECKER_GRPC_SECURE=false
+WOODPECKER_DISABLE_VERSION_CHECK=true
+WOODPECKER_TELEMETRY=false
+WOODPECKER_LOG_LEVEL=info
+WOODPECKER_DEFAULT_PIPELINE_TIMEOUT=30m
+#+END_SRC
+
+#+BEGIN_SRC text :tangle all/.local/share/dotcortex/forge/templates/woodpecker-agent.env :tangle-mode (identity #o644)
+# Woodpecker agent settings rendered by forge-root-setup; secrets are loaded from the 0600 file.
+WOODPECKER_SERVER=@GRPC_HOST@:8222
+WOODPECKER_BACKEND=local
+WOODPECKER_MAX_WORKFLOWS=1
+WOODPECKER_HOSTNAME=@FORGE_HOST@
+WOODPECKER_LABELS=forge-linux,sandbox
+WOODPECKER_CONNECT_RETRY=15
+WOODPECKER_GRPC_SECURE=true
+WOODPECKER_GRPC_SKIP_VERIFY=false
+WOODPECKER_LOG_LEVEL=info
+WOODPECKER_BACKEND_LOCAL_TEMP_DIR=/var/lib/forge-agent/workspace
+FORGE_AGENT_WORKSPACE=/var/lib/forge-agent/workspace
+#+END_SRC
+
+#+BEGIN_SRC python :tangle all/.local/bin/forge-tailnet-publish :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
+#!/usr/bin/env python3
+"""Publish or withdraw the loopback services through the tailnet HTTPS front."""
+from __future__ import annotations
+
+import argparse
+import os
+import shlex
+import subprocess
+import sys
+
+TAG = "forge-tailnet-publish"
+# public tailnet port -> loopback port
+ENTRIES = (
+    (8220, 8010, "forgejo"),
+    (8221, 8011, "woodpecker"),
+    (8222, 8012, "woodpecker grpc"),
+)
+
+
+def commands(tailscale: str, undo: bool = False) -> list[list[str]]:
+    result = []
+    for public, local, _name in ENTRIES:
+        if undo:
+            result.append([tailscale, "serve", f"--https={public}", "off"])
+        else:
+            result.append([tailscale, "serve", "--bg", f"--https={public}", f"http://127.0.0.1:{local}"])
+    return result
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Apply, print or undo tailnet serve mappings for Forgejo and Woodpecker.")
+    parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--undo", action="store_true")
+    parser.add_argument("--print", dest="print_only", action="store_true")
+    parser.add_argument("--tailscale-bin", default=os.environ.get("FORGE_TAILSCALE_BIN", "tailscale"))
+    args = parser.parse_args(argv[1:])
+    cmds = commands(args.tailscale_bin, undo=args.undo)
+    if args.print_only or not (args.apply or args.undo):
+        for cmd in cmds:
+            print(" ".join(shlex.quote(part) for part in cmd))
+        return 0
+    for cmd in cmds:
+        print(f"{TAG}: {' '.join(shlex.quote(part) for part in cmd)}")
+        result = subprocess.run(cmd, check=False)
+        if result.returncode != 0:
+            print(f"{TAG}: command failed with exit {result.returncode}", file=sys.stderr)
+            return result.returncode
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))
 #+END_SRC
