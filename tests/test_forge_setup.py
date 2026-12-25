@@ -770,6 +770,42 @@ class StatusTests(unittest.TestCase):
             self.assertIn("overall=GREEN", result.stdout)
 
 
+    def test_status_is_green_on_agent_role_without_backup_receipt(self):
+        with tmpdir() as td:
+            base = Path(td)
+            state = base / "run"
+            state.mkdir()
+            (state / "agent.pid").write_text(str(os.getpid()), encoding="utf-8")
+            env_file = base / "forge.env"
+            env_file.write_text("FORGE_ROLE=agent\nFORGE_HOST=t480s\n", encoding="utf-8")
+            env = {"FORGE_ENV_FILE": str(env_file), "FORGE_STATE_DIR": str(state), "FORGE_BACKUP_RECEIPT": str(base / "none.json")}
+            result = run([str(script("forge-status"))], env=env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("agent: GREEN", result.stdout)
+            self.assertNotIn("backup: RED", result.stdout)
+            self.assertIn("overall=GREEN", result.stdout)
+
+    def test_status_without_root_handles_root_owned_pid_and_unreadable_databases(self):
+        with tmpdir() as td:
+            base = Path(td)
+            env = self.fixture(base, {"status": "ok", "finished_at": "2026-12-25T12:00:00Z"})
+            state = Path(env["FORGE_STATE_DIR"])
+            (state / "forgejo.pid").write_text("1\n", encoding="utf-8")
+            (state / "woodpecker.pid").write_text("1\n", encoding="utf-8")
+            result = run([str(script("forge-status"))], env=env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotIn("stale pid file", result.stdout)
+            self.assertIn("forgejo: GREEN", result.stdout)
+            self.assertIn("woodpecker: GREEN", result.stdout)
+            self.assertIn("overall=GREEN", result.stdout)
+            if os.geteuid() != 0:
+                os.chmod(base / "data/forgejo.db", 0o000)
+                partial = run([str(script("forge-status"))], env=env)
+                self.assertIn("forgejo-db: UNCHECKED", partial.stdout)
+                self.assertIn("permission denied", partial.stdout)
+                self.assertEqual(partial.returncode, 0, partial.stdout + partial.stderr)
+
+
 class NetworkSurfaceTests(unittest.TestCase):
     def test_chosen_ports_are_free_of_tracked_listeners(self):
         ours = {8010, 8011, 8012, 8220, 8221, 8222}

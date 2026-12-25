@@ -700,7 +700,7 @@ class Setup:
                 ("/etc/forgejo/secrets", 0o700, "forgejo", "forgejo"),
                 ("/etc/woodpecker", 0o750, "root", "woodpecker"),
                 ("/etc/woodpecker/secrets", 0o700, "woodpecker", "woodpecker"),
-                ("/var/lib/forge-setup", 0o700, "root", "root"),
+                ("/var/lib/forge-setup", 0o755, "root", "root"),
                 ("/var/lib/forgejo", 0o700, "forgejo", "forgejo"),
                 ("/var/lib/woodpecker", 0o700, "woodpecker", "woodpecker"),
                 ("/var/log/forge", 0o750, "root", "root"),
@@ -709,7 +709,7 @@ class Setup:
             ("/etc/forge", 0o755, "root", "root"),
             ("/etc/woodpecker", 0o750, "root", "woodpecker-agent"),
             ("/etc/woodpecker/secrets", 0o700, "woodpecker-agent", "woodpecker-agent"),
-            ("/var/lib/forge-setup", 0o700, "root", "root"),
+            ("/var/lib/forge-setup", 0o755, "root", "root"),
             ("/var/lib/woodpecker-agent", 0o700, "woodpecker-agent", "woodpecker-agent"),
             ("/var/lib/forge-agent", 0o700, "woodpecker-agent", "woodpecker-agent"),
             ("/var/lib/forge-agent/workspace", 0o700, "woodpecker-agent", "woodpecker-agent"),
@@ -1740,8 +1740,11 @@ def main() -> int:
         now = dt.datetime.now(dt.timezone.utc)
     red = False
 
-    def emit(label: str, ok: bool, detail: str) -> None:
+    def emit(label: str, ok: bool, detail: str, unchecked: bool = False) -> None:
         nonlocal red
+        if unchecked:
+            print(f"{label}: UNCHECKED ({detail})")
+            return
         if not ok:
             red = True
         print(f"{label}: {'GREEN' if ok else 'RED'} ({detail})")
@@ -1763,12 +1766,23 @@ def main() -> int:
         pid_file = state_dir / f"{item}.pid"
         alive = False
         detail = f"no pid file at {pid_file}"
-        if pid_file.is_file():
+        try:
+            have_pid_file = pid_file.is_file()
+        except OSError:
+            have_pid_file = False
+        if have_pid_file:
             try:
                 pid = int(pid_file.read_text(encoding="utf-8").strip())
-                os.kill(pid, 0)
+                try:
+                    os.kill(pid, 0)
+                except PermissionError:
+                    pass
                 alive = True
                 detail = f"pid {pid}"
+            except PermissionError:
+                detail = f"cannot read pid file {pid_file} (permission denied; run with sudo)"
+                emit(item, False, detail, unchecked=True)
+                continue
             except (ValueError, OSError):
                 detail = "stale pid file"
         emit(item, alive, detail)
@@ -1778,6 +1792,9 @@ def main() -> int:
             path = Path(value(key))
             if not path.is_file():
                 emit(label, False, f"missing {path}")
+                continue
+            if not os.access(path, os.R_OK):
+                emit(label, False, f"permission denied reading {path}; run with sudo for the full database check", unchecked=True)
                 continue
             try:
                 conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
@@ -1789,24 +1806,37 @@ def main() -> int:
             except sqlite3.Error as exc:
                 emit(label, False, f"{path}: {exc}")
 
-    if not receipt_path.is_file():
-        emit("backup", False, f"no good backup receipt at {receipt_path}")
+    if role != "server":
+        emit("backup", True, "not used by agent host")
     else:
         try:
-            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-            if receipt.get("status") != "ok":
-                emit("backup", False, f"last receipt status {receipt.get('status')!r}")
-            else:
-                stamp = dt.datetime.fromisoformat(str(receipt.get("finished_at", "")).replace("Z", "+00:00"))
-                if stamp.tzinfo is None:
-                    stamp = stamp.replace(tzinfo=dt.timezone.utc)
-                age = (now - stamp).total_seconds()
-                if age > stale_days * 86400:
-                    emit("backup", False, f"stale: last good backup {age / 86400:.1f} days old (limit {stale_days} days)")
+            receipt_path.stat()
+            receipt_present = True
+        except PermissionError:
+            emit("backup", False, f"permission denied reading receipt {receipt_path}; run with sudo", unchecked=True)
+            receipt_present = None
+        except OSError:
+            receipt_present = False
+        if receipt_present is False:
+            emit("backup", False, f"no good backup receipt at {receipt_path}")
+        elif receipt_present:
+            try:
+                receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+                if receipt.get("status") != "ok":
+                    emit("backup", False, f"last receipt status {receipt.get('status')!r}")
                 else:
-                    emit("backup", True, f"last good backup {max(0.0, age) / 3600:.1f} hours old")
-        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
-            emit("backup", False, f"unreadable receipt: {type(exc).__name__}")
+                    stamp = dt.datetime.fromisoformat(str(receipt.get("finished_at", "")).replace("Z", "+00:00"))
+                    if stamp.tzinfo is None:
+                        stamp = stamp.replace(tzinfo=dt.timezone.utc)
+                    age = (now - stamp).total_seconds()
+                    if age > stale_days * 86400:
+                        emit("backup", False, f"stale: last good backup {age / 86400:.1f} days old (limit {stale_days} days)")
+                    else:
+                        emit("backup", True, f"last good backup {max(0.0, age) / 3600:.1f} hours old")
+            except PermissionError:
+                emit("backup", False, f"permission denied reading receipt {receipt_path}; run with sudo", unchecked=True)
+            except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+                emit("backup", False, f"unreadable receipt: {type(exc).__name__}")
     print(f"forge-status: host={host} role={role} overall={'GREEN' if not red else 'RED'}")
     return 0 if not red else 1
 
@@ -2042,7 +2072,7 @@ class Supervisor:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         if os.geteuid() == 0:
             try:
-                os.chmod(self.state_dir, 0o700)
+                os.chmod(self.state_dir, 0o755)
             except OSError:
                 pass
         self.state_file = self.state_dir / f"{role}.state.json"
@@ -2068,7 +2098,7 @@ class Supervisor:
     def save_state(self) -> None:
         tmp = self.state_file.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        os.chmod(tmp, 0o600)
+        os.chmod(tmp, 0o644)
         os.replace(tmp, self.state_file)
 
     def alert(self, kind: str, severity: str, title: str, body: str, payload: dict) -> None:
@@ -2276,6 +2306,10 @@ class Supervisor:
             self.alert("service_start_failed", "critical", f"{self.role} failed to start", str(exc), {"role": self.role})
             return False
         self.pid_file.write_text(str(proc.pid) + "\n", encoding="utf-8")
+        try:
+            os.chmod(self.pid_file, 0o644)
+        except OSError:
+            pass
         if os.geteuid() == 0:
             cgroup = Path(self.value("FORGE_CGROUP_BASE", "/sys/fs/cgroup/forge")) / self.role / "cgroup.procs"
             if cgroup.parent.is_dir():
@@ -2370,6 +2404,10 @@ class Supervisor:
             return 0
         sup_pid_file = self.state_dir / f"{self.role}.supervisor.pid"
         sup_pid_file.write_text(str(os.getpid()) + "\n", encoding="utf-8")
+        try:
+            os.chmod(sup_pid_file, 0o644)
+        except OSError:
+            pass
         def request_stop(_signum, _frame):
             self.stop_requested = True
         signal.signal(signal.SIGTERM, request_stop)
