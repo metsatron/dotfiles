@@ -275,6 +275,7 @@ class RootSetupTests(unittest.TestCase):
                 "etc/woodpecker/secrets",
                 "usr/local/lib/forge-setup/bin/forge-root-setup",
                 "usr/local/lib/forge-setup/bin/forge-install-pins",
+                "usr/local/lib/forge-setup/manifest.ssv",
             ):
                 self.assertTrue((root / rel).exists(), rel)
             self.assertEqual((root / "srv/scratch/forge/forgejo/data").stat().st_mode & 0o777, 0o700)
