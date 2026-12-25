@@ -19,7 +19,6 @@ All values that belong to the machine or the operator live in =YOUR_*= placehold
 One small script is everything root has to do. It is dry-run by default and prints every planned step; =--apply= creates the three locked system users without login, their private directories under =/srv/scratch/forge= and =/etc=, the installed helper scripts under =/usr/local/lib/forge-setup/bin=, the managed =/etc/cron.d/helmcortex-forge= entry, the memory cgroup limits and the tailnet front. It does nothing twice because each action checks the existing state first, and =--undo= reverses only what it created. The operator's home loses other-access bits when needed (recorded and restored on undo), while service users are created with their own primary group and no supplementary groups, so they cannot traverse into the operator's home, keys, mail or vaults.
 
 #+BEGIN_SRC python :tangle all/.local/bin/forge-root-setup :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
-#!/usr/bin/env python3
 """Idempotent, dry-run-first root setup and undo for the Forgejo/Woodpecker services."""
 from __future__ import annotations
 
@@ -75,6 +74,9 @@ class Setup:
         self.state_file = self.path(STATE_PATH)
         self.state = self.load_state()
         self.changed = False
+        self._rendered_templates: dict[str, bytes] = {}
+        self._egress_rules: str | None = None
+        self._egress_need_uid = False
 
     def path(self, abs_path: str) -> Path:
         if self.real_root:
@@ -107,7 +109,11 @@ class Setup:
         import json
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.state_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        data = json.dumps(self.state, indent=2, sort_keys=True) + "\n"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.chmod(tmp, 0o600)
         os.replace(tmp, self.state_file)
 
@@ -178,7 +184,7 @@ class Setup:
         if self.real_root:
             try:
                 entry = pwd.getpwnam(name)
-                if entry.pw_shell != "/usr/sbin/nologin":
+                if entry.pw_shell != "/usr/sbin/nologin" and name in self.state["created_users"]:
                     self.log("lock user", f"{name} shell -> /usr/sbin/nologin")
                     if self.apply:
                         subprocess.run(["usermod", "-s", "/usr/sbin/nologin", name], check=True)
@@ -192,11 +198,14 @@ class Setup:
                 if name not in self.state["created_users"]:
                     self.keep(f"user {name} already present")
                 return
-        if name in self.state["created_users"]:
-            self.keep(f"user {name} already present")
-            return
         self.log("ensure user", f"{name} (system, no login, home {home}, own group)")
         if self.apply:
+            # Write-ahead: record the user before creating it so a stop at any point is undoable.
+            if name not in self.state["created_users"]:
+                self.state["created_users"].append(name)
+            if name not in self.state["created_groups"]:
+                self.state["created_groups"].append(name)
+            self.save_state()
             if self.real_root:
                 subprocess.run([
                     "useradd", "--system", "--user-group", "--home-dir", home,
@@ -205,10 +214,7 @@ class Setup:
                 subprocess.run(["usermod", "--lock", name], check=True)
             else:
                 self.fixture_add_user(name, home)
-        if name not in self.state["created_users"]:
-            self.state["created_users"].append(name)
-        if name not in self.state["created_groups"]:
-            self.state["created_groups"].append(name)
+            self.save_state()
         self.changed = True
 
     def ensure_dir(self, abs_path: str, mode: int, owner: str | None = None, group: str | None = None) -> None:
@@ -231,16 +237,20 @@ class Setup:
             return
         self.log("create directory", f"{abs_path} mode {oct(mode)} owner {owner or 'root'}:{group or 'root'}")
         if self.apply:
+            if abs_path not in self.state["created_dirs"]:
+                self.state["created_dirs"].append(abs_path)
+            self.save_state()
             path.mkdir(parents=True, exist_ok=True)
             os.chmod(path, mode)
-            if self.real_root and desired_owner is not None:
-                os.chown(path, desired_owner, desired_group)
-        if abs_path not in self.state["created_dirs"]:
-            self.state["created_dirs"].append(abs_path)
+            if self.real_root and desired_group is not None:
+                os.chown(path, desired_owner if desired_owner is not None else 0, desired_group)
+            self.save_state()
         self.changed = True
 
     def ensure_file(self, abs_path: str, content: bytes, mode: int, owner: str = "root", group: str = "root") -> None:
+        import hashlib
         path = self.path(abs_path)
+        digest = hashlib.sha256(content).hexdigest()
         if path.exists() and path.is_file():
             old = path.read_bytes()
             old_mode = path.stat().st_mode & 0o7777
@@ -253,22 +263,30 @@ class Setup:
                     "old_b64": base64.b64encode(old).decode("ascii"),
                     "old_mode": old_mode,
                 }
+            self.state["files"][abs_path]["installed_sha256"] = digest
+            self.state["files"][abs_path]["mode"] = mode
             self.log("update file", f"{abs_path} mode {oct(mode)}")
         else:
             if abs_path not in self.state["files"]:
                 self.state["files"][abs_path] = {"existed": False}
+            self.state["files"][abs_path]["installed_sha256"] = digest
+            self.state["files"][abs_path]["mode"] = mode
             self.log("install file", f"{abs_path} mode {oct(mode)} owner {owner}:{group}")
         if self.apply:
+            # Write-ahead: state already records this file and its intended content.
+            self.save_state()
             missing_parents = []
             cur = path.parent
             while cur != self.root and cur != Path("/") and not cur.exists():
                 missing_parents.append(cur)
                 cur = cur.parent
-            for parent in reversed(missing_parents):
-                rel = parent.relative_to(self.root).as_posix() if not self.real_root else str(parent)
-                abs_parent = "/" + rel.lstrip("/")
-                if abs_parent not in self.state["created_dirs"]:
-                    self.state["created_dirs"].append(abs_parent)
+            if missing_parents:
+                for parent in reversed(missing_parents):
+                    rel = parent.relative_to(self.root).as_posix() if not self.real_root else str(parent)
+                    abs_parent = "/" + rel.lstrip("/")
+                    if abs_parent not in self.state["created_dirs"]:
+                        self.state["created_dirs"].append(abs_parent)
+                self.save_state()
             path.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(dir=str(path.parent), prefix=".forge-", delete=False) as handle:
                 handle.write(content)
@@ -287,6 +305,7 @@ class Setup:
                     uid, gid = 0, 0
                 os.chown(tmp, uid, gid)
             os.replace(tmp, path)
+            self.save_state()
         self.changed = True
 
     def install_scripts(self) -> None:
@@ -385,9 +404,9 @@ class Setup:
             source = template_dir / name
             if not source.is_file():
                 die(f"missing template {source}")
-            content = self.render_template(source.read_text(encoding="utf-8"))
-            if self.apply and b"YOUR_" in content:
-                die(f"REFUSED: unresolved YOUR_ placeholder remains in {dest}; pass the machine-local origin/host options or edit /etc/forge after review")
+            content = self._rendered_templates.get(dest)
+            if content is None:
+                content = self.render_template(source.read_text(encoding="utf-8"))
             self.ensure_file(dest, content, mode, owner, group)
 
     def install_manifest(self) -> None:
@@ -396,40 +415,60 @@ class Setup:
             die(f"missing manifest {source}")
         self.ensure_file("/usr/local/lib/forge-setup/manifest.ssv", source.read_bytes(), 0o644, "root", "root")
 
+    def planned_user_ids(self, name: str) -> tuple[int, int]:
+        uid, gid = self.user_ids(name)
+        if uid:
+            return uid, gid
+        if self.real_root:
+            return 0, 0
+        passwd, group = self.fixture_passwd()
+        glines = group.read_text(encoding="utf-8").splitlines()
+        plines = passwd.read_text(encoding="utf-8").splitlines()
+        used_gids = {int(line.split(":")[2]) for line in glines if len(line.split(":")) > 2 and line.split(":")[2].isdigit()}
+        used_uids = {int(line.split(":")[2]) for line in plines if len(line.split(":")) > 2 and line.split(":")[2].isdigit()}
+        gid = next(n for n in range(390, 1000) if n not in used_gids and n not in used_uids)
+        uid = next(n for n in range(max(gid, 390), 1000) if n not in used_uids and n not in used_gids)
+        return uid, gid
+
     def ensure_agent_net(self) -> None:
         if self.role != "agent":
             return
-        allow = self.path("/etc/forge/agent-allowlist.txt")
-        resolve = os.environ.get("FORGE_AGENT_NET_RESOLVE_FILE")
-        if not self.real_root and not resolve:
+        if self._egress_rules is None:
             self.keep("agent egress nft rules (forge-agent-net runs against resolved hostnames in real apply)")
             return
-        helper = Path(__file__).resolve().parent / "forge-agent-net"
-        if not helper.exists():
-            helper = self.path(INSTALL_DIR + "/forge-agent-net")
-        uid = self.user_ids("woodpecker-agent")[0]
-        cmd = [sys.executable, str(helper), "--allowlist", str(allow), "--uid", str(uid) if uid else "woodpecker-agent"]
-        result = subprocess.run(cmd, text=True, capture_output=True, check=False)
-        if result.returncode != 0:
-            die(f"forge-agent-net failed: {result.stderr.strip()}", 1)
-        self.ensure_file("/etc/forge/agent-egress.nft", result.stdout.encode("utf-8"), 0o644, "root", "root")
+        if self._egress_need_uid:
+            allow = self.path("/etc/forge/agent-allowlist.txt")
+            helper = Path(__file__).resolve().parent / "forge-agent-net"
+            if not helper.exists():
+                helper = self.path(INSTALL_DIR + "/forge-agent-net")
+            uid = self.user_ids("woodpecker-agent")[0]
+            cmd = [sys.executable, str(helper), "--allowlist", str(allow), "--uid", str(uid)]
+            result = subprocess.run(cmd, text=True, capture_output=True, check=False)
+            if result.returncode != 0:
+                die(f"forge-agent-net failed: {result.stderr.strip()}", 1)
+            self._egress_rules = result.stdout
+        self.ensure_file("/etc/forge/agent-egress.nft", self._egress_rules.encode("utf-8"), 0o644, "root", "root")
         if self.real_root and self.apply and shutil.which("nft"):
             subprocess.run(["nft", "-f", str(self.path("/etc/forge/agent-egress.nft"))], check=False)
 
     def publish_tailnet(self) -> None:
         if self.role != "server":
             return
-        if self.state.get("tailnet_published"):
+        if self.state.get("tailnet_published") is True:
             self.keep("tailnet HTTPS front 8220/8221/8222")
             return
         self.log("publish tailnet HTTPS front", "tailscale serve https 8220->8010, 8221->8011, 8222->8012")
         if self.apply:
+            # Write-ahead: record the intent before calling tailscale so undo can turn it off after a crash.
+            self.state["tailnet_published"] = "pending"
+            self.save_state()
             if self.real_root:
                 helper = self.path(INSTALL_DIR + "/forge-tailnet-publish")
                 result = subprocess.run([str(helper), "--apply"], check=False)
                 if result.returncode != 0:
                     die(f"tailscale serve failed; fix the tailnet front before starting services (exit {result.returncode})", 1)
             self.state["tailnet_published"] = True
+            self.save_state()
         self.changed = True
 
     def isolate_operator_home(self) -> None:
@@ -445,10 +484,16 @@ class Setup:
             return
         self.log("protect operator home", f"{home} mode {oct(old)} -> {oct(new)}")
         if self.apply:
+            self.state.setdefault("operator_home", {})
+            if str(home) not in self.state["operator_home"]:
+                self.state["operator_home"][str(home)] = {"old_mode": old, "new_mode": new}
+            self.save_state()
             os.chmod(home, new)
-        self.state.setdefault("operator_home", {})
-        if str(home) not in self.state["operator_home"]:
-            self.state["operator_home"][str(home)] = {"old_mode": old, "new_mode": new}
+            self.save_state()
+        else:
+            self.state.setdefault("operator_home", {})
+            if str(home) not in self.state["operator_home"]:
+                self.state["operator_home"][str(home)] = {"old_mode": old, "new_mode": new}
         self.changed = True
 
     def ensure_cgroup(self) -> None:
@@ -485,15 +530,72 @@ class Setup:
                 (cg / "memory.swap.max").write_text("0\n", encoding="utf-8")
             self.keep(f"cgroup memory limit {role} {limits[role]}")
 
+    def preflight(self) -> None:
+        # Every refusal happens before the first mutation; the drive check comes first.
+        if self.role == "server":
+            self.assert_volume_mounted()
+        source_dir = Path(__file__).resolve().parent
+        scripts = [p for p in sorted(source_dir.glob("forge-*")) if p.is_file()]
+        if not scripts:
+            die(f"no forge scripts found beside {source_dir}")
+        manifest_source = Path(__file__).resolve().parent.parent / "share/dotcortex/forge/manifest.ssv"
+        if not manifest_source.is_file():
+            die(f"missing manifest {manifest_source}")
+        template_dir = Path(__file__).resolve().parent.parent / "share/dotcortex/forge/templates"
+        mapping = {
+            "forge.env": ("/etc/forge/forge.env", ("server", "agent")),
+            "volume.env": ("/etc/forge/volume.env", ("server",)),
+            "forgejo.app.ini": ("/etc/forgejo/app.ini", ("server",)),
+            "woodpecker-server.env": ("/etc/woodpecker/server.env", ("server",)),
+            "woodpecker-agent.env": ("/etc/woodpecker/agent.env", ("agent",)),
+            "agent-allowlist.txt": ("/etc/forge/agent-allowlist.txt", ("agent",)),
+        }
+        self._rendered_templates = {}
+        for name, (dest, roles) in mapping.items():
+            if self.role not in roles:
+                continue
+            source = template_dir / name
+            if not source.is_file():
+                die(f"missing template {source}")
+            content = self.render_template(source.read_text(encoding="utf-8"))
+            if self.apply and b"YOUR_" in content:
+                die(f"REFUSED: unresolved YOUR_ placeholder remains in {dest}; pass the machine-local origin/host options or edit /etc/forge after review")
+            self._rendered_templates[dest] = content
+        self._egress_rules = None
+        if self.role == "agent":
+            resolve = os.environ.get("FORGE_AGENT_NET_RESOLVE_FILE")
+            if self.real_root or resolve:
+                helper = source_dir / "forge-agent-net"
+                if not helper.exists():
+                    helper = self.path(INSTALL_DIR + "/forge-agent-net")
+                allow_content = self._rendered_templates.get("/etc/forge/agent-allowlist.txt", b"")
+                with tempfile.NamedTemporaryFile(prefix="forge-allow-", delete=False) as handle:
+                    handle.write(allow_content)
+                    allow_tmp = handle.name
+                try:
+                    uid, _gid = self.planned_user_ids("woodpecker-agent")
+                    if not uid:
+                        uid = 0
+                        self._egress_need_uid = True
+                    cmd = [sys.executable, str(helper), "--allowlist", allow_tmp, "--uid", str(uid)]
+                    result = subprocess.run(cmd, text=True, capture_output=True, check=False)
+                    if result.returncode != 0:
+                        die(f"forge-agent-net failed: {result.stderr.strip()}", 1)
+                    self._egress_rules = result.stdout
+                finally:
+                    try:
+                        os.unlink(allow_tmp)
+                    except OSError:
+                        pass
+
     def apply_all(self) -> int:
         if self.real_root and self.apply and os.geteuid() != 0:
             die("--apply must run as root (or use --root for test staging)", 1)
+        self.preflight()
         users = SERVER_USERS if self.role == "server" else AGENT_USERS
         for name in users:
             self.ensure_user(name, SERVICE_USERS[name]["home"])
         self.isolate_operator_home()
-        if self.role == "server":
-            self.assert_volume_mounted()
 
         if self.role == "server":
             dirs = [

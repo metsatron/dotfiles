@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import lzma
 import os
@@ -351,6 +353,79 @@ class VolumeAndStorageTests(unittest.TestCase):
             self.assertEqual(unmounted.returncode, 3)
             self.assertIn("not a mounted filesystem", unmounted.stderr)
             self.assertFalse(missing_scratch.exists())
+
+    def test_refuses_server_apply_when_scratch_unmounted_before_any_mutation(self):
+        with tmpdir() as td:
+            base = Path(td)
+            root, home = RootSetupTests.make_root(RootSetupTests(), base, mounted=False)
+            args = RootSetupTests.base_args(RootSetupTests(), root, home, "kikin-kushi")
+            before_passwd = (root / "etc/passwd").read_text(encoding="utf-8")
+            before_home = home.stat().st_mode & 0o777
+            result = run(args + ["--apply"])
+            self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+            self.assertIn("not mounted", result.stderr)
+            self.assertFalse((root / "srv/scratch/forge").exists())
+            self.assertEqual((root / "etc/passwd").read_text(encoding="utf-8"), before_passwd)
+            self.assertEqual(home.stat().st_mode & 0o777, before_home)
+            self.assertFalse((root / "var/lib/forge-setup/state.json").exists())
+            self.assertFalse((root / "etc/cron.d/helmcortex-forge").exists())
+
+    def test_state_is_written_before_each_step_and_interrupted_apply_can_be_retried_and_undone(self):
+        with tmpdir() as td:
+            base = Path(td)
+            root, home = RootSetupTests.make_root(RootSetupTests(), base)
+            args = RootSetupTests.base_args(RootSetupTests(), root, home, "kikin-kushi")
+            spec = importlib.util.spec_from_loader("forge_root_setup_mod", importlib.machinery.SourceFileLoader("forge_root_setup_mod", str(script("forge-root-setup"))))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            setup = mod.Setup(root, "server", "kikin-kushi", True, "operator", str(home), True,
+                              "https://forge.test", "https://ci.test", "forge.test", None, "admin-test")
+            original_add = setup.fixture_add_user
+            observed = {}
+
+            def checked_add(name, user_home):
+                state_path = root / "var/lib/forge-setup/state.json"
+                observed["state_before_add"] = state_path.is_file()
+                if state_path.is_file():
+                    observed["recorded_before_add"] = name in json.loads(state_path.read_text(encoding="utf-8"))["created_users"]
+                original_add(name, user_home)
+
+            setup.fixture_add_user = checked_add
+            original_templates = setup.install_templates
+
+            def fail_late():
+                state = json.loads((root / "var/lib/forge-setup/state.json").read_text(encoding="utf-8"))
+                observed["state_mid_run"] = state
+                raise RuntimeError("simulated stop before templates")
+
+            setup.install_templates = fail_late
+            with self.assertRaises(RuntimeError):
+                setup.apply_all()
+            self.assertTrue(observed.get("state_before_add"), "state must be written before user creation")
+            self.assertTrue(observed.get("recorded_before_add"), "user must be recorded in state before creation")
+            mid = observed["state_mid_run"]
+            self.assertIn("forgejo", mid["created_users"])
+            self.assertIn("/srv/scratch/forge/forgejo/data", mid["created_dirs"])
+            self.assertIn("/usr/local/lib/forge-setup/bin/forge-root-setup", mid["files"])
+            self.assertFalse((root / "etc/cron.d/helmcortex-forge").exists())
+
+            # A retry knows the first run: it completes without duplicating and undo removes everything.
+            retry = run(args + ["--apply"])
+            self.assertEqual(retry.returncode, 0, retry.stderr + retry.stdout)
+            passwd = (root / "etc/passwd").read_text(encoding="utf-8")
+            self.assertEqual(sum(1 for line in passwd.splitlines() if line.startswith("forgejo:")), 1)
+            self.assertTrue((root / "etc/cron.d/helmcortex-forge").is_file())
+            final_state = json.loads((root / "var/lib/forge-setup/state.json").read_text(encoding="utf-8"))
+            self.assertIn("forgejo", final_state["created_users"])
+            self.assertIn("/etc/cron.d/helmcortex-forge", final_state["files"])
+            self.assertIn("/srv/scratch/forge/forgejo/data", final_state["created_dirs"])
+            undo = run(args + ["--undo", "--apply", "--purge-data"])
+            self.assertEqual(undo.returncode, 0, undo.stderr + undo.stdout)
+            self.assertNotIn("forgejo:", (root / "etc/passwd").read_text(encoding="utf-8"))
+            self.assertFalse((root / "etc/cron.d/helmcortex-forge").exists())
+            self.assertFalse((root / "usr/local/lib/forge-setup/bin/forge-backup").exists())
+            self.assertFalse((root / "etc/forge/forge.env").exists())
+            self.assertFalse((root / "var/lib/forge-setup/state.json").exists())
 
     def test_root_setup_refuses_server_apply_when_scratch_unmounted(self):
         with tmpdir() as td:
