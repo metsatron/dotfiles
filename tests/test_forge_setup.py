@@ -657,7 +657,7 @@ class SupervisionTests(unittest.TestCase):
             env, scratch, mountinfo, db_dir = self.make_supervisor_fixture(base)
             child = base / "fake-service"
             marker = base / "child-env.txt"
-            child.write_text("#!/bin/sh\nprintf 'GOMEMLIMIT=%s\\n' \"$GOMEMLIMIT\" > '" + str(marker) + "'\nsleep 30\n")
+            child.write_text("#!/bin/sh\nprintf 'GOMEMLIMIT=%s\\n' \"$GOMEMLIMIT\" > '" + str(marker) + "'\nexec sleep 30\n")
             child.chmod(0o755)
             env.update({"FORGE_SERVICE_BINARY": str(child), "FORGE_AGENT_NO_SANDBOX": "1"})
             # Simulate a running service under the supervisor before the volume disappears.
