@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import ipaddress
 import os
 from pathlib import Path
 import pwd
@@ -18,6 +19,10 @@ import time
 from urllib.parse import urlparse
 
 TAG = "forge-root-setup"
+BACKUP_KEY = "/etc/forge/backup/id_ed25519"
+BACKUP_PUB = "/etc/forge/backup/id_ed25519.pub"
+BACKUP_USER = "borgforge"
+BACKUP_TARGET_PATH = "/mnt/ironwolf02/backups/forgejo-woodpecker"
 STATE_PATH = "/var/lib/forge-setup/state.json"
 INSTALL_DIR = "/usr/local/lib/forge-setup/bin"
 CRON_PATH = "/etc/cron.d/helmcortex-forge"
@@ -36,7 +41,7 @@ def die(message: str, code: int = 1):
 
 
 class Setup:
-    def __init__(self, root: Path, role: str, host: str, apply: bool, operator: str, purge_data: bool, forge_origin: str | None = None, woodpecker_origin: str | None = None, grpc_host: str | None = None, backup_repo: str | None = None, forge_admin: str | None = None):
+    def __init__(self, root: Path, role: str, host: str, apply: bool, operator: str, purge_data: bool, forge_origin: str | None = None, woodpecker_origin: str | None = None, grpc_host: str | None = None, backup_repo: str | None = None, forge_admin: str | None = None, backup_client_address: str | None = None):
         self.root = root
         self.real_root = root == Path("/")
         self.role = role
@@ -48,7 +53,8 @@ class Setup:
         self.forge_origin = (forge_origin or "YOUR_FORGE_ORIGIN").rstrip("/")
         self.woodpecker_origin = (woodpecker_origin or "YOUR_WOODPECKER_ORIGIN").rstrip("/")
         self.grpc_host = grpc_host or "YOUR_GRPC_HOST"
-        self.backup_repo = backup_repo or "ssh://x230/mnt/ironwolf02/backups/forgejo-woodpecker"
+        self.backup_repo = backup_repo or f"ssh://{BACKUP_USER}@x230{BACKUP_TARGET_PATH}"
+        self.backup_client_address = backup_client_address
         self.operator_home = self.resolve_operator_home()
         self.state_file = self.path(STATE_PATH)
         self.state = self.load_state()
@@ -601,6 +607,87 @@ class Setup:
             ("/var/log/forge", 0o750, "root", "root"),
         ]
 
+    def backup_pub_text(self) -> str | None:
+        pub = self.path(BACKUP_PUB)
+        if pub.is_file():
+            return pub.read_text(encoding="utf-8").strip()
+        return None
+
+    def backup_client_address_value(self) -> str:
+        candidate = self.backup_client_address or os.environ.get("FORGE_BACKUP_CLIENT_ADDRESS", "")
+        if not candidate:
+            tailscale = os.environ.get("FORGE_TAILSCALE_BIN", "tailscale")
+            if shutil.which(tailscale) or Path(tailscale).is_file():
+                result = subprocess.run([tailscale, "ip", "-4"], text=True, capture_output=True, check=False)
+                comments = []
+                for line in result.stdout.splitlines():
+                    item = line.strip()
+                    if item and not item.startswith("#"):
+                        comments.append(item)
+                if comments:
+                    candidate = comments[0]
+        if candidate:
+            try:
+                ipaddress.ip_address(candidate)
+            except ValueError:
+                die(f"REFUSED: backup client address {candidate!r} is not an IP address", 3)
+            return candidate
+        return "YOUR_KIKIN_TAILNET_ADDRESS"
+
+    def backup_authorized_line(self, pub_text: str) -> str:
+        parts = pub_text.split()
+        if len(parts) < 2:
+            die("REFUSED: backup public key file is malformed", 3)
+        key_type, key_data = parts[0], parts[1]
+        address = self.backup_client_address_value()
+        return (
+            f'from="{address}",restrict,command="borg serve --restrict-to-path {BACKUP_TARGET_PATH} --append-only" '
+            f"{key_type} {key_data} kikin-forge-backup"
+        )
+
+    def ensure_backup_key(self) -> str | None:
+        if self.role != "server":
+            return None
+        key = self.path(BACKUP_KEY)
+        pub = self.path(BACKUP_PUB)
+        if key.is_file() and pub.is_file():
+            if self.backup_client_address:
+                self.keep(f"backup key {BACKUP_KEY}")
+            return pub.read_text(encoding="utf-8").strip()
+        self.log("generate backup key", f"{BACKUP_KEY} (root-only ed25519, used only for borg serve on x230)")
+        if not self.apply:
+            return None
+        if not shutil.which("ssh-keygen"):
+            die("REFUSED: ssh-keygen is required to create the restricted backup key", 3)
+        for abs_path in (BACKUP_KEY, BACKUP_PUB):
+            if abs_path not in self.state["files"]:
+                self.state["files"][abs_path] = {"existed": False}
+        self.save_state()
+        key.parent.mkdir(parents=True, exist_ok=True)
+        result = subprocess.run(
+            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "kikin-forge-backup", "-f", str(key)],
+            text=True, capture_output=True, check=False,
+        )
+        if result.returncode != 0:
+            die(f"ssh-keygen failed: {result.stderr.strip()}", 1)
+        os.chmod(key, 0o600)
+        os.chmod(pub, 0o644)
+        for abs_path, path in ((BACKUP_KEY, key), (BACKUP_PUB, pub)):
+            self.state["files"][abs_path]["installed_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+            self.state["files"][abs_path]["mode"] = 0o600 if abs_path == BACKUP_KEY else 0o644
+        self.save_state()
+        self.changed = True
+        return pub.read_text(encoding="utf-8").strip()
+
+    def print_backup_target_line(self) -> None:
+        if self.role != "server":
+            return
+        pub = self.backup_pub_text()
+        if pub is None:
+            return
+        print("BACKUP TARGET LINE (x230 authorized_keys for user borgforge; this setup did not touch x230):")
+        print(self.backup_authorized_line(pub))
+
     def managed_file_paths(self) -> list[str]:
         source_dir = Path(__file__).resolve().parent
         paths = [f"{INSTALL_DIR}/{p.name}" for p in sorted(source_dir.glob("forge-*")) if p.is_file()]
@@ -658,6 +745,17 @@ class Setup:
                         side_digest = hashlib.sha256(sidecar.read_bytes()).hexdigest()
                         if side_digest != side_meta.get("installed_sha256"):
                             die(f"REFUSED: side-by-side file {side_abs} was changed after installation", 3)
+        if self.role == "server":
+            for abs_path in (BACKUP_KEY, BACKUP_PUB):
+                path = self.path(abs_path)
+                if path.is_symlink() or (path.exists() and not path.is_file()):
+                    die(f"REFUSED: {abs_path} exists and is not a regular file", 3)
+                if path.exists() and abs_path not in self.state["files"]:
+                    die(f"REFUSED: file {abs_path} already exists and was not created by this setup", 3)
+            key = self.path(BACKUP_KEY)
+            pub = self.path(BACKUP_PUB)
+            if self.apply and (not key.is_file() or not pub.is_file()) and not shutil.which("ssh-keygen"):
+                die("REFUSED: ssh-keygen is required to create the restricted backup key", 3)
 
     def preflight(self) -> None:
         # Every refusal happens before the first mutation; the drive check comes first.
@@ -737,10 +835,13 @@ class Setup:
         self.install_scripts()
         self.install_manifest()
         self.install_templates()
+        if self.role == "server":
+            self.ensure_backup_key()
         self.ensure_agent_net()
         self.ensure_cron()
         self.publish_tailnet()
         self.ensure_cgroup()
+        self.print_backup_target_line()
         if self.changed:
             self.save_state()
             print(f"{TAG}: applied state for {self.host} role {self.role}")
@@ -848,6 +949,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--woodpecker-origin", default=None)
     parser.add_argument("--grpc-host", default=None)
     parser.add_argument("--backup-repo", default=None)
+    parser.add_argument("--backup-client-address", default=None)
     parser.add_argument("--forge-admin", default=None)
     args = parser.parse_args(argv[1:])
 
@@ -864,7 +966,7 @@ def main(argv: list[str]) -> int:
         die("--operator (or SUDO_USER) is required so the alert spool points at the operator's notifications directory")
     apply = bool(args.apply) and not args.dry_run
     root = Path(args.root)
-    setup = Setup(root, role, host, apply, args.operator, args.purge_data, args.forge_origin, args.woodpecker_origin, args.grpc_host, args.backup_repo, args.forge_admin)
+    setup = Setup(root, role, host, apply, args.operator, args.purge_data, args.forge_origin, args.woodpecker_origin, args.grpc_host, args.backup_repo, args.forge_admin, args.backup_client_address)
     if args.undo:
         return setup.undo()
     return setup.apply_all()

@@ -352,6 +352,31 @@ class RootSetupTests(unittest.TestCase):
             self.assertFalse((root / "var/lib/forge-setup/state.json").exists())
             self.assertFalse((root / "etc/cron.d/helmcortex-forge").exists())
 
+    def test_server_setup_creates_restricted_backup_key_and_prints_target_line_without_touching_x230(self):
+        with tmpdir() as td:
+            base = Path(td)
+            root, home = self.make_root(base)
+            args = self.base_args(root, home, "kikin-kushi") + ["--backup-client-address", "203.0.113.5"]
+            result = run(args + ["--apply"])
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            private = root / "etc/forge/backup/id_ed25519"
+            public = root / "etc/forge/backup/id_ed25519.pub"
+            self.assertTrue(private.is_file())
+            self.assertTrue(public.is_file())
+            self.assertEqual(private.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(public.stat().st_mode & 0o777, 0o644)
+            pub_parts = public.read_text(encoding="utf-8").split()
+            self.assertEqual(pub_parts[0], "ssh-ed25519")
+            self.assertIn("BACKUP TARGET LINE", result.stdout)
+            expected_prefix = 'from="203.0.113.5",restrict,command="borg serve --restrict-to-path /mnt/ironwolf02/backups/forgejo-woodpecker --append-only" ssh-ed25519 '
+            self.assertIn(expected_prefix + pub_parts[1] + " kikin-forge-backup", result.stdout)
+            env_text = (root / "etc/forge/forge.env").read_text(encoding="utf-8")
+            self.assertIn("FORGE_BACKUP_REPO=ssh://borgforge@x230/mnt/ironwolf02/backups/forgejo-woodpecker", env_text)
+            undo = run(args + ["--undo", "--apply"])
+            self.assertEqual(undo.returncode, 0, undo.stderr + undo.stdout)
+            self.assertFalse(private.exists())
+            self.assertFalse(public.exists())
+
     def test_apply_is_idempotent_and_undo_reverses_it(self):
         with tmpdir() as td:
             base = Path(td)
@@ -549,7 +574,9 @@ class VolumeAndStorageTests(unittest.TestCase):
             self.assertIn("FORGE_WOODPECKER_PORT=8011", env_text)
             self.assertIn("FORGE_GRPC_PORT=8012", env_text)
             self.assertIn("FORGE_ALERT_SPOOL=" + str(home) + "/.local/state/helmcortex-notifications/spool", env_text)
-            self.assertIn("FORGE_BACKUP_REPO=ssh://x230/mnt/ironwolf02/backups/forgejo-woodpecker", env_text)
+            self.assertIn("FORGE_BACKUP_REPO=ssh://borgforge@x230/mnt/ironwolf02/backups/forgejo-woodpecker", env_text)
+            self.assertIn("FORGE_BACKUP_SSH_KEY=/etc/forge/backup/id_ed25519", env_text)
+            self.assertIn("FORGE_BACKUP_KNOWN_HOSTS=/etc/forge/backup/known_hosts", env_text)
             self.assertTrue((root / "etc/forge/volume.env").is_file())
 
     def test_db_check_accepts_good_sqlite_and_refuses_corrupt(self):
@@ -1255,7 +1282,7 @@ class BackupRestoreTests(unittest.TestCase):
             "import json, os, shutil, sys\n"
             "args = sys.argv[1:]\n"
             "with open(os.environ['FAKE_BORG_LOG'], 'a') as handle:\n"
-            "    handle.write(json.dumps({'args': args, 'passcommand': os.environ.get('BORG_PASSCOMMAND')}) + '\\n')\n"
+            "    handle.write(json.dumps({'args': args, 'passcommand': os.environ.get('BORG_PASSCOMMAND'), 'rsh': os.environ.get('BORG_RSH')}) + '\\n')\n"
             "cmd = args[0]\n"
             "if cmd == 'list':\n"
             "    sys.exit(0 if os.path.exists(os.environ['FAKE_BORG_MARKER']) else 1)\n"
@@ -1287,6 +1314,7 @@ class BackupRestoreTests(unittest.TestCase):
             "FORGE_BACKUP_RECEIPT": str(base / "receipt/backup-last.json"),
             "FORGE_BACKUP_KEEP_DAYS": "14",
             "FORGE_BACKUP_ALLOW_INIT": "1",
+            "FORGE_BACKUP_PRUNE": "1",
             "FORGE_BORG_BIN": str(fake_borg),
             "FAKE_BORG_LOG": str(base / "borg.log"),
             "FAKE_BORG_MARKER": str(base / "repo.init"),
@@ -1365,6 +1393,37 @@ class BackupRestoreTests(unittest.TestCase):
             self.assertNotEqual(failed.returncode, 0)
             self.assertFalse((base2 / "receipt/backup-last.json").exists())
 
+
+    def test_backup_uses_restricted_ssh_key_and_skips_prune_in_append_only_mode(self):
+        with tmpdir() as td:
+            base = Path(td)
+            env = self.make_backup_fixture(base)
+            key = base / "backup-key"
+            key.write_text("PRIVATE-KEY\n", encoding="utf-8")
+            os.chmod(key, 0o600)
+            known = base / "known_hosts"
+            known.write_text("x230 ssh-ed25519 AAAA\n", encoding="utf-8")
+            env["FORGE_BACKUP_REPO"] = "ssh://borgforge@x230/mnt/ironwolf02/backups/forgejo-woodpecker"
+            env["FORGE_BACKUP_SSH_KEY"] = str(key)
+            env["FORGE_BACKUP_KNOWN_HOSTS"] = str(known)
+            env["FORGE_BACKUP_PRUNE"] = "0"
+            result = run([str(script("forge-backup"))], env=env)
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            calls = [json.loads(line) for line in (base / "borg.log").read_text(encoding="utf-8").splitlines()]
+            commands = [entry["args"][0] for entry in calls]
+            self.assertIn("create", commands)
+            self.assertNotIn("prune", commands)
+            self.assertNotIn("compact", commands)
+            for entry in calls:
+                self.assertIn("ssh -i " + str(key), entry["rsh"])
+                self.assertIn("BatchMode=yes", entry["rsh"])
+                self.assertIn("StrictHostKeyChecking=yes", entry["rsh"])
+                self.assertIn("UserKnownHostsFile=" + str(known), entry["rsh"])
+            # Missing key fails closed for an ssh repository.
+            env_bad = dict(env, FORGE_BACKUP_SSH_KEY=str(base / "no-key"))
+            bad = run([str(script("forge-backup"))], env=env_bad)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("backup SSH key missing", bad.stderr)
 
     def test_backup_refuses_to_initialise_a_missing_repository(self):
         with tmpdir() as td:
