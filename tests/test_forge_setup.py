@@ -1679,5 +1679,24 @@ class DocsTests(unittest.TestCase):
         self.assertNotIn("through the local tailnet URL", doc)
 
 
+class PublicPrivacyTests(unittest.TestCase):
+    def test_forge_files_have_no_third_party_personal_note(self):
+        banned = [
+            "".join(["Ho", "ney"]),
+            "".join(["clin", "ical"]),
+            "".join(["another", " owner"]),
+        ]
+        files = [ROOT / "docs/forge-setup.md", ROOT / "tests/test_forge_setup.py"]
+        files.extend(sorted(ROOT.glob("services-forge*.org")))
+        files.extend(sorted((ROOT / "all/.local/bin").glob("forge-*")))
+        files.extend(sorted((ROOT / "all/.local/share/dotcortex/forge").rglob("*")))
+        for path in files:
+            if not path.is_file():
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace").lower()
+            for term in banned:
+                self.assertNotIn(term, text, f"{term!r} found in {path}")
+
+
 if __name__ == "__main__":
     unittest.main()
