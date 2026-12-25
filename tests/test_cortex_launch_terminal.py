@@ -67,6 +67,20 @@ class TerminalAdapters(RunFixture):
         self.assertFalse(self.term_log.exists())
         self.assertEqual(tl.receipts(self.receipts()), [])
 
+    def test_local_no_display_refuses_without_guessing_from_live_desktop_processes(self):
+        proc = self.scan / "4321"
+        proc.mkdir()
+        (proc / "comm").write_text("xfce4-panel\n")
+        (proc / "environ").write_bytes(b"DISPLAY=:77\x00")
+        env = self.env(CORTEX_LAUNCH_SESSION_SCAN=None)
+        env.pop("DISPLAY", None)
+        env.pop("WAYLAND_DISPLAY", None)
+        result = self.run_cli("run", "ok", "fixture-client", env=env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no desktop session", result.stderr)
+        self.assertFalse(self.term_log.exists())
+        self.assertEqual(tl.receipts(self.receipts()), [])
+
     def test_tmux_adapter_starts_a_named_session_without_a_desktop(self):
         tl.install_fake_tmux(self.bin)
         tmux_log = self.tmp / "tmux.log"

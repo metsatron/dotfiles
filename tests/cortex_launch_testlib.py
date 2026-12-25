@@ -19,7 +19,8 @@ ORG = ROOT / "cortex-launch.org"
 
 
 def clean_env(**overrides):
-    env = {k: v for k, v in os.environ.items() if not k.startswith("CORTEX_LAUNCH_")}
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("CORTEX_LAUNCH_") and k not in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")}
     env["PATH"] = env.get("PATH", "")
     env.update({k: str(v) for k, v in overrides.items()})
     return env

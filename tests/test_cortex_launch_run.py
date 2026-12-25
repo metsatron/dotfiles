@@ -115,6 +115,9 @@ class ListAndResolve(RunFixture):
         action = json.loads(result.stdout)
         self.assertEqual(action["id"], "confirm")
         self.assertTrue(action["confirm"])
+        flagged = self.run_cli("resolve", "--id", "confirm")
+        self.assertEqual(flagged.returncode, 0, flagged.stderr)
+        self.assertEqual(json.loads(flagged.stdout)["id"], "confirm")
         missing = self.run_cli("resolve", "no-such-action")
         self.assertNotEqual(missing.returncode, 0)
         self.assertIn("unknown action id", missing.stderr)
@@ -156,6 +159,13 @@ class LocalRun(RunFixture):
         result = self.run_cli("run", "ok")
         self.assertEqual(result.returncode, 0, result.stderr)
         found = tl.wait_for_receipts(self.receipts(), 1)
+        self.assertEqual(found[0]["machine"], "fixture-client")
+
+    def test_run_accepts_named_id_and_machine_options(self):
+        result = self.run_cli("run", "--id", "ok", "--machine", "fixture-client")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        found = tl.wait_for_receipts(self.receipts(), 1)
+        self.assertEqual(found[0]["id"], "ok")
         self.assertEqual(found[0]["machine"], "fixture-client")
 
     def test_time_limit_is_enforced_and_recorded(self):
