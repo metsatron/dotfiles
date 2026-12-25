@@ -823,7 +823,7 @@ class NetworkSurfaceTests(unittest.TestCase):
         self.assertIn("HTTP_PORT = 8010", ini)
         self.assertIn("ROOT_URL = @FORGE_ORIGIN@/", ini)
         self.assertIn("DISABLE_REGISTRATION = true", ini)
-        self.assertIn("ALLOW_ONLY_INTERNAL_REGISTRATION = true", ini)
+        self.assertNotIn("ALLOW_ONLY_INTERNAL_REGISTRATION", ini)
         self.assertIn("REQUIRE_SIGNIN_VIEW = true", ini)
         self.assertIn("DISABLE_SSH = true", ini)
         self.assertIn("START_SSH_SERVER = false", ini)
@@ -1666,10 +1666,17 @@ class DocsTests(unittest.TestCase):
             "tailscale serve", "registration disabled", "YOUR_OPERATOR",
             "YOUR_FORGE_ORIGIN", "YOUR_WOODPECKER_ORIGIN", "YOUR_GRPC_HOST",
             "lighthouse-extension.yml", "helmastra recipe",
+            "/usr/local/lib/forge-setup/manifest.ssv",
+            "forgejo admin user create",
+            "Client ID", "Client Secret", "WOODPECKER_FORGEJO_SECRET",
+            "borg serve --restrict-to-path", "authorized_keys",
+            "random mark", "known_hosts",
         ):
             self.assertIn(phrase, doc, phrase)
         self.assertNotIn("127.0.0.1:9090", doc)
         self.assertNotIn("systemctl", doc)
+        self.assertNotIn("root SSH access", doc)
+        self.assertNotIn("through the local tailnet URL", doc)
 
 
 if __name__ == "__main__":
