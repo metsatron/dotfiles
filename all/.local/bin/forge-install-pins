@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+#!/usr/bin/env python3
+"""Verify pinned upstream artifacts against the manifest and install them."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import lzma
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.parse
+
+TAG = "forge-install-pins"
+DEFAULT_MANIFEST = "/usr/local/lib/forge-setup/manifest.ssv"
+PLACEHOLDER = "TO_BE_VERIFIED"
+COLUMNS = ("name", "role", "version", "artifact_url", "sha256", "signature_url", "signer_key", "install_path", "archive_member")
+
+
+def die(message: str, code: int = 1) -> "None":
+    print(f"{TAG}: {message}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def parse_manifest(path: Path) -> list[dict[str, str]]:
+    rows: list[dict[str, str]] = []
+    for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        fields = line.split("|")
+        if len(fields) != len(COLUMNS):
+            die(f"{path}:{lineno}: expected {len(COLUMNS)} fields, got {len(fields)}")
+        row = dict(zip(COLUMNS, fields))
+        for key in ("name", "role", "version", "artifact_url", "sha256", "signature_url", "signer_key", "install_path"):
+            if not row[key]:
+                die(f"{path}:{lineno}: empty {key}")
+        rows.append(row)
+    if not rows:
+        die(f"{path}: no manifest rows")
+    return rows
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_signature(artifact: Path, signature: Path, signer_key: str, keyring: Path) -> None:
+    if not keyring.is_file():
+        die(f"pinned upstream keyring missing: {keyring}")
+    if not signature.is_file():
+        die(f"detached signature missing: {signature}")
+    gpg = os.environ.get("FORGE_GPG_BIN", "gpg")
+    cmd = [
+        gpg, "--batch", "--no-default-keyring", "--keyring", str(keyring),
+        "--status-fd", "1", "--verify", str(signature), str(artifact),
+    ]
+    result = subprocess.run(cmd, text=True, capture_output=True, check=False)
+    status_lines = [line.strip() for line in result.stdout.splitlines() if line.startswith("[GNUPG:]") or line.startswith("gpg:")]
+    valid = False
+    for line in result.stdout.splitlines():
+        if line.startswith("[GNUPG:] VALIDSIG "):
+            parts = line.split()
+            if len(parts) >= 3 and parts[2].upper() == signer_key.upper():
+                valid = True
+    if result.returncode != 0 or not valid:
+        detail = " | ".join(status_lines[-4:]) or result.stderr.strip()[-200:]
+        die(f"signature verification failed for {artifact.name}: {detail}")
+
+
+def artifact_from_cache(cache: Path, url: str) -> Path:
+    name = Path(urllib.parse.urlparse(url).path).name
+    if not name:
+        die(f"cannot determine artifact filename from {url}")
+    path = cache / name
+    if not path.is_file():
+        die(f"missing cached artifact {path}; fetch {url} into {cache} first")
+    return path
+
+
+def unpack_artifact(source: Path, archive_member: str, workdir: Path) -> Path:
+    if source.suffix == ".xz":
+        raw = workdir / (source.name[:-3])
+        with lzma.open(source, "rb") as reader, raw.open("wb") as writer:
+            shutil.copyfileobj(reader, writer)
+    else:
+        raw = source
+    if archive_member:
+        if tarfile.is_tarfile(raw):
+            dest = workdir / archive_member
+            with tarfile.open(raw, "r:*") as archive:
+                try:
+                    member = archive.getmember(archive_member)
+                except KeyError:
+                    # Some tarballs root the member under a versioned directory.
+                    matches = [item for item in archive.getmembers() if item.name.endswith("/" + archive_member) or item.name == archive_member]
+                    if len(matches) != 1:
+                        die(f"archive member {archive_member} not found exactly once in {source.name}")
+                    member = matches[0]
+                if not member.isfile():
+                    die(f"archive member {archive_member} is not a regular file")
+                extracted = archive.extractfile(member)
+                if extracted is None:
+                    die(f"cannot extract {archive_member}")
+                dest.write_bytes(extracted.read())
+                os.chmod(dest, 0o755)
+                return dest
+        if raw.name != archive_member and source.stem != archive_member:
+            # A single compressed binary may be named differently by upstream; its bytes are the binary.
+            pass
+    os.chmod(raw, 0o755)
+    return raw
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Verify and install pinned Forgejo/Woodpecker binaries; never downloads.")
+    parser.add_argument("--manifest", default=DEFAULT_MANIFEST)
+    parser.add_argument("--cache", default="/var/cache/forge-setup")
+    parser.add_argument("--keyring", default="/etc/forge/upstream-keys.gpg")
+    parser.add_argument("--dest-root", default="/")
+    parser.add_argument("--role", choices=("server", "agent", "all"), default="all")
+    parser.add_argument("--show-fetch", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv[1:])
+
+    manifest = Path(args.manifest)
+    if not manifest.is_file():
+        die(f"manifest not found: {manifest}")
+    rows = parse_manifest(manifest)
+    selected = [row for row in rows if args.role == "all" or row["role"] == args.role]
+    if not selected:
+        die(f"no manifest rows for role {args.role}")
+
+    if args.show_fetch:
+        for row in selected:
+            print(f"{row['name']} {row['version']}")
+            print(f"  artifact: {row['artifact_url']}")
+            print(f"  sha256:   {row['sha256']}")
+            print(f"  signature:{row['signature_url']}")
+            print(f"  signer:   {row['signer_key']}")
+        return 0
+
+    unresolved = []
+    for row in selected:
+        if row["sha256"] == PLACEHOLDER or row["signer_key"] == PLACEHOLDER or PLACEHOLDER in row["artifact_url"]:
+            unresolved.append(f"{row['name']}: sha256={row['sha256']} signer_key={row['signer_key']}")
+    if unresolved:
+        for line in unresolved:
+            print(f"{TAG}: refusing install while TO_BE_VERIFIED remains: {line}", file=sys.stderr)
+        return 3
+
+    cache = Path(args.cache)
+    keyring = Path(args.keyring)
+    dest_root = Path(args.dest_root)
+    verified: list[tuple[dict[str, str], Path, Path]] = []
+    for row in selected:
+        artifact = artifact_from_cache(cache, row["artifact_url"])
+        signature = cache / (Path(urllib.parse.urlparse(row["signature_url"]).path).name)
+        verify_signature(artifact, signature, row["signer_key"], keyring)
+        actual = sha256_file(artifact)
+        if actual.lower() != row["sha256"].lower():
+            die(f"{row['name']}: sha256 mismatch (manifest {row['sha256']}, file {actual})")
+        destination = dest_root / row["install_path"].lstrip("/")
+        verified.append((row, artifact, destination))
+    for row, artifact, destination in verified:
+        if args.dry_run:
+            print(f"{TAG}: would install {row['name']} {row['version']} to {destination}")
+            continue
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="forge-install-", dir=str(destination.parent)) as tmp:
+            workdir = Path(tmp)
+            binary = unpack_artifact(artifact, row["archive_member"], workdir)
+            staged = destination.parent / (".install-" + destination.name)
+            shutil.copyfile(binary, staged)
+            os.chmod(staged, 0o755)
+            os.replace(staged, destination)
+        print(f"{TAG}: installed {row['name']} {row['version']} at {destination}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

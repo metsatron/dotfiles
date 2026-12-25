@@ -1,0 +1,221 @@
+#+TITLE: Forgejo and Woodpecker service setup
+#+DESCRIPTION: Two internal services on kikin-kushi with their data on the scratch volume, one build agent on t480s, nightly encrypted backup to x230
+#+AUTHOR: YOUR_OPERATOR
+#+LANGUAGE: en
+#+PROPERTY: header-args :mkdirp yes :results silent :comments no
+
+* Purpose and placement
+
+This module is the reviewable recipe for the private Forgejo and Woodpecker pilot. The operator approved the placement change on 26 December 2026: both servers live on =kikin-kushi=, their data lives under =/srv/scratch/forge= on the scratch image mounted from the external USB drive, and the Woodpecker agent lives on =t480s=. The older 27 November design and the project placement proposal predate that ruling; where they disagree with this placement, the 26 December ruling wins.
+
+Nothing in this module is installed or started by tangling it. Root runs one small setup script in dry-run first, then with =--apply=, and can undo it with =--undo=. Every service process runs under its own system user, never under the operator's own user, and root's cron entries supervise them the way the other services on this machine are supervised without systemd.
+
+The external scratch volume is a mounted image file on a USB drive. The services refuse to start when that mount is absent so nothing is written into the empty mountpoint directory. If the drive disappears while the services run, the supervisor stops them within a minute and publishes an alert through the existing =helmcortex.notification.v1= spool used by =services-fleet-alerts.org=. When the volume comes back, both SQLite databases are checked before the services start. The nightly encrypted backup to =x230= is mandatory and status turns red when no good backup exists in the last three days.
+
+All values that belong to the machine or the operator live in =YOUR_*= placeholders in templates and in machine-local files under =/etc/forge=, =/etc/forgejo= and =/etc/woodpecker=. Secrets are generated on the machine at first start into mode =0600= files owned by the service user; no script prints them and none is stored in this public repository.
+
+* Pinned upstream binaries
+
+One manifest holds the three upstream binaries. Each row carries the name, role, version, artifact address, expected SHA-256, detached signature address, expected signing-key fingerprint, install path and archive member. The checksum and signing-key fingerprint stay =TO_BE_VERIFIED= until the operator fetches the release artifacts and verifies them; =forge-install-pins= refuses to install anything while any =TO_BE_VERIFIED= mark remains.
+
+#+BEGIN_SRC text :tangle all/.local/share/dotcortex/forge/manifest.ssv :tangle-mode (identity #o644)
+# name|role|version|artifact_url|sha256|signature_url|signer_key|install_path|archive_member
+# Checksum and signer_key are intentionally TO_BE_VERIFIED until fetched and checked on the machine.
+forgejo|server|15.0.12|https://codeberg.org/forgejo/forgejo/releases/download/v15.0.12/forgejo-15.0.12-linux-amd64.xz|TO_BE_VERIFIED|https://codeberg.org/forgejo/forgejo/releases/download/v15.0.12/forgejo-15.0.12-linux-amd64.xz.asc|TO_BE_VERIFIED|/usr/local/lib/forge-setup/bin/forgejo|forgejo-15.0.12-linux-amd64
+woodpecker-server|server|3.21.0|https://github.com/woodpecker-ci/woodpecker/releases/download/v3.21.0/woodpecker-server_linux_amd64|TO_BE_VERIFIED|https://github.com/woodpecker-ci/woodpecker/releases/download/v3.21.0/woodpecker-server_linux_amd64.asc|TO_BE_VERIFIED|/usr/local/lib/forge-setup/bin/woodpecker-server|
+woodpecker-agent|agent|3.21.0|https://github.com/woodpecker-ci/woodpecker/releases/download/v3.21.0/woodpecker-agent_linux_amd64|TO_BE_VERIFIED|https://github.com/woodpecker-ci/woodpecker/releases/download/v3.21.0/woodpecker-agent_linux_amd64.asc|TO_BE_VERIFIED|/usr/local/lib/forge-setup/bin/woodpecker-agent|
+#+END_SRC
+
+The reviewed design names Forgejo 15.0.12 and the Woodpecker 3.21.x line; 3.21.0 is the pinned candidate patch and must be confirmed against the signed upstream release when the checksum and key fingerprint are filled in. The files to fetch are exactly the artifact URL and its detached =.asc= signature URL from every row of the manifest. The installer verifies the detached signature with the pinned upstream keyring against the exact =signer_key= fingerprint, checks the artifact SHA-256 against the manifest, and only then decompresses and installs the binary. It never downloads anything itself: the operator places the three artifacts and their signatures in the cache directory.
+
+#+BEGIN_SRC python :tangle all/.local/bin/forge-install-pins :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
+#!/usr/bin/env python3
+"""Verify pinned upstream artifacts against the manifest and install them."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import lzma
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.parse
+
+TAG = "forge-install-pins"
+DEFAULT_MANIFEST = "/usr/local/lib/forge-setup/manifest.ssv"
+PLACEHOLDER = "TO_BE_VERIFIED"
+COLUMNS = ("name", "role", "version", "artifact_url", "sha256", "signature_url", "signer_key", "install_path", "archive_member")
+
+
+def die(message: str, code: int = 1) -> "None":
+    print(f"{TAG}: {message}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def parse_manifest(path: Path) -> list[dict[str, str]]:
+    rows: list[dict[str, str]] = []
+    for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        fields = line.split("|")
+        if len(fields) != len(COLUMNS):
+            die(f"{path}:{lineno}: expected {len(COLUMNS)} fields, got {len(fields)}")
+        row = dict(zip(COLUMNS, fields))
+        for key in ("name", "role", "version", "artifact_url", "sha256", "signature_url", "signer_key", "install_path"):
+            if not row[key]:
+                die(f"{path}:{lineno}: empty {key}")
+        rows.append(row)
+    if not rows:
+        die(f"{path}: no manifest rows")
+    return rows
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_signature(artifact: Path, signature: Path, signer_key: str, keyring: Path) -> None:
+    if not keyring.is_file():
+        die(f"pinned upstream keyring missing: {keyring}")
+    if not signature.is_file():
+        die(f"detached signature missing: {signature}")
+    gpg = os.environ.get("FORGE_GPG_BIN", "gpg")
+    cmd = [
+        gpg, "--batch", "--no-default-keyring", "--keyring", str(keyring),
+        "--status-fd", "1", "--verify", str(signature), str(artifact),
+    ]
+    result = subprocess.run(cmd, text=True, capture_output=True, check=False)
+    status_lines = [line.strip() for line in result.stdout.splitlines() if line.startswith("[GNUPG:]") or line.startswith("gpg:")]
+    valid = False
+    for line in result.stdout.splitlines():
+        if line.startswith("[GNUPG:] VALIDSIG "):
+            parts = line.split()
+            if len(parts) >= 3 and parts[2].upper() == signer_key.upper():
+                valid = True
+    if result.returncode != 0 or not valid:
+        detail = " | ".join(status_lines[-4:]) or result.stderr.strip()[-200:]
+        die(f"signature verification failed for {artifact.name}: {detail}")
+
+
+def artifact_from_cache(cache: Path, url: str) -> Path:
+    name = Path(urllib.parse.urlparse(url).path).name
+    if not name:
+        die(f"cannot determine artifact filename from {url}")
+    path = cache / name
+    if not path.is_file():
+        die(f"missing cached artifact {path}; fetch {url} into {cache} first")
+    return path
+
+
+def unpack_artifact(source: Path, archive_member: str, workdir: Path) -> Path:
+    if source.suffix == ".xz":
+        raw = workdir / (source.name[:-3])
+        with lzma.open(source, "rb") as reader, raw.open("wb") as writer:
+            shutil.copyfileobj(reader, writer)
+    else:
+        raw = source
+    if archive_member:
+        if tarfile.is_tarfile(raw):
+            dest = workdir / archive_member
+            with tarfile.open(raw, "r:*") as archive:
+                try:
+                    member = archive.getmember(archive_member)
+                except KeyError:
+                    # Some tarballs root the member under a versioned directory.
+                    matches = [item for item in archive.getmembers() if item.name.endswith("/" + archive_member) or item.name == archive_member]
+                    if len(matches) != 1:
+                        die(f"archive member {archive_member} not found exactly once in {source.name}")
+                    member = matches[0]
+                if not member.isfile():
+                    die(f"archive member {archive_member} is not a regular file")
+                extracted = archive.extractfile(member)
+                if extracted is None:
+                    die(f"cannot extract {archive_member}")
+                dest.write_bytes(extracted.read())
+                os.chmod(dest, 0o755)
+                return dest
+        if raw.name != archive_member and source.stem != archive_member:
+            # A single compressed binary may be named differently by upstream; its bytes are the binary.
+            pass
+    os.chmod(raw, 0o755)
+    return raw
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Verify and install pinned Forgejo/Woodpecker binaries; never downloads.")
+    parser.add_argument("--manifest", default=DEFAULT_MANIFEST)
+    parser.add_argument("--cache", default="/var/cache/forge-setup")
+    parser.add_argument("--keyring", default="/etc/forge/upstream-keys.gpg")
+    parser.add_argument("--dest-root", default="/")
+    parser.add_argument("--role", choices=("server", "agent", "all"), default="all")
+    parser.add_argument("--show-fetch", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv[1:])
+
+    manifest = Path(args.manifest)
+    if not manifest.is_file():
+        die(f"manifest not found: {manifest}")
+    rows = parse_manifest(manifest)
+    selected = [row for row in rows if args.role == "all" or row["role"] == args.role]
+    if not selected:
+        die(f"no manifest rows for role {args.role}")
+
+    if args.show_fetch:
+        for row in selected:
+            print(f"{row['name']} {row['version']}")
+            print(f"  artifact: {row['artifact_url']}")
+            print(f"  sha256:   {row['sha256']}")
+            print(f"  signature:{row['signature_url']}")
+            print(f"  signer:   {row['signer_key']}")
+        return 0
+
+    unresolved = []
+    for row in selected:
+        if row["sha256"] == PLACEHOLDER or row["signer_key"] == PLACEHOLDER or PLACEHOLDER in row["artifact_url"]:
+            unresolved.append(f"{row['name']}: sha256={row['sha256']} signer_key={row['signer_key']}")
+    if unresolved:
+        for line in unresolved:
+            print(f"{TAG}: refusing install while TO_BE_VERIFIED remains: {line}", file=sys.stderr)
+        return 3
+
+    cache = Path(args.cache)
+    keyring = Path(args.keyring)
+    dest_root = Path(args.dest_root)
+    verified: list[tuple[dict[str, str], Path, Path]] = []
+    for row in selected:
+        artifact = artifact_from_cache(cache, row["artifact_url"])
+        signature = cache / (Path(urllib.parse.urlparse(row["signature_url"]).path).name)
+        verify_signature(artifact, signature, row["signer_key"], keyring)
+        actual = sha256_file(artifact)
+        if actual.lower() != row["sha256"].lower():
+            die(f"{row['name']}: sha256 mismatch (manifest {row['sha256']}, file {actual})")
+        destination = dest_root / row["install_path"].lstrip("/")
+        verified.append((row, artifact, destination))
+    for row, artifact, destination in verified:
+        if args.dry_run:
+            print(f"{TAG}: would install {row['name']} {row['version']} to {destination}")
+            continue
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="forge-install-", dir=str(destination.parent)) as tmp:
+            workdir = Path(tmp)
+            binary = unpack_artifact(artifact, row["archive_member"], workdir)
+            staged = destination.parent / (".install-" + destination.name)
+            shutil.copyfile(binary, staged)
+            os.chmod(staged, 0o755)
+            os.replace(staged, destination)
+        print(f"{TAG}: installed {row['name']} {row['version']} at {destination}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))
+#+END_SRC
