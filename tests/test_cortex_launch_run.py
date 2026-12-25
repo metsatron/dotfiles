@@ -27,6 +27,8 @@ class RunFixture(unittest.TestCase):
         self.work.mkdir()
         self.state = self.tmp / "state"
         self.term_log = self.tmp / "terminal.log"
+        self.scan = self.tmp / "session-scan"
+        self.scan.mkdir()
         tl.install_fake_terminal(self.bin, "kitty")
 
         self.marker = self.tmp / "marker.txt"
@@ -78,6 +80,7 @@ class RunFixture(unittest.TestCase):
             "CORTEX_LAUNCH_STATE": self.state,
             "CORTEX_LAUNCH_HOSTNAME": "fixture-client",
             "CORTEX_LAUNCH_TEST_TERMINAL_LOG": self.term_log,
+            "CORTEX_LAUNCH_SESSION_SCAN": self.scan,
             "DISPLAY": ":99",
         }
         env = tl.clean_env(**values)

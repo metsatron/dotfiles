@@ -166,6 +166,10 @@ One JSON file, validated on every load. The schema is versioned so an older or m
 }
 #+END_SRC
 
+* Terminal adapters
+
+The terminal sits behind one small adapter interface with two implementations. The desktop adapter uses whatever standard terminal the machine has, checked on PATH in the order the sources establish: kitty is the primary configured terminal (=term.org=, =style.org= emit-kitty, the XFCE Super+t launcher), xfce4-terminal is the XFCE TerminalEmulator helper (=defaults.org=, =desktop-xfce.org=), and wezterm or konsole cover the other =style.org= emitters. If the caller has no display variables, the adapter looks for a live local desktop process and copies only the display/session variables from it before opening the window; with no desktop session it refuses and starts nothing. The second adapter starts the same runner in a named tmux session (=cortex-launch-ID-timestamp-pid=) with the action's working directory, for machines without a desktop; it is chosen explicitly with =--adapter tmux= or =CORTEX_LAUNCH_ADAPTER=tmux= and is never a silent fallback. Tests replace both with stand-ins.
+
 * Validator
 
 The validator is part of the local program and is called automatically by every command. It rejects stale schema versions, unknown or duplicate ids, non-list argv, unknown machine roles, malformed effects or booleans, non-positive time limits, a guix-search entry without exactly one checked search word, a Telegram export entry with arguments or without confirmation, and a work directory that is not public-safe or absolute. The available machine roles come from the tracked machine registry so the catalogue cannot admit a role the fleet does not define.
@@ -487,25 +491,145 @@ def runner_command(action_id: str, machine_key: str, receipt: Path) -> list[str]
     return [str(Path(__file__).resolve()), "__run", action_id, machine_key, str(receipt)]
 
 
-def find_terminal(env: dict) -> tuple[str, str, callable]:
-    def builder_kitty(exe, workdir, runner):
-        return [exe, "--directory", str(workdir), *runner]
+SESSION_PROCESS_NAMES = frozenset({
+    "xfce4-panel", "xfwm4", "xfdesktop", "plasmashell", "kwin_x11",
+    "kwin_wayland", "gnome-shell", "Xorg", "Xwayland", "sway", "Hyprland",
+    "mate-session", "lxsession",
+})
+SESSION_ENV_KEYS = (
+    "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_RUNTIME_DIR",
+)
 
-    def builder_xfce(exe, workdir, runner):
-        return [exe, "--working-directory", str(workdir), "-x", *runner]
 
-    def builder_wezterm(exe, workdir, runner):
-        return [exe, "start", "--cwd", str(workdir), "--", *runner]
+def scan_desktop_session(env: dict) -> dict | None:
+    """Find a live local desktop and merge only its display/session variables."""
+    scan_root = Path(env.get("CORTEX_LAUNCH_SESSION_SCAN") or "/proc")
+    if not scan_root.is_dir():
+        return None
+    try:
+        entries = sorted(
+            (entry for entry in scan_root.iterdir() if entry.name.isdigit()),
+            key=lambda entry: int(entry.name),
+        )
+    except OSError:
+        return None
+    uid = os.getuid()
+    for proc in entries:
+        try:
+            comm = (proc / "comm").read_text(encoding="utf-8", errors="replace").strip()
+            if comm not in SESSION_PROCESS_NAMES:
+                continue
+            if proc.stat().st_uid != uid:
+                continue
+            raw = (proc / "environ").read_bytes()
+        except OSError:
+            continue
+        found = {}
+        for item in raw.split(b"\x00"):
+            if b"=" not in item:
+                continue
+            key, value = item.split(b"=", 1)
+            key_text = key.decode("utf-8", "replace")
+            value_text = value.decode("utf-8", "replace")
+            if key_text in SESSION_ENV_KEYS and value_text:
+                found[key_text] = value_text
+        if found.get("DISPLAY") or found.get("WAYLAND_DISPLAY"):
+            merged = dict(env)
+            merged.update(found)
+            return merged
+    return None
 
-    def builder_konsole(exe, workdir, runner):
-        return [exe, "--workdir", str(workdir), "-e", *runner]
 
-    builders = {
-        "kitty": builder_kitty,
-        "xfce4-terminal": builder_xfce,
-        "wezterm": builder_wezterm,
-        "konsole": builder_konsole,
-    }
+def desktop_session_env(env: dict) -> dict:
+    if env.get("DISPLAY") or env.get("WAYLAND_DISPLAY"):
+        return env
+    found = scan_desktop_session(env)
+    if found is None:
+        raise Refusal(
+            "no desktop session: DISPLAY and WAYLAND_DISPLAY are unset and no live desktop process was found",
+            68,
+        )
+    return found
+
+
+def builder_kitty(exe, workdir, runner):
+    return [exe, "--directory", str(workdir), *runner]
+
+
+def builder_xfce(exe, workdir, runner):
+    return [exe, "--working-directory", str(workdir), "-x", *runner]
+
+
+def builder_wezterm(exe, workdir, runner):
+    return [exe, "start", "--cwd", str(workdir), "--", *runner]
+
+
+def builder_konsole(exe, workdir, runner):
+    return [exe, "--workdir", str(workdir), "-e", *runner]
+
+
+TERMINAL_BUILDERS = {
+    "kitty": builder_kitty,
+    "xfce4-terminal": builder_xfce,
+    "wezterm": builder_wezterm,
+    "konsole": builder_konsole,
+}
+
+
+class TerminalAdapter:
+    """One small adapter interface; the desktop and tmux adapters share it."""
+
+    name = "adapter"
+
+    def requires_desktop(self) -> bool:
+        return False
+
+    def build_command(self, workdir: Path, runner: list[str]) -> list[str]:
+        raise NotImplementedError
+
+    def launch(self, command: list[str], workdir: Path, env: dict) -> None:
+        try:
+            subprocess.Popen(command, cwd=str(workdir), env=env, start_new_session=True)
+        except OSError as exc:
+            raise Refusal(f"could not start {self.name}: {exc}", 70) from exc
+
+
+class DesktopTerminalAdapter(TerminalAdapter):
+    def __init__(self, name: str, executable: str, builder):
+        self.name = name
+        self.executable = executable
+        self.builder = builder
+
+    def requires_desktop(self) -> bool:
+        return True
+
+    def build_command(self, workdir: Path, runner: list[str]) -> list[str]:
+        return self.builder(self.executable, workdir, runner)
+
+
+class TmuxAdapter(TerminalAdapter):
+    name = "tmux"
+
+    def __init__(self, executable: str, action_id: str):
+        self.executable = executable
+        self.action_id = action_id
+
+    def build_command(self, workdir: Path, runner: list[str]) -> list[str]:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        session = f"cortex-launch-{self.action_id}-{stamp}-{os.getpid()}"
+        return [self.executable, "new-session", "-d", "-s", session,
+                "-c", str(workdir), *runner]
+
+
+def find_terminal(env: dict) -> DesktopTerminalAdapter:
+    """The standard order follows term.org/style.org and the desktop defaults:
+
+    kitty is the primary configured terminal (style.org emit-kitty, Super+t),
+    xfce4-terminal is the XFCE TerminalEmulator helper (defaults.org,
+    desktop-xfce.org Thunar), and wezterm/konsole are the other style.org
+    emitters. Use whichever one this machine actually has.
+    """
     override = env.get("CORTEX_LAUNCH_TERMINAL")
     if override:
         if "/" in override:
@@ -515,22 +639,34 @@ def find_terminal(env: dict) -> tuple[str, str, callable]:
         if not exe or not os.path.isfile(exe) or not os.access(exe, os.X_OK):
             raise Refusal(f"configured terminal not executable: {override}", 68)
         name = Path(exe).name
-        builder = builders.get(name, builder_kitty)
-        return name, exe, builder
-    for name, builder in (
-        ("kitty", builder_kitty),
-        ("xfce4-terminal", builder_xfce),
-        ("wezterm", builder_wezterm),
-        ("konsole", builder_konsole),
-    ):
+        builder = TERMINAL_BUILDERS.get(name, builder_kitty)
+        return DesktopTerminalAdapter(name, exe, builder)
+    for name in ("kitty", "xfce4-terminal", "wezterm", "konsole"):
         exe = shutil.which(name, path=env.get("PATH", ""))
         if exe:
-            return name, exe, builder
+            return DesktopTerminalAdapter(name, exe, TERMINAL_BUILDERS[name])
     raise Refusal("no supported terminal found on PATH", 68)
 
 
-def desktop_available(env: dict) -> bool:
-    return bool(env.get("DISPLAY") or env.get("WAYLAND_DISPLAY"))
+def find_tmux(env: dict) -> str:
+    override = env.get("CORTEX_LAUNCH_TMUX")
+    if override:
+        exe = override if "/" in override else shutil.which(override, path=env.get("PATH", ""))
+        if not exe or not os.path.isfile(exe) or not os.access(exe, os.X_OK):
+            raise Refusal(f"configured tmux not executable: {override}", 68)
+        return exe
+    exe = shutil.which("tmux", path=env.get("PATH", ""))
+    if not exe:
+        raise Refusal("tmux adapter requested but tmux is not on PATH", 68)
+    return exe
+
+
+def select_adapter(name: str, env: dict, action_id: str) -> TerminalAdapter:
+    if name == "terminal":
+        return find_terminal(env)
+    if name == "tmux":
+        return TmuxAdapter(find_tmux(env), action_id)
+    raise Refusal(f"unknown adapter: {name}", 64)
 
 
 def parse_run_args(rest: list[str]) -> tuple[str, str | None, str]:
@@ -579,22 +715,16 @@ def cmd_run(rest: list[str]) -> int:
         raise Refusal(
             f"wrong machine: {action_id} must run on {target['key']}, "
             f"not this machine ({here['key']}); remote dispatch is not enabled in this build", 67)
-    if adapter != "terminal":
-        raise Refusal(f"unknown adapter: {adapter}", 64)
     env = dict(os.environ)
-    if not desktop_available(env):
-        raise Refusal("no desktop session: DISPLAY and WAYLAND_DISPLAY are unset", 68)
-    terminal_name, terminal_exe, builder = find_terminal(env)
-    program_argv = resolve_exec(action)
+    adapter_obj = select_adapter(adapter, env, action_id)
+    if adapter_obj.requires_desktop():
+        env = desktop_session_env(env)
+    resolve_exec(action)
     workdir = resolve_workdir(action)
-    del program_argv  # the runner re-reads and resolves the catalogue again
     receipt = new_receipt_path(action_id, target["key"])
     runner = runner_command(action_id, target["key"], receipt)
-    command = builder(terminal_exe, workdir, runner)
-    try:
-        subprocess.Popen(command, cwd=str(workdir), env=env, start_new_session=True)
-    except OSError as exc:
-        raise Refusal(f"could not start terminal {terminal_name}: {exc}", 70) from exc
+    command = adapter_obj.build_command(workdir, runner)
+    adapter_obj.launch(command, workdir, env)
     return 0
 
 

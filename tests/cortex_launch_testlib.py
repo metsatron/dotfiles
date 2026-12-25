@@ -121,7 +121,7 @@ def fixture_catalogue(actions):
 FAKE_TERMINAL = r'''#!/usr/bin/env python3
 import json, os, subprocess, sys
 log = os.environ["CORTEX_LAUNCH_TEST_TERMINAL_LOG"]
-record = {"argv": sys.argv[1:], "cwd": os.getcwd(),
+record = {"program": os.path.basename(sys.argv[0]), "argv": sys.argv[1:], "cwd": os.getcwd(),
           "display": os.environ.get("DISPLAY"),
           "wayland": os.environ.get("WAYLAND_DISPLAY")}
 with open(log, "a", encoding="utf-8") as stream:
@@ -167,6 +167,43 @@ def install_fake_terminal(bin_dir: Path, name="kitty"):
     _ = bin_dir / name
     path = write_executable(bin_dir / name, FAKE_TERMINAL)
     return path
+
+
+FAKE_TMUX = r'''#!/usr/bin/env python3
+import json, os, subprocess, sys
+log = os.environ["CORTEX_LAUNCH_TEST_TMUX_LOG"]
+args = sys.argv[1:]
+record = {"program": os.path.basename(sys.argv[0]), "argv": args, "cwd": os.getcwd()}
+with open(log, "a", encoding="utf-8") as stream:
+    stream.write(json.dumps(record) + "\n")
+workdir = None
+rest = []
+index = 1 if args and args[0] == "new-session" else 0
+while index < len(args):
+    if args[index] in ("-s", "-n", "-t") and index + 1 < len(args):
+        index += 2
+    elif args[index] in ("-d", "-D", "-E", "-P", "-X"):
+        index += 1
+    elif args[index] == "-c" and index + 1 < len(args):
+        workdir = args[index + 1]
+        index += 2
+    else:
+        rest = args[index:]
+        break
+if rest and os.environ.get("CORTEX_LAUNCH_TEST_NO_EXEC") != "1":
+    subprocess.run(rest, cwd=workdir or os.getcwd(), env=os.environ)
+sys.exit(0)
+'''
+
+
+def install_fake_tmux(bin_dir: Path, name="tmux"):
+    return write_executable(bin_dir / name, FAKE_TMUX)
+
+
+def log_records(path: Path):
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
 def terminal_log(path: Path):
