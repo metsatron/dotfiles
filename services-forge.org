@@ -43,6 +43,7 @@ BACKUP_KEY = "/etc/forge/backup/id_ed25519"
 BACKUP_PUB = "/etc/forge/backup/id_ed25519.pub"
 BACKUP_USER = "borgforge"
 BACKUP_TARGET_PATH = "/mnt/ironwolf02/backups/forgejo-woodpecker"
+LEGACY_SCRATCH_MARK = "forge-scratch-v1"
 STATE_PATH = "/var/lib/forge-setup/state.json"
 INSTALL_DIR = "/usr/local/lib/forge-setup/bin"
 CRON_PATH = "/etc/cron.d/helmcortex-forge"
@@ -82,6 +83,8 @@ class Setup:
         self._rendered_templates: dict[str, bytes] = {}
         self._egress_rules: str | None = None
         self._egress_need_uid = False
+        self.volume_id: str | None = None
+        self.volume_marker_plan: dict | None = None
 
     def resolve_operator_home(self) -> Path:
         if self.real_root:
@@ -403,6 +406,65 @@ class Setup:
     def ensure_cron(self) -> None:
         self.ensure_file(CRON_PATH, self.cron_content().encode("utf-8"), 0o644, "root", "root")
 
+    def read_existing_volume_id(self) -> str | None:
+        for abs_path in ("/etc/forge/volume.env", "/etc/forge/forge.env"):
+            path = self.path(abs_path)
+            if not path.is_file():
+                continue
+            try:
+                for line in path.read_text(encoding="utf-8").splitlines():
+                    item = line.strip()
+                    if item.startswith("FORGE_VOLUME_ID="):
+                        value = item.split("=", 1)[1].strip()
+                        if value and not value.startswith("@"):
+                            return value
+            except OSError:
+                pass
+        if self.state.get("volume_id"):
+            return str(self.state["volume_id"])
+        return None
+
+    def ensure_volume_marker(self) -> None:
+        if self.role != "server" or not self.volume_marker_plan:
+            return
+        action = self.volume_marker_plan["action"]
+        marker = self.path("/srv/scratch/.forge-volume")
+        content = (self.volume_id + "\n").encode("utf-8")
+        if action == "keep":
+            self.keep("scratch volume mark already carries the saved random mark")
+            return
+        self.log("write scratch volume mark", "/srv/scratch/.forge-volume (random mark saved in settings)")
+        if not self.apply:
+            return
+        import hashlib
+        if action == "replace":
+            old = marker.read_bytes()
+            st = marker.stat()
+            meta = {
+                "path": "/srv/scratch/.forge-volume",
+                "existed": True,
+                "old_b64": base64.b64encode(old).decode("ascii"),
+                "old_mode": st.st_mode & 0o7777,
+                "installed_sha256": hashlib.sha256(content).hexdigest(),
+            }
+        else:
+            meta = {
+                "path": "/srv/scratch/.forge-volume",
+                "existed": False,
+                "installed_sha256": hashlib.sha256(content).hexdigest(),
+            }
+        self.state["volume_marker"] = meta
+        self.state["volume_id"] = self.volume_id
+        self.save_state()
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=str(marker.parent), prefix=".forge-mark-", delete=False) as handle:
+            handle.write(content)
+            tmp = Path(handle.name)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, marker)
+        self.save_state()
+        self.changed = True
+
     def assert_volume_mounted(self) -> None:
         mount = "/srv/scratch"
         env_mi = os.environ.get("FORGE_MOUNTINFO_FILE")
@@ -424,15 +486,41 @@ class Setup:
         if mount not in mounts:
             die(f"REFUSED: {mount} is not mounted; refusing to write into the empty mountpoint", 3)
         marker = self.path(mount + "/.forge-volume")
-        if marker.is_symlink() or not marker.is_file():
-            die(f"REFUSED: scratch volume marker {mount}/.forge-volume is missing", 3)
-        try:
-            content = marker.read_text(encoding="utf-8").strip()
-        except OSError as exc:
-            die(f"REFUSED: scratch volume marker unreadable: {exc}", 3)
-        if content != "forge-scratch-v1":
-            die("REFUSED: scratch volume marker content mismatch", 3)
-        print(f"VERIFY: scratch volume {mount} mounted with forge-scratch-v1 marker")
+        existing_mark = self.read_existing_volume_id()
+        if existing_mark:
+            if marker.is_symlink() or not marker.is_file():
+                die(f"REFUSED: scratch volume marker {mount}/.forge-volume is missing; this is not the configured drive", 3)
+            try:
+                content = marker.read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                die(f"REFUSED: scratch volume marker unreadable: {exc}", 3)
+            if content != existing_mark:
+                die(f"REFUSED: scratch volume mark does not match the saved random mark; refusing another drive at {mount}", 3)
+            self.volume_id = existing_mark
+            self.volume_marker_plan = {"action": "keep"}
+            print(f"VERIFY: scratch volume {mount} mounted with the saved random mark")
+            return
+        import secrets
+        self.volume_id = secrets.token_hex(16)
+        if marker.is_symlink() or (marker.exists() and not marker.is_file()):
+            die(f"REFUSED: scratch volume marker {mount}/.forge-volume is not a regular file", 3)
+        if marker.exists():
+            try:
+                content = marker.read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                die(f"REFUSED: scratch volume marker unreadable: {exc}", 3)
+            if content == LEGACY_SCRATCH_MARK:
+                self.volume_marker_plan = {"action": "replace"}
+                print(f"VERIFY: scratch volume {mount} mounted; legacy marker will be replaced with a random mark")
+            elif len(content) >= 16 and all(ch in "0123456789abcdefABCDEF" for ch in content):
+                self.volume_id = content
+                self.volume_marker_plan = {"action": "keep"}
+                print(f"VERIFY: scratch volume {mount} mounted with an existing random mark")
+            else:
+                die(f"REFUSED: scratch volume marker {mount}/.forge-volume has unexpected content", 3)
+        else:
+            self.volume_marker_plan = {"action": "create"}
+            print(f"VERIFY: scratch volume {mount} mounted; a random mark will be written to the drive and settings")
 
     def render_template(self, text: str) -> bytes:
         forge_domain = urlparse(self.forge_origin).hostname or "YOUR_FORGE_HOST"
@@ -443,6 +531,7 @@ class Setup:
             "@OPERATOR@": self.operator,
             "@OPERATOR_HOME@": str(self.operator_home),
             "@BACKUP_REPO@": self.backup_repo,
+            "@VOLUME_ID@": self.volume_id or "YOUR_VOLUME_ID",
             "@FORGE_ORIGIN@": self.forge_origin,
             "@FORGE_DOMAIN@": forge_domain,
             "@WOODPECKER_ORIGIN@": self.woodpecker_origin,
@@ -781,6 +870,8 @@ class Setup:
         # Every refusal happens before the first mutation; the drive check comes first.
         if self.role == "server":
             self.assert_volume_mounted()
+        elif not self.volume_id:
+            self.volume_id = "not-used-by-agent"
         self.check_operator_home()
         source_dir = Path(__file__).resolve().parent
         scripts = [p for p in sorted(source_dir.glob("forge-*")) if p.is_file()]
@@ -852,6 +943,7 @@ class Setup:
         dirs = self.managed_dirs()
         for abs_path, mode, owner, group in dirs:
             self.ensure_dir(abs_path, mode, owner, group)
+        self.ensure_volume_marker()
         self.install_scripts()
         self.install_manifest()
         self.install_templates()
@@ -881,6 +973,25 @@ class Setup:
             subprocess.run(["nft", "delete", "table", "inet", "forge_agent"], check=False, capture_output=True)
             for port in ("8220", "8221", "8222"):
                 subprocess.run(["tailscale", "serve", "--https=" + port, "off"], check=False, capture_output=True)
+        marker_meta = self.state.get("volume_marker")
+        if marker_meta:
+            import hashlib
+            marker = self.path(marker_meta["path"])
+            if marker.is_file():
+                on_disk = hashlib.sha256(marker.read_bytes()).hexdigest()
+                if on_disk == marker_meta.get("installed_sha256"):
+                    if marker_meta.get("existed"):
+                        old = base64.b64decode(marker_meta.get("old_b64", ""))
+                        self.log("restore scratch volume marker", marker_meta["path"])
+                        if self.apply:
+                            marker.write_bytes(old)
+                            os.chmod(marker, marker_meta.get("old_mode", 0o644))
+                    else:
+                        self.log("remove scratch volume marker", marker_meta["path"])
+                        if self.apply:
+                            marker.unlink()
+                else:
+                    print(f"KEEP: scratch volume marker {marker_meta['path']} was changed; left in place")
         # Remove our side-by-side copies, then restore or remove managed files.
         for side_abs, side_meta in sorted(self.state.get("sidecars", {}).items(), key=lambda kv: -len(kv[0])):
             path = self.path(side_abs)
@@ -1204,7 +1315,7 @@ if __name__ == "__main__":
 
 * Scratch volume, databases, secrets, alerts and status
 
-The scratch volume is a mounted image file on the external USB drive at =/srv/scratch=. Starting any server role first proves that path is a real mount point in the mount table and that the volume marker file is present and correct; the check is read-only and never creates the directory below an absent mount, so an empty mountpoint can never receive a write. The supervisor repeats the same check while services run, stops the service when the mount disappears, publishes a =helmcortex.notification.v1= event into the fleet alert spool and checks both SQLite databases before starting again after the volume returns. Status is red whenever no successful encrypted backup receipt exists in the last three days.
+The scratch volume is a mounted image file on the external USB drive at =/srv/scratch=. Root setup writes a random mark to =/srv/scratch/.forge-volume= and keeps the same mark in =/etc/forge/volume.env= and =/etc/forge/forge.env=; starting any server role first proves that path is a real mount point in the mount table and that the drive carries that exact random mark, refusing another drive at the same place or an absent mount. The check is read-only and never creates the directory below an absent mount, so an empty mountpoint can never receive a write. The supervisor repeats the same check while services run, stops the service when the mount disappears, publishes a =helmcortex.notification.v1= event into the fleet alert spool and requires both databases to exist, be non-empty with tables and pass SQLite integrity_check before starting again after setup or after the volume returns. Status is red whenever no successful encrypted backup receipt exists in the last three days.
 
 ** Common settings templates
 
@@ -1240,19 +1351,20 @@ FORGE_AGENT_DISK_BYTES=1073741824
 FORGE_AGENT_JOB_TIMEOUT=30m
 FORGE_SCRATCH_MOUNT=/srv/scratch
 FORGE_SCRATCH_MARKER=/srv/scratch/.forge-volume
+FORGE_VOLUME_ID=@VOLUME_ID@
 #+END_SRC
 
 #+BEGIN_SRC text :tangle all/.local/share/dotcortex/forge/templates/volume.env :tangle-mode (identity #o644)
 # Scratch volume identity; rendered by forge-root-setup.
 FORGE_VOLUME_MOUNT=/srv/scratch
 FORGE_VOLUME_MARKER=/srv/scratch/.forge-volume
-FORGE_VOLUME_MARKER_CONTENT=forge-scratch-v1
+FORGE_VOLUME_ID=@VOLUME_ID@
+FORGE_VOLUME_MARKER_CONTENT=@VOLUME_ID@
 #+END_SRC
 
 ** Volume check
 
 #+BEGIN_SRC python :tangle all/.local/bin/forge-volume-check :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
-#!/usr/bin/env python3
 """Read-only mount and marker check for the scratch image volume."""
 from __future__ import annotations
 
@@ -1280,7 +1392,7 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Refuse to proceed unless the scratch mount and marker are present.")
     parser.add_argument("--mount", default=os.environ.get("FORGE_VOLUME_MOUNT", "/srv/scratch"))
     parser.add_argument("--marker", default=None)
-    parser.add_argument("--expect", default=os.environ.get("FORGE_VOLUME_MARKER_CONTENT", "forge-scratch-v1"))
+    parser.add_argument("--expect", default=os.environ.get("FORGE_VOLUME_ID") or os.environ.get("FORGE_VOLUME_MARKER_CONTENT", "forge-scratch-v1"))
     parser.add_argument("--mountinfo", default=os.environ.get("FORGE_MOUNTINFO_FILE", "/proc/self/mountinfo"))
     args = parser.parse_args(argv[1:])
     mount = args.mount.rstrip("/") or "/"
@@ -1319,7 +1431,6 @@ if __name__ == "__main__":
 ** Database integrity check
 
 #+BEGIN_SRC python :tangle all/.local/bin/forge-db-check :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
-#!/usr/bin/env python3
 """Check SQLite databases with PRAGMA integrity_check before service start or restore."""
 from __future__ import annotations
 
@@ -1329,24 +1440,31 @@ import sqlite3
 import sys
 
 
-def check_one(path: Path, allow_missing: bool) -> bool:
+def check_one(path: Path, require_existing: bool) -> bool:
     if not path.exists():
-        if allow_missing:
+        if not require_existing:
             print(f"forge-db-check: {path} not created yet (allowed before first start)")
             return True
         print(f"forge-db-check: REFUSED: missing database {path}", file=sys.stderr)
+        return False
+    if require_existing and path.is_file() and path.stat().st_size == 0:
+        print(f"forge-db-check: REFUSED: empty database {path}", file=sys.stderr)
         return False
     try:
         conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
         try:
             rows = conn.execute("PRAGMA integrity_check").fetchall()
+            tables = conn.execute("SELECT count(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
         finally:
             conn.close()
     except sqlite3.Error as exc:
         print(f"forge-db-check: REFUSED: {path}: {exc}", file=sys.stderr)
         return False
-    if rows != [("ok",)] and rows != [("ok",)]:
+    if rows != [("ok",)]:
         print(f"forge-db-check: REFUSED: {path}: integrity_check returned {rows!r}", file=sys.stderr)
+        return False
+    if require_existing and tables == 0:
+        print(f"forge-db-check: REFUSED: empty database {path} has no tables", file=sys.stderr)
         return False
     print(f"forge-db-check: ok {path}")
     return True
@@ -1361,7 +1479,7 @@ def main(argv: list[str]) -> int:
         parser.error("at least one --db PATH is required")
     ok = True
     for item in args.db:
-        ok = check_one(Path(item), not args.require_existing) and ok
+        ok = check_one(Path(item), args.require_existing) and ok
     return 0 if ok else 5
 
 
@@ -1571,7 +1689,6 @@ if __name__ == "__main__":
 ** Read-only status
 
 #+BEGIN_SRC python :tangle all/.local/bin/forge-status :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
-#!/usr/bin/env python3
 """Read-only status for Forgejo/Woodpecker services, scratch mount and backup freshness."""
 from __future__ import annotations
 
@@ -1635,6 +1752,7 @@ def main() -> int:
         vol_env = os.environ.copy()
         vol_env.setdefault("FORGE_VOLUME_MOUNT", value("FORGE_SCRATCH_MOUNT", "/srv/scratch"))
         vol_env.setdefault("FORGE_VOLUME_MARKER", value("FORGE_SCRATCH_MARKER", "/srv/scratch/.forge-volume"))
+        vol_env.setdefault("FORGE_VOLUME_ID", value("FORGE_VOLUME_ID", value("FORGE_VOLUME_MARKER_CONTENT", "forge-scratch-v1")))
         vol = subprocess.run([sys.executable, str(sibling)], env=vol_env, text=True, capture_output=True, check=False)
         emit("volume", vol.returncode == 0, vol.stderr.strip().splitlines()[-1] if vol.returncode != 0 and vol.stderr.strip() else (vol.stdout.strip() or "key"))
     else:
@@ -1974,8 +2092,9 @@ class Supervisor:
         marker = self.value("FORGE_SCRATCH_MARKER", mount + "/.forge-volume")
         env = os.environ.copy()
         env["FORGE_MOUNTINFO_FILE"] = self.value("FORGE_MOUNTINFO_FILE", "/proc/self/mountinfo")
+        expect = self.value("FORGE_VOLUME_ID", self.value("FORGE_VOLUME_MARKER_CONTENT", "forge-scratch-v1"))
         result = subprocess.run(
-            [sys.executable, str(SIBLING / "forge-volume-check"), "--mount", mount, "--marker", marker],
+            [sys.executable, str(SIBLING / "forge-volume-check"), "--mount", mount, "--marker", marker, "--expect", expect],
             env=env, text=True, capture_output=True, check=False,
         )
         if result.returncode != 0:
@@ -1992,7 +2111,12 @@ class Supervisor:
             sys.executable, str(SIBLING / "forge-db-check"),
             "--db", forgejo_db, "--db", woodpecker_db,
         ]
-        if self.value("FORGE_DB_REQUIRE_EXISTING", "0") == "1":
+        require_existing = (
+            self.value("FORGE_DB_REQUIRE_EXISTING", "0") == "1"
+            or bool(self.state.get("started_before"))
+            or bool(self.state.get("needs_db_check"))
+        )
+        if require_existing:
             cmd.append("--require-existing")
         result = subprocess.run(cmd, text=True, capture_output=True, check=False)
         if result.returncode != 0:
@@ -2218,7 +2342,7 @@ class Supervisor:
                     self.alert(
                         "db_corrupt", "critical",
                         f"{self.role} database check failed",
-                        "SQLite integrity_check refused the database after the scratch volume returned; service not started.",
+                        "A database was missing, empty or failed SQLite integrity_check after setup; service not started on empty state.",
                         {"role": self.role, "host": self.value("FORGE_HOST", "unknown")},
                     )
                     self.state["db_alerted"] = True
@@ -2233,6 +2357,7 @@ class Supervisor:
             if not self.launch():
                 self.save_state()
                 return 6
+            self.state["started_before"] = True
         self.save_state()
         return 0
 

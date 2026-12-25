@@ -481,6 +481,15 @@ class VolumeAndStorageTests(unittest.TestCase):
             self.assertIn("not a mounted filesystem", unmounted.stderr)
             self.assertFalse(missing_scratch.exists())
 
+            # Another drive at the same mountpoint with a different random mark is refused.
+            mountinfo.write_text(f"1 0 8:1 / {scratch} rw - ext4 /dev/loop0 rw\n", encoding="utf-8")
+            marker.write_text("a" * 32 + "\n", encoding="utf-8")
+            good_mark = run([str(script("forge-volume-check")), "--mount", str(scratch), "--expect", "a" * 32], env=env)
+            self.assertEqual(good_mark.returncode, 0, good_mark.stderr)
+            other_drive = run([str(script("forge-volume-check")), "--mount", str(scratch), "--expect", "b" * 32], env=env)
+            self.assertEqual(other_drive.returncode, 4)
+            self.assertIn("marker", other_drive.stderr)
+
     def test_refuses_server_apply_when_scratch_unmounted_before_any_mutation(self):
         with tmpdir() as td:
             base = Path(td)
@@ -563,6 +572,31 @@ class VolumeAndStorageTests(unittest.TestCase):
             self.assertIn("not mounted", result.stderr)
             self.assertFalse((root / "srv/scratch/forge").exists())
 
+    def test_root_setup_writes_a_random_volume_mark_to_drive_and_settings_and_refuses_another_drive(self):
+        with tmpdir() as td:
+            base = Path(td)
+            root, home = RootSetupTests.make_root(RootSetupTests(), base)
+            args = RootSetupTests.base_args(RootSetupTests(), root, home, "kikin-kushi")
+            applied = run(args + ["--apply"])
+            self.assertEqual(applied.returncode, 0, applied.stderr + applied.stdout)
+            marker = root / "srv/scratch/.forge-volume"
+            mark = marker.read_text(encoding="utf-8").strip()
+            self.assertEqual(len(mark), 32)
+            self.assertNotEqual(mark, "forge-scratch-v1")
+            self.assertTrue(all(ch in "0123456789abcdef" for ch in mark))
+            for rel in ("etc/forge/volume.env", "etc/forge/forge.env"):
+                text = (root / rel).read_text(encoding="utf-8")
+                self.assertIn("FORGE_VOLUME_ID=" + mark, text)
+            again = run(args + ["--apply"])
+            self.assertEqual(again.returncode, 0, again.stderr + again.stdout)
+            self.assertEqual(marker.read_text(encoding="utf-8").strip(), mark)
+            # Put a different drive's mark at the same mountpoint: refuse before any change.
+            marker.write_text("c" * 32 + "\n", encoding="utf-8")
+            wrong = run(args + ["--apply"])
+            self.assertEqual(wrong.returncode, 3, wrong.stdout + wrong.stderr)
+            self.assertIn("random mark", wrong.stderr)
+            self.assertEqual(marker.read_text(encoding="utf-8").strip(), "c" * 32)
+
     def test_root_setup_installs_mounted_volume_and_renders_common_env(self):
         with tmpdir() as td:
             base = Path(td)
@@ -597,6 +631,17 @@ class VolumeAndStorageTests(unittest.TestCase):
             self.assertIn("REFUSED", bad.stderr)
             missing = run([str(script("forge-db-check")), "--db", str(base / "missing.db"), "--require-existing"])
             self.assertEqual(missing.returncode, 5)
+            zero = base / "zero.db"
+            zero.write_bytes(b"")
+            empty_zero = run([str(script("forge-db-check")), "--db", str(zero), "--require-existing"])
+            self.assertEqual(empty_zero.returncode, 5)
+            self.assertIn("empty database", empty_zero.stderr)
+            no_tables = base / "notables.db"
+            conn = sqlite3.connect(no_tables)
+            conn.close()
+            empty_tables = run([str(script("forge-db-check")), "--db", str(no_tables), "--require-existing"])
+            self.assertEqual(empty_tables.returncode, 5)
+            self.assertIn("empty database", empty_tables.stderr)
 
 
 class SecretsAndAlertTests(unittest.TestCase):
@@ -836,10 +881,11 @@ class SupervisionTests(unittest.TestCase):
         db_dir = base / "db"
         db_dir.mkdir()
         good_db = db_dir / "forgejo.db"
-        conn = sqlite3.connect(good_db)
-        conn.execute("CREATE TABLE t (id INTEGER)")
-        conn.commit()
-        conn.close()
+        for db_file in (good_db, db_dir / "woodpecker.db"):
+            conn = sqlite3.connect(db_file)
+            conn.execute("CREATE TABLE t (id INTEGER)")
+            conn.commit()
+            conn.close()
         env = {
             "FORGE_ROLE": "server",
             "FORGE_HOST": "kikin-kushi",
@@ -932,6 +978,41 @@ class SupervisionTests(unittest.TestCase):
                 if sleeper.poll() is None:
                     sleeper.kill()
                     sleeper.wait()
+
+    def test_server_refuses_missing_or_empty_database_after_it_was_set_up(self):
+        with tmpdir() as td:
+            base = Path(td)
+            env, _scratch, _mountinfo, db_dir = self.make_supervisor_fixture(base)
+            child = base / "fake-service"
+            marker = base / "child-started"
+            child.write_text("#!/bin/sh\necho started > '" + str(marker) + "'\nexec sleep 30\n")
+            child.chmod(0o755)
+            env.update({"FORGE_SERVICE_BINARY": str(child), "FORGE_AGENT_NO_SANDBOX": "1"})
+            run_dir = base / "run"
+            first = run([str(script("forge-supervise")), "--role", "forgejo", "--once"], env=env)
+            self.assertEqual(first.returncode, 0, first.stderr + first.stdout)
+            pid = int((run_dir / "forgejo.pid").read_text(encoding="utf-8"))
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                pass
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and pid_alive_pid(pid):
+                time.sleep(0.05)
+            state = json.loads((run_dir / "forgejo.state.json").read_text(encoding="utf-8"))
+            self.assertTrue(state.get("started_before"))
+            (run_dir / "forgejo.pid").unlink(missing_ok=True)
+            marker.unlink(missing_ok=True)
+            (db_dir / "woodpecker.db").unlink()
+            missing = run([str(script("forge-supervise")), "--role", "forgejo", "--once"], env=env)
+            self.assertEqual(missing.returncode, 5, missing.stderr + missing.stdout)
+            self.assertFalse(marker.exists(), "service must not start after its database disappeared")
+            self.assertFalse((run_dir / "forgejo.pid").exists())
+            zero = db_dir / "woodpecker.db"
+            zero.write_bytes(b"")
+            empty = run([str(script("forge-supervise")), "--role", "forgejo", "--once"], env=env)
+            self.assertEqual(empty.returncode, 5, empty.stderr + empty.stdout)
+            self.assertFalse(marker.exists(), "service must not start on an empty database")
 
     def test_agent_does_not_start_without_egress_rules_and_loads_them_first(self):
         with tmpdir() as td:
