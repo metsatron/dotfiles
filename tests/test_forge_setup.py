@@ -1110,6 +1110,27 @@ class StatusTests(unittest.TestCase):
                 self.assertIn("forgejo-db: UNCHECKED", partial.stdout)
                 self.assertIn("permission denied", partial.stdout)
                 self.assertEqual(partial.returncode, 0, partial.stdout + partial.stderr)
+                os.chmod(base / "data/forgejo.db", 0o600)
+
+    def test_status_without_root_handles_unstatable_database_directory_as_unchecked(self):
+        if os.geteuid() == 0:
+            self.skipTest("root can stat this fixture")
+        with tmpdir() as td:
+            base = Path(td)
+            env = self.fixture(base, {"status": "ok", "finished_at": "2026-12-25T12:00:00Z"})
+            data_dir = base / "data"
+            os.chmod(data_dir, 0o000)
+            try:
+                result = run([str(script("forge-status"))], env=env)
+            finally:
+                os.chmod(data_dir, 0o755)
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertNotIn("Traceback", output)
+            self.assertIn("forgejo-db: UNCHECKED", result.stdout)
+            self.assertIn("woodpecker-db: UNCHECKED", result.stdout)
+            self.assertIn("permission denied", result.stdout)
+            self.assertIn("overall=GREEN", result.stdout)
 
 
 class NetworkSurfaceTests(unittest.TestCase):
