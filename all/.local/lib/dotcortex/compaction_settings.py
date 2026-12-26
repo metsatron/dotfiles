@@ -343,9 +343,10 @@ def schedule_size_compaction(owner):
             return False
     last_input = getattr(owner, "last_local_input", None)
     last_stop = getattr(owner, "last_normal_stop", None)
+    typing_window = 5.0 if context_full else 60.0
     if (isinstance(last_input, (int, float)) and not isinstance(last_input, bool)
             and (last_stop is None or last_input > last_stop)
-            and time.time() - float(last_input) < 60.0):
+            and time.time() - float(last_input) < typing_window):
         return False
     # "idle is idle" (2026-12-11): the screen reader never gates arming.  A
     # draft, a Tip line, a banner or an unrecognised screen is not a refusal;
@@ -798,7 +799,8 @@ def schedule_offline_retry(owner, delays) -> bool:
     pid = getattr(owner, "pid", None)
     if not (
         getattr(owner, "enabled", False)
-        and getattr(owner, "dirty", False)
+        and (getattr(owner, "dirty", False)
+             or getattr(owner, "context_full_pending", False))
         and getattr(owner, "status", "") in {"idle", "active"}
         and not getattr(owner, "compacting", False)
         and pid
