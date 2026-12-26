@@ -3059,6 +3059,7 @@ class Round11QueuedItemsTests(AlarmLeakGuard):
         self.assertIn("native_compaction_fallback", state)
         self.assertIn("native_compaction_fallback_seats", state)
         self.assertIsInstance(state["native_compaction_fallback_seats"], list)
+        self.assertEqual(state["offline_size_trigger_fraction"], 0.85)
 
     def test_native_fallback_launch_guard_line_and_byte_exact_argv(self):
         warm = self.warm
@@ -3144,6 +3145,26 @@ class CapacityTriggerTests(AlarmLeakGuard):
                 self.assertEqual(self.mod.size_due(owner),expected)
         for capacity in [None,True,False,0,-1,200000.5,"200000"]:
             self.assertEqual(self.mod.size_trigger_tokens(capacity),0)
+
+    def test_single_named_figure_drives_trigger_fraction_and_armed_message(self):
+        self.assertEqual(self.mod.OFFLINE_SIZE_TRIGGER_PERCENT, 85)
+        self.assertEqual(self.mod.size_trigger_fraction(), 0.85)
+        for capacity, threshold in ((200_000, 170_000), (1_000_000, 850_000),
+                                    (200_001, 170_001)):
+            self.assertEqual(self.mod.size_trigger_tokens(capacity), threshold)
+        events = []
+        owner = self.owner()
+        owner.current_context_window_tokens = 200_000
+        owner.current_tokens = 170_000
+        owner.timer_deadline = None
+        owner.timer_kind = None
+        owner._guard_log = lambda event, **fields: events.append((event, fields))
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+        armed = [fields for event, fields in events if event == "offline-compact:size-armed"]
+        self.assertEqual(len(armed), 1)
+        self.assertEqual(armed[0]["fraction"], self.mod.size_trigger_fraction())
+        self.assertEqual(armed[0]["fraction"], 0.85)
+        self.assertEqual(armed[0]["trigger_tokens"], 170_000)
 
     def test_pressure_shortens_ttl_and_late_capacity_can_arm(self):
         owner=self.owner();owner.current_context_window_tokens=None
