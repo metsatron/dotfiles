@@ -121,4 +121,17 @@ class RestartIdle(unittest.TestCase):
   self.assertIn('future-turn-record',o.transcript_gate_tolerated_types)
   self.clock+=10;o._record_transcript_observation('unknown',gate_blocked=True,record_type='future-turn-record')
   self.assertFalse(o.transcript_gate_active())
+ def test_open_tool_call_mid_turn_keeps_wake_and_compaction_busy(self):
+  o=self.bind_and_ready();start=self.source.stat().st_size
+  o._handle_event({'kind':'event','channel':o.channel,'event':'user-prompt-submit','session_id':SID})
+  with self.source.open('a',encoding='utf-8') as stream:
+   stream.write(json.dumps({'type':'assistant','uuid':'a-long','parentUuid':'a1','sessionId':SID,'timestamp':'1970-01-01T00:15:55Z','message':{'role':'assistant','id':'msg-long','content':[{'type':'tool_use','id':'toolu_long','name':'Bash','input':{}}]}})+'\n')
+   stream.write(json.dumps({'type':'call-started','sessionId':SID,'name':'Bash','input':{},'toolUseId':'toolu_long','lastRowUuid':'a-long','promptUuid':'u1','timestamp':'1970-01-01T00:15:56Z'})+'\n')
+  o.transcript_offset=start;o.transcript_inode=self.source.stat().st_ino;o._tail_transcript()
+  self.assertTrue(self.w.transcript_has_open_tool_use(self.source))
+  self.assertTrue(o.turn_open);self.assertEqual(o.status,'active')
+  self.assertEqual(self.mail.admission_refusal_reason(o),'status-active')
+  self.assertEqual(self.w.compaction_busy(o),'turn-open')
+  o.status='idle';o.turn_open=False
+  self.assertEqual(self.w.compaction_busy(o),'tool-use-open')
 if __name__=='__main__':unittest.main(verbosity=2)

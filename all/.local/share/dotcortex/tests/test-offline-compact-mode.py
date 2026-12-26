@@ -2393,7 +2393,6 @@ class OfflineCompactModeTests(AlarmLeakGuard):
         )
         self.assertEqual(obj.current_tokens, report["total_reload_tokens"])
 
-
 class FailureRetryIdleGateTests(AlarmLeakGuard):
     """Round 9 (R-0069, Telegram 11257): a failure retry never runs while the
     seat has been busy.
@@ -4459,6 +4458,11 @@ class Round12BusyReadingsAndTimingTests(AlarmLeakGuard):
                 "type": "assistant", "uuid": "open-tool", "sessionId": "s",
                 "message": {"role": "assistant", "content": [
                     {"type": "tool_use", "id": "toolu_slow", "name": "Bash", "input": {}}]},
+            }) + "\n")
+            handle.write(json.dumps({
+                "type": "call-started", "sessionId": SESSION, "name": "Bash",
+                "input": {}, "toolUseId": "toolu_slow", "lastRowUuid": "open-tool",
+                "promptUuid": "prompt", "timestamp": "2026-12-26T11:00:00.000Z",
             }) + "\n")
         self.warm.Supervisor._busy_backstop(obj)
         self.assertEqual(obj.status, "active")

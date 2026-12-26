@@ -58,6 +58,10 @@ def fake_cli():
  def box(text=''):os.write(1,('\x1b[2J\x1b[H❯ '+text+'\r\n────────\x1b[1A\r\x1b[2C').encode())
  box();time.sleep(.1);event('session-start')
  if mode!='resume':event('stop')
+ if mode=='open-tool':
+  with source.open('a',encoding='utf-8') as stream:
+   stream.write(json.dumps({'type':'assistant','uuid':'a-long','parentUuid':'a1','sessionId':SID,'timestamp':'1970-01-01T00:15:55Z','message':{'role':'assistant','id':'msg-long','content':[{'type':'tool_use','id':'toolu_long','name':'Bash','input':{}}]}})+'\n')
+   stream.write(json.dumps({'type':'call-started','sessionId':SID,'name':'Bash','input':{},'toolUseId':'toolu_long','lastRowUuid':'a-long','promptUuid':'u1','timestamp':'1970-01-01T00:15:56Z'})+'\n')
  box();buf=b'';dialog=False
  for sig in (signal.SIGHUP,signal.SIGTERM):
   signal.signal(sig,lambda number,frame:(root/'termination-signal').write_text(str(number)))
@@ -161,6 +165,9 @@ class AdministrativeRestart(unittest.TestCase):
    prepared=owner.prepare();self.assertTrue(prepared['ok']);source=owner.root/'projects/sample'/(SID+'.jsonl')
    with source.open('a') as f:f.write(json.dumps({'type':'system','subtype':'turn_duration'})+'\n')
    self.assertFalse(owner.exit(prepared['token'])['ok']);self.assertIsNone(owner.process.poll());self.assertFalse((owner.root/'native-input.bin').exists())
+ def test_open_tool_call_is_not_restarted(self):
+  with FakeOwner(mode='open-tool') as owner:
+   reply=owner.prepare();self.assertFalse(reply['ok'],reply);self.assertEqual(reply.get('error'),'source-not-quiet')
  def test_pinned_native_dialog_uses_stop_tasks_only(self):
   with FakeOwner(mode='dialog-good') as owner:
    prepared=owner.prepare();self.assertTrue(prepared['ok']);reply=owner.exit(prepared['token']);self.assertTrue(reply['ok'],reply);owner.process.wait(timeout=5);self.assertEqual((owner.root/'native-input.bin').read_bytes(),b'/exit\r1\r');self.assertFalse((owner.root/'termination-signal').exists())
