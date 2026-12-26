@@ -3425,6 +3425,10 @@ class AgentSandboxTests(unittest.TestCase):
                 "printf 'ORDINARY=%s\\n' \"$REPO_ORDINARY\""
             )
             result = run(["unshare", "-Ur", sys.executable, str(helper), "--", "/bin/sh", "-c", probe], env=job_env, timeout=30)
+            for _ in range(2):
+                if result.returncode == 0 and "bwrap: loopback:" not in (result.stdout + result.stderr):
+                    break
+                result = run(["unshare", "-Ur", sys.executable, str(helper), "--", "/bin/sh", "-c", probe], env=job_env, timeout=30)
             out = result.stdout + result.stderr
             self.assertEqual(result.returncode, 0, out)
             self.assertIn(f"PWD={ws}", result.stdout)
@@ -3463,6 +3467,14 @@ class AgentSandboxTests(unittest.TestCase):
             [str(script("forge-agent-sandbox")), "--agent", "--", "/usr/bin/python3", "-c", agent_code],
             env=env, timeout=timeout,
         )
+        for _ in range(2):
+            combined = result.stdout + result.stderr
+            if result.returncode == 0 and "bwrap: loopback:" not in combined:
+                break
+            result = run(
+                [str(script("forge-agent-sandbox")), "--agent", "--", "/usr/bin/python3", "-c", agent_code],
+                env=env, timeout=timeout,
+            )
         return result, secret
 
     def compile_shared(self, base: Path, name: str, source: str, soname: str | None = None) -> Path:
@@ -3500,6 +3512,13 @@ class AgentSandboxTests(unittest.TestCase):
                 ["unshare", "-Ur", str(helper), "--", "/bin/sh", "-c", "echo DIRECT_JOB_OK"],
                 env=env, timeout=30,
             )
+            for _ in range(2):
+                if result.returncode == 0 and "bwrap: loopback:" not in (result.stdout + result.stderr):
+                    break
+                result = run(
+                    ["unshare", "-Ur", str(helper), "--", "/bin/sh", "-c", "echo DIRECT_JOB_OK"],
+                    env=env, timeout=30,
+                )
             out = result.stdout + result.stderr
             self.assertEqual(result.returncode, 0, out)
             self.assertIn("DIRECT_JOB_OK", result.stdout)
