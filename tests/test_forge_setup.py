@@ -1185,78 +1185,115 @@ class RootSetupTests(unittest.TestCase):
 
 
     def test_killing_apply_after_every_step_then_rerunning_finishes_for_server_and_agent(self):
-        with tmpdir() as td:
-            base = Path(td)
-            child_template = (
-                "import importlib.machinery, importlib.util, os, sys\n"
-                "from pathlib import Path\n"
-                "script, root_s, role, host, target = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])\n"
-                "loader = importlib.machinery.SourceFileLoader('m', script)\n"
-                "spec = importlib.util.spec_from_loader('m', loader)\n"
-                "mod = importlib.util.module_from_spec(spec); loader.exec_module(mod)\n"
-                "names = ['cleanup_stale_temp_files', 'ensure_user', 'ensure_dir', 'ensure_volume_marker', 'ensure_file', 'ensure_backup_key', 'ensure_agent_net', 'ensure_start_gate', 'ensure_cron', 'ensure_cgroup', 'print_backup_target_line']\n"
-                "originals = {name: getattr(mod.Setup, name) for name in names}\n"
-                "counter = {'n': 0}\n"
-                "def wrap(name, orig):\n"
-                "    def wrapper(self, *args, **kwargs):\n"
-                "        result = orig(self, *args, **kwargs)\n"
-                "        counter['n'] += 1\n"
-                "        if target > 0 and counter['n'] == target:\n"
-                "            os._exit(23)\n"
-                "        return result\n"
-                "    return wrapper\n"
-                "for name in names:\n"
-                "    setattr(mod.Setup, name, wrap(name, originals[name]))\n"
-                "s = mod.Setup(Path(root_s), role, host, True, 'operator', True, 'https://forge.test', 'https://ci.test', 'forge.test', None, 'admin-test', '203.0.113.5')\n"
-                "s.apply_all()\n"
-                "counter['n'] += 1\n"
-                "if target > 0 and counter['n'] == target:\n"
-                "    os._exit(23)\n"
-                "print('STEPS=' + str(counter['n']))\n"
-            )
-            for role, host in (("server", "kikin-kushi"), ("agent", "t480s")):
-                seed, _home = self.make_root(base / f"seed-{role}")
-                template = base / f"template-{role}"
-                shutil.copytree(seed, template)
-                probe_root = base / f"probe-{role}"
-                shutil.copytree(template, probe_root)
-                probe = subprocess.run(
-                    [sys.executable, "-c", child_template, str(script("forge-root-setup")), str(probe_root), role, host, "0"],
-                    capture_output=True, text=True, timeout=60,
-                )
-                self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
-                steps = int(probe.stdout.strip().split("STEPS=")[1])
-                self.assertGreater(steps, 10)
-                args = self.base_args(probe_root, [], host)
-                for target in range(1, steps + 1):
-                    iter_root = base / f"kill-{role}-{target}"
-                    shutil.copytree(template, iter_root)
-                    child = subprocess.run(
-                        [sys.executable, "-c", child_template, str(script("forge-root-setup")), str(iter_root), role, host, str(target)],
-                        capture_output=True, text=True, timeout=60,
-                    )
-                    self.assertEqual(child.returncode, 23, f"{role} step {target} was not killed: {child.stdout}{child.stderr}")
-                    iter_args = self.base_args(iter_root, [], host)
-                    resumed = run(iter_args + ["--apply"])
-                    self.assertEqual(resumed.returncode, 0, f"{role} step {target} resume failed: {resumed.stdout}{resumed.stderr}")
-                    settled = run(iter_args + ["--dry-run"])
-                    self.assertEqual(settled.returncode, 0, f"{role} step {target} dry failed: {settled.stdout}{settled.stderr}")
-                    self.assertIn("PLAN: no changes; wanted state matches the recorded last run", settled.stdout, f"{role} step {target}")
-                    leftovers = [p for p in iter_root.rglob("*") if p.name.startswith((".forge-", ".forge-mark-")) and p.name != ".forge-volume"]
-                    self.assertEqual(leftovers, [], f"{role} step {target} left temp files: {leftovers}")
-                    self.assertEqual(list(iter_root.rglob("*.new")), [], f"{role} step {target} left sidecars")
-                    state = json.loads((iter_root / "var/lib/forge-setup/state.json").read_text(encoding="utf-8"))
-                    self.assertEqual(state["ports"]["forgejo"], 8010)
-                    for abs_path, meta in state["files"].items():
-                        digest = meta.get("installed_sha256")
-                        if digest:
-                            self.assertEqual(hashlib.sha256((iter_root / abs_path.lstrip("/")).read_bytes()).hexdigest(), digest, f"{role} step {target} {abs_path}")
-                    if role == "server":
-                        self.assertIn("HTTP_PORT = 8010", (iter_root / "etc/forgejo/app.ini").read_text(encoding="utf-8"))
-                        self.assertTrue((iter_root / "etc/forge/backup/id_ed25519").is_file())
-                    else:
-                        self.assertIn("WOODPECKER_SERVER=forge.test:8222", (iter_root / "etc/woodpecker/agent.env").read_text(encoding="utf-8"))
-                    shutil.rmtree(iter_root)
+        mod = self.load_root_setup_module()
+        names = [
+            "cleanup_stale_temp_files", "ensure_user", "ensure_dir", "ensure_volume_marker",
+            "ensure_file", "ensure_backup_key", "ensure_agent_net", "ensure_start_gate",
+            "ensure_cron", "ensure_cgroup", "print_backup_target_line",
+        ]
+        originals = {name: getattr(mod.Setup, name) for name in names}
+        real_fsync = mod.os.fsync
+        mod.os.fsync = lambda fd: None
+        try:
+            with tmpdir() as td:
+                base = Path(td)
+                for role, host in (("server", "kikin-kushi"), ("agent", "t480s")):
+                    seed, _home = self.make_root(base / f"seed-{role}")
+                    template = base / f"template-{role}"
+                    shutil.copytree(seed, template)
+                    def make_setup(root: Path):
+                        return mod.Setup(root, role, host, True, "operator", True,
+                                         "https://forge.test", "https://ci.test", "forge.test",
+                                         None, "admin-test", "203.0.113.5")
+                    # Count how many wrapped steps a clean apply performs.
+                    probe_root = base / f"probe-{role}"
+                    shutil.copytree(template, probe_root)
+                    steps = {"n": 0}
+                    def counting(name, orig):
+                        def wrapper(self, *args, **kwargs):
+                            result = orig(self, *args, **kwargs)
+                            steps["n"] += 1
+                            return result
+                        return wrapper
+                    for name in names:
+                        setattr(mod.Setup, name, counting(name, originals[name]))
+                    try:
+                        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                            make_setup(probe_root).apply_all()
+                    finally:
+                        for name in names:
+                            setattr(mod.Setup, name, originals[name])
+                    def make_setup_dry(root: Path):
+                        s = mod.Setup(root, role, host, False, "operator", True,
+                                      "https://forge.test", "https://ci.test", "forge.test",
+                                      None, "admin-test", "203.0.113.5")
+                        return s.apply_all()
+                    total = steps["n"] + 1  # plus the final record step
+                    self.assertGreater(total, 10)
+                    for target in range(1, total + 1):
+                        iter_root = base / f"kill-{role}-{target}"
+                        shutil.copytree(template, iter_root)
+                        counter = {"n": 0}
+                        def killing(name, orig):
+                            def wrapper(self, *args, **kwargs):
+                                result = orig(self, *args, **kwargs)
+                                counter["n"] += 1
+                                if counter["n"] == target:
+                                    os._exit(23)
+                                return result
+                            return wrapper
+                        for name in names:
+                            setattr(mod.Setup, name, killing(name, originals[name]))
+                        pid = os.fork()
+                        if pid == 0:
+                            try:
+                                devnull = os.open(os.devnull, os.O_WRONLY)
+                                os.dup2(devnull, 1)
+                                os.dup2(devnull, 2)
+                                make_setup(iter_root).apply_all()
+                                counter["n"] += 1
+                                if counter["n"] == target:
+                                    os._exit(23)
+                                os._exit(0)
+                            except BaseException:
+                                os._exit(1)
+                        _, status = os.waitpid(pid, 0)
+                        for name in names:
+                            setattr(mod.Setup, name, originals[name])
+                        self.assertTrue(os.WIFEXITED(status), f"{role} step {target} did not exit normally")
+                        self.assertEqual(os.WEXITSTATUS(status), 23, f"{role} step {target} was not killed at that step")
+                        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+                            try:
+                                rc = make_setup(iter_root).apply_all()
+                            except SystemExit as exc:
+                                rc = exc.code
+                        self.assertEqual(rc, 0, f"{role} step {target} resume failed: {out.getvalue()}{err.getvalue()}")
+                        with contextlib.redirect_stdout(io.StringIO()) as dry_out, contextlib.redirect_stderr(io.StringIO()) as dry_err:
+                            try:
+                                dry_rc = make_setup_dry(iter_root)
+                            except SystemExit as exc:
+                                dry_rc = exc.code
+                        self.assertEqual(dry_rc, 0, f"{role} step {target} dry failed: {dry_out.getvalue()}{dry_err.getvalue()}")
+                        self.assertIn("PLAN: no changes; wanted state matches the recorded last run", dry_out.getvalue(), f"{role} step {target}")
+                        leftovers = [p for p in iter_root.rglob("*") if p.name.startswith((".forge-", ".forge-mark-")) and p.name != ".forge-volume"]
+                        self.assertEqual(leftovers, [], f"{role} step {target} left temp files: {leftovers}")
+                        self.assertEqual(list(iter_root.rglob("*.new")), [], f"{role} step {target} left sidecars")
+                        state = json.loads((iter_root / "var/lib/forge-setup/state.json").read_text(encoding="utf-8"))
+                        self.assertEqual(state["ports"]["forgejo"], 8010)
+                        for abs_path, meta in state["files"].items():
+                            digest = meta.get("installed_sha256")
+                            if digest:
+                                self.assertEqual(hashlib.sha256((iter_root / abs_path.lstrip("/")).read_bytes()).hexdigest(), digest, f"{role} step {target} {abs_path}")
+                        if role == "server":
+                            self.assertIn("HTTP_PORT = 8010", (iter_root / "etc/forgejo/app.ini").read_text(encoding="utf-8"))
+                            self.assertTrue((iter_root / "etc/forge/backup/id_ed25519").is_file())
+                        else:
+                            self.assertIn("WOODPECKER_SERVER=forge.test:8222", (iter_root / "etc/woodpecker/agent.env").read_text(encoding="utf-8"))
+                        shutil.rmtree(iter_root)
+        finally:
+            mod.os.fsync = real_fsync
+            for name in names:
+                setattr(mod.Setup, name, originals[name])
 
     def test_unknown_or_older_state_record_is_refused_and_nothing_migrated(self):
         cases = [
@@ -4206,6 +4243,32 @@ class DocsTests(unittest.TestCase):
         self.assertNotIn("systemctl", doc)
         self.assertNotIn("root ssh", doc.lower())
         self.assertNotIn("through the local tailnet URL", doc)
+
+    def test_operator_page_describes_the_current_setup_contract_and_is_shorter(self):
+        doc = (ROOT / "docs/forge-setup.md").read_text(encoding="utf-8")
+        for phrase in (
+            "never stops, starts or restarts a service",
+            "forge-ctl stop --role <role>",
+            "forge-ctl start --role <role>",
+            "finished by running the same apply again",
+            "written beside and renamed",
+            "state record is written last",
+            "carrying exactly what setup would write",
+            "unknown or older version is refused",
+            "every listener on a wanted TCP port belongs to somebody else",
+            "published by hand after the service answers",
+            "forge-tailnet-publish --apply",
+            "a front never points to a port that is not the present one",
+            "start time, user and command line",
+            "short bounded wait",
+            "/var/log/forge/<role>.log",
+            "running build on the agent",
+            "running backup on the server",
+            "--force",
+        ):
+            self.assertIn(phrase, doc, phrase)
+        self.assertLess(len(doc.splitlines()), 39)
+        self.assertLess(len(doc.split()), 2743)
 
     def test_operator_page_is_in_the_order_that_works(self):
         doc = (ROOT / "docs/forge-setup.md").read_text(encoding="utf-8")
