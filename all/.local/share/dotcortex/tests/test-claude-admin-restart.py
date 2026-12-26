@@ -122,6 +122,14 @@ class AdministrativeRestart(unittest.TestCase):
    with FakeOwner(root) as owner:
     prepared=owner.prepare();self.assertTrue(prepared['ok'],prepared);self.assertEqual(prepared['main_idle_deadline'],4300.);exited=owner.exit(prepared['token']);self.assertTrue(exited['ok'],exited);owner.process.wait(timeout=5);self.assertEqual((Path(root)/'native-input.bin').read_bytes(),b'/exit\r');self.assertFalse((Path(root)/'termination-signal').exists())
    with FakeOwner(root,mode='resume',clock=2000.) as resumed:self.assertEqual(resumed.state['timer_deadline'],4300.);self.assertEqual(resumed.state['last_normal_stop'],1000.)
+ @unittest.skipUnless(os.environ.get('NURSE_JOY_TEST_SCRIPT'), 'paired Nurse Joy source not supplied')
+ def test_nurse_joy_uses_real_owner_reserved_administrative_exit(self):
+  nurse=load(Path(os.environ['NURSE_JOY_TEST_SCRIPT']),'paired_nurse')
+  with FakeOwner() as owner:
+   def rpc(channel,command,**fields):return request(owner.path,dict(kind='control',channel=channel,command=command,**fields))
+   self.assertTrue(nurse.guarded_bounce_exit(owner.state['channel'],owner.process.pid,SID,rpc))
+   owner.process.wait(timeout=5);self.assertEqual((owner.root/'native-input.bin').read_bytes(),b'/exit\r')
+   self.assertFalse((owner.root/'termination-signal').exists())
  def test_wrong_owner_session_epoch_and_extra_text_never_write(self):
   with FakeOwner() as owner:
    for changes in ({'expected_supervisor_pid':owner.process.pid+1},{'expected_session_id':str(uuid.uuid4())},{'expected_epoch':99},{'text':'arbitrary text'}):
