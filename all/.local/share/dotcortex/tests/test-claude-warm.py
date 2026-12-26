@@ -2219,6 +2219,23 @@ class ClaudeWarmTests(unittest.TestCase):
         self.latch(obj, "second-new-type")
         self.assertTrue(obj.transcript_gate_active())
 
+    def test_each_type_keeps_its_own_first_record_clock_and_expires_independently(self):
+        obj, _, clock = self.gate_fixture()
+        max_seconds = self.module.TRANSCRIPT_GATE_MAX_SECONDS
+        self.latch(obj, "first-type")
+        clock[0] += max_seconds / 2
+        self.latch(obj, "first-type")
+        self.assertEqual(obj.transcript_gate_blocked_at, 1000.0)
+        self.latch(obj, "second-type")
+        self.assertEqual(obj.transcript_gate_blocked_at, 1000.0)
+        clock[0] = 1000.0 + max_seconds
+        self.assertTrue(obj.transcript_gate_active())
+        self.assertIn("first-type", obj.transcript_gate_tolerated_types)
+        self.assertNotIn("second-type", obj.transcript_gate_tolerated_types)
+        clock[0] = 1000.0 + max_seconds / 2 + max_seconds
+        self.assertFalse(obj.transcript_gate_active())
+        self.assertIn("second-type", obj.transcript_gate_tolerated_types)
+
     def test_could_be_a_turn_is_defined_by_message_role_content_or_channel(self):
         module = self.module
         # Cannot be read.

@@ -100,4 +100,25 @@ class RestartIdle(unittest.TestCase):
  def test_missing_engine_refuses_resume(self):self.assertEqual(self.settings.startup_compact(self.owner,None,strategy='index'),'preparation-unavailable')
  def test_unsupported_startup_strategy_does_not_force_another_engine(self):
   self.clock=5000.;self.assertEqual(self.settings.startup_compact(self.owner,self.engine,strategy='page'),'failed');self.engine.index_fold.assert_not_called()
+ def test_gate_clock_survives_turn_compaction_and_new_session_and_stays_tolerated(self):
+  o=self.owner;o.transcript_path=self.source;o.session_id=SID;self.clock=2000.
+  o._handle_event({'kind':'event','channel':o.channel,'event':'session-start','session_id':SID,'transcript_path':str(self.source)})
+  o._record_transcript_observation('unknown',gate_blocked=True,record_type='future-turn-record')
+  self.assertTrue(o.transcript_gate_active());self.assertEqual(o.transcript_gate_blocked_at,2000.)
+  self.clock=2100.;o._record_transcript_observation('unknown',gate_blocked=True,record_type='future-turn-record')
+  self.assertEqual(o.transcript_gate_blocked_at,2000.)
+  self.clock=2200.;o._handle_event({'kind':'event','channel':o.channel,'event':'stop','session_id':SID,'transcript_path':str(self.source),'stop_hook_active':False})
+  self.assertTrue(o.transcript_gate_blocked);self.assertEqual(o.transcript_gate_blocked_at,2000.)
+  self.clock=2300.;o._handle_event({'kind':'event','channel':o.channel,'event':'post-compact','session_id':SID})
+  self.assertTrue(o.transcript_gate_blocked);self.assertEqual(o.transcript_gate_blocked_at,2000.)
+  new_sid=str(uuid.uuid4());new_source=self.project/(new_sid+'.jsonl');new_source.write_text('')
+  self.clock=2400.;o._handle_event({'kind':'event','channel':o.channel,'event':'session-start','session_id':new_sid,'transcript_path':str(new_source)})
+  self.assertTrue(o.transcript_gate_blocked);self.assertEqual(o.transcript_gate_blocked_at,2000.)
+  self.clock=2500.;o._record_transcript_observation('unknown',gate_blocked=True,record_type='future-turn-record')
+  self.assertEqual(o.transcript_gate_blocked_at,2000.)
+  self.clock=2000.+self.w.TRANSCRIPT_GATE_MAX_SECONDS
+  self.assertFalse(o.transcript_gate_active())
+  self.assertIn('future-turn-record',o.transcript_gate_tolerated_types)
+  self.clock+=10;o._record_transcript_observation('unknown',gate_blocked=True,record_type='future-turn-record')
+  self.assertFalse(o.transcript_gate_active())
 if __name__=='__main__':unittest.main(verbosity=2)
