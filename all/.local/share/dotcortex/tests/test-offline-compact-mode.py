@@ -3524,6 +3524,77 @@ class CapacityTriggerTests(AlarmLeakGuard):
         self.assertTrue(self.mod.owner_input_quiet(owner))
 
 
+class ContextFullCompactionTests(AlarmLeakGuard):
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "claude_warm_context_full")
+        cls.mod = cls.warm._compaction_settings_module()
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.directory.name)
+        self.harnesses = []
+
+    def tearDown(self):
+        for harness in self.harnesses:
+            harness.close()
+        self.directory.cleanup()
+
+    def append_prompt_too_long(self, obj, key):
+        user = {"type": "user", "uuid": "u-" + key, "parentUuid": None,
+                "sessionId": SESSION,
+                "message": {"role": "user", "content": "a message that could not be sent"}}
+        error = {"type": "assistant", "uuid": key, "parentUuid": "u-" + key,
+                 "sessionId": SESSION, "isApiErrorMessage": True,
+                 "error": "invalid_request",
+                 "timestamp": "2026-12-26T05:25:00.000Z",
+                 "message": {"model": "<synthetic>", "role": "assistant",
+                             "content": [{"type": "text", "text": "Prompt is too long"}]}}
+        with obj.transcript_path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(user) + "\n" + json.dumps(error) + "\n")
+
+    def test_prompt_too_long_folds_at_next_quiet_moment_once_per_record(self):
+        harness = Harness(self.warm, self.tmp / "h0", mode="deterministic", tokens=100)
+        self.harnesses.append(harness)
+        obj = harness.obj
+        obj.current_context_window_tokens = None
+        obj.cache_idle_seconds = 3300
+        obj.last_normal_stop = None
+        obj.completed_turn_epoch = 0
+        obj.dirty = False
+        obj.turn_open = False
+        obj.status = "idle"
+        self.append_prompt_too_long(obj, "cf-1")
+        self.assertTrue(obj._context_full_pending())
+        self.assertEqual(self.warm.Supervisor._offline_compact_trigger(obj),
+                         (True, "context-full"))
+        # Never during an open turn, even at full context.
+        obj.turn_open = True
+        self.assertFalse(self.mod.schedule_size_compaction(obj))
+        obj.turn_open = False
+        self.assertTrue(self.mod.schedule_size_compaction(obj))
+        self.assertIsNotNone(obj.timer_deadline)
+        attempts = []
+        obj._offline_compact_attempt = lambda manual=False: (
+            attempts.append(1), ("landed", None))[1]
+        generation = obj.timer_generation
+        obj.timer_deadline = None
+        obj.timer_kind = None
+        self.assertTrue(obj.attempt(expected_generation=generation,
+                                    command="/compact", purpose="compact"))
+        self.assertEqual(len(attempts), 1)
+        self.assertFalse(obj._context_full_pending())
+        obj.timer_deadline = None
+        obj.timer_kind = None
+        self.assertFalse(self.mod.schedule_size_compaction(obj))
+        self.assertTrue((Path(obj.state_root) / "context-full").is_dir())
+        self.assertTrue(list((Path(obj.state_root) / "context-full").glob("*.json")))
+        # A new Prompt-too-long record gets its own single fold.
+        self.append_prompt_too_long(obj, "cf-2")
+        self.assertTrue(obj._context_full_pending())
+        self.assertTrue(self.mod.schedule_size_compaction(obj))
+
+
 class Round7IdleNeverSilentlySkippedTests(AlarmLeakGuard):
     """Round 7 (Telegram 11235): a refused idle compaction re-checks until it
     runs; hold-denied and background work never wedge the seat active; a seat
