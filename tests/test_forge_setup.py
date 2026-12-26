@@ -1413,6 +1413,95 @@ class StatusTests(unittest.TestCase):
             self.assertIn("overall=GREEN", result.stdout)
 
 
+class SettingsTests(unittest.TestCase):
+    def replace_env_values(self, path: Path, updates: dict) -> None:
+        lines = []
+        seen = set()
+        for line in path.read_text(encoding="utf-8").splitlines():
+            key = line.split("=", 1)[0] if "=" in line and not line.startswith("#") else ""
+            if key in updates:
+                lines.append(f"{key}={updates[key]}")
+                seen.add(key)
+            else:
+                lines.append(line)
+        for key, value in updates.items():
+            if key not in seen:
+                lines.append(f"{key}={value}")
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def test_memory_limits_from_forge_env_reach_cgroup_and_service_environment(self):
+        with tmpdir() as td:
+            base = Path(td)
+            root, home = RootSetupTests.make_root(RootSetupTests(), base)
+            args = RootSetupTests.base_args(RootSetupTests(), root, home, "kikin-kushi")
+            applied = run(args + ["--apply"])
+            self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
+            env_file = root / "etc/forge/forge.env"
+            configured = {
+                "FORGE_MEMORY_FORGEJO_BYTES": "111111111",
+                "FORGE_MEMORY_WOODPECKER_BYTES": "222222222",
+                "FORGE_MEMORY_AGENT_BYTES": "333333333",
+            }
+            self.replace_env_values(env_file, configured)
+            # The shared reader parses all three limits.
+            sys.path.insert(0, str(ROOT / "all/.local/bin"))
+            import forge_common
+            limits = forge_common.memory_limits(forge_common.load_env(env_file))
+            self.assertEqual(limits, {"forgejo": 111111111, "woodpecker": 222222222, "agent": 333333333})
+            # The setup reads them from the edited file and plans the cgroup limits with those values.
+            dry = run(args)
+            self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+            self.assertIn("cgroup v2 memory limits: forgejo=111111111 woodpecker=222222222 agent=333333333", dry.stdout)
+            # Each service environment carries its configured role limit.
+            for role, expected in (("forgejo", 111111111), ("woodpecker", 222222222), ("agent", 333333333)):
+                state_dir = base / f"state-{role}"
+                state_dir.mkdir()
+                secret_file = base / f"secret-{role}.env"
+                secret_file.write_text("X=1\n", encoding="utf-8")
+                sup_env = {
+                    "FORGE_ENV_FILE": str(env_file),
+                    "FORGE_STATE_DIR": str(state_dir),
+                    "FORGE_START_GATE_DIR": str(base / f"gates-{role}"),
+                    "FORGE_PERSISTENT_STATE_DIR": str(base / f"persist-{role}"),
+                    "FORGE_SECRETS_FILE": str(secret_file),
+                    "FORGE_ROLE_ENV_FILE": str(base / f"missing-role-env-{role}"),
+                }
+                code = (
+                    "import importlib.machinery, importlib.util, json, sys\n"
+                    "loader = importlib.machinery.SourceFileLoader('sv', sys.argv[1])\n"
+                    "spec = importlib.util.spec_from_loader('sv', loader)\n"
+                    "mod = importlib.util.module_from_spec(spec); loader.exec_module(mod)\n"
+                    "env = mod.Supervisor(sys.argv[2]).child_env()\n"
+                    "print(env.get('FORGE_MEMORY_MAX_BYTES'))\n"
+                )
+                result = run([sys.executable, "-c", code, str(script("forge-supervise")), role], env=sup_env)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stdout.strip(), str(expected), role)
+
+    def test_memory_limits_refuse_non_number_and_too_small_before_changes(self):
+        cases = (
+            ("FORGE_MEMORY_AGENT_BYTES", "not-a-number", ("must be an integer",)),
+            ("FORGE_MEMORY_WOODPECKER_BYTES", "1024", ("minimum", "67108864", "64 MiB")),
+        )
+        for key, bad_value, phrases in cases:
+            with tmpdir() as td:
+                base = Path(td)
+                root, home = RootSetupTests.make_root(RootSetupTests(), base)
+                args = RootSetupTests.base_args(RootSetupTests(), root, home, "kikin-kushi")
+                applied = run(args + ["--apply"])
+                self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
+                env_file = root / "etc/forge/forge.env"
+                self.replace_env_values(env_file, {key: bad_value})
+                before = tree_snapshot(root)
+                for extra in (["--dry-run"], ["--apply"]):
+                    refused = run(args + extra)
+                    self.assertEqual(refused.returncode, 3, f"{key}={bad_value}: {refused.stdout}{refused.stderr}")
+                    self.assertIn(key, refused.stderr)
+                    for phrase in phrases:
+                        self.assertIn(phrase, refused.stderr)
+                    self.assertEqual(tree_snapshot(root), before, f"{key}={bad_value} changed files before refusing")
+
+
 class NetworkSurfaceTests(unittest.TestCase):
     def test_chosen_ports_are_free_of_tracked_listeners(self):
         ours = {8010, 8011, 8012, 8220, 8221, 8222}

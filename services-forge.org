@@ -16,7 +16,7 @@ All values that belong to the machine or the operator live in =YOUR_*= placehold
 
 * Root setup, users and undo
 
-One small script is everything root has to do. It is dry-run by default and prints every planned step; =--apply= creates the three locked system users without login, their private directories under =/srv/scratch/forge= and =/etc=, the installed helper scripts under =/usr/local/lib/forge-setup/bin=, the managed =/etc/cron.d/helmcortex-forge= entry, the memory cgroup limits and the tailnet front. Existing users, groups, directories and files of the same name that the setup did not create are refused before any change, including an empty pre-existing data or workspace directory; a managed file that somebody changed after installation is left untouched and the new version is written beside it with a =.new= suffix. It does nothing twice because each action checks the existing state first, and =--undo= reverses only what it created. First-start secrets and data are kept by undo instead of deleted silently: undo names each kept path and writes it with its path, inode and owner into =/var/lib/forge-setup-kept.json= outside the kept folders, and a later apply takes back only a path that matches that record; =--purge-data= deletes only what the setup state records as made by it. The cron entries are installed held behind start gates so nothing starts from cron until the operator has run =forge-ctl start= once by hand. The backup receipt under =/var/lib/forge-setup= belongs to the setup: undo removes it by name and says so, so =--apply= works again after a backup has run. The setup never changes the operator's home, its mode or its owner; if the home's mode would let other users in, the setup stops before any change and prints the one command the operator can run himself. Service users are created with their own primary group and no supplementary groups, so they cannot traverse into the operator's home, keys, mail or vaults.
+One small script is everything root has to do. It is dry-run by default and prints every planned step; =--apply= creates the three locked system users without login, their private directories under =/srv/scratch/forge= and =/etc=, the installed helper scripts under =/usr/local/lib/forge-setup/bin=, the managed =/etc/cron.d/helmcortex-forge= entry, the memory cgroup limits from the three =FORGE_MEMORY_*_BYTES= settings (each an integer of at least 64 MiB, defaulting to 1 GiB, 512 MiB and 1.5 GiB) and the tailnet front. Existing users, groups, directories and files of the same name that the setup did not create are refused before any change, including an empty pre-existing data or workspace directory; a managed file that somebody changed after installation is left untouched and the new version is written beside it with a =.new= suffix. It does nothing twice because each action checks the existing state first, and =--undo= reverses only what it created. First-start secrets and data are kept by undo instead of deleted silently: undo names each kept path and writes it with its path, inode and owner into =/var/lib/forge-setup-kept.json= outside the kept folders, and a later apply takes back only a path that matches that record; =--purge-data= deletes only what the setup state records as made by it. The cron entries are installed held behind start gates so nothing starts from cron until the operator has run =forge-ctl start= once by hand. The backup receipt under =/var/lib/forge-setup= belongs to the setup: undo removes it by name and says so, so =--apply= works again after a backup has run. The setup never changes the operator's home, its mode or its owner; if the home's mode would let other users in, the setup stops before any change and prints the one command the operator can run himself. Service users are created with their own primary group and no supplementary groups, so they cannot traverse into the operator's home, keys, mail or vaults.
 
 #+BEGIN_SRC python :tangle all/.local/bin/forge-root-setup :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
 """Idempotent, dry-run-first root setup and undo for the Forgejo/Woodpecker services."""
@@ -38,6 +38,11 @@ import sys
 import tempfile
 import time
 from urllib.parse import urlparse
+
+SIBLING = Path(__file__).resolve().parent
+if str(SIBLING) not in sys.path:
+    sys.path.insert(0, str(SIBLING))
+from forge_common import load_env, memory_limits, parse_env_text
 
 TAG = "forge-root-setup"
 BACKUP_KEY = "/etc/forge/backup/id_ed25519"
@@ -105,6 +110,7 @@ class Setup:
         self.kept_file = self.path(KEPT_RECORD_PATH)
         self.kept_record = self.load_kept_record()
         self.changed = False
+        self.config: dict[str, str] = {}
         self._rendered_templates: dict[str, bytes] = {}
         self._egress_rules: str | None = None
         self._egress_need_uid = False
@@ -892,8 +898,16 @@ class Setup:
         self.keep(f"operator home {home} has no other-access bits (mode {oct(mode)})")
 
     def ensure_cgroup(self) -> None:
+        try:
+            configured = memory_limits(self.config)
+        except ValueError as exc:
+            die(f"REFUSED: {exc}", 3)
+        limits = {role: str(value) for role, value in configured.items()}
         if not self.real_root:
-            self.keep("cgroup v2 memory limits: forgejo=1073741824 woodpecker=536870912 agent=1610612736")
+            self.keep(
+                f"cgroup v2 memory limits: forgejo={limits['forgejo']} "
+                f"woodpecker={limits['woodpecker']} agent={limits['agent']}"
+            )
             return
         base = Path("/sys/fs/cgroup")
         if not (base / "cgroup.controllers").exists():
@@ -913,7 +927,6 @@ class Setup:
                 except OSError as exc:
                     print(f"{TAG}: warning: could not enable memory controller: {exc}", file=sys.stderr)
         roles = ["forgejo", "woodpecker"] if self.role == "server" else ["agent"]
-        limits = {"forgejo": "1073741824", "woodpecker": "536870912", "agent": "1610612736"}
         for role in roles:
             cg = forge / role
             if not cg.exists():
@@ -1155,6 +1168,18 @@ class Setup:
             "agent-allowlist.txt": ("/etc/forge/agent-allowlist.txt", ("agent",)),
         }
         self._rendered_templates = {}
+        template_path = template_dir / "forge.env"
+        if not template_path.is_file():
+            die(f"missing template {template_path}")
+        defaults = parse_env_text(self.render_template(template_path.read_text(encoding="utf-8")).decode("utf-8"))
+        config_path = self.path("/etc/forge/forge.env")
+        if config_path.is_file() and not config_path.is_symlink():
+            defaults.update(load_env(config_path))
+        self.config = defaults
+        try:
+            memory_limits(self.config)
+        except ValueError as exc:
+            die(f"REFUSED: {exc}", 3)
         for name, (dest, roles) in mapping.items():
             if self.role not in roles:
                 continue
@@ -1763,10 +1788,14 @@ def load_env(path: Path | str | None = None) -> dict[str, str]:
         path = Path(os.environ.get("FORGE_ENV_FILE", DEFAULT_ENV_FILE))
     else:
         path = Path(path)
-    values: dict[str, str] = {}
     if not path.is_file():
-        return values
-    for line in path.read_text(encoding="utf-8").splitlines():
+        return {}
+    return parse_env_text(path.read_text(encoding="utf-8"))
+
+
+def parse_env_text(text: str) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -1786,6 +1815,36 @@ def min_free_bytes(config: dict[str, str] | None = None) -> int:
     if not str(raw).isdigit():
         raise ValueError("FORGE_MIN_FREE_BYTES must be an integer")
     return int(raw)
+
+
+MEMORY_KEYS = {
+    "forgejo": ("FORGE_MEMORY_FORGEJO_BYTES", "1073741824"),
+    "woodpecker": ("FORGE_MEMORY_WOODPECKER_BYTES", "536870912"),
+    "agent": ("FORGE_MEMORY_AGENT_BYTES", "1610612736"),
+}
+MIN_MEMORY_BYTES = 64 * 1024 * 1024
+
+
+def memory_limit_bytes(config: dict[str, str] | None, role: str) -> int:
+    if config is None:
+        config = load_env()
+    key, default = MEMORY_KEYS[role]
+    raw = str(config_value(config, key, default)).strip()
+    if not raw.isdigit():
+        raise ValueError(f"{key} must be an integer number of bytes, got {raw!r}")
+    value = int(raw)
+    if value < MIN_MEMORY_BYTES:
+        raise ValueError(
+            f"{key}={value} is below the minimum of {MIN_MEMORY_BYTES} bytes (64 MiB) "
+            f"required to run {role}"
+        )
+    return value
+
+
+def memory_limits(config: dict[str, str] | None = None) -> dict[str, int]:
+    if config is None:
+        config = load_env()
+    return {role: memory_limit_bytes(config, role) for role in MEMORY_KEYS}
 #+END_SRC
 
 ** Volume check
@@ -2511,12 +2570,11 @@ TAG = "forge-supervise"
 SIBLING = Path(__file__).resolve().parent
 if str(SIBLING) not in sys.path:
     sys.path.insert(0, str(SIBLING))
-from forge_common import load_env, min_free_bytes
+from forge_common import load_env, memory_limit_bytes, min_free_bytes
 ROLES = ("forgejo", "woodpecker", "agent")
 SERVICE_USER = {"forgejo": "forgejo", "woodpecker": "woodpecker", "agent": "woodpecker-agent"}
 SERVICE_HOME = {"forgejo": "/var/lib/forgejo", "woodpecker": "/var/lib/woodpecker", "agent": "/var/lib/woodpecker-agent"}
 GOMEM = {"forgejo": "768MiB", "woodpecker": "384MiB", "agent": "1GiB"}
-MEM_BYTES = {"forgejo": "1073741824", "woodpecker": "536870912", "agent": "1610612736"}
 DEFAULT_SECRETS = {
     "forgejo": Path("/etc/forgejo/secrets/forgejo.env"),
     "woodpecker": Path("/etc/woodpecker/secrets/woodpecker.env"),
@@ -2761,7 +2819,7 @@ class Supervisor:
             "PATH": "/usr/local/lib/forge-setup/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "HOME": SERVICE_HOME[self.role],
             "GOMEMLIMIT": self.value("FORGE_GOMEMLIMIT", GOMEM[self.role]),
-            "FORGE_MEMORY_MAX_BYTES": self.value("FORGE_MEMORY_MAX_BYTES", MEM_BYTES[self.role]),
+            "FORGE_MEMORY_MAX_BYTES": str(memory_limit_bytes(self.config, self.role)),
             "LANG": "C.UTF-8",
         }
         override = self.value("FORGE_ROLE_ENV_FILE", "")
@@ -2793,7 +2851,11 @@ class Supervisor:
         return [binary]
 
     def launch(self) -> bool:
-        env = self.child_env()
+        try:
+            env = self.child_env()
+        except ValueError as exc:
+            print(f"{TAG}: REFUSED: {exc}", file=sys.stderr)
+            return False
         cmd = self.service_command()
         if os.geteuid() == 0:
             try:
