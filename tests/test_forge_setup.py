@@ -1531,6 +1531,9 @@ class AgentSandboxTests(unittest.TestCase):
         self.assertIn("--cap-drop ALL", cmd)
         self.assertIn("--size 536870912 --tmpfs /var/lib/forge-agent/workspace", cmd)
         self.assertIn("--size 268435456 --tmpfs /tmp", cmd)
+        self.assertIn("--size 67108864 --tmpfs /", cmd)
+        self.assertIn("--remount-ro /dev", cmd)
+        self.assertIn("--setenv FORGE_JOB_ROOT_BYTES 67108864", cmd)
         self.assertIn("--chdir /var/lib/forge-agent/workspace", cmd)
         self.assertIn("--setenv HOME /var/lib/forge-agent/workspace", cmd)
         self.assertIn("--setenv FORGE_AGENT_JOB_TIMEOUT 30m", cmd)
@@ -1616,6 +1619,51 @@ class AgentSandboxTests(unittest.TestCase):
             )
             self.assertEqual(failed.returncode, 7, failed.stdout + failed.stderr)
             self.assertIn("STEP_FAILS", failed.stdout)
+
+    def test_job_every_writable_place_is_size_limited_and_dev_is_read_only(self):
+        with tmpdir() as td:
+            base = Path(td)
+            env = {
+                "FORGE_AGENT_WORKSPACE": "/var/lib/forge-agent/workspace",
+                "FORGE_AGENT_JOB_TIMEOUT": "30m",
+                "FORGE_AGENT_DISK_BYTES": "2097152",
+                "FORGE_JOB_ROOT_BYTES": "1048576",
+                "FORGE_BATTERY_ROOT": str(base / "no-battery"),
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            }
+            job = (
+                "echo JOB_START; "
+                "grep -E ' / | /tmp | /var/lib/forge-agent/workspace ' /proc/mounts; "
+                "echo ws-ok > ws-probe && echo WS_WRITE_OK; "
+                "dd if=/dev/zero of=/big bs=1024 count=2048 2>&1; echo BIG_RC=$?; "
+                "echo x > /dev/write-probe 2>&1; echo DEV_RC=$?; "
+                "echo JOB_DONE"
+            )
+            agent_code = (
+                "import subprocess\n"
+                "r = subprocess.run(['/bin/sh', '-c', " + repr(job) + "], capture_output=True, text=True)\n"
+                "print('JOB_RC=' + str(r.returncode))\n"
+                "print(r.stdout)\n"
+                "print(r.stderr)\n"
+            )
+            result = run(
+                [str(script("forge-agent-sandbox")), "--agent", "--", "/usr/bin/python3", "-c", agent_code],
+                env=env, timeout=40,
+            )
+            out = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, out)
+            self.assertIn("JOB_RC=0", result.stdout, out)
+            self.assertIn("JOB_START", result.stdout, out)
+            self.assertIn("JOB_DONE", result.stdout, out)
+            self.assertIn("WS_WRITE_OK", result.stdout, out)
+            self.assertIn("size=1024k", result.stdout, out)
+            self.assertIn("size=262144k", result.stdout, out)
+            self.assertIn("size=2048k", result.stdout, out)
+            self.assertIn("No space left on device", result.stdout, out)
+            self.assertIn("BIG_RC=1", result.stdout, out)
+            self.assertIn("Read-only file system", result.stdout, out)
+            self.assertNotIn("BIG_RC=0", result.stdout)
+            self.assertNotIn("DEV_RC=0", result.stdout)
 
     def test_sandbox_refuses_to_start_on_battery(self):
         with tmpdir() as td:
