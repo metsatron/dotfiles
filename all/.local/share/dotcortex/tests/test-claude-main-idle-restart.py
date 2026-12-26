@@ -83,6 +83,12 @@ class RestartIdle(unittest.TestCase):
   self.clock=5000.;self.owner._compaction_workdir=lambda:self.root/'work';(self.root/'work').mkdir();self.assertEqual(self.prepare(),'failed');self.owner.launch=mock.Mock(side_effect=AssertionError("native launch attempted"))
   with mock.patch.object(self.w,'_compaction_settings_module',return_value=self.settings),mock.patch.object(self.w,'_offline_compact_module',return_value=self.engine):self.assertEqual(self.owner.run(),75)
   self.owner.launch.assert_not_called();self.owner.status='idle';self.assertEqual(self.mail.admission_refusal_reason(self.owner),'startup-preparation-blocked')
+ def test_failed_startup_records_exact_refusal_for_nurse_joy(self):
+  self.checkpoint().unlink();self.owner.herdr.agent='Opus';self.owner.launch=mock.Mock(side_effect=AssertionError('native launch attempted'))
+  with mock.patch.object(self.w,'_compaction_settings_module',return_value=self.settings),mock.patch.object(self.w,'_offline_compact_module',return_value=self.engine):self.assertEqual(self.owner.run(),75)
+  path=self.owner.state_root/'last-refusal.Opus.json';self.assertTrue(path.exists(),'startup refusal must reach Nurse Joy')
+  record=json.loads(path.read_text());self.assertEqual(record['schema'],'claude.startup-refusal.v1');self.assertEqual(record['session_id'],SID);self.assertEqual(record['reason'],'main-idle-continuity-unverified');self.assertEqual(record['exit_code'],75);self.assertEqual(record['label'],'Opus');self.assertEqual(path.stat().st_mode & 0o777,0o600)
+  self.owner.launch.assert_not_called()
  def test_preparation_exception_never_launches(self):
   self.owner.launch=mock.Mock(side_effect=AssertionError("native launch attempted"));bad=types.SimpleNamespace(startup_compact=mock.Mock(side_effect=ValueError('synthetic')))
   with mock.patch.object(self.w,'_compaction_settings_module',return_value=bad):self.assertEqual(self.owner.run(),75)
