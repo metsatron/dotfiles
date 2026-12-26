@@ -1754,7 +1754,7 @@ class OfflineCompactModeTests(AlarmLeakGuard):
                 ),
                 (True, "size-trigger"),
             )
-            # at or above: exactly at the trigger is due
+            # at or above: exactly at the 85% trigger (531,250 of 625,000) is due
             self.assertEqual(
                 due(
                     status="idle",
@@ -1762,7 +1762,7 @@ class OfflineCompactModeTests(AlarmLeakGuard):
                     cache_idle_seconds=3300,
                     usage_limited=False,
                     context_window_tokens=625_000,
-                    current_tokens=500_000,
+                    current_tokens=531_250,
                 ),
                 (True, "size-trigger"),
             )
@@ -1774,7 +1774,7 @@ class OfflineCompactModeTests(AlarmLeakGuard):
                     cache_idle_seconds=3300,
                     usage_limited=False,
                     context_window_tokens=625_000,
-                    current_tokens=499_999,
+                    current_tokens=531_249,
                 ),
                 (False, "cache-warm"),
             )
@@ -1800,7 +1800,7 @@ class OfflineCompactModeTests(AlarmLeakGuard):
         saved = os.environ.get("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS")
         os.environ["CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS"] = "500000"
         try:
-            harness = self.harness(mode="deterministic", tokens=500_000)
+            harness = self.harness(mode="deterministic", tokens=531_250)
             obj = harness.obj
             obj.current_context_window_tokens = 625_000
             obj.cache_idle_seconds = 3300  # warm
@@ -1811,6 +1811,13 @@ class OfflineCompactModeTests(AlarmLeakGuard):
             self.assertEqual(trigger["trigger"], "size-trigger")
             self.assertEqual(len(harness.installed_sessions()), 1)
             self.assertEqual(read_written(harness.read_fd), b"")
+            # the same warm cache stays not-due exactly one token below 85%
+            self.assertEqual(
+                self.warm.offline_compact_due(
+                    status="idle", idle_age=10, cache_idle_seconds=3300,
+                    usage_limited=False, context_window_tokens=625_000,
+                    current_tokens=531_249),
+                (False, "cache-warm"))
         finally:
             os.environ.pop("CLAUDE_IDLE_COMPACT_SIZE_TRIGGER_TOKENS", None)
             if saved is not None:
@@ -2386,6 +2393,73 @@ class OfflineCompactModeTests(AlarmLeakGuard):
         )
         self.assertEqual(obj.current_tokens, report["total_reload_tokens"])
 
+    def test_285_record_sequence_does_not_veto_compaction_at_the_trigger(self):
+        harness = self.harness(mode="deterministic", usage_limit_until=None)
+        obj = harness.obj
+        start = harness.transcript.stat().st_size
+        sequence = [
+            {"type": "user", "uuid": "u-358", "parentUuid": None,
+             "sessionId": SESSION, "timestamp": "2026-12-26T11:18:00.000Z",
+             "message": {"role": "user", "content": "run the tool"}},
+            {"type": "assistant", "uuid": "a-358-think", "parentUuid": "u-358",
+             "sessionId": SESSION, "timestamp": "2026-12-26T11:18:01.000Z",
+             "message": {"role": "assistant", "content": [
+                 {"type": "thinking", "thinking": "work"}]}},
+            {"type": "assistant", "uuid": "a-358-tool", "parentUuid": "a-358-think",
+             "sessionId": SESSION, "timestamp": "2026-12-26T11:18:02.000Z",
+             "message": {"role": "assistant", "id": "msg-358",
+                         "content": [{"type": "tool_use", "id": "toolu_358",
+                                      "name": "Bash", "input": {}}]}},
+            {"type": "call-started", "sessionId": SESSION, "name": "Bash",
+             "input": {"command": "true"}, "toolUseId": "toolu_358",
+             "lastRowUuid": "a-358-tool", "promptUuid": "u-358",
+             "timestamp": "2026-12-26T11:18:03.000Z"},
+            {"type": "declined-call", "sessionId": SESSION,
+             "call": {"name": "Bash", "input": {"command": "false"},
+                      "message": {"role": "assistant", "content": "declined"}}},
+            {"type": "call-started", "sessionId": SESSION, "name": "Bash",
+             "input": {"command": "true"}, "toolUseId": "toolu_358",
+             "lastRowUuid": "a-358-tool", "promptUuid": "u-358",
+             "timestamp": "2026-12-26T11:18:04.000Z"},
+            {"type": "user", "uuid": "r-358", "parentUuid": "a-358-tool",
+             "sessionId": SESSION, "timestamp": "2026-12-26T11:18:05.000Z",
+             "message": {"role": "user", "content": [
+                 {"type": "tool_result", "tool_use_id": "toolu_358",
+                  "content": "done"}]}},
+            {"type": "assistant", "uuid": "a-358-final", "parentUuid": "r-358",
+             "sessionId": SESSION, "timestamp": "2026-12-26T11:18:06.000Z",
+             "message": {"role": "assistant", "content": [
+                 {"type": "text", "text": "finished"}]}},
+        ]
+        with harness.transcript.open("a", encoding="utf-8") as stream:
+            for row in sequence:
+                stream.write(json.dumps(row) + "\n")
+        for name, factory in (
+            ("transcript_gate_pending_types", set),
+            ("transcript_gate_tolerated_types", set),
+            ("transcript_unknown_types_alerted", set),
+            ("transcript_gate_pending_first_at", dict),
+        ):
+            if not hasattr(obj, name):
+                setattr(obj, name, factory())
+        obj.transcript_offset = start
+        obj.transcript_inode = harness.transcript.stat().st_ino
+        obj._tail_transcript()
+        self.assertFalse(obj.transcript_gate_blocked)
+        self.assertFalse(obj.transcript_gate_active())
+        # The turn ended and the seat is now past the cold-boundary wait.
+        obj.last_normal_stop = time.time() - 4000
+        obj.transcript_activity_at = None
+        obj.last_local_input = None
+        self.assertEqual(
+            self.warm.Supervisor._offline_compact_trigger(obj), (True, "cache-cold")
+        )
+        with mock.patch.object(
+            self.warm, "_offline_compact_module", return_value=None
+        ):
+            outcome, reason = obj._offline_compact_pass(manual=False)
+        self.assertEqual((outcome, reason), ("failed", "module-unavailable"))
+
 
 class FailureRetryIdleGateTests(AlarmLeakGuard):
     """Round 9 (R-0069, Telegram 11257): a failure retry never runs while the
@@ -2526,7 +2600,7 @@ class FailureRetryIdleGateTests(AlarmLeakGuard):
         self.assertEqual(obj.last_gate_rejection_reason, "retry-idle-window-open")
 
     def test_size_triggered_retry_does_not_wait_fifty_five_minutes(self):
-        harness = self.failing_harness(tokens=820_000)
+        harness = self.failing_harness(tokens=850_000)
         obj = harness.obj
         obj.current_context_window_tokens = 1_000_000
         obj.cache_idle_seconds = 3300
@@ -3059,6 +3133,7 @@ class Round11QueuedItemsTests(AlarmLeakGuard):
         self.assertIn("native_compaction_fallback", state)
         self.assertIn("native_compaction_fallback_seats", state)
         self.assertIsInstance(state["native_compaction_fallback_seats"], list)
+        self.assertEqual(state["offline_size_trigger_fraction"], 0.85)
 
     def test_native_fallback_launch_guard_line_and_byte_exact_argv(self):
         warm = self.warm
@@ -3129,21 +3204,41 @@ class CapacityTriggerTests(AlarmLeakGuard):
             last_normal_stop=time.time()-10, completed_turn_epoch=1, compacting=False,
             recovery_pending=False, transcript_quiescence_deadline=None,
             mailcortex_input_dirty=False, offline_compact_retry_count=0,
-            current_tokens=160000, current_context_window_tokens=200000,
+            current_tokens=170000, current_context_window_tokens=200000,
             screen_classifier=types.SimpleNamespace(prompt_input_state=lambda:"empty"),
             _pty_still_owned=lambda:True,
             _read_snapshot=lambda:({},None), timer_deadline=time.time()+3300,
             timer_generation=1, timer_kind="compact", _guard_log=lambda *a,**k:None,
             _write_state=lambda:None)
 
-    def test_exact_eighty_percent_for_each_reported_capacity(self):
-        for capacity,threshold in [(1000000,800000),(200000,160000)]:
+    def test_exact_eighty_five_percent_for_each_reported_capacity(self):
+        for capacity,threshold in [(1000000,850000),(200000,170000)]:
             self.assertEqual(self.mod.size_trigger_tokens(capacity), threshold)
             for tokens,expected in [(threshold-1,False),(threshold,True),(threshold+1,True)]:
                 owner=self.owner();owner.current_context_window_tokens=capacity;owner.current_tokens=tokens
                 self.assertEqual(self.mod.size_due(owner),expected)
         for capacity in [None,True,False,0,-1,200000.5,"200000"]:
             self.assertEqual(self.mod.size_trigger_tokens(capacity),0)
+
+    def test_single_named_figure_drives_trigger_fraction_and_armed_message(self):
+        self.assertEqual(self.mod.OFFLINE_SIZE_TRIGGER_PERCENT, 85)
+        self.assertEqual(self.mod.size_trigger_fraction(), 0.85)
+        for capacity, threshold in ((200_000, 170_000), (1_000_000, 850_000),
+                                    (200_001, 170_001)):
+            self.assertEqual(self.mod.size_trigger_tokens(capacity), threshold)
+        events = []
+        owner = self.owner()
+        owner.current_context_window_tokens = 200_000
+        owner.current_tokens = 170_000
+        owner.timer_deadline = None
+        owner.timer_kind = None
+        owner._guard_log = lambda event, **fields: events.append((event, fields))
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+        armed = [fields for event, fields in events if event == "offline-compact:size-armed"]
+        self.assertEqual(len(armed), 1)
+        self.assertEqual(armed[0]["fraction"], self.mod.size_trigger_fraction())
+        self.assertEqual(armed[0]["fraction"], 0.85)
+        self.assertEqual(armed[0]["trigger_tokens"], 170_000)
 
     def test_pressure_shortens_ttl_and_late_capacity_can_arm(self):
         owner=self.owner();owner.current_context_window_tokens=None
@@ -3202,7 +3297,7 @@ class CapacityTriggerTests(AlarmLeakGuard):
             # cleared with it so the pressure trigger cannot fire on it.
             def snap(**over):
                 payload={"channel":owner.channel,"session_id":owner.session_id,
-                         "current_input_context_tokens":160000,
+                         "current_input_context_tokens":170000,
                          "context_window_tokens":200000,
                          "update_timestamp":time.time()}
                 payload.update(over)
@@ -3237,8 +3332,8 @@ class CapacityTriggerTests(AlarmLeakGuard):
         owner=self.owner();owner.offline_size_attempt_epoch=("other-session",owner.completed_turn_epoch+1)
         self.assertTrue(self.mod.schedule_size_compaction(owner))
 
-    def test_below_eighty_and_unknown_window_leave_the_fifty_five_minute_wait_alone(self):
-        for tokens, window in ((159_999, 200_000), (999_999, None)):
+    def test_below_eighty_five_and_unknown_window_leave_the_fifty_five_minute_wait_alone(self):
+        for tokens, window in ((169_999, 200_000), (849_999, 1_000_000), (999_999, None)):
             owner = self.owner()
             owner.current_tokens = tokens
             owner.current_context_window_tokens = window
@@ -3254,6 +3349,14 @@ class CapacityTriggerTests(AlarmLeakGuard):
                     usage_limited=False, current_tokens=tokens,
                     context_window_tokens=window),
                 (False, "cache-warm"), (tokens, window))
+        for tokens, window in ((170_000, 200_000), (850_000, 1_000_000)):
+            owner = self.owner()
+            owner.current_tokens = tokens
+            owner.current_context_window_tokens = window
+            owner.timer_deadline = None
+            owner.timer_kind = None
+            self.assertTrue(self.mod.schedule_size_compaction(owner), (tokens, window))
+            self.assertEqual(owner.timer_kind, "compact")
 
     def test_status_written_a_few_seconds_before_stop_still_arms_same_turn(self):
         warm = self.warm
@@ -3274,13 +3377,13 @@ class CapacityTriggerTests(AlarmLeakGuard):
                 owner.snapshot_path.write_text(json.dumps({
                     "channel": owner.channel, "session_id": owner.session_id,
                     "model": "claude-test",
-                    "current_input_context_tokens": 820_000,
+                    "current_input_context_tokens": 850_000,
                     "context_window_tokens": 1_000_000,
                     "update_timestamp": timestamp,
                 }), encoding="utf-8")
 
             # The status line was written 5 seconds before the Stop: it still
-            # reads the 82% pressure and arms in the same turn.
+            # reads the 85% pressure and arms in the same turn.
             write(995.0)
             with mock.patch.object(warm, "now", return_value=1010.0), \
                     mock.patch.object(time, "time", return_value=1010.0):
@@ -3432,13 +3535,13 @@ class CapacityTriggerTests(AlarmLeakGuard):
 
     def test_a_cached_snapshot_read_is_never_a_cached_decision(self):
         """Round 6 (R5-1, BLOCKING): the snapshot READ is cached per Stop epoch,
-        never the 80% decision.  A tick below 80% of the window returns False
-        even when the read is already cached for this epoch, and a second tick
-        in the same epoch returns False too; the due case still arms.  A read
-        that failed in this epoch is cached as failed and never counts as
+        never the 85% decision.  A tick just below 85% of the window returns
+        False even when the read is already cached for this epoch, and a second
+        tick in the same epoch returns False too; the due case still arms.  A
+        read that failed in this epoch is cached as failed and never counts as
         valid."""
         owner = self.owner()
-        owner.current_tokens = 100_000  # 50% of the 200k window: NOT due
+        owner.current_tokens = 169_999  # just below 85% of the 200k window: NOT due
         owner.timer_deadline = None
         owner.timer_kind = None
         reads = []
@@ -3459,14 +3562,14 @@ class CapacityTriggerTests(AlarmLeakGuard):
         self.assertEqual(len(reads), 1, "the read is cached; the decision is not")
         self.assertIsNone(owner.timer_deadline)
         self.assertIsNone(owner.timer_kind)
-        # the existing due case still arms (exactly 80%)
-        owner.current_tokens = 160_000
+        # the existing due case still arms (exactly 85%)
+        owner.current_tokens = 170_000
         self.assertTrue(self.mod.schedule_size_compaction(owner))
         self.assertEqual(owner.timer_kind, "compact")
         # a failed read is cached per epoch too: it never arms and is not
         # retried within the same epoch
         failing = self.owner()
-        failing.current_tokens = 160_000  # would be due if the read were valid
+        failing.current_tokens = 170_000  # would be due if the read were valid
         failing.timer_deadline = None
         failing.timer_kind = None
         attempts = []
@@ -3849,6 +3952,57 @@ class ContextFullRecordEndsTurnTests(AlarmLeakGuard):
         ended = [f.get("reason") for f in obj.guard.find("offline-compact:turn-ended")]
         self.assertGreaterEqual(ended.count("prompt-too-long-record"), 2)
         self.assertEqual(obj.completed_turn_epoch, 16)
+
+    def test_prompt_too_long_catches_84_85_and_100_percent_inside_a_long_turn(self):
+        warm = self.warm
+        for window in (200_000, 1_000_000):
+            for percent in (84, 85, 100):
+                with self.subTest(window=window, percent=percent):
+                    tokens = window * percent // 100
+                    harness = self.make_harness(tokens=tokens)
+                    obj = harness.obj
+                    clock = obj._warm_clock
+                    obj.current_context_window_tokens = window
+                    obj.status = "active"
+                    obj.turn_open = True
+                    obj.last_normal_stop = clock[0] - 10.0
+                    obj.transcript_inode = obj.transcript_path.stat().st_ino
+                    obj.transcript_offset = obj.transcript_path.stat().st_size
+                    obj.transcript_partial = b""
+                    key = "cf-%d-%d" % (window, percent)
+                    self.append_records(
+                        obj, [self.user_prompt(key), self.prompt_too_long(key)])
+                    with mock.patch.object(warm, "now", lambda: clock[0]), \
+                            mock.patch.object(time, "time", lambda: clock[0]):
+                        obj._tail_transcript()
+                    # The synthetic record itself ends the long turn; the
+                    # size trigger below 85% at 84% would never mount a Stop.
+                    self.assertFalse(obj.turn_open)
+                    self.assertEqual(obj.status, "idle")
+                    self.assertIn("prompt-too-long-record", [
+                        f.get("reason") for f in obj.guard.find("offline-compact:turn-ended")])
+                    self.assertTrue(obj._context_full_pending())
+                    self.assertEqual(self.mod.size_due(obj), percent >= 85)
+                    self.assertEqual(
+                        warm.Supervisor._offline_compact_trigger(obj),
+                        (True, "context-full"))
+                    with mock.patch.object(warm, "now", lambda: clock[0]), \
+                            mock.patch.object(time, "time", lambda: clock[0]):
+                        clock[0] += 1.0
+                        obj._complete_transcript_quiescence()
+                        self.assertTrue(self.mod.schedule_size_compaction(obj))
+                        self.assertEqual(obj.timer_kind, "compact")
+                        self.assertEqual(
+                            len(obj.guard.find("offline-compact:context-full-armed")), 1)
+                        self.assertEqual(obj.guard.find("offline-compact:size-armed"), [])
+                        generation = obj.timer_generation
+                        obj.timer_deadline = None
+                        obj.timer_kind = None
+                        self.assertTrue(obj.attempt(
+                            expected_generation=generation,
+                            command="/compact", purpose="compact"))
+                    self.assertEqual(len(obj.offline_compact_attempts), 1)
+                    self.assertFalse(obj._context_full_pending())
 
     def test_record_ends_turn_only_when_newest_clean_not_another_error_or_quoted(self):
         warm = self.warm
@@ -4234,7 +4388,7 @@ class Round7IdleNeverSilentlySkippedTests(AlarmLeakGuard):
         # Pressure never overrides input safety after the main idle wait.
         harness = self.harness(mode="deterministic", tokens=170_000)
         obj = harness.obj
-        obj.current_context_window_tokens = 200_000  # 80% = 160_000
+        obj.current_context_window_tokens = 200_000  # 85% = 170_000
         obj.cache_idle_seconds = 3300  # warm cache: only the size trigger is due
         obj.last_normal_stop = time.time() - 100
         obj.mailcortex_input_dirty = True  # queued input refuses the pass
@@ -4372,6 +4526,11 @@ class Round12BusyReadingsAndTimingTests(AlarmLeakGuard):
                 "type": "assistant", "uuid": "open-tool", "sessionId": "s",
                 "message": {"role": "assistant", "content": [
                     {"type": "tool_use", "id": "toolu_slow", "name": "Bash", "input": {}}]},
+            }) + "\n")
+            handle.write(json.dumps({
+                "type": "call-started", "sessionId": SESSION, "name": "Bash",
+                "input": {}, "toolUseId": "toolu_slow", "lastRowUuid": "open-tool",
+                "promptUuid": "prompt", "timestamp": "2026-12-26T11:00:00.000Z",
             }) + "\n")
         self.warm.Supervisor._busy_backstop(obj)
         self.assertEqual(obj.status, "active")
@@ -5251,11 +5410,11 @@ class SubagentAndLastMomentPassGateTests(AlarmLeakGuard):
         self.directory.cleanup()
 
     def seat(self, name):
-        harness = Harness(self.warm, self.tmp / name, mode="deterministic", tokens=820_000)
+        harness = Harness(self.warm, self.tmp / name, mode="deterministic", tokens=850_000)
         self.harnesses.append(harness)
         obj = harness.obj
         obj.current_context_window_tokens = 1_000_000
-        obj.current_tokens = 820_000
+        obj.current_tokens = 850_000
         obj.completed_turn_epoch = 3
         obj.last_normal_stop = time.time() - 10.0
         obj.last_local_input = None
@@ -5746,8 +5905,9 @@ class _ReplaySelector:
 
 
 class SizeRuleReplayTests(AlarmLeakGuard):
-    """The 26 December night: 82% seat, failed unsubmitted wake, turns ending
-    with pauses of 120, 180, 360 and 570 seconds -- never 55 quiet minutes."""
+    """The 26 December night generalized to R-0449: 85% seat, failed unsubmitted
+    wake, turns ending with pauses of 120, 180, 360 and 570 seconds -- never 55
+    quiet minutes."""
 
     @classmethod
     def setUpClass(cls):
@@ -5764,14 +5924,14 @@ class SizeRuleReplayTests(AlarmLeakGuard):
             harness.close()
         self.directory.cleanup()
 
-    def test_a_seat_at_82_percent_compacts_in_the_first_pause_after_a_failed_wake(self):
+    def test_a_seat_at_85_percent_compacts_in_the_first_pause_after_a_failed_wake(self):
         warm = self.warm
         clock = [1_700_000_000.0]
 
         def now():
             return clock[0]
 
-        harness = Harness(warm, self.tmp, mode="deterministic", tokens=820_000)
+        harness = Harness(warm, self.tmp, mode="deterministic", tokens=850_000)
         self.harnesses.append(harness)
         obj = harness.obj
         obj.snapshot_path = self.tmp / "status.json"
@@ -5868,7 +6028,7 @@ class SizeRuleReplayTests(AlarmLeakGuard):
             temporary.write_text(json.dumps({
                 "channel": obj.channel, "session_id": obj.session_id,
                 "model": "claude-test",
-                "current_input_context_tokens": 820_000,
+                "current_input_context_tokens": 850_000,
                 "context_window_tokens": 1_000_000,
                 "update_timestamp": clock[0],
             }), encoding="utf-8")

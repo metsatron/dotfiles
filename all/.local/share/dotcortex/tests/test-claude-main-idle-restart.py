@@ -100,4 +100,48 @@ class RestartIdle(unittest.TestCase):
  def test_missing_engine_refuses_resume(self):self.assertEqual(self.settings.startup_compact(self.owner,None,strategy='index'),'preparation-unavailable')
  def test_unsupported_startup_strategy_does_not_force_another_engine(self):
   self.clock=5000.;self.assertEqual(self.settings.startup_compact(self.owner,self.engine,strategy='page'),'failed');self.engine.index_fold.assert_not_called()
+ def test_gate_clock_survives_turn_compaction_and_new_session_and_stays_tolerated(self):
+  o=self.owner;o.transcript_path=self.source;o.session_id=SID;self.clock=2000.
+  o._handle_event({'kind':'event','channel':o.channel,'event':'session-start','session_id':SID,'transcript_path':str(self.source)})
+  o._record_transcript_observation('unknown',gate_blocked=True,record_type='future-turn-record')
+  self.assertTrue(o.transcript_gate_active());self.assertEqual(o.transcript_gate_blocked_at,2000.)
+  self.clock=2100.;o._record_transcript_observation('unknown',gate_blocked=True,record_type='future-turn-record')
+  self.assertEqual(o.transcript_gate_blocked_at,2000.)
+  self.clock=2200.;o._handle_event({'kind':'event','channel':o.channel,'event':'stop','session_id':SID,'transcript_path':str(self.source),'stop_hook_active':False})
+  self.assertTrue(o.transcript_gate_blocked);self.assertEqual(o.transcript_gate_blocked_at,2000.)
+  self.clock=2300.;o._handle_event({'kind':'event','channel':o.channel,'event':'post-compact','session_id':SID})
+  self.assertTrue(o.transcript_gate_blocked);self.assertEqual(o.transcript_gate_blocked_at,2000.)
+  new_sid=str(uuid.uuid4());new_source=self.project/(new_sid+'.jsonl');new_source.write_text('')
+  self.clock=2400.;o._handle_event({'kind':'event','channel':o.channel,'event':'session-start','session_id':new_sid,'transcript_path':str(new_source)})
+  self.assertTrue(o.transcript_gate_blocked);self.assertEqual(o.transcript_gate_blocked_at,2000.)
+  self.clock=2500.;o._record_transcript_observation('unknown',gate_blocked=True,record_type='future-turn-record')
+  self.assertEqual(o.transcript_gate_blocked_at,2000.)
+  self.clock=2000.+self.w.TRANSCRIPT_GATE_MAX_SECONDS
+  self.assertFalse(o.transcript_gate_active())
+  self.assertIn('future-turn-record',o.transcript_gate_tolerated_types)
+  self.clock+=10;o._record_transcript_observation('unknown',gate_blocked=True,record_type='future-turn-record')
+  self.assertFalse(o.transcript_gate_active())
+ def test_285_bookkeeping_sequence_after_checkpoint_keeps_idle_restart_and_wake(self):
+  with self.source.open('a',encoding='utf-8') as stream:
+   for row in (
+    {'type':'call-started','sessionId':SID,'name':'Bash','input':{'command':'true'},'toolUseId':'toolu_1','lastRowUuid':'a1','promptUuid':'u1','timestamp':'1970-01-01T00:15:55Z'},
+    {'type':'declined-call','sessionId':SID,'call':{'name':'Bash','input':{'command':'true'},'message':{'role':'assistant','content':'declined'}}},
+   ):stream.write(json.dumps(row)+'\n')
+  self.assertEqual(self.prepare(),'warm')
+  o=self.bind_and_ready();self.assertTrue(o.dirty)
+  self.assertFalse(o.transcript_gate_blocked)
+  self.assertIsNone(self.mail.admission_refusal_reason(o))
+ def test_open_tool_call_mid_turn_keeps_wake_and_compaction_busy(self):
+  o=self.bind_and_ready();start=self.source.stat().st_size
+  o._handle_event({'kind':'event','channel':o.channel,'event':'user-prompt-submit','session_id':SID})
+  with self.source.open('a',encoding='utf-8') as stream:
+   stream.write(json.dumps({'type':'assistant','uuid':'a-long','parentUuid':'a1','sessionId':SID,'timestamp':'1970-01-01T00:15:55Z','message':{'role':'assistant','id':'msg-long','content':[{'type':'tool_use','id':'toolu_long','name':'Bash','input':{}}]}})+'\n')
+   stream.write(json.dumps({'type':'call-started','sessionId':SID,'name':'Bash','input':{},'toolUseId':'toolu_long','lastRowUuid':'a-long','promptUuid':'u1','timestamp':'1970-01-01T00:15:56Z'})+'\n')
+  o.transcript_offset=start;o.transcript_inode=self.source.stat().st_ino;o._tail_transcript()
+  self.assertTrue(self.w.transcript_has_open_tool_use(self.source))
+  self.assertTrue(o.turn_open);self.assertEqual(o.status,'active')
+  self.assertEqual(self.mail.admission_refusal_reason(o),'status-active')
+  self.assertEqual(self.w.compaction_busy(o),'turn-open')
+  o.status='idle';o.turn_open=False
+  self.assertEqual(self.w.compaction_busy(o),'tool-use-open')
 if __name__=='__main__':unittest.main(verbosity=2)

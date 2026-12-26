@@ -899,10 +899,10 @@ def forget_previous_child(owner):
     owner.status = "starting"
     owner.screen_state = None
     owner.screen_classifier.reset()
-    # A gate latched against the old child must not refuse the new one, and the
-    # tail starts at the folded file's end so its history is not read as activity.
-    owner.transcript_gate_blocked = False
-    owner.transcript_gate_blocked_at = None
+    # The transcript gate keeps its pending types, per-type first-record clock
+    # and tolerated set across the relaunch: a compaction or a new child is not
+    # a fresh clock (R-0433). The tail starts at the folded file's end so its
+    # history is not read as activity.
     owner.last_transcript_classification = None
     owner.transcript_quiescence_at = None
     owner.transcript_quiescence_deadline = None

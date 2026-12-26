@@ -65,6 +65,12 @@ def fake_cli():
  def box(text=''):os.write(1,('\x1b[2J\x1b[H❯ '+text+'\r\n────────\x1b[1A\r\x1b[2C').encode())
  box();time.sleep(.1);event('session-start')
  if initial:event('stop')
+ if mode=='record-types':
+  with source.open('a',encoding='utf-8') as output:
+   for row in (
+    {'type':'call-started','sessionId':sid,'name':'Bash','input':{'command':'true'},'toolUseId':'toolu_1','lastRowUuid':'a1','promptUuid':'u1','timestamp':'1970-01-01T00:15:55Z'},
+    {'type':'declined-call','sessionId':sid,'call':{'name':'Bash','input':{'command':'true'},'message':{'role':'assistant','content':'declined'}}},
+   ):output.write(json.dumps(row)+'\n')
  box()
  if sid!=SID:(root/'derived').write_text(sid)
  draft=b''
@@ -170,6 +176,11 @@ class RollbackUnit(unittest.TestCase):
     o,reply,writes,_=self.run_attempt(after_cancel=lambda owner:setattr(owner,field,value));self.assertEqual(reply['status'],'unknown');self.assertEqual(writes.count(b'\x03'),1);self.assertIsNone(o.timer_deadline);self.assertTrue(o.mailcortex_input_dirty)
  def test_pre_enter_write_error_requires_and_accepts_complete_observed_draft(self):
   o,reply,writes,_=self.run_attempt(text_error=True);self.assertEqual(reply['status'],'busy');self.assertEqual(writes,[b'short wake',b'\x03']);self.assertEqual(o.timer_deadline,1060.)
+ def test_relaunch_keeps_gate_clock_and_tolerated_types(self):
+  o=self.fixture.fake_owner();o._reset_transcript_cursor=mock.Mock()
+  o.transcript_gate_blocked=True;o.transcript_gate_blocked_at=1234.;o.transcript_gate_pending_types={'future-type'};o.transcript_gate_pending_first_at={'future-type':1234.};o.transcript_gate_tolerated_types=set()
+  self.c.forget_previous_child(o)
+  self.assertTrue(o.transcript_gate_blocked);self.assertEqual(o.transcript_gate_blocked_at,1234.);self.assertEqual(o.transcript_gate_pending_first_at,{'future-type':1234.})
 
 class RollbackPty(unittest.TestCase):
  def test_original_deadline_compaction_and_original_batch_retry_once(self):
@@ -200,6 +211,14 @@ class RollbackPty(unittest.TestCase):
  def test_cancel_failure_keeps_unknown(self):
   with PtyOwner('cancel-failure') as o:
    reply=o.admit();self.assertEqual(reply['status'],'unknown');self.assertEqual((o.root/'native-input').read_bytes(),TEXT.encode()+b'\x03');self.assertTrue(o.state()['mailcortex_input_dirty'])
+ def test_285_bookkeeping_sequence_admits_the_wake(self):
+  with PtyOwner('record-types') as o:
+   o.wait(lambda:o.state().get('last_transcript_classification') in ('unknown','internal-call-started','internal-declined-call'))
+   time.sleep(.2)
+   state=o.state();self.assertFalse(state['transcript_gate_blocked'])
+   owner=dict(channel=state['channel'],session_id=state['session_id'],supervisor_pid=o.process.pid,supervisor_start_time=state['supervisor_start_time'],epoch=state['completed_turn_epoch'],pane_id='%1',pane_tty=o.tty)
+   reply=rpc(Path(state['control_socket']),dict(kind='control',command='mailcortex-status',channel=state['channel'],protocol='claude.mailcortex_idle.v2',request_id=uuid.uuid4().hex,owner=owner,target=dict(tmux_socket=str(o.root/'tmux'),tmux_session='fixture',runtime_dir=str(o.root/'run'))))
+   self.assertEqual(reply['status'],'idle',reply)
 
 if __name__=='__main__':
  if len(sys.argv)>1 and sys.argv[1]=='--driver':driver()

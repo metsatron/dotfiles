@@ -1844,6 +1844,58 @@ class ClaudeWarmTests(unittest.TestCase):
         self.assertFalse(state["transcript_gate_blocked"])
         self.assertNotEqual(state["last_cancellation_reason"], "transcript-activity")
 
+    def test_open_tool_call_with_call_started_stays_busy_until_result(self):
+        module = self.module
+        with tempfile.TemporaryDirectory(prefix="cw-opentool") as name:
+            path = pathlib.Path(name) / "session.jsonl"
+            rows = [
+                {"type": "user", "uuid": "u1", "sessionId": "fixture-session",
+                 "message": {"role": "user", "content": [
+                     {"type": "text", "text": "start a long tool call"}]}},
+                {"type": "assistant", "uuid": "a1", "sessionId": "fixture-session",
+                 "message": {"role": "assistant", "id": "msg-long",
+                             "content": [{"type": "tool_use", "id": "toolu_long",
+                                          "name": "Bash", "input": {}}]}},
+                {"type": "call-started", "sessionId": "fixture-session",
+                 "name": "Bash", "input": {}, "toolUseId": "toolu_long",
+                 "lastRowUuid": "a1", "promptUuid": "u1",
+                 "timestamp": "2026-12-26T11:00:00.000Z"},
+            ]
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            self.assertTrue(module.transcript_has_open_tool_use(path))
+            self.assertTrue(module.transcript_has_unanswered_tool_use(path))
+            active = types.SimpleNamespace(
+                compacting=False, turn_open=True, status="active",
+                activity_only_active=False, transcript_path=str(path),
+            )
+            self.assertEqual(module.compaction_busy(active), "turn-open")
+            idle_screen = types.SimpleNamespace(
+                compacting=False, turn_open=False, status="idle",
+                activity_only_active=False, transcript_path=str(path),
+            )
+            self.assertEqual(module.compaction_busy(idle_screen), "tool-use-open")
+            # Another call-started row for the same running call is bookkeeping
+            # and must not close the open call.
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps({
+                    "type": "call-started", "sessionId": "fixture-session",
+                    "name": "Bash", "input": {}, "toolUseId": "toolu_long",
+                    "lastRowUuid": "a1", "promptUuid": "u1",
+                    "timestamp": "2026-12-26T11:00:01.000Z",
+                }) + "\n")
+            self.assertTrue(module.transcript_has_open_tool_use(path))
+            self.assertEqual(module.compaction_busy(idle_screen), "tool-use-open")
+            # Only the tool result closes the call.
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps({
+                    "type": "user", "uuid": "r1", "sessionId": "fixture-session",
+                    "message": {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_long",
+                         "content": "done"}]},
+                }) + "\n")
+            self.assertFalse(module.transcript_has_open_tool_use(path))
+            self.assertIsNone(module.compaction_busy(idle_screen))
+
     def test_split_and_malformed_transcript_records_block_only_the_final_gate(self):
         session = self.make_session(delay=5)
         session.stop_and_bind()
@@ -1873,6 +1925,53 @@ class ClaudeWarmTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(result["state"]["last_gate_rejection_reason"], "transcript-uncertain")
         self.assertFalse(session.output_contains("COMPACT_RECEIVED"))
+
+    def test_unknown_bookkeeping_record_type_does_not_close_the_gate(self):
+        root = pathlib.Path(tempfile.mkdtemp(prefix="cw-tail-", dir="/tmp"))
+        self.addCleanup(shutil.rmtree, root, True)
+        env = {"XDG_RUNTIME_DIR": str(root), "XDG_STATE_HOME": str(root / "state"),
+               "CLAUDE_WARM_TEST": "1", "HERDR_ENV": "0"}
+        with mock.patch.dict(os.environ, env):
+            owner = self.module.Supervisor(["--resume", "fixture-session"], "/bin/false")
+            self.addCleanup(owner.cleanup)
+            path = root / "transcript.jsonl"
+            record = {"type": "future-bookkeeping", "sessionId": "fixture-session", "n": 1}
+            path.write_text(
+                json.dumps(record) + "\n" + json.dumps(dict(record, n=2)) + "\n"
+            )
+            owner.transcript_path = path
+            owner.transcript_inode = None
+            owner.transcript_offset = 0
+            owner.transcript_partial = b""
+            owner._tail_transcript()
+            self.assertEqual(owner.last_transcript_classification, "unknown")
+            self.assertFalse(owner.transcript_gate_blocked)
+            self.assertFalse(owner.transcript_gate_active())
+            self.assertEqual(owner.transcript_unknown_types_alerted, {"future-bookkeeping"})
+            self.assertNotEqual(owner.last_cancellation_reason, "transcript-activity")
+
+    def test_unknown_record_type_carrying_a_user_message_closes_the_gate(self):
+        root = pathlib.Path(tempfile.mkdtemp(prefix="cw-tail-", dir="/tmp"))
+        self.addCleanup(shutil.rmtree, root, True)
+        env = {"XDG_RUNTIME_DIR": str(root), "XDG_STATE_HOME": str(root / "state"),
+               "CLAUDE_WARM_TEST": "1", "HERDR_ENV": "0"}
+        with mock.patch.dict(os.environ, env):
+            owner = self.module.Supervisor(["--resume", "fixture-session"], "/bin/false")
+            self.addCleanup(owner.cleanup)
+            path = root / "transcript.jsonl"
+            path.write_text(json.dumps({
+                "type": "future-turn-record",
+                "timestamp": "2026-12-26T11:00:00.000Z",
+                "message": {"role": "user", "content": "a person wrote this"},
+            }) + "\n")
+            owner.transcript_path = path
+            owner.transcript_inode = None
+            owner.transcript_offset = 0
+            owner.transcript_partial = b""
+            owner._tail_transcript()
+            self.assertEqual(owner.last_transcript_classification, "unknown")
+            self.assertTrue(owner.transcript_gate_blocked)
+            self.assertTrue(owner.transcript_gate_active())
 
     def test_final_assistant_flush_does_not_cancel_idle_timer(self):
         session = self.make_session(delay=1)
@@ -2044,6 +2143,8 @@ class ClaudeWarmTests(unittest.TestCase):
             "data-flow-records",
             "derived-from",
             "data-flow-incomplete",
+            "call-started",
+            "declined-call",
         ):
             entry = {"type": record_type, "sessionId": "fixture-session"}
             self.assertEqual(
@@ -2051,6 +2152,24 @@ class ClaudeWarmTests(unittest.TestCase):
                 "internal-" + record_type,
                 record_type,
             )
+        # Claude 2.1.358 tool-call bookkeeping, including the declined-call
+        # record whose nested call.message must not be read as a user turn.
+        self.assertEqual(
+            module.transcript_entry_classification(
+                {"type": "call-started", "name": "Bash", "input": {"command": "true"},
+                 "toolUseId": "toolu_1", "lastRowUuid": "row", "promptUuid": "prompt",
+                 "timestamp": "2026-12-26T11:21:26.276Z", "sessionId": "fixture-session"}
+            ),
+            "internal-call-started",
+        )
+        self.assertEqual(
+            module.transcript_entry_classification(
+                {"type": "declined-call", "sessionId": "fixture-session",
+                 "call": {"name": "Bash", "input": {"command": "true"},
+                          "message": {"role": "assistant", "content": "declined"}}}
+            ),
+            "internal-declined-call",
+        )
         self.assertEqual(
             module.transcript_entry_classification(
                 {"type": "system", "subtype": "informational", "isMeta": True}
@@ -2148,6 +2267,61 @@ class ClaudeWarmTests(unittest.TestCase):
         self.assertFalse(obj.transcript_gate_active())
         self.latch(obj, "second-new-type")
         self.assertTrue(obj.transcript_gate_active())
+
+    def test_each_type_keeps_its_own_first_record_clock_and_expires_independently(self):
+        obj, _, clock = self.gate_fixture()
+        max_seconds = self.module.TRANSCRIPT_GATE_MAX_SECONDS
+        self.latch(obj, "first-type")
+        clock[0] += max_seconds / 2
+        self.latch(obj, "first-type")
+        self.assertEqual(obj.transcript_gate_blocked_at, 1000.0)
+        self.latch(obj, "second-type")
+        self.assertEqual(obj.transcript_gate_blocked_at, 1000.0)
+        clock[0] = 1000.0 + max_seconds
+        self.assertTrue(obj.transcript_gate_active())
+        self.assertIn("first-type", obj.transcript_gate_tolerated_types)
+        self.assertNotIn("second-type", obj.transcript_gate_tolerated_types)
+        clock[0] = 1000.0 + max_seconds / 2 + max_seconds
+        self.assertFalse(obj.transcript_gate_active())
+        self.assertIn("second-type", obj.transcript_gate_tolerated_types)
+
+    def test_could_be_a_turn_is_defined_by_message_role_content_or_channel(self):
+        module = self.module
+        # Cannot be read.
+        self.assertTrue(module.transcript_unknown_could_be_turn(None))
+        self.assertTrue(module.transcript_unknown_could_be_turn({"message": "bad"}))
+        # Message with a role.
+        self.assertTrue(module.transcript_unknown_could_be_turn(
+            {"type": "future", "message": {"role": "user", "content": "x"}}
+        ))
+        # Content from a person or a channel.
+        self.assertTrue(module.transcript_unknown_could_be_turn(
+            {"type": "future", "content": "x"}
+        ))
+        self.assertTrue(module.transcript_unknown_could_be_turn(
+            {"type": "future", "channel": "telegram"}
+        ))
+        # Bookkeeping shapes without any of those never close the gate.
+        self.assertFalse(module.transcript_unknown_could_be_turn(
+            {"type": "future-bookkeeping", "sessionId": "fixture-session", "n": 1}
+        ))
+        self.assertFalse(module.transcript_unknown_could_be_turn(
+            {"type": "declined-call", "sessionId": "s",
+             "call": {"message": {"role": "assistant", "content": "nested only"}}}
+        ))
+
+    def test_unknown_bookkeeping_type_is_alerted_once_without_closing_the_gate(self):
+        obj, log, _ = self.gate_fixture()
+        obj._record_transcript_observation(
+            "unknown", gate_blocked=False, record_type="future-bookkeeping"
+        )
+        obj._record_transcript_observation(
+            "unknown", gate_blocked=False, record_type="future-bookkeeping"
+        )
+        self.assertEqual(
+            [e for e, _ in log].count("transcript-record-type-unknown-alert"), 1
+        )
+        self.assertFalse(obj.transcript_gate_active())
 
     def test_an_unparseable_row_keeps_the_conservative_refresh(self):
         obj, _, clock = self.gate_fixture()
@@ -2983,7 +3157,7 @@ class OfflinePressureDispatchTests(unittest.TestCase):
         cls.module = importlib.util.module_from_spec(spec)
         loader.exec_module(cls.module)
 
-    def owner(self, tokens=800000, window=1000000, idle=True):
+    def owner(self, tokens=850000, window=1000000, idle=True):
         from types import SimpleNamespace
         return SimpleNamespace(cache_idle_seconds=3300, usage_limit_until=None,
             usage_limit_turn_pending=False, current_tokens=tokens,
@@ -2995,7 +3169,7 @@ class OfflinePressureDispatchTests(unittest.TestCase):
                          (True, "size-trigger"))
 
     def test_under_threshold_warm_cache_keeps_its_wait(self):
-        self.assertEqual(self.module.Supervisor._offline_compact_trigger(self.owner(tokens=799999)),
+        self.assertEqual(self.module.Supervisor._offline_compact_trigger(self.owner(tokens=849999)),
                          (False, "cache-warm"))
 
     def test_pressure_never_compacts_a_genuinely_active_turn(self):

@@ -240,15 +240,28 @@ def env_conflicts(argv: list[str], *, home=None, cwd=None, managed=None) -> list
     return conflicts
 
 
+# R-0449 (26 Dec 2026) supersedes Telegram 10690 / R-0299 / R-0419's earlier
+# figure with 85 of 100 for the offline size trigger.  This is the single
+# named figure: the whole-number token threshold, the state-file fraction
+# and the guard-log message fraction all derive from it.
+OFFLINE_SIZE_TRIGGER_PERCENT = 85
+
+
+def size_trigger_fraction() -> float:
+    """The reported trigger fraction (85 of 100), derived from the one figure."""
+    return OFFLINE_SIZE_TRIGGER_PERCENT / 100
+
+
 def size_trigger_tokens(window_tokens: int | None = None) -> int:
-    """Verified operator Telegram 10690: 80% of the reported seat capacity.
+    """Operator ruling R-0449: 85 of 100 of the reported seat capacity.
 
     Unknown capacity stays unknown. A legacy absolute threshold cannot replace
     the percentage policy, and no model-name guess supplies missing telemetry.
+    The whole-number calculation rounds upwards, as before.
     """
     if isinstance(window_tokens, bool) or not isinstance(window_tokens, int) or window_tokens <= 0:
         return 0
-    return (window_tokens * 4 + 4) // 5
+    return (window_tokens * OFFLINE_SIZE_TRIGGER_PERCENT + 99) // 100
 
 
 def size_due(owner) -> bool:
@@ -297,9 +310,9 @@ def schedule_size_compaction(owner):
 
     Round 7: the seat must be idle for compaction (Stop boundary + safety
     checks), not merely ``status == "idle"`` -- background activity alone does
-    not block the size trigger either.  R-0299/R-0419: the 80% trigger and a
-    Prompt-too-long record are checked at every safe end of turn; neither
-    waits for the 55-minute cache window."""
+    not block the size trigger either.  R-0299/R-0419 (figure R-0449: 85 of
+    100): the size trigger and a Prompt-too-long record are checked at every
+    safe end of turn; neither waits for the 55-minute cache window."""
     pending_full = getattr(owner, "_context_full_pending", None)
     if callable(pending_full):
         try:
@@ -357,7 +370,7 @@ def schedule_size_compaction(owner):
     # instead of rewriting supervisor state on every tick.  Round 6 (R5-1,
     # BLOCKING): the read is cached, never the DECISION -- on a cache hit
     # size_due is still evaluated on the stored current_tokens and window, so
-    # a seat below 80% never arms.  A read that FAILED in this epoch is cached
+    # a seat below the 85% trigger never arms.  A read that FAILED in this epoch is cached
     # as failed too (status_snapshot_error_epoch), so a failed read never
     # counts as a valid one.
     if not context_full:
@@ -382,7 +395,7 @@ def schedule_size_compaction(owner):
     if context_full:
         owner._guard_log("offline-compact:context-full-armed", deadline=deadline)
     else:
-        owner._guard_log("offline-compact:size-armed", fraction=0.8,
+        owner._guard_log("offline-compact:size-armed", fraction=size_trigger_fraction(),
             window_tokens=owner.current_context_window_tokens,
             trigger_tokens=size_trigger_tokens(owner.current_context_window_tokens))
     owner._write_state()
@@ -399,7 +412,7 @@ def offline_compact_due(
     context_window_tokens: int | None = None,
     manual: bool = False,
 ) -> tuple[bool, str]:
-    """Offline-only pressure at 80% reported capacity, plus cache/quota paths.
+    """Offline-only pressure at 85% (R-0449) reported capacity, plus cache/quota paths.
 
     Missing capacity suppresses only the pressure path. No absolute native or
     offline window is substituted; cache-boundary and quota preservation remain.
