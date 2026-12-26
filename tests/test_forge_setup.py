@@ -5806,6 +5806,27 @@ class DocsTests(unittest.TestCase):
         self.assertIn(sentence.replace("`", "="), org)
         self.assertEqual(sentence.count("."), 1)
 
+    def test_operator_page_describes_play_wait_and_how_to_switch_it_off(self):
+        doc = (ROOT / "docs/forge-setup.md").read_text(encoding="utf-8")
+        lines = [line for line in doc.splitlines() if "forge-play-check" in line]
+        self.assertEqual(len(lines), 1, "the play wait should be one short paragraph")
+        paragraph = lines[0]
+        for phrase in (
+            "builder waits while you play",
+            "reads `/proc` against `/etc/forge/play.conf`",
+            "RetroArch", "Steam", "Lutris", "DOSBox", "GameMode",
+            "browser started with a named profile folder",
+            "Wine helpers and the redstone command window never count",
+            "no new build starts",
+            "lowest CPU and I/O weight",
+            "hard CPU cap",
+            "two minutes after the game ends",
+            "`waiting: a game is running` in yellow",
+            "sends no alert and never names the game",
+            "Set `enabled=0` in `/etc/forge/play.conf` to switch this off",
+        ):
+            self.assertIn(phrase, paragraph)
+
     def test_operator_page_is_honest_about_service_secrets_and_missing_per_job_memory_limit(self):
         doc = (ROOT / "docs/forge-setup.md").read_text(encoding="utf-8")
         org = (ROOT / "services-forge.org").read_text(encoding="utf-8")
