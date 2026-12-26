@@ -48,6 +48,40 @@ MEMORY_KEYS = {
     "agent": ("FORGE_MEMORY_AGENT_BYTES", "1610612736"),
 }
 MIN_MEMORY_BYTES = 64 * 1024 * 1024
+MIN_PORT = 1024
+MAX_PORT = 65535
+PORT_KEYS = {
+    "forgejo": ("FORGE_FORGEJO_PORT", "8010"),
+    "woodpecker": ("FORGE_WOODPECKER_PORT", "8011"),
+    "grpc": ("FORGE_GRPC_PORT", "8012"),
+    "forgejo_tailnet": ("FORGE_FORGEJO_TAILNET_PORT", "8220"),
+    "woodpecker_tailnet": ("FORGE_WOODPECKER_TAILNET_PORT", "8221"),
+    "grpc_tailnet": ("FORGE_GRPC_TAILNET_PORT", "8222"),
+}
+
+
+def port_settings(config: dict[str, str] | None = None) -> dict[str, int]:
+    if config is None:
+        config = load_env()
+    values: dict[str, int] = {}
+    owners: dict[str, str] = {}
+    for slot, (key, default) in PORT_KEYS.items():
+        raw = str(config_value(config, key, default)).strip()
+        if not raw.isdigit():
+            raise ValueError(f"{key} must be a port number (integer), got {raw!r}")
+        value = int(raw)
+        if value < MIN_PORT:
+            raise ValueError(f"{key}={value} is below {MIN_PORT}; privileged ports are not allowed")
+        if value > MAX_PORT:
+            raise ValueError(f"{key}={value} is above the highest port {MAX_PORT}")
+        if value in owners:
+            other_key = PORT_KEYS[owners[value]][0]
+            raise ValueError(
+                f"port settings must be distinct: {other_key} and {key} are both {value}"
+            )
+        owners[value] = slot
+        values[slot] = value
+    return values
 
 
 def memory_limit_bytes(config: dict[str, str] | None, role: str) -> int:

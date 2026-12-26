@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import errno
 import hashlib
 import ipaddress
 import os
@@ -32,6 +33,7 @@ import pwd
 import grp
 import shlex
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -42,7 +44,7 @@ from urllib.parse import urlparse
 SIBLING = Path(__file__).resolve().parent
 if str(SIBLING) not in sys.path:
     sys.path.insert(0, str(SIBLING))
-from forge_common import load_env, memory_limits, parse_env_text
+from forge_common import PORT_KEYS, load_env, memory_limits, parse_env_text, port_settings
 
 TAG = "forge-root-setup"
 BACKUP_KEY = "/etc/forge/backup/id_ed25519"
@@ -111,6 +113,7 @@ class Setup:
         self.kept_record = self.load_kept_record()
         self.changed = False
         self.config: dict[str, str] = {}
+        self.ports: dict[str, int] = {slot: int(default) for slot, (_key, default) in PORT_KEYS.items()}
         self._rendered_templates: dict[str, bytes] = {}
         self._egress_rules: str | None = None
         self._egress_need_uid = False
@@ -788,6 +791,8 @@ class Setup:
             "@GRPC_HOST@": self.grpc_host,
             "@FORGE_ADMIN@": self.forge_admin,
         }
+        for slot, (key, _default) in PORT_KEYS.items():
+            replacements[f"@{key}@"] = str(self.ports[slot])
         for key, val in replacements.items():
             text = text.replace(key, val)
         return text.encode("utf-8")
@@ -867,15 +872,36 @@ class Setup:
     def publish_tailnet(self) -> None:
         if self.role != "server":
             return
-        if self.state.get("tailnet_published") is True:
-            self.keep("tailnet HTTPS front 8220/8221/8222")
+        desired = [
+            self.ports["forgejo_tailnet"],
+            self.ports["woodpecker_tailnet"],
+            self.ports["grpc_tailnet"],
+        ]
+        previous = self.state.get("tailnet_ports")
+        if not isinstance(previous, list):
+            previous = []
+        label = "/".join(str(port) for port in desired)
+        if self.state.get("tailnet_published") is True and previous == desired:
+            self.keep(f"tailnet HTTPS front {label}")
             return
-        self.log("publish tailnet HTTPS front", "tailscale serve https 8220->8010, 8221->8011, 8222->8012")
+        mapping = (
+            f"tailscale serve https {desired[0]}->{self.ports['forgejo']}, "
+            f"{desired[1]}->{self.ports['woodpecker']}, {desired[2]}->{self.ports['grpc']}"
+        )
+        self.log("publish tailnet HTTPS front", mapping)
+        for old in previous:
+            if old not in desired:
+                self.log("withdraw previous tailnet HTTPS front", f"tailscale serve --https={old} off")
         if self.apply:
             # Write-ahead: record the intent before calling tailscale so undo can turn it off after a crash.
             self.state["tailnet_published"] = "pending"
+            self.state["tailnet_ports"] = desired
             self.save_state()
             if self.real_root:
+                tailscale = os.environ.get("FORGE_TAILSCALE_BIN", "tailscale")
+                for old in previous:
+                    if old not in desired:
+                        subprocess.run([tailscale, "serve", f"--https={old}", "off"], check=False, capture_output=True)
                 helper = self.path(INSTALL_DIR + "/forge-tailnet-publish")
                 result = subprocess.run([str(helper), "--apply"], check=False)
                 if result.returncode != 0:
@@ -883,6 +909,62 @@ class Setup:
             self.state["tailnet_published"] = True
             self.save_state()
         self.changed = True
+
+    def check_ports_free(self, ports: dict[str, int]) -> None:
+        used: set[int] = set()
+        proc_net = self.path("/proc/net")
+        if not proc_net.is_dir():
+            proc_net = Path("/proc/net")
+        for table in ("tcp", "tcp6", "udp", "udp6"):
+            path = proc_net / table
+            if not path.is_file():
+                continue
+            try:
+                lines = path.read_text(encoding="utf-8").splitlines()[1:]
+            except OSError:
+                continue
+            for line in lines:
+                fields = line.split()
+                if len(fields) < 4:
+                    continue
+                if table.startswith("tcp") and fields[3] != "0A":
+                    continue
+                try:
+                    used.add(int(fields[1].split(":")[1], 16))
+                except (IndexError, ValueError):
+                    continue
+        conflicts = []
+        for slot, port in ports.items():
+            key = PORT_KEYS[slot][0]
+            if port in used:
+                conflicts.append(f"{key}={port} is already in use by another process")
+                continue
+            reason = self.socket_port_busy(port)
+            if reason is not None:
+                conflicts.append(f"{key}={port} is already in use ({reason})")
+        if conflicts:
+            die("REFUSED: " + "; ".join(conflicts), 3)
+
+    def socket_port_busy(self, port: int) -> str | None:
+        for family, address in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+            for socktype, label in ((socket.SOCK_STREAM, "tcp"), (socket.SOCK_DGRAM, "udp")):
+                try:
+                    sock = socket.socket(family, socktype)
+                except OSError:
+                    continue
+                try:
+                    if family == socket.AF_INET6:
+                        try:
+                            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                        except OSError:
+                            pass
+                    sock.bind((address, port))
+                except OSError as exc:
+                    if exc.errno == errno.EADDRINUSE:
+                        return f"{label} {address}:{port}"
+                finally:
+                    sock.close()
+        return None
 
     def check_operator_home(self) -> None:
         home = self.operator_home
@@ -1177,9 +1259,11 @@ class Setup:
             defaults.update(load_env(config_path))
         self.config = defaults
         try:
+            self.ports = port_settings(self.config)
             memory_limits(self.config)
         except ValueError as exc:
             die(f"REFUSED: {exc}", 3)
+        self.check_ports_free(self.ports)
         for name, (dest, roles) in mapping.items():
             if self.role not in roles:
                 continue
@@ -1280,8 +1364,16 @@ class Setup:
         if self.apply and self.real_root:
             subprocess.run([str(Path(INSTALL_DIR) / "forge-ctl"), "stop", "--all"], check=False)
             subprocess.run(["nft", "delete", "table", "inet", "forge_agent"], check=False, capture_output=True)
-            for port in ("8220", "8221", "8222"):
-                subprocess.run(["tailscale", "serve", "--https=" + port, "off"], check=False, capture_output=True)
+        tailnet_ports = self.state.get("tailnet_ports")
+        if not isinstance(tailnet_ports, list) and self.state.get("tailnet_published"):
+            tailnet_ports = ["8220", "8221", "8222"]
+        for port in tailnet_ports or []:
+            self.log("withdraw tailnet HTTPS front", f"tailscale serve --https={port} off")
+            if self.apply and self.real_root:
+                subprocess.run(
+                    [os.environ.get("FORGE_TAILSCALE_BIN", "tailscale"), "serve", f"--https={port}", "off"],
+                    check=False, capture_output=True,
+                )
         for temp_abs in self.state.get("temp_files", []):
             temp_path = self.path(temp_abs)
             if temp_path.is_file() and not temp_path.is_symlink():
@@ -1726,7 +1818,6 @@ The scratch volume is a mounted image file on the external USB drive at =/srv/sc
 # Forge common machine-local settings; rendered by forge-root-setup.
 FORGE_HOST=@FORGE_HOST@
 FORGE_ROLE=@ROLE@
-FORGE_DATA_ROOT=/srv/scratch/forge
 FORGE_FORGEJO_DATA=/srv/scratch/forge/forgejo
 FORGE_FORGEJO_DB=/srv/scratch/forge/forgejo/data/forgejo.db
 FORGE_WOODPECKER_DATA=/srv/scratch/forge/woodpecker
@@ -1738,7 +1829,6 @@ FORGE_FORGEJO_TAILNET_PORT=8220
 FORGE_WOODPECKER_TAILNET_PORT=8221
 FORGE_GRPC_TAILNET_PORT=8222
 FORGE_OPERATOR=@OPERATOR@
-FORGE_OPERATOR_HOME=@OPERATOR_HOME@
 FORGE_ALERT_SPOOL=@OPERATOR_HOME@/.local/state/helmcortex-notifications/spool
 FORGE_ALERT_AUDIENCE=@OPERATOR@
 FORGE_BACKUP_REPO=@BACKUP_REPO@
@@ -1823,6 +1913,40 @@ MEMORY_KEYS = {
     "agent": ("FORGE_MEMORY_AGENT_BYTES", "1610612736"),
 }
 MIN_MEMORY_BYTES = 64 * 1024 * 1024
+MIN_PORT = 1024
+MAX_PORT = 65535
+PORT_KEYS = {
+    "forgejo": ("FORGE_FORGEJO_PORT", "8010"),
+    "woodpecker": ("FORGE_WOODPECKER_PORT", "8011"),
+    "grpc": ("FORGE_GRPC_PORT", "8012"),
+    "forgejo_tailnet": ("FORGE_FORGEJO_TAILNET_PORT", "8220"),
+    "woodpecker_tailnet": ("FORGE_WOODPECKER_TAILNET_PORT", "8221"),
+    "grpc_tailnet": ("FORGE_GRPC_TAILNET_PORT", "8222"),
+}
+
+
+def port_settings(config: dict[str, str] | None = None) -> dict[str, int]:
+    if config is None:
+        config = load_env()
+    values: dict[str, int] = {}
+    owners: dict[str, str] = {}
+    for slot, (key, default) in PORT_KEYS.items():
+        raw = str(config_value(config, key, default)).strip()
+        if not raw.isdigit():
+            raise ValueError(f"{key} must be a port number (integer), got {raw!r}")
+        value = int(raw)
+        if value < MIN_PORT:
+            raise ValueError(f"{key}={value} is below {MIN_PORT}; privileged ports are not allowed")
+        if value > MAX_PORT:
+            raise ValueError(f"{key}={value} is above the highest port {MAX_PORT}")
+        if value in owners:
+            other_key = PORT_KEYS[owners[value]][0]
+            raise ValueError(
+                f"port settings must be distinct: {other_key} and {key} are both {value}"
+            )
+        owners[value] = slot
+        values[slot] = value
+    return values
 
 
 def memory_limit_bytes(config: dict[str, str] | None, role: str) -> int:
@@ -2224,7 +2348,7 @@ TAG = "forge-status"
 SIBLING = Path(__file__).resolve().parent
 if str(SIBLING) not in sys.path:
     sys.path.insert(0, str(SIBLING))
-from forge_common import load_env, min_free_bytes
+from forge_common import load_env, min_free_bytes, port_settings
 
 
 def main() -> int:
@@ -2259,6 +2383,19 @@ def main() -> int:
         if not ok:
             red = True
         print(f"{label}: {'GREEN' if ok else 'RED'} ({detail})")
+
+    try:
+        ports = port_settings(config)
+    except ValueError as exc:
+        emit("ports", False, str(exc))
+    else:
+        emit(
+            "ports",
+            True,
+            f"forgejo=127.0.0.1:{ports['forgejo']} woodpecker=127.0.0.1:{ports['woodpecker']} "
+            f"grpc=127.0.0.1:{ports['grpc']} tailnet={ports['forgejo_tailnet']},"
+            f"{ports['woodpecker_tailnet']},{ports['grpc_tailnet']}",
+        )
 
     # Volume check: delegate to the sibling read-only checker with the shared configured limit.
     sibling = SIBLING / "forge-volume-check"
@@ -2381,7 +2518,7 @@ if __name__ == "__main__":
 
 * Network surface and settings
 
-The chosen ports are free on =kikin-kushi= against the tracked listeners and configured Tailscale routes: loopback Forgejo =127.0.0.1:8010=, Woodpecker web =127.0.0.1:8011=, Woodpecker gRPC =127.0.0.1:8012=; tailnet HTTPS front ports =8220=, =8221= and =8222= via =tailscale serve= pointing at those loopback listeners. Nothing binds a LAN or tailnet interface directly. Registration, anonymous reads, SSH serving, outgoing mail, update checks, the Actions scheduler, external mirrors and telemetry are all switched off in the templates. The agent on =t480s= carries no repository credentials and talks only to the configured forge/gRPC origin and its short allowlist.
+The ports come from =FORGE_FORGEJO_PORT=, =FORGE_WOODPECKER_PORT=, =FORGE_GRPC_PORT= and the three =FORGE_*_TAILNET_PORT= settings in =/etc/forge/forge.env=: defaults are loopback Forgejo =127.0.0.1:8010=, Woodpecker web =127.0.0.1:8011=, Woodpecker gRPC =127.0.0.1:8012=; tailnet HTTPS front ports =8220=, =8221= and =8222= via =tailscale serve= pointing at those loopback listeners. The six ports must be distinct integers from 1024 to 65535 and free on the machine; setup refuses before any change otherwise, a new apply after changing the file rewrites =app.ini=, the Woodpecker files, the agent settings and allowlist and the tailnet front, and undo withdraws the fronts recorded when they were set up rather than the ports in the current file. Nothing binds a LAN or tailnet interface directly. Registration, anonymous reads, SSH serving, outgoing mail, update checks, the Actions scheduler, external mirrors and telemetry are all switched off in the templates. The agent on =t480s= carries no repository credentials and talks only to the configured forge/gRPC origin and its short allowlist.
 
 #+BEGIN_SRC text :tangle all/.local/share/dotcortex/forge/templates/forgejo.app.ini :tangle-mode (identity #o644)
 ; Forgejo app.ini rendered by forge-root-setup.
@@ -2393,7 +2530,7 @@ WORK_PATH = /srv/scratch/forge/forgejo
 [server]
 PROTOCOL = http
 HTTP_ADDR = 127.0.0.1
-HTTP_PORT = 8010
+HTTP_PORT = @FORGE_FORGEJO_PORT@
 DOMAIN = @FORGE_DOMAIN@
 ROOT_URL = @FORGE_ORIGIN@/
 OFFLINE_MODE = true
@@ -2467,8 +2604,8 @@ WOODPECKER_ORGS=fleet
 WOODPECKER_REPO_OWNERS=fleet
 WOODPECKER_DATABASE_DRIVER=sqlite3
 WOODPECKER_DATABASE_DATASOURCE=/srv/scratch/forge/woodpecker/woodpecker.db
-WOODPECKER_SERVER_ADDR=127.0.0.1:8011
-WOODPECKER_GRPC_ADDR=127.0.0.1:8012
+WOODPECKER_SERVER_ADDR=127.0.0.1:@FORGE_WOODPECKER_PORT@
+WOODPECKER_GRPC_ADDR=127.0.0.1:@FORGE_GRPC_PORT@
 WOODPECKER_GRPC_SECURE=false
 WOODPECKER_DISABLE_VERSION_CHECK=true
 WOODPECKER_TELEMETRY=false
@@ -2478,7 +2615,7 @@ WOODPECKER_DEFAULT_PIPELINE_TIMEOUT=30m
 
 #+BEGIN_SRC text :tangle all/.local/share/dotcortex/forge/templates/woodpecker-agent.env :tangle-mode (identity #o644)
 # Woodpecker agent settings rendered by forge-root-setup; secrets are loaded from the 0600 file.
-WOODPECKER_SERVER=@GRPC_HOST@:8222
+WOODPECKER_SERVER=@GRPC_HOST@:@FORGE_GRPC_TAILNET_PORT@
 WOODPECKER_BACKEND=local
 WOODPECKER_MAX_WORKFLOWS=1
 WOODPECKER_HOSTNAME=@FORGE_HOST@
@@ -2501,19 +2638,28 @@ import os
 import shlex
 import subprocess
 import sys
+from pathlib import Path
 
 TAG = "forge-tailnet-publish"
-# public tailnet port -> loopback port
-ENTRIES = (
-    (8220, 8010, "forgejo"),
-    (8221, 8011, "woodpecker"),
-    (8222, 8012, "woodpecker grpc"),
-)
+SIBLING = Path(__file__).resolve().parent
+if str(SIBLING) not in sys.path:
+    sys.path.insert(0, str(SIBLING))
+from forge_common import load_env, port_settings
 
 
-def commands(tailscale: str, undo: bool = False) -> list[list[str]]:
+def entries(config: dict[str, str] | None = None) -> tuple:
+    ports = port_settings(config)
+    # public tailnet port -> loopback port
+    return (
+        (ports["forgejo_tailnet"], ports["forgejo"], "forgejo"),
+        (ports["woodpecker_tailnet"], ports["woodpecker"], "woodpecker"),
+        (ports["grpc_tailnet"], ports["grpc"], "woodpecker grpc"),
+    )
+
+
+def commands(tailscale: str, undo: bool = False, config: dict[str, str] | None = None) -> list[list[str]]:
     result = []
-    for public, local, _name in ENTRIES:
+    for public, local, _name in entries(config):
         if undo:
             result.append([tailscale, "serve", f"--https={public}", "off"])
         else:
@@ -2528,7 +2674,11 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--print", dest="print_only", action="store_true")
     parser.add_argument("--tailscale-bin", default=os.environ.get("FORGE_TAILSCALE_BIN", "tailscale"))
     args = parser.parse_args(argv[1:])
-    cmds = commands(args.tailscale_bin, undo=args.undo)
+    try:
+        cmds = commands(args.tailscale_bin, undo=args.undo)
+    except ValueError as exc:
+        print(f"{TAG}: REFUSED: {exc}", file=sys.stderr)
+        return 3
     if args.print_only or not (args.apply or args.undo):
         for cmd in cmds:
             print(" ".join(shlex.quote(part) for part in cmd))
@@ -3206,7 +3356,7 @@ The Woodpecker agent on =t480s= runs one workflow at a time (=WOODPECKER_MAX_WOR
 #+BEGIN_SRC text :tangle all/.local/share/dotcortex/forge/templates/agent-allowlist.txt :tangle-mode (identity #o644)
 # Named egress destinations for the Woodpecker agent; one line per destination: hostname and port(s).
 # The first entry is the forge itself; the rest are the short build-source allowlist.
-@FORGE_DOMAIN@ 8222
+@FORGE_DOMAIN@ @FORGE_GRPC_TAILNET_PORT@
 codeberg.org 443
 github.com 443
 crates.io 443

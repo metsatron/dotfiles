@@ -1429,6 +1429,134 @@ class SettingsTests(unittest.TestCase):
                 lines.append(f"{key}={value}")
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
+    def test_template_omits_settings_with_no_effect(self):
+        template = (ROOT / "all/.local/share/dotcortex/forge/templates/forge.env").read_text(encoding="utf-8")
+        keys = set(re.findall(r"^(FORGE_[A-Z0-9_]+)=", template, re.M))
+        self.assertNotIn("FORGE_DATA_ROOT", keys)
+        self.assertNotIn("FORGE_OPERATOR_HOME", keys)
+
+    def test_ports_from_forge_env_reach_service_files_tailnet_status_and_reapply(self):
+        with tmpdir() as td:
+            base = Path(td)
+            root, home = RootSetupTests.make_root(RootSetupTests(), base / "server")
+            args = RootSetupTests.base_args(RootSetupTests(), root, home, "kikin-kushi")
+            applied = run(args + ["--apply"])
+            self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
+            env_file = root / "etc/forge/forge.env"
+            configured = {
+                "FORGE_FORGEJO_PORT": "19110",
+                "FORGE_WOODPECKER_PORT": "19111",
+                "FORGE_GRPC_PORT": "19112",
+                "FORGE_FORGEJO_TAILNET_PORT": "19220",
+                "FORGE_WOODPECKER_TAILNET_PORT": "19221",
+                "FORGE_GRPC_TAILNET_PORT": "19222",
+            }
+            self.replace_env_values(env_file, configured)
+            reapplied = run(args + ["--apply"])
+            self.assertEqual(reapplied.returncode, 0, reapplied.stdout + reapplied.stderr)
+            self.assertIn("19220->19110, 19221->19111, 19222->19112", reapplied.stdout)
+            app_ini = (root / "etc/forgejo/app.ini").read_text(encoding="utf-8")
+            self.assertIn("HTTP_PORT = 19110", app_ini)
+            self.assertNotIn("HTTP_PORT = 8010", app_ini)
+            server_env = (root / "etc/woodpecker/server.env").read_text(encoding="utf-8")
+            self.assertIn("WOODPECKER_SERVER_ADDR=127.0.0.1:19111", server_env)
+            self.assertIn("WOODPECKER_GRPC_ADDR=127.0.0.1:19112", server_env)
+            state = json.loads((root / "var/lib/forge-setup/state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state.get("tailnet_ports"), [19220, 19221, 19222])
+            # The tailnet publish helper reads the same file.
+            tailnet = run([str(script("forge-tailnet-publish")), "--print"], env={"FORGE_ENV_FILE": str(env_file)})
+            self.assertEqual(tailnet.returncode, 0, tailnet.stdout + tailnet.stderr)
+            self.assertIn("--https=19220 http://127.0.0.1:19110", tailnet.stdout)
+            self.assertIn("--https=19221 http://127.0.0.1:19111", tailnet.stdout)
+            self.assertIn("--https=19222 http://127.0.0.1:19112", tailnet.stdout)
+            self.assertNotIn("--https=8220", tailnet.stdout)
+            # Status reports the configured port mapping.
+            status = run([str(script("forge-status"))], env={
+                "FORGE_ENV_FILE": str(env_file),
+                "FORGE_STATE_DIR": str(root / "run/forge"),
+                "FORGE_BACKUP_RECEIPT": str(root / "var/lib/forge-setup/backup-last.json"),
+                "FORGE_MOUNTINFO_FILE": str(root / "proc/self/mountinfo"),
+            })
+            port_lines = [line for line in status.stdout.splitlines() if line.startswith("ports:")]
+            self.assertEqual(len(port_lines), 1, status.stdout + status.stderr)
+            for value in configured.values():
+                self.assertIn(value, port_lines[0])
+
+            # Agent role: the agent dials the configured gRPC tailnet port and allowlist names it too.
+            root2, home2 = RootSetupTests.make_root(RootSetupTests(), base / "agent")
+            agent_args = RootSetupTests.base_args(RootSetupTests(), root2, home2, "t480s")
+            self.assertEqual(run(agent_args + ["--apply"]).returncode, 0)
+            agent_env_file = root2 / "etc/forge/forge.env"
+            self.replace_env_values(agent_env_file, configured)
+            agent_reapplied = run(agent_args + ["--apply"])
+            self.assertEqual(agent_reapplied.returncode, 0, agent_reapplied.stdout + agent_reapplied.stderr)
+            agent_env = (root2 / "etc/woodpecker/agent.env").read_text(encoding="utf-8")
+            self.assertIn("WOODPECKER_SERVER=forge.test:19222", agent_env)
+            self.assertNotIn("forge.test:8222", agent_env)
+            allow = (root2 / "etc/forge/agent-allowlist.txt").read_text(encoding="utf-8")
+            self.assertIn("forge.test 19222", allow)
+            self.assertNotIn("forge.test 8222", allow)
+
+    def test_ports_refuse_duplicates_low_and_in_use_before_changes(self):
+        with tmpdir() as td:
+            base = Path(td)
+            root, home = RootSetupTests.make_root(RootSetupTests(), base)
+            args = RootSetupTests.base_args(RootSetupTests(), root, home, "kikin-kushi")
+            applied = run(args + ["--apply"])
+            self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
+            env_file = root / "etc/forge/forge.env"
+            original = env_file.read_text(encoding="utf-8")
+            cases = []
+            cases.append(({"FORGE_WOODPECKER_PORT": "8010"}, ("distinct", "FORGE_FORGEJO_PORT", "FORGE_WOODPECKER_PORT")))
+            cases.append(({"FORGE_GRPC_PORT": "80"}, ("FORGE_GRPC_PORT", "1024")))
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            busy_port = listener.getsockname()[1]
+            try:
+                cases.append(({"FORGE_FORGEJO_PORT": str(busy_port)}, ("FORGE_FORGEJO_PORT", str(busy_port), "already in use")))
+                for updates, phrases in cases:
+                    env_file.write_text(original, encoding="utf-8")
+                    self.replace_env_values(env_file, updates)
+                    before = tree_snapshot(root)
+                    refused = run(args + ["--apply"])
+                    self.assertEqual(refused.returncode, 3, f"{updates}: {refused.stdout}{refused.stderr}")
+                    for phrase in phrases:
+                        self.assertIn(phrase, refused.stderr, f"{updates}: {refused.stderr}")
+                    self.assertEqual(tree_snapshot(root), before, f"{updates} changed files before refusing")
+            finally:
+                listener.close()
+
+    def test_undo_withdraws_tailnet_front_recorded_at_apply_not_current_file(self):
+        with tmpdir() as td:
+            base = Path(td)
+            root, home = RootSetupTests.make_root(RootSetupTests(), base)
+            args = RootSetupTests.base_args(RootSetupTests(), root, home, "kikin-kushi")
+            applied = run(args + ["--apply"])
+            self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
+            env_file = root / "etc/forge/forge.env"
+            state = json.loads((root / "var/lib/forge-setup/state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state.get("tailnet_ports"), [8220, 8221, 8222])
+            # The file now names other front ports, but no new apply was run.
+            self.replace_env_values(env_file, {
+                "FORGE_FORGEJO_TAILNET_PORT": "19330",
+                "FORGE_WOODPECKER_TAILNET_PORT": "19331",
+                "FORGE_GRPC_TAILNET_PORT": "19332",
+            })
+            dry = run(args + ["--undo"])
+            self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+            for old in ("8220", "8221", "8222"):
+                self.assertIn(f"--https={old} off", dry.stdout)
+            for new in ("19330", "19331", "19332"):
+                self.assertNotIn(f"--https={new} off", dry.stdout)
+            undone = run(args + ["--undo", "--apply"])
+            self.assertEqual(undone.returncode, 0, undone.stdout + undone.stderr)
+            for old in ("8220", "8221", "8222"):
+                self.assertIn(f"--https={old} off", undone.stdout)
+            for new in ("19330", "19331", "19332"):
+                self.assertNotIn(f"--https={new} off", undone.stdout)
+
     def test_memory_limits_from_forge_env_reach_cgroup_and_service_environment(self):
         with tmpdir() as td:
             base = Path(td)
@@ -1516,7 +1644,7 @@ class NetworkSurfaceTests(unittest.TestCase):
     def test_forgejo_settings_lock_down_network_and_surface(self):
         ini = (ROOT / "all/.local/share/dotcortex/forge/templates/forgejo.app.ini").read_text(encoding="utf-8")
         self.assertIn("HTTP_ADDR = 127.0.0.1", ini)
-        self.assertIn("HTTP_PORT = 8010", ini)
+        self.assertIn("HTTP_PORT = @FORGE_FORGEJO_PORT@", ini)
         self.assertIn("ROOT_URL = @FORGE_ORIGIN@/", ini)
         self.assertIn("DISABLE_REGISTRATION = true", ini)
         self.assertNotIn("ALLOW_ONLY_INTERNAL_REGISTRATION", ini)
@@ -1536,8 +1664,8 @@ class NetworkSurfaceTests(unittest.TestCase):
     def test_woodpecker_server_and_agent_settings(self):
         server = (ROOT / "all/.local/share/dotcortex/forge/templates/woodpecker-server.env").read_text(encoding="utf-8")
         self.assertIn("WOODPECKER_OPEN=false", server)
-        self.assertIn("WOODPECKER_SERVER_ADDR=127.0.0.1:8011", server)
-        self.assertIn("WOODPECKER_GRPC_ADDR=127.0.0.1:8012", server)
+        self.assertIn("WOODPECKER_SERVER_ADDR=127.0.0.1:@FORGE_WOODPECKER_PORT@", server)
+        self.assertIn("WOODPECKER_GRPC_ADDR=127.0.0.1:@FORGE_GRPC_PORT@", server)
         self.assertIn("WOODPECKER_DISABLE_VERSION_CHECK=true", server)
         self.assertIn("WOODPECKER_TELEMETRY=false", server)
         self.assertIn("WOODPECKER_FORGEJO=true", server)
@@ -1546,7 +1674,7 @@ class NetworkSurfaceTests(unittest.TestCase):
         self.assertNotIn("SMTP", server.upper())
         self.assertNotIn("HOME", server)
         agent = (ROOT / "all/.local/share/dotcortex/forge/templates/woodpecker-agent.env").read_text(encoding="utf-8")
-        self.assertIn("WOODPECKER_SERVER=@GRPC_HOST@:8222", agent)
+        self.assertIn("WOODPECKER_SERVER=@GRPC_HOST@:@FORGE_GRPC_TAILNET_PORT@", agent)
         self.assertIn("WOODPECKER_BACKEND=local", agent)
         self.assertIn("WOODPECKER_MAX_WORKFLOWS=1", agent)
         self.assertIn("WOODPECKER_GRPC_SECURE=true", agent)
