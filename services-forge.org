@@ -16,7 +16,7 @@ All values that belong to the machine or the operator live in =YOUR_*= placehold
 
 * Root setup, users and undo
 
-One small script is everything root has to do. It is dry-run by default and prints every planned step; =--apply= creates the three locked system users without login, their private directories under =/srv/scratch/forge= and =/etc=, the installed helper scripts under =/usr/local/lib/forge-setup/bin=, the managed =/etc/cron.d/helmcortex-forge= entry, the memory cgroup limits from the three =FORGE_MEMORY_*_BYTES= settings (each an integer of at least 64 MiB, defaulting to 1 GiB, 512 MiB and 1.5 GiB) and the tailnet front. Existing users, groups, directories and files of the same name that the setup did not create are refused before any change, including an empty pre-existing data or workspace directory; a managed file that somebody changed after installation is left untouched and the new version is written beside it with a =.new= suffix. It does nothing twice because each action checks the existing state first, and =--undo= reverses only what it created. First-start secrets and data are kept by undo instead of deleted silently: undo names each kept path and writes it with its path, inode and owner into =/var/lib/forge-setup-kept.json= outside the kept folders, and a later apply takes back only a path that matches that record; =--purge-data= deletes only what the setup state records as made by it. The cron entries are installed held behind start gates so nothing starts from cron until the operator has run =forge-ctl start= once by hand. The backup receipt under =/var/lib/forge-setup= belongs to the setup: undo removes it by name and says so, so =--apply= works again after a backup has run. The setup never changes the operator's home, its mode or its owner; if the home's mode would let other users in, the setup stops before any change and prints the one command the operator can run himself. Service users are created with their own primary group and no supplementary groups, so they cannot traverse into the operator's home, keys, mail or vaults.
+One small script is everything root has to do. It is dry-run by default and prints every planned step; it compares the wanted state from =/etc/forge/forge.env= (the six ports, the tailnet public-port/target pairs, the three memory limits and the managed files) with the state recorded by the last run, prints that item-by-item change list first in plain words, and then =--apply= performs exactly those changes: it creates the three locked system users without login, their private directories under =/srv/scratch/forge= and =/etc=, the installed helper scripts under =/usr/local/lib/forge-setup/bin=, the managed =/etc/cron.d/helmcortex-forge= entry, the memory cgroup limits from the three =FORGE_MEMORY_*_BYTES= settings (each an integer of at least 64 MiB and at most 1 TiB, defaulting to 1 GiB, 512 MiB and 1.5 GiB) and the tailnet front. Existing users, groups, directories and files of the same name that the setup did not create are refused before any change, including an empty pre-existing data or workspace directory; a managed file that somebody changed after installation is left untouched and the new version is written beside it with a =.new= suffix carrying the configured values rather than template defaults. It does nothing twice because each action checks the existing state first, and =--undo= reverses only what it created. First-start secrets and data are kept by undo instead of deleted silently: undo names each kept path and writes it with its path, inode and owner into =/var/lib/forge-setup-kept.json= outside the kept folders, and a later apply takes back only a path that matches that record; an operator-edited =/etc/forge/forge.env= is kept as his work and recorded as kept so the next apply adopts it, and while a kept settings file still carries the drive's =FORGE_VOLUME_ID= the scratch marker is kept with it (both kept or both made anew); =--purge-data= deletes only what the setup state records as made by it. The cron entries are installed held behind start gates so nothing starts from cron until the operator has run =forge-ctl start= once by hand. The backup receipt under =/var/lib/forge-setup= belongs to the setup: undo removes it by name and says so, so =--apply= works again after a backup has run. The setup never changes the operator's home, its mode or its owner; if the home's mode would let other users in, the setup stops before any change and prints the one command the operator can run himself. Service users are created with their own primary group and no supplementary groups, so they cannot traverse into the operator's home, keys, mail or vaults.
 
 #+BEGIN_SRC python :tangle all/.local/bin/forge-root-setup :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
 """Idempotent, dry-run-first root setup and undo for the Forgejo/Woodpecker services."""
@@ -1074,6 +1074,18 @@ class Setup:
             )
         self.keep(f"operator home {home} has no other-access bits (mode {oct(mode)})")
 
+    def write_cgroup_limit(self, path: Path, value: str) -> None:
+        try:
+            current = path.read_text(encoding="utf-8").strip() if path.is_file() else None
+        except OSError:
+            current = None
+        if current == value:
+            return
+        try:
+            path.write_text(value + "\n", encoding="utf-8")
+        except OSError as exc:
+            die(f"could not write cgroup memory limit {path}: {exc}", 1)
+
     def ensure_cgroup(self) -> None:
         try:
             configured = memory_limits(self.config)
@@ -1094,9 +1106,11 @@ class Setup:
         if not forge.exists():
             self.log("create cgroup", f"{forge} (memory controller)")
             if self.apply:
-                forge.mkdir(exist_ok=True)
                 try:
-                    (base / "cgroup.subtree_control").write_text("+memory\n", encoding="utf-8") if False else None
+                    forge.mkdir(exist_ok=True)
+                except OSError as exc:
+                    die(f"could not create cgroup {forge}: {exc}", 1)
+                try:
                     current = (base / "cgroup.subtree_control").read_text(encoding="utf-8")
                     if "memory" not in current.split():
                         with (base / "cgroup.subtree_control").open("a", encoding="utf-8") as handle:
@@ -1109,10 +1123,13 @@ class Setup:
             if not cg.exists():
                 self.log("create cgroup", f"{cg} memory.max={limits[role]}")
                 if self.apply:
-                    cg.mkdir(exist_ok=True)
+                    try:
+                        cg.mkdir(exist_ok=True)
+                    except OSError as exc:
+                        die(f"could not create cgroup {cg}: {exc}", 1)
             if self.apply and cg.exists():
-                (cg / "memory.max").write_text(limits[role] + "\n", encoding="utf-8")
-                (cg / "memory.swap.max").write_text("0\n", encoding="utf-8")
+                self.write_cgroup_limit(cg / "memory.max", limits[role])
+                self.write_cgroup_limit(cg / "memory.swap.max", "0")
             self.keep(f"cgroup memory limit {role} {limits[role]}")
 
     def managed_dirs(self) -> list[tuple[str, int, str, str]]:
@@ -1725,6 +1742,17 @@ class Setup:
                     except OSError:
                         pass
 
+    def service_started_before(self, role: str) -> bool:
+        import json
+        path = self.path(f"/var/lib/forge-setup/supervise-{role}.json")
+        if not path.is_file():
+            return False
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return True
+        return isinstance(value, dict) and bool(value.get("started_before"))
+
     def tailnet_gate_needed(self) -> bool:
         if self.role != "server":
             return False
@@ -1739,7 +1767,11 @@ class Setup:
                 previous.append([int(item[0]), int(item[1])])
             except (TypeError, ValueError):
                 return False
-        return previous != self.desired_tailnet_mapping()
+        if previous == self.desired_tailnet_mapping():
+            return False
+        if not any(self.service_running(role) or self.service_started_before(role) for role in self.service_roles()):
+            return False
+        return True
 
     def wait_for_front_ports(self) -> list[int]:
         desired = self.desired_tailnet_mapping()
@@ -1774,15 +1806,20 @@ class Setup:
         self.ensure_volume_marker()
         self.install_scripts()
         self.install_manifest()
-        self.ensure_start_gate()
-        self.ensure_cron()
+        gates_done = False
         if self.apply and running_affected:
+            self.ensure_start_gate()
+            self.ensure_cron()
+            gates_done = True
             if not self.stop_services(running_affected):
                 die("could not stop affected services through forge-ctl; nothing was reconfigured", 1)
         self.install_templates()
         if self.role == "server":
             self.ensure_backup_key()
         self.ensure_agent_net()
+        if not gates_done:
+            self.ensure_start_gate()
+            self.ensure_cron()
         self.ensure_cgroup()
         if self.apply and running_affected:
             if not self.start_services(running_affected):
@@ -2324,7 +2361,7 @@ if __name__ == "__main__":
 
 * Scratch volume, databases, secrets, alerts and status
 
-The scratch volume is a mounted image file on the external USB drive at =/srv/scratch=. Root setup writes a random mark to =/srv/scratch/.forge-volume= and keeps the same mark in =/etc/forge/volume.env= and =/etc/forge/forge.env=; starting any server role first proves that path is a real mount point in the mount table and that the drive carries that exact random mark, refusing another drive at the same place or an absent mount. The check is read-only and never creates the directory below an absent mount, so an empty mountpoint can never receive a write. The supervisor repeats the same check while services run, stops the service when the mount disappears, publishes a =helmcortex.notification.v1= event into the fleet alert spool and requires both databases to exist, be non-empty with tables and pass SQLite integrity_check before starting again after setup or after the volume returns. Status is red whenever no successful encrypted backup receipt exists in the last three days.
+The scratch volume is a mounted image file on the external USB drive at =/srv/scratch=. Root setup writes a random mark to =/srv/scratch/.forge-volume= and keeps the same mark in =/etc/forge/volume.env= and =/etc/forge/forge.env=; starting any server role first proves that path is a real mount point in the mount table and that the drive carries that exact random mark, refusing another drive at the same place or an absent mount. A missing marker is reported as an identity that cannot be verified rather than as a claim that another drive is mounted, and undo keeps the marker together with a kept settings file that still carries that =FORGE_VOLUME_ID=. The check is read-only and never creates the directory below an absent mount, so an empty mountpoint can never receive a write. The supervisor repeats the same check while services run, stops the service when the mount disappears, publishes a =helmcortex.notification.v1= event into the fleet alert spool and requires both databases to exist, be non-empty with tables and pass SQLite integrity_check before starting again after setup or after the volume returns. Status is red whenever no successful encrypted backup receipt exists in the last three days.
 
 ** Common settings templates
 
@@ -2342,7 +2379,6 @@ FORGE_GRPC_PORT=@FORGE_GRPC_PORT@
 FORGE_FORGEJO_TAILNET_PORT=@FORGE_FORGEJO_TAILNET_PORT@
 FORGE_WOODPECKER_TAILNET_PORT=@FORGE_WOODPECKER_TAILNET_PORT@
 FORGE_GRPC_TAILNET_PORT=@FORGE_GRPC_TAILNET_PORT@
-FORGE_OPERATOR=@OPERATOR@
 FORGE_ALERT_SPOOL=@OPERATOR_HOME@/.local/state/helmcortex-notifications/spool
 FORGE_ALERT_AUDIENCE=@OPERATOR@
 FORGE_BACKUP_REPO=@BACKUP_REPO@
@@ -2427,6 +2463,7 @@ MEMORY_KEYS = {
     "agent": ("FORGE_MEMORY_AGENT_BYTES", "1610612736"),
 }
 MIN_MEMORY_BYTES = 64 * 1024 * 1024
+MAX_MEMORY_BYTES = 1024 * 1024 * 1024 * 1024
 MIN_PORT = 1024
 MAX_PORT = 65535
 PORT_KEYS = {
@@ -2475,6 +2512,11 @@ def memory_limit_bytes(config: dict[str, str] | None, role: str) -> int:
         raise ValueError(
             f"{key}={value} is below the minimum of {MIN_MEMORY_BYTES} bytes (64 MiB) "
             f"required to run {role}"
+        )
+    if value > MAX_MEMORY_BYTES:
+        raise ValueError(
+            f"{key}={value} is above the maximum of {MAX_MEMORY_BYTES} bytes (1 TiB) "
+            f"allowed for {role}"
         )
     return value
 
@@ -3032,7 +3074,7 @@ if __name__ == "__main__":
 
 * Network surface and settings
 
-The ports come from =FORGE_FORGEJO_PORT=, =FORGE_WOODPECKER_PORT=, =FORGE_GRPC_PORT= and the three =FORGE_*_TAILNET_PORT= settings in =/etc/forge/forge.env=: defaults are loopback Forgejo =127.0.0.1:8010=, Woodpecker web =127.0.0.1:8011=, Woodpecker gRPC =127.0.0.1:8012=; tailnet HTTPS front ports =8220=, =8221= and =8222= via =tailscale serve= pointing at those loopback listeners. The six ports must be distinct integers from 1024 to 65535 and free on the machine; setup refuses before any change otherwise, a new apply after changing the file rewrites =app.ini=, the Woodpecker files, the agent settings and allowlist and the tailnet front, and undo withdraws the fronts recorded when they were set up rather than the ports in the current file. Nothing binds a LAN or tailnet interface directly. Registration, anonymous reads, SSH serving, outgoing mail, update checks, the Actions scheduler, external mirrors and telemetry are all switched off in the templates. The agent on =t480s= carries no repository credentials and talks only to the configured forge/gRPC origin and its short allowlist.
+The ports come from =FORGE_FORGEJO_PORT=, =FORGE_WOODPECKER_PORT=, =FORGE_GRPC_PORT= and the three =FORGE_*_TAILNET_PORT= settings in =/etc/forge/forge.env=: defaults are loopback Forgejo =127.0.0.1:8010=, Woodpecker web =127.0.0.1:8011=, Woodpecker gRPC =127.0.0.1:8012=; tailnet HTTPS front ports =8220=, =8221= and =8222= via =tailscale serve= pointing at those loopback listeners. The six ports must be distinct integers from 1024 to 65535. The in-use check covers only the TCP ports that the server role binds and knows which recorded ports and which listeners belong to the setup's own service users, so its own running services and published fronts are not treated as somebody else; the agent binds no listening port and checks none. Setup refuses before any change otherwise. A new apply after changing the file works out the change list against the recorded last run (ports, tailnet public-port/target pairs, memory limits, files): it records each tailnet public-port/target pair, rewrites =app.ini=, the Woodpecker files, the agent settings and allowlist, stops and restarts only the running affected service through =forge-ctl= in dependency order (a service stopped by hand stays stopped), republishes a changed tailnet target, publishes a new front only when the new port answers, and puts the previous files, limits, state and old listeners back with a =ROLLBACK:= message when it does not; undo withdraws the fronts recorded when they were set up rather than the ports in the current file. Nothing binds a LAN or tailnet interface directly. Registration, anonymous reads, SSH serving, outgoing mail, update checks, the Actions scheduler, external mirrors and telemetry are all switched off in the templates. The agent on =t480s= carries no repository credentials and talks only to the configured forge/gRPC origin and its short allowlist.
 
 #+BEGIN_SRC text :tangle all/.local/share/dotcortex/forge/templates/forgejo.app.ini :tangle-mode (identity #o644)
 ; Forgejo app.ini rendered by forge-root-setup.

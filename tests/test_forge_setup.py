@@ -94,6 +94,43 @@ def org_tangle_paths():
     return rows
 
 
+def key_has_effect_in_source(text: str, key: str) -> bool:
+    import ast
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return False
+    parents = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parents[child] = parent
+    loaded_names = {
+        node.id for node in ast.walk(tree)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+    }
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Constant) or not isinstance(node.value, str) or node.value != key:
+            continue
+        immediate = parents.get(node)
+        if isinstance(immediate, ast.Expr):
+            continue
+        current = node
+        dead = False
+        while current in parents:
+            parent = parents[current]
+            if isinstance(parent, ast.Assign):
+                targets = [target.id for target in parent.targets if isinstance(target, ast.Name)]
+                if targets and all(target not in loaded_names for target in targets):
+                    dead = True
+                break
+            if isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module, ast.ClassDef)):
+                break
+            current = parent
+        if not dead:
+            return True
+    return False
+
+
 def make_fake_supervisor(base: Path) -> Path:
     path = base / "fake-supervise"
     path.write_text(
@@ -126,6 +163,9 @@ def make_fake_supervisor(base: Path) -> Path:
         "state_dir.mkdir(parents=True, exist_ok=True)\n"
         "(state_dir / (role + '.pid')).write_text(str(os.getpid()) + '\\n')\n"
         "(state_dir / (role + '.supervisor.pid')).write_text(str(os.getpid()) + '\\n')\n"
+        "persist = Path(os.environ.get('FORGE_PERSISTENT_STATE_DIR', '/var/lib/forge-setup'))\n"
+        "persist.mkdir(parents=True, exist_ok=True)\n"
+        "(persist / ('supervise-' + role + '.json')).write_text('{\"started_before\": true}\\n')\n"
         "time.sleep(120)\n"
     )
     path.chmod(0o755)
@@ -812,6 +852,30 @@ class RootSetupTests(unittest.TestCase):
             self.assertEqual(after_backup.returncode, 0, after_backup.stdout + after_backup.stderr)
             self.assertIn("backup: GREEN", after_backup.stdout)
             self.assertIn("overall=GREEN", after_backup.stdout)
+
+    def test_operator_edit_sidecar_carries_configured_values_not_template_defaults(self):
+        with tmpdir() as td:
+            base = Path(td)
+            root, home = self.make_root(base)
+            args = self.base_args(root, home, "kikin-kushi")
+            applied = run(args + ["--apply"])
+            self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
+            managed = root / "etc/forge/forge.env"
+            edited = managed.read_text(encoding="utf-8")
+            edited = edited.replace("FORGE_FORGEJO_PORT=8010", "FORGE_FORGEJO_PORT=19110")
+            edited = edited.replace("FORGE_MEMORY_WOODPECKER_BYTES=536870912", "FORGE_MEMORY_WOODPECKER_BYTES=222222222")
+            edited += "OPERATOR_LOCAL_EDIT=keepme\n"
+            managed.write_text(edited, encoding="utf-8")
+            reapplied = run(args + ["--apply"])
+            self.assertEqual(reapplied.returncode, 0, reapplied.stdout + reapplied.stderr)
+            sidecar = root / "etc/forge/forge.env.new"
+            self.assertTrue(sidecar.is_file(), reapplied.stdout + reapplied.stderr)
+            lines = set(sidecar.read_text(encoding="utf-8").splitlines())
+            self.assertIn("FORGE_FORGEJO_PORT=19110", lines)
+            self.assertIn("FORGE_MEMORY_WOODPECKER_BYTES=222222222", lines)
+            self.assertNotIn("FORGE_FORGEJO_PORT=8010", lines)
+            self.assertNotIn("FORGE_MEMORY_WOODPECKER_BYTES=536870912", lines)
+            self.assertNotIn("OPERATOR_LOCAL_EDIT=keepme", lines)
 
     def test_operator_edit_after_install_is_kept_and_new_version_is_written_beside_it(self):
         with tmpdir() as td:
@@ -1628,16 +1692,36 @@ class SettingsTests(unittest.TestCase):
         template = (ROOT / "all/.local/share/dotcortex/forge/templates/forge.env").read_text(encoding="utf-8")
         keys = re.findall(r"^(FORGE_[A-Z0-9_]+)=", template, re.M)
         self.assertGreater(len(keys), 0)
+        self.assertNotIn("FORGE_OPERATOR", keys)
         program_text = {}
         for path in sorted((ROOT / "all/.local/bin").glob("forge*")):
             if path.is_file():
-                lines = [line for line in path.read_text(encoding="utf-8").splitlines() if not line.lstrip().startswith("#")]
-                program_text[path.name] = "\n".join(lines)
+                program_text[path.name] = path.read_text(encoding="utf-8")
         unused = [
             key for key in keys
-            if not any(re.search(rf"\b{re.escape(key)}\b", text) for text in program_text.values())
+            if not any(key_has_effect_in_source(text, key) for text in program_text.values())
         ]
         self.assertEqual(unused, [], f"template settings not read by any program: {unused}")
+        # The strengthened check rejects comments, string text and reads whose result is never used.
+        fake_template = (
+            "FORGE_REAL_ONE=1\n"
+            "FORGE_MENTIONED_IN_INLINE_COMMENT=2\n"
+            "FORGE_MENTIONED_IN_STRING=3\n"
+            "FORGE_READ_ONLY_NEVER_USED=4\n"
+        )
+        fake_keys = re.findall(r"^(FORGE_[A-Z0-9_]+)=", fake_template, re.M)
+        fake_program = (
+            'x = config.get("FORGE_REAL_ONE")\n'
+            "print(x)\n"
+            "y = 1  # FORGE_MENTIONED_IN_INLINE_COMMENT\n"
+            'doc = "FORGE_MENTIONED_IN_STRING appears in this message"\n'
+            'unused_read = config.get("FORGE_READ_ONLY_NEVER_USED")\n'
+        )
+        fake_unused = sorted(key for key in fake_keys if not key_has_effect_in_source(fake_program, key))
+        self.assertEqual(
+            fake_unused,
+            ["FORGE_MENTIONED_IN_INLINE_COMMENT", "FORGE_MENTIONED_IN_STRING", "FORGE_READ_ONLY_NEVER_USED"],
+        )
 
     def test_ports_refuse_duplicates_low_and_in_use_before_changes(self):
         with tmpdir() as td:
@@ -1821,6 +1905,132 @@ class SettingsTests(unittest.TestCase):
                 for role in ("forgejo", "woodpecker"):
                     run([ctl, "stop", "--role", role], env=fixture_ctl_env(root, fake_sup))
 
+    def test_full_reapply_round_with_fake_listeners_for_both_roles(self):
+        with tmpdir() as td:
+            base = Path(td)
+            ctl = str(script("forge-ctl"))
+            for role, host in (("server", "kikin-kushi"), ("agent", "t480s")):
+                root, home = RootSetupTests.make_root(RootSetupTests(), base / role)
+                args = RootSetupTests.base_args(RootSetupTests(), root, home, host)
+                fake_sup = make_fake_supervisor(base / role)
+                env = fixture_ctl_env(root, fake_sup)
+                env["FORGE_SUPERVISE_BIN"] = str(fake_sup)
+                env["FORGE_PORT_WAIT_SECONDS"] = "0.3"
+                ctl_env = fixture_ctl_env(root, fake_sup)
+                env_file = root / "etc/forge/forge.env"
+                roles = ("forgejo", "woodpecker") if role == "server" else ("agent",)
+                try:
+                    self.assertEqual(run(args + ["--apply"], env=env).returncode, 0)
+                    for item in roles:
+                        started = run([ctl, "start", "--role", item], env=ctl_env)
+                        self.assertEqual(started.returncode, 0, started.stdout + started.stderr)
+                    if role == "server":
+                        for port in (8010, 8011, 8012):
+                            self.assertTrue(tcp_port_answers(port), port)
+                    else:
+                        self.assertTrue((root / "run/forge/agent.pid").is_file())
+                    dry = run(args + ["--dry-run"], env=env)
+                    self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+                    self.assertIn("PLAN: no changes; wanted state matches the recorded last run", dry.stdout)
+                    # Edit one port.
+                    if role == "server":
+                        self.replace_env_values(env_file, {"FORGE_FORGEJO_PORT": "19110"})
+                    else:
+                        self.replace_env_values(env_file, {"FORGE_GRPC_TAILNET_PORT": "19222"})
+                    one_port = run(args + ["--apply"], env=env)
+                    self.assertEqual(one_port.returncode, 0, one_port.stdout + one_port.stderr)
+                    if role == "server":
+                        self.assertIn("ACTION: start service: forgejo", one_port.stdout)
+                        self.assertNotIn("ACTION: start service: woodpecker", one_port.stdout)
+                        self.assertTrue(tcp_port_answers(19110))
+                        self.assertFalse(tcp_port_answers(8010))
+                    else:
+                        self.assertIn("ACTION: start service: agent", one_port.stdout)
+                        self.assertIn("WOODPECKER_SERVER=forge.test:19222", (root / "etc/woodpecker/agent.env").read_text(encoding="utf-8"))
+                    # Edit one limit.
+                    if role == "server":
+                        self.replace_env_values(env_file, {"FORGE_MEMORY_WOODPECKER_BYTES": "222222222"})
+                    else:
+                        self.replace_env_values(env_file, {"FORGE_MEMORY_AGENT_BYTES": "400000000"})
+                    one_limit = run(args + ["--apply"], env=env)
+                    self.assertEqual(one_limit.returncode, 0, one_limit.stdout + one_limit.stderr)
+                    if role == "server":
+                        self.assertIn("ACTION: start service: woodpecker", one_limit.stdout)
+                        self.assertNotIn("ACTION: start service: forgejo", one_limit.stdout)
+                    else:
+                        self.assertIn("ACTION: start service: agent", one_limit.stdout)
+                    state_limit = json.loads((root / "var/lib/forge-setup/state.json").read_text(encoding="utf-8"))
+                    if role == "server":
+                        self.assertEqual(state_limit["memory_limits"]["woodpecker"], 222222222)
+                    else:
+                        self.assertEqual(state_limit["memory_limits"]["agent"], 400000000)
+                    # Edit all six ports.
+                    updates = {
+                        "FORGE_FORGEJO_PORT": "19210",
+                        "FORGE_WOODPECKER_PORT": "19211",
+                        "FORGE_GRPC_PORT": "19212",
+                        "FORGE_FORGEJO_TAILNET_PORT": "19320",
+                        "FORGE_WOODPECKER_TAILNET_PORT": "19321",
+                        "FORGE_GRPC_TAILNET_PORT": "19322",
+                    }
+                    current = env_file.read_text(encoding="utf-8")
+                    for key, value in updates.items():
+                        lines = []
+                        for line in current.splitlines():
+                            if line.startswith(key + "="):
+                                lines.append(f"{key}={value}")
+                            else:
+                                lines.append(line)
+                        current = "\n".join(lines) + "\n"
+                    env_file.write_text(current, encoding="utf-8")
+                    all_six = run(args + ["--apply"], env=env)
+                    self.assertEqual(all_six.returncode, 0, all_six.stdout + all_six.stderr)
+                    state_all = json.loads((root / "var/lib/forge-setup/state.json").read_text(encoding="utf-8"))
+                    if role == "server":
+                        self.assertEqual(state_all["ports"]["forgejo"], 19210)
+                        self.assertEqual(state_all["ports"]["woodpecker"], 19211)
+                        self.assertEqual(state_all["ports"]["grpc"], 19212)
+                        self.assertEqual(state_all["tailnet_mapping"], [[19320, 19210], [19321, 19211], [19322, 19212]])
+                        for port in (19210, 19211, 19212):
+                            self.assertTrue(tcp_port_answers(port), port)
+                        self.assertIn("19320->19210, 19321->19211, 19322->19212", all_six.stdout)
+                    else:
+                        self.assertEqual(state_all["ports"]["forgejo"], 19210)
+                        self.assertEqual(state_all["ports"]["grpc_tailnet"], 19322)
+                        self.assertIn("WOODPECKER_SERVER=forge.test:19322", (root / "etc/woodpecker/agent.env").read_text(encoding="utf-8"))
+                        self.assertIn("forge.test 19322", (root / "etc/forge/agent-allowlist.txt").read_text(encoding="utf-8"))
+                    # Undo with the edited forge.env and running services.
+                    if role == "server":
+                        marker_before = (root / "srv/scratch/.forge-volume").read_text(encoding="utf-8")
+                    undone = run(args + ["--undo", "--apply"], env=env)
+                    self.assertEqual(undone.returncode, 0, undone.stdout + undone.stderr)
+                    self.assertTrue(env_file.is_file())
+                    self.assertIn("FORGE_FORGEJO_PORT=19210", env_file.read_text(encoding="utf-8"))
+                    self.assertIn("KEEP: file /etc/forge/forge.env was changed after installation; left in place and recorded as kept", undone.stdout)
+                    self.assertFalse((root / "var/lib/forge-setup/state.json").exists())
+                    for item in roles:
+                        self.assertFalse((root / f"run/forge/{item}.pid").exists())
+                    if role == "server":
+                        self.assertEqual((root / "srv/scratch/.forge-volume").read_text(encoding="utf-8"), marker_before)
+                        self.assertIn("kept together with FORGE_VOLUME_ID", undone.stdout)
+                        for port in (19210, 19211, 19212):
+                            self.assertFalse(tcp_port_answers(port), port)
+                    # Apply again takes the kept file and volume identity over unchanged.
+                    reapplied = run(args + ["--apply"], env=env)
+                    self.assertEqual(reapplied.returncode, 0, reapplied.stdout + reapplied.stderr)
+                    self.assertIn("FORGE_FORGEJO_PORT=19210", env_file.read_text(encoding="utf-8"))
+                    state_again = json.loads((root / "var/lib/forge-setup/state.json").read_text(encoding="utf-8"))
+                    self.assertEqual(state_again["ports"]["forgejo"], 19210)
+                    if role == "server":
+                        self.assertEqual(state_again["tailnet_mapping"], [[19320, 19210], [19321, 19211], [19322, 19212]])
+                        self.assertEqual((root / "srv/scratch/.forge-volume").read_text(encoding="utf-8"), marker_before)
+                    settled = run(args + ["--dry-run"], env=env)
+                    self.assertEqual(settled.returncode, 0, settled.stdout + settled.stderr)
+                    self.assertIn("PLAN: no changes; wanted state matches the recorded last run", settled.stdout)
+                finally:
+                    for item in roles:
+                        run([ctl, "stop", "--role", item], env=ctl_env)
+
     def test_undo_withdraws_tailnet_front_recorded_at_apply_not_current_file(self):
         with tmpdir() as td:
             base = Path(td)
@@ -1955,6 +2165,8 @@ class SettingsTests(unittest.TestCase):
         cases = (
             ("FORGE_MEMORY_AGENT_BYTES", "not-a-number", ("must be an integer",)),
             ("FORGE_MEMORY_WOODPECKER_BYTES", "1024", ("minimum", "67108864", "64 MiB")),
+            ("FORGE_MEMORY_AGENT_BYTES", "999999999999999999999999", ("maximum", "1 TiB")),
+            ("FORGE_MEMORY_FORGEJO_BYTES", "0", ("minimum", "64 MiB")),
         )
         for key, bad_value, phrases in cases:
             with tmpdir() as td:

@@ -48,6 +48,7 @@ MEMORY_KEYS = {
     "agent": ("FORGE_MEMORY_AGENT_BYTES", "1610612736"),
 }
 MIN_MEMORY_BYTES = 64 * 1024 * 1024
+MAX_MEMORY_BYTES = 1024 * 1024 * 1024 * 1024
 MIN_PORT = 1024
 MAX_PORT = 65535
 PORT_KEYS = {
@@ -96,6 +97,11 @@ def memory_limit_bytes(config: dict[str, str] | None, role: str) -> int:
         raise ValueError(
             f"{key}={value} is below the minimum of {MIN_MEMORY_BYTES} bytes (64 MiB) "
             f"required to run {role}"
+        )
+    if value > MAX_MEMORY_BYTES:
+        raise ValueError(
+            f"{key}={value} is above the maximum of {MAX_MEMORY_BYTES} bytes (1 TiB) "
+            f"allowed for {role}"
         )
     return value
 
