@@ -525,12 +525,26 @@ class Setup:
             die(f"REFUSED: {abs_path} exists and is not a regular file", 3)
         if path.exists():
             if abs_path not in self.state["files"]:
-                die(f"REFUSED: file {abs_path} already exists and was not created by this setup", 3)
+                if not self.kept_path_matches(abs_path):
+                    die(f"REFUSED: file {abs_path} already exists and was not created by this setup", 3)
+                self.log("adopt kept file", abs_path)
+                self.state["files"][abs_path] = {
+                    "existed": False,
+                    "kept_file": True,
+                    "installed_sha256": digest,
+                    "mode": mode,
+                }
+                if self.apply:
+                    self.save_state()
+                self.changed = True
             meta = self.state["files"][abs_path]
             old = path.read_bytes()
             old_mode = path.stat().st_mode & 0o7777
             disk_digest = hashlib.sha256(old).hexdigest()
             installed = meta.get("installed_sha256")
+            if meta.get("kept_file") and old == content:
+                self.keep(f"file {abs_path} (adopted from kept-path record)")
+                return
             if installed is None or disk_digest != installed:
                 # Somebody changed this file after installation: never overwrite it.
                 sidecar = Path(str(path) + ".new")
@@ -743,13 +757,13 @@ class Setup:
         existing_mark = self.read_existing_volume_id()
         if existing_mark:
             if marker.is_symlink() or not marker.is_file():
-                die(f"REFUSED: scratch volume marker {mount}/.forge-volume is missing; this is not the configured drive", 3)
+                die(f"REFUSED: scratch volume marker {mount}/.forge-volume is missing; the scratch volume identity cannot be verified", 3)
             try:
                 content = marker.read_text(encoding="utf-8").strip()
             except OSError as exc:
                 die(f"REFUSED: scratch volume marker unreadable: {exc}", 3)
             if content != existing_mark:
-                die(f"REFUSED: scratch volume mark does not match the saved random mark; refusing another drive at {mount}", 3)
+                die(f"REFUSED: scratch volume mark at {mount}/.forge-volume does not match the saved random mark; refusing to use this drive as the saved scratch volume", 3)
             self.volume_id = existing_mark
             self.volume_marker_plan = {"action": "keep"}
             print(f"VERIFY: scratch volume {mount} mounted with the saved random mark")
@@ -1416,7 +1430,13 @@ class Setup:
                 if not path.is_file():
                     die(f"REFUSED: {abs_path} exists and is not a regular file", 3)
                 if abs_path not in self.state["files"]:
-                    die(f"REFUSED: file {abs_path} already exists and was not created by this setup", 3)
+                    if not self.kept_path_matches(abs_path):
+                        die(f"REFUSED: file {abs_path} already exists and was not created by this setup", 3)
+                    sidecar = Path(str(path) + ".new")
+                    side_abs = abs_path + ".new"
+                    if sidecar.exists() and side_abs not in self.state.get("sidecars", {}):
+                        die(f"REFUSED: side-by-side file {side_abs} already exists and was not created by this setup", 3)
+                    continue
                 meta = self.state["files"][abs_path]
                 disk_digest = hashlib.sha256(path.read_bytes()).hexdigest()
                 installed = meta.get("installed_sha256")
@@ -1857,25 +1877,13 @@ class Setup:
                         gate_path.unlink()
                     except OSError:
                         pass
-        marker_meta = self.state.get("volume_marker")
-        if marker_meta:
-            import hashlib
-            marker = self.path(marker_meta["path"])
-            if marker.is_file():
-                on_disk = hashlib.sha256(marker.read_bytes()).hexdigest()
-                if on_disk == marker_meta.get("installed_sha256"):
-                    if marker_meta.get("existed"):
-                        old = base64.b64decode(marker_meta.get("old_b64", ""))
-                        self.log("restore scratch volume marker", marker_meta["path"])
-                        if self.apply:
-                            marker.write_bytes(old)
-                            os.chmod(marker, marker_meta.get("old_mode", 0o644))
-                    else:
-                        self.log("remove scratch volume marker", marker_meta["path"])
-                        if self.apply:
-                            marker.unlink()
-                else:
-                    print(f"KEEP: scratch volume marker {marker_meta['path']} was changed; left in place")
+        existing_record = self.kept_record.get("entries", {})
+        new_record = {key: val for key, val in existing_record.items() if isinstance(val, dict) and val.get("role") != self.role}
+        def record_kept(abs_path: str) -> None:
+            entry = self.kept_entry(abs_path)
+            if entry is not None:
+                new_record[abs_path] = entry
+        kept_volume_paths: list[str] = []
         # Remove our side-by-side copies, then restore or remove managed files.
         for side_abs, side_meta in sorted(self.state.get("sidecars", {}).items(), key=lambda kv: -len(kv[0])):
             path = self.path(side_abs)
@@ -1895,9 +1903,17 @@ class Setup:
                 continue
             installed = meta.get("installed_sha256")
             on_disk = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+            changed_after_install = installed is not None and on_disk is not None and on_disk != installed
+            if meta.get("kept_file"):
+                print(f"KEEP: file {abs_path} was kept by the operator; left in place and recorded as kept")
+                record_kept(abs_path)
+                kept_volume_paths.append(abs_path)
+                continue
             if meta.get("existed") and meta.get("old_b64") is not None:
-                if installed is not None and on_disk is not None and on_disk != installed:
-                    print(f"KEEP: file {abs_path} was changed after installation; left in place")
+                if changed_after_install:
+                    print(f"KEEP: file {abs_path} was changed after installation; left in place and recorded as kept")
+                    record_kept(abs_path)
+                    kept_volume_paths.append(abs_path)
                     continue
                 content = base64.b64decode(meta.get("old_b64", ""))
                 self.log("restore file", abs_path)
@@ -1905,18 +1921,51 @@ class Setup:
                     path.write_bytes(content)
                     os.chmod(path, meta.get("old_mode", 0o644))
             else:
-                if installed is not None and on_disk is not None and on_disk != installed:
-                    print(f"KEEP: file {abs_path} was changed after installation; left in place")
+                if changed_after_install:
+                    print(f"KEEP: file {abs_path} was changed after installation; left in place and recorded as kept")
+                    record_kept(abs_path)
+                    kept_volume_paths.append(abs_path)
                     continue
                 self.log("remove file", abs_path)
                 if self.apply:
                     path.unlink()
-        existing_record = self.kept_record.get("entries", {})
-        new_record = {key: val for key, val in existing_record.items() if isinstance(val, dict) and val.get("role") != self.role}
-        def record_kept(abs_path: str) -> None:
-            entry = self.kept_entry(abs_path)
-            if entry is not None:
-                new_record[abs_path] = entry
+        marker_meta = self.state.get("volume_marker")
+        if marker_meta:
+            import hashlib
+            marker = self.path(marker_meta["path"])
+            if marker.is_file():
+                marker_content = marker.read_text(encoding="utf-8").strip()
+                kept_with: list[str] = []
+                for abs_path in kept_volume_paths:
+                    kept_path = self.path(abs_path)
+                    if not kept_path.is_file():
+                        continue
+                    for line in kept_path.read_text(encoding="utf-8").splitlines():
+                        item = line.strip()
+                        if item.startswith("FORGE_VOLUME_ID="):
+                            value = item.split("=", 1)[1].strip()
+                            if value and not value.startswith("@") and value == marker_content:
+                                kept_with.append(abs_path)
+                if kept_with:
+                    print(
+                        f"KEEP: scratch volume marker {marker_meta['path']} kept together with "
+                        f"FORGE_VOLUME_ID in {', '.join(sorted(set(kept_with)))}"
+                    )
+                else:
+                    on_disk = hashlib.sha256(marker.read_bytes()).hexdigest()
+                    if on_disk == marker_meta.get("installed_sha256"):
+                        if marker_meta.get("existed"):
+                            old = base64.b64decode(marker_meta.get("old_b64", ""))
+                            self.log("restore scratch volume marker", marker_meta["path"])
+                            if self.apply:
+                                marker.write_bytes(old)
+                                os.chmod(marker, marker_meta.get("old_mode", 0o644))
+                        else:
+                            self.log("remove scratch volume marker", marker_meta["path"])
+                            if self.apply:
+                                marker.unlink()
+                    else:
+                        print(f"KEEP: scratch volume marker {marker_meta['path']} was changed; left in place")
         kept_secret_abs = [s for s in self.kept_secret_paths() if self.kept_secret_exists(s)]
         for secret in kept_secret_abs:
             print(f"KEEP-SECRET: {secret} (kept; remove it yourself when you no longer need it)")

@@ -843,6 +843,70 @@ class RootSetupTests(unittest.TestCase):
             self.assertIn("OPERATOR_LOCAL_EDIT=keepme", managed.read_text(encoding="utf-8"))
             self.assertFalse(sidecar.exists())
 
+    def test_undo_with_edited_forge_env_keeps_and_records_file_marker_and_volume_id_together(self):
+        with tmpdir() as td:
+            base = Path(td)
+            for role, host in (("server", "kikin-kushi"), ("agent", "t480s")):
+                root, home = self.make_root(base / role)
+                args = self.base_args(root, home, host)
+                applied = run(args + ["--apply"])
+                self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
+                env_file = root / "etc/forge/forge.env"
+                original = env_file.read_text(encoding="utf-8")
+                volume_id = next(line.split("=", 1)[1] for line in original.splitlines() if line.startswith("FORGE_VOLUME_ID="))
+                edited = original.replace("FORGE_FORGEJO_PORT=8010", "FORGE_FORGEJO_PORT=19110")
+                if role == "server":
+                    edited = edited.replace("FORGE_GRPC_TAILNET_PORT=8222", "FORGE_GRPC_TAILNET_PORT=19222")
+                else:
+                    edited = edited.replace("FORGE_GRPC_TAILNET_PORT=8222", "FORGE_GRPC_TAILNET_PORT=19222")
+                edited = edited.replace("FORGE_MEMORY_AGENT_BYTES=1610612736", "FORGE_MEMORY_AGENT_BYTES=400000000")
+                env_file.write_text(edited, encoding="utf-8")
+                marker = root / "srv/scratch/.forge-volume"
+                marker_before = marker.read_text(encoding="utf-8").strip() if marker.is_file() else None
+                undone = run(args + ["--undo", "--apply"])
+                self.assertEqual(undone.returncode, 0, undone.stdout + undone.stderr)
+                self.assertTrue(env_file.is_file(), "operator-edited forge.env must survive undo")
+                self.assertIn("FORGE_FORGEJO_PORT=19110", env_file.read_text(encoding="utf-8"))
+                self.assertIn("KEEP: file /etc/forge/forge.env was changed after installation; left in place and recorded as kept", undone.stdout)
+                record = json.loads((root / "var/lib/forge-setup-kept.json").read_text(encoding="utf-8"))
+                self.assertIn("/etc/forge/forge.env", record["entries"])
+                self.assertIn("/etc/forge", record["entries"])
+                self.assertEqual(record["entries"]["/etc/forge/forge.env"]["kind"], "file")
+                if role == "server":
+                    self.assertTrue(marker.is_file())
+                    self.assertEqual(marker.read_text(encoding="utf-8").strip(), marker_before)
+                    self.assertIn("KEEP: scratch volume marker /srv/scratch/.forge-volume kept together with FORGE_VOLUME_ID in /etc/forge/forge.env", undone.stdout)
+                    self.assertNotIn("this is not the configured drive", undone.stdout + undone.stderr)
+                reapplied = run(args + ["--apply"])
+                self.assertEqual(reapplied.returncode, 0, reapplied.stdout + reapplied.stderr)
+                self.assertIn("adopt kept file: /etc/forge/forge.env", reapplied.stdout)
+                self.assertIn("FORGE_FORGEJO_PORT=19110", env_file.read_text(encoding="utf-8"))
+                self.assertIn("FORGE_MEMORY_AGENT_BYTES=400000000", env_file.read_text(encoding="utf-8"))
+                state = json.loads((root / "var/lib/forge-setup/state.json").read_text(encoding="utf-8"))
+                self.assertEqual(state["ports"]["forgejo"], 19110)
+                self.assertEqual(state["memory_limits"]["agent"], 400000000)
+                self.assertEqual(next(line.split("=", 1)[1] for line in env_file.read_text(encoding="utf-8").splitlines() if line.startswith("FORGE_VOLUME_ID=")), volume_id)
+                if role == "server":
+                    self.assertEqual(marker.read_text(encoding="utf-8").strip(), marker_before)
+                    self.assertIn("HTTP_PORT = 19110", (root / "etc/forgejo/app.ini").read_text(encoding="utf-8"))
+                    self.assertIn("19222", (root / "etc/forge/agent-allowlist.txt").read_text(encoding="utf-8") if (root / "etc/forge/agent-allowlist.txt").exists() else "19222")
+                else:
+                    self.assertIn("WOODPECKER_SERVER=forge.test:19222", (root / "etc/woodpecker/agent.env").read_text(encoding="utf-8"))
+                settled = run(args + ["--dry-run"])
+                self.assertEqual(settled.returncode, 0, settled.stdout + settled.stderr)
+                self.assertIn("PLAN: no changes; wanted state matches the recorded last run", settled.stdout)
+
+            # A genuinely missing marker is reported as unverifiable, not as another drive.
+            root2, home2 = self.make_root(base / "missing-mark")
+            args2 = self.base_args(root2, home2, "kikin-kushi")
+            self.assertEqual(run(args2 + ["--apply"]).returncode, 0)
+            (root2 / "srv/scratch/.forge-volume").unlink()
+            missing = run(args2 + ["--dry-run"])
+            self.assertEqual(missing.returncode, 3, missing.stdout + missing.stderr)
+            self.assertIn("identity cannot be verified", missing.stderr)
+            self.assertNotIn("not the configured drive", missing.stderr)
+            self.assertNotIn("this is not the configured drive", missing.stderr)
+
     def test_operator_home_option_is_gone_and_home_is_never_changed(self):
         with tmpdir() as td:
             base = Path(td)
