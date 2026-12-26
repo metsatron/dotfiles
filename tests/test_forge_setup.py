@@ -2978,7 +2978,16 @@ class SupervisionTests(unittest.TestCase):
             "FORGE_SECRETS_DIR": str(base / "secrets"),
             "FORGE_STOP_WAIT_SECONDS": "0.3",
             "FORGE_PERSISTENT_STATE_DIR": str(base / "persist"),
+            "FORGE_PROC_ROOT": str(base / "proc-empty"),
+            "FORGE_PLAY_SETTINGS": str(base / "play.conf"),
+            "FORGE_PLAY_STATE": str(base / "play-state.json"),
+            "FORGE_CGROUP_BASE": str(base / "cgroup/forge"),
         }
+        (base / "proc-empty").mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(
+            ROOT / "all/.local/share/dotcortex/forge/templates/play.conf",
+            base / "play.conf",
+        )
         return env, scratch, mountinfo, db_dir
 
     def test_supervisor_stops_on_volume_loss_alerts_once_and_checks_db_before_restart(self):
@@ -3492,6 +3501,386 @@ def pid_alive_pid(pid: int) -> bool:
         return True
     except OSError:
         return False
+
+
+class PlayCheckTests(unittest.TestCase):
+    def write_proc(self, root: Path, processes: list[tuple[str, list[str]]]) -> Path:
+        root.mkdir(parents=True, exist_ok=True)
+        for index, (comm, argv) in enumerate(processes):
+            entry = root / str(1000 + index)
+            entry.mkdir()
+            (entry / "comm").write_text(comm + "\n", encoding="utf-8")
+            (entry / "cmdline").write_bytes(b"\0".join(part.encode("utf-8") for part in argv) + (b"\0" if argv else b""))
+        return root
+
+    def play_settings(self, base: Path, extra: str = "") -> Path:
+        path = base / "play.conf"
+        text = (ROOT / "all/.local/share/dotcortex/forge/templates/play.conf").read_text(encoding="utf-8")
+        if extra:
+            text += extra
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def play_env(self, base: Path, processes: list[tuple[str, list[str]]], settings: Path | None = None) -> dict[str, str]:
+        proc = self.write_proc(base / "proc", processes)
+        settings = settings or self.play_settings(base)
+        return {
+            "FORGE_PROC_ROOT": str(proc),
+            "FORGE_PLAY_SETTINGS": str(settings),
+            "FORGE_PLAY_STATE": str(base / "play-state.json"),
+            "FORGE_STATE_DIR": str(base / "state"),
+        }
+
+    def test_no_game_is_allowed(self):
+        with tmpdir() as td:
+            base = Path(td)
+            env = self.play_env(base, [("bash", ["/bin/bash", "-c", "sleep 1"]), ("python3", ["/usr/bin/python3", "server.py"])])
+            result = run([str(script("forge-play-check"))], env=env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("no game; allowed", result.stdout)
+
+    def test_each_kind_of_game_counts(self):
+        cases = [
+            ("retroarch", "/usr/bin/retroarch", ["/usr/bin/retroarch", "-f"]),
+            ("steam game", "game", ["/home/operator/.local/share/Steam/steamapps/common/Cool Game/game"]),
+            ("lutris game", "lutris", ["/usr/bin/lutris", "/home/operator/Games/example"]),
+            ("dosbox", "dosbox-X", ["dosbox-X", "-conf", "game.conf"]),
+            ("gamemode client", "gamemoderun", ["/usr/bin/gamemoderun", "/usr/bin/game"]),
+            ("browser profile folder", "firefox", ["/usr/lib/firefox/firefox", "-profile", "/home/operator/.mozilla/firefox/games"]),
+            ("browser user-data-dir", "chrome", ["/usr/bin/chrome", "--user-data-dir=/tmp/play"]),
+            ("windows program outside helpers", "game.exe", ["/home/operator/.wine/drive_c/Games/Cool/game.exe"]),
+        ]
+        for label, comm, argv in cases:
+            with self.subTest(kind=label), tmpdir() as td:
+                base = Path(td)
+                env = self.play_env(base, [(comm, argv)])
+                result = run([str(script("forge-play-check"))], env=env)
+                self.assertEqual(result.returncode, 3, label + result.stdout + result.stderr)
+                self.assertIn("a game is running", result.stdout)
+                self.assertNotIn("Cool", result.stdout)
+                self.assertNotIn("retroarch", result.stdout.lower())
+                self.assertNotIn("dosbox", result.stdout.lower())
+
+    def test_browser_with_other_profile_is_not_a_game(self):
+        with tmpdir() as td:
+            base = Path(td)
+            env = self.play_env(base, [("firefox", ["/usr/lib/firefox/firefox", "-profile", "/home/operator/.mozilla/firefox/default"])])
+            result = run([str(script("forge-play-check"))], env=env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("no game; allowed", result.stdout)
+
+    def test_only_wine_helpers_and_redstone_command_window_do_not_count(self):
+        with tmpdir() as td:
+            base = Path(td)
+            env = self.play_env(base, [
+                ("wineserver", ["/usr/lib/wine/wineserver64"]),
+                ("winedevice.exe", ["C:\\windows\\system32\\winedevice.exe"]),
+                ("redstone-bash-cmd", ["urxvt", "-name", "redstone-bash-cmd", "-e", "bash", "-lc", "exec wine cmd.exe"]),
+                ("redstone", ["/usr/bin/redstone"]),
+                ("cmd.exe", ["wine", "cmd.exe"]),
+                ("gamemoded", ["/usr/bin/gamemoded", "-d"]),
+            ])
+            result = run([str(script("forge-play-check"))], env=env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("no game; allowed", result.stdout)
+
+    def test_game_ends_then_waiting_time_before_builder_returns(self):
+        with tmpdir() as td:
+            base = Path(td)
+            proc = base / "proc"
+            self.write_proc(proc, [("retroarch", ["/usr/bin/retroarch"])])
+            settings = self.play_settings(base)
+            env = {
+                "FORGE_PROC_ROOT": str(proc),
+                "FORGE_PLAY_SETTINGS": str(settings),
+                "FORGE_PLAY_STATE": str(base / "play-state.json"),
+                "FORGE_PLAY_NOW": "2000000000",
+            }
+            first = run([str(script("forge-play-check"))], env=env)
+            self.assertEqual(first.returncode, 3, first.stdout + first.stderr)
+            self.assertIn("a game is running", first.stdout)
+            self.assertTrue((base / "play-state.json").is_file())
+            # Game ends: the default two-minute wait keeps the builder away.
+            shutil.rmtree(proc)
+            proc.mkdir()
+            cooldown_env = dict(env, FORGE_PLAY_NOW="2000000119")
+            still = run([str(script("forge-play-check"))], env=cooldown_env)
+            self.assertEqual(still.returncode, 3, still.stdout + still.stderr)
+            self.assertIn("a game ended recently", still.stdout)
+            done_env = dict(env, FORGE_PLAY_NOW="2000000120")
+            done = run([str(script("forge-play-check"))], env=done_env)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertIn("no game; allowed", done.stdout)
+            # A custom wait time in the settings file is honoured.
+            custom = base / "patched.conf"
+            custom.write_text(settings.read_text(encoding="utf-8").replace("wait_seconds=120", "wait_seconds=5"), encoding="utf-8")
+            env2 = dict(env, FORGE_PLAY_SETTINGS=str(custom), FORGE_PLAY_NOW="2000000005")
+            self.write_proc(proc, [("retroarch", ["/usr/bin/retroarch"])])
+            run([str(script("forge-play-check"))], env=dict(env2, FORGE_PLAY_NOW="2000000000"))
+            shutil.rmtree(proc); proc.mkdir()
+            allowed = run([str(script("forge-play-check"))], env=env2)
+            self.assertEqual(allowed.returncode, 0, allowed.stdout + allowed.stderr)
+
+    def test_broken_or_missing_settings_waits_and_says_so(self):
+        with tmpdir() as td:
+            base = Path(td)
+            proc = self.write_proc(base / "proc", [("retroarch", ["/usr/bin/retroarch"])])
+            missing = base / "missing.conf"
+            env = {"FORGE_PROC_ROOT": str(proc), "FORGE_PLAY_SETTINGS": str(missing), "FORGE_PLAY_STATE": str(base / "state.json")}
+            result = run([str(script("forge-play-check"))], env=env)
+            self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+            self.assertIn("settings unreadable", result.stdout)
+            self.assertIn("cannot read", result.stdout)
+            self.assertNotIn("retroarch", result.stdout.lower())
+            for label, body in (
+                ("bad-syntax", "enabled=1\nthis-is-not-key-value\n"),
+                ("unknown-key", "enabled=1\nsurprise=1\n"),
+                ("bad-regex", "enabled=1\ngame_patterns=([\n"),
+                ("bad-wait", "enabled=1\nwait_seconds=soon\n"),
+                ("bad-enabled", "enabled=maybe\n"),
+            ):
+                with self.subTest(kind=label):
+                    path = base / f"{label}.conf"
+                    path.write_text(body, encoding="utf-8")
+                    bad = run([str(script("forge-play-check"))], env=dict(env, FORGE_PLAY_SETTINGS=str(path)))
+                    self.assertEqual(bad.returncode, 3, label + bad.stdout + bad.stderr)
+                    self.assertIn("settings unreadable", bad.stdout)
+
+    def test_enabled_zero_switches_the_wait_off(self):
+        with tmpdir() as td:
+            base = Path(td)
+            settings = self.play_settings(base)
+            settings.write_text(settings.read_text(encoding="utf-8").replace("enabled=1", "enabled=0"), encoding="utf-8")
+            env = self.play_env(base, [("retroarch", ["/usr/bin/retroarch"])], settings=settings)
+            result = run([str(script("forge-play-check"))], env=env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("disabled; allowed", result.stdout)
+
+    def make_agent_env(self, base: Path, processes: list[tuple[str, list[str]]], settings_text: str | None = None) -> tuple[dict, Path, Path]:
+        env, _scratch, _mountinfo, _db = SupervisionTests().make_supervisor_fixture(base)
+        proc = self.write_proc(base / "proc", processes)
+        settings = base / "play-agent.conf"
+        if settings_text is None:
+            settings.write_text((ROOT / "all/.local/share/dotcortex/forge/templates/play.conf").read_text(encoding="utf-8"), encoding="utf-8")
+        else:
+            settings.write_text(settings_text, encoding="utf-8")
+        env.update({
+            "FORGE_ROLE": "agent",
+            "FORGE_HOST": "t480s",
+            "FORGE_STATE_DIR": str(base / "agent-run"),
+            "FORGE_PROC_ROOT": str(proc),
+            "FORGE_PLAY_SETTINGS": str(settings),
+            "FORGE_PLAY_STATE": str(base / "play-state.json"),
+            "FORGE_CGROUP_BASE": str(base / "cgroup/forge"),
+        })
+        allow = base / "allowlist.txt"
+        allow.write_text("forge.test 8222\n", encoding="utf-8")
+        resolve = base / "resolve.txt"
+        resolve.write_text("forge.test 203.0.113.10\n", encoding="utf-8")
+        dns = base / "resolv.conf"
+        dns.write_text("nameserver 203.0.113.53\n", encoding="utf-8")
+        nft = base / "fake-nft"
+        nft.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            "with open(os.environ['FAKE_NFT_LOG'], 'a') as handle: handle.write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "sys.exit(0)\n"
+        )
+        nft.chmod(0o755)
+        bat = base / "power"
+        bat.mkdir(exist_ok=True)
+        env.update({
+            "FORGE_AGENT_UID": "390",
+            "FORGE_BATTERY_ROOT": str(bat),
+            "FORGE_AGENT_ALLOWLIST": str(allow),
+            "FORGE_AGENT_NET_RESOLVE_FILE": str(resolve),
+            "FORGE_AGENT_DNS_FILE": str(dns),
+            "FORGE_NFT_BIN": str(nft),
+            "FAKE_NFT_LOG": str(base / "nft.log"),
+            "FORGE_AGENT_NO_SANDBOX": "1",
+        })
+        return env, proc, settings
+
+    def status_env_for(self, base: Path, env: dict) -> dict:
+        env_file = base / "agent-forge.env"
+        env_file.write_text(
+            "FORGE_ROLE=agent\nFORGE_HOST=t480s\n" +
+            f"FORGE_PLAY_SETTINGS={env['FORGE_PLAY_SETTINGS']}\n" +
+            f"FORGE_PLAY_STATE={env['FORGE_PLAY_STATE']}\n" +
+            f"FORGE_STATE_DIR={env['FORGE_STATE_DIR']}\n",
+            encoding="utf-8",
+        )
+        return {
+            "FORGE_ENV_FILE": str(env_file),
+            "FORGE_ROLE": "agent",
+            "FORGE_HOST": "t480s",
+            "FORGE_STATE_DIR": env["FORGE_STATE_DIR"],
+            "FORGE_PROC_ROOT": env["FORGE_PROC_ROOT"],
+            "FORGE_PLAY_SETTINGS": env["FORGE_PLAY_SETTINGS"],
+            "FORGE_PLAY_STATE": env["FORGE_PLAY_STATE"],
+            "FORGE_CGROUP_BASE": env.get("FORGE_CGROUP_BASE", str(base / "cgroup/forge")),
+            "FORGE_ALERT_SPOOL": env["FORGE_ALERT_SPOOL"],
+            "FORGE_PLAY_NOW": env.get("FORGE_PLAY_NOW", ""),
+        }
+
+    def test_supervisor_waits_for_game_without_starting_a_build_or_naming_the_game(self):
+        with tmpdir() as td:
+            base = Path(td)
+            env, _proc, _settings = self.make_agent_env(base, [("retroarch", ["/usr/bin/retroarch", "--content", "SecretGameTitle.sfc"])])
+            marker = base / "child-ran"
+            child = base / "fake-agent"
+            child.write_text("#!/bin/sh\necho ran > '" + str(marker) + "'\nexec sleep 30\n")
+            child.chmod(0o755)
+            env["FORGE_SERVICE_BINARY"] = str(child)
+            result = run([str(script("forge-supervise")), "--role", "agent", "--once"], env=env)
+            self.assertEqual(result.returncode, 9, result.stdout + result.stderr)
+            self.assertFalse(marker.exists(), "no build or agent may start while a game runs")
+            self.assertFalse((base / "agent-run/agent.pid").exists())
+            self.assertIn("waiting:", result.stderr)
+            combined = result.stdout + result.stderr
+            self.assertNotIn("SecretGameTitle", combined)
+            self.assertNotIn("retroarch", combined.lower())
+            state = json.loads((base / "agent-run/agent.state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state.get("play"), "waiting")
+            self.assertNotIn("SecretGameTitle", json.dumps(state))
+            self.assertNotIn("retroarch", json.dumps(state).lower())
+            spool = base / "spool"
+            self.assertFalse(spool.exists() and list(spool.glob("*.json")), "play waiting must send no alert")
+
+            status = run([str(script("forge-status"))], env=self.status_env_for(base, env))
+            self.assertEqual(status.returncode, 0, status.stdout + status.stderr)
+            self.assertIn("play: YELLOW (waiting: a game is running)", status.stdout)
+            self.assertIn("overall=GREEN", status.stdout)
+            self.assertNotIn(": RED", status.stdout)
+            self.assertNotIn("SecretGameTitle", status.stdout)
+            self.assertNotIn("retroarch", status.stdout.lower())
+            self.assertFalse(spool.exists() and list(spool.glob("*.json")))
+
+    def test_supervisor_broken_settings_waits_no_alert_and_status_is_yellow(self):
+        with tmpdir() as td:
+            base = Path(td)
+            env, _proc, settings = self.make_agent_env(base, [], settings_text="enabled=1\nthis is broken\n")
+            marker = base / "child-ran"
+            child = base / "fake-agent"
+            child.write_text("#!/bin/sh\necho ran > '" + str(marker) + "'\nexec sleep 30\n")
+            child.chmod(0o755)
+            env["FORGE_SERVICE_BINARY"] = str(child)
+            result = run([str(script("forge-supervise")), "--role", "agent", "--once"], env=env)
+            self.assertEqual(result.returncode, 9, result.stdout + result.stderr)
+            self.assertIn("settings unreadable", result.stderr)
+            self.assertFalse(marker.exists())
+            spool = base / "spool"
+            self.assertFalse(spool.exists() and list(spool.glob("*.json")))
+            status = run([str(script("forge-status"))], env=self.status_env_for(base, env))
+            self.assertEqual(status.returncode, 0, status.stdout + status.stderr)
+            self.assertIn("play: YELLOW (waiting: settings unreadable", status.stdout)
+            self.assertNotIn(": RED", status.stdout)
+            self.assertNotIn("overall=RED", status.stdout)
+
+    def test_build_running_is_held_down_not_killed_and_resumes_after_cooldown(self):
+        import fcntl
+        with tmpdir() as td:
+            base = Path(td)
+            env, proc, _settings = self.make_agent_env(base, [("retroarch", ["/usr/bin/retroarch"])])
+            state_dir = Path(env["FORGE_STATE_DIR"])
+            state_dir.mkdir(parents=True)
+            cgroup = Path(env["FORGE_CGROUP_BASE"]) / "agent"
+            cgroup.mkdir(parents=True)
+            (cgroup / "cpu.weight").write_text("100\n", encoding="utf-8")
+            (cgroup / "io.weight").write_text("default 100\n", encoding="utf-8")
+            (cgroup / "cpu.max").write_text("max 100000\n", encoding="utf-8")
+            # A running build holds the build lock; its agent process must not be killed.
+            build_lock = state_dir / "agent.job.lock"
+            lock_handle = open(build_lock, "a+")
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            sleeper = subprocess.Popen(["sleep", "30"])
+            write_service_identity(state_dir / "agent.pid", sleeper.pid, "agent")
+            try:
+                waiting = run([str(script("forge-supervise")), "--role", "agent", "--once"], env=env)
+                self.assertEqual(waiting.returncode, 9, waiting.stdout + waiting.stderr)
+                self.assertIsNone(sleeper.poll(), "a running build/agent must not be killed during play")
+                self.assertEqual((cgroup / "cpu.weight").read_text(encoding="utf-8").strip(), "1")
+                self.assertEqual((cgroup / "io.weight").read_text(encoding="utf-8").strip(), "default 1")
+                self.assertEqual((cgroup / "cpu.max").read_text(encoding="utf-8").strip(), "5000 100000")
+                stat_text = Path(f"/proc/{sleeper.pid}/stat").read_text(encoding="utf-8")
+                state = stat_text.rsplit(")", 1)[1].split()[0]
+                self.assertEqual(state, "T", "the agent process is suspended so it takes no further workflow")
+                self.assertFalse((base / "spool").exists() and list((base / "spool").glob("*.json")))
+                status = run([str(script("forge-status"))], env=self.status_env_for(base, env))
+                self.assertEqual(status.returncode, 0, status.stdout + status.stderr)
+                self.assertIn("play: YELLOW (waiting: a game is running)", status.stdout)
+                self.assertIn("agent: GREEN", status.stdout)
+                self.assertNotIn(": RED", status.stdout)
+                # Game ends but cooldown keeps it held.
+                shutil.rmtree(proc); proc.mkdir()
+                (base / "play-state.json").write_text(
+                    json.dumps({"schema": "forge.play.v1", "last_game_seen": time.time()}), encoding="utf-8"
+                )
+                held = run([str(script("forge-supervise")), "--role", "agent", "--once"], env=env)
+                self.assertEqual(held.returncode, 9, held.stdout + held.stderr)
+                self.assertIsNone(sleeper.poll())
+                self.assertEqual((cgroup / "cpu.max").read_text(encoding="utf-8").strip(), "5000 100000")
+                # After the wait, the builder comes back: cgroup restored and agent resumed.
+                (base / "play-state.json").write_text(
+                    json.dumps({"schema": "forge.play.v1", "last_game_seen": 0}), encoding="utf-8"
+                )
+                resumed = run([str(script("forge-supervise")), "--role", "agent", "--once"], env=env)
+                self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+                self.assertIsNone(sleeper.poll())
+                self.assertEqual((cgroup / "cpu.weight").read_text(encoding="utf-8").strip(), "100")
+                self.assertEqual((cgroup / "io.weight").read_text(encoding="utf-8").strip(), "default 100")
+                self.assertEqual((cgroup / "cpu.max").read_text(encoding="utf-8").strip(), "max 100000")
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    stat_text = Path(f"/proc/{sleeper.pid}/stat").read_text(encoding="utf-8")
+                    if stat_text.rsplit(")", 1)[1].split()[0] != "T":
+                        break
+                    time.sleep(0.05)
+                stat_text = Path(f"/proc/{sleeper.pid}/stat").read_text(encoding="utf-8")
+                self.assertNotEqual(stat_text.rsplit(")", 1)[1].split()[0], "T", "agent must resume after the wait")
+            finally:
+                try:
+                    os.kill(sleeper.pid, signal.SIGCONT)
+                    os.kill(sleeper.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    sleeper.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+                lock_handle.close()
+
+    def test_supervisor_starts_after_old_game_state_and_play_off_allows_start(self):
+        with tmpdir() as td:
+            base = Path(td)
+            env, proc, _settings = self.make_agent_env(base, [("retroarch", ["/usr/bin/retroarch"])])
+            marker = base / "child-ran"
+            child = base / "fake-agent"
+            child.write_text("#!/bin/sh\necho ran > '" + str(marker) + "'\nexec sleep 30\n")
+            child.chmod(0o755)
+            env["FORGE_SERVICE_BINARY"] = str(child)
+            (base / "play-state.json").write_text(
+                json.dumps({"schema": "forge.play.v1", "last_game_seen": 0}), encoding="utf-8"
+            )
+            settings = Path(env["FORGE_PLAY_SETTINGS"])
+            settings.write_text(settings.read_text(encoding="utf-8").replace("enabled=1", "enabled=0"), encoding="utf-8")
+            started = run([str(script("forge-supervise")), "--role", "agent", "--once"], env=env)
+            self.assertEqual(started.returncode, 0, started.stdout + started.stderr)
+            pid = int((base / "agent-run/agent.pid").read_text(encoding="utf-8"))
+            try:
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline and not marker.exists():
+                    time.sleep(0.05)
+                self.assertTrue(marker.exists())
+            finally:
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline and pid_alive_pid(pid):
+                    time.sleep(0.05)
 
 
 class AgentSandboxTests(unittest.TestCase):
@@ -4573,7 +4962,16 @@ print("REAL_NET_TEST_OK")
             self.assertIn("drop", egress)
             self.assertTrue((root / "usr/local/lib/forge-setup/bin/forge-agent-sandbox").is_file())
             self.assertTrue((root / "usr/local/lib/forge-setup/bin/forge-battery-check").is_file())
+            self.assertTrue((root / "usr/local/lib/forge-setup/bin/forge-play-check").is_file())
             self.assertTrue((root / "usr/local/lib/forge-setup/bin/forge-agent-net").is_file())
+            play_conf = (root / "etc/forge/play.conf").read_text(encoding="utf-8")
+            self.assertIn("enabled=1", play_conf)
+            self.assertIn("wait_seconds=120", play_conf)
+            self.assertIn("retroarch", play_conf)
+            self.assertIn("dosbox", play_conf)
+            self.assertIn("browser_profile_dirs=", play_conf)
+            self.assertIn("wineserver", play_conf)
+            self.assertEqual((root / "etc/forge/play.conf").stat().st_mode & 0o777, 0o644)
 
 
 class JobEntryTests(unittest.TestCase):
