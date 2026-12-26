@@ -4512,7 +4512,7 @@ class JobEntryTests(unittest.TestCase):
         mod = self.sandbox_module()
         return base64.b64decode(mod.ENTRY_B64, validate=True), mod.ENTRY_SHA256
 
-    def run_entry(self, argv: list[bytes], envp: list[bytes]) -> dict:
+    def invoke_entry(self, argv: list[bytes], envp: list[bytes]):
         with tmpdir() as td:
             base = Path(td)
             helper = base / "helper.py"
@@ -4533,9 +4533,17 @@ class JobEntryTests(unittest.TestCase):
                 "--ro-bind", str(helper), "/run/forge-job/helper.py", "--clearenv",
                 "--", "/usr/bin/python3", "-I", str(launcher), str(payload), str(entry),
             ]
-            result = run(cmd, timeout=30)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            return json.loads(result.stdout.strip().splitlines()[-1])
+            return run(cmd, timeout=30)
+
+    def run_entry(self, argv: list[bytes], envp: list[bytes]) -> dict:
+        result = self.invoke_entry(argv, envp)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return json.loads(result.stdout.strip().splitlines()[-1])
+
+    def assert_entry_refused(self, result, code: int, message: str):
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr, message)
 
     def test_job_entry_source_builds_exact_embedded_bytes_and_skips_without_compiler(self):
         source = ROOT / "all/.local/share/dotcortex/forge/forge-job-entry.c"
@@ -4629,6 +4637,44 @@ class JobEntryTests(unittest.TestCase):
         self.assertEqual(result["argv_sha"], self.digest(expected))
         self.assertEqual(result["arg_max"], 100000)
         self.assertIsNone(result["argv"])
+
+    def test_job_entry_refuses_too_many_arguments_at_limit_and_one_above(self):
+        argv = [b"/bin/sh"] + [f"arg-{i:04d}".encode("ascii") for i in range(4091)]
+        result = self.run_entry(argv, [b"KEEP=1"])
+        expected = [b"__forge_job_invoked=sh"] + argv[1:]
+        self.assertEqual(result["argc"], len(expected))
+        self.assertEqual(result["argv_sha"], self.digest(expected))
+        self.assertEqual(result["env"], ["KEEP=1"])
+        too_many = [b"/bin/sh"] + [f"arg-{i:04d}".encode("ascii") for i in range(4092)]
+        refused = self.invoke_entry(too_many, [b"KEEP=1"])
+        self.assert_entry_refused(refused, 121, "forge-job-entry: too many arguments\n")
+
+    def test_job_entry_refuses_too_many_variables_at_limit_and_one_above(self):
+        envp = [f"K{i:04d}=v".encode("ascii") for i in range(4095)]
+        result = self.run_entry([b"/bin/sh"], envp)
+        self.assertEqual(result["env_count"], len(envp))
+        self.assertEqual(result["env_sha"], self.digest(envp))
+        self.assertIsNone(result["env"])
+        refused = self.invoke_entry([b"/bin/sh"], envp + [b"OVER=v"])
+        self.assert_entry_refused(refused, 122, "forge-job-entry: too many variables\n")
+
+    def test_job_entry_refuses_too_long_shell_name_at_limit_and_one_above(self):
+        at_limit = b"/" + b"n" * 399
+        result = self.run_entry([at_limit, b"-c", b"true"], [b"KEEP=1"])
+        expected_tag = "__forge_job_invoked=" + "n" * 399
+        self.assertEqual(len(expected_tag), 419)
+        self.assertEqual(result["argv"], [expected_tag, "-c", "true"])
+        refused = self.invoke_entry([b"/" + b"n" * 400, b"-c", b"true"], [b"KEEP=1"])
+        self.assert_entry_refused(refused, 123, "forge-job-entry: shell name too long\n")
+
+    def test_job_entry_handles_empty_one_and_two_character_variables(self):
+        result = self.run_entry([b"/bin/sh"], [b""])
+        self.assertEqual(result["env_count"], 0)
+        envp = [b"", b"L", b"LD", b"LD_", b"LD_X=1", b"=", b"A=1", b"AB=2", b"EMPTY="]
+        kept = [b"L", b"LD", b"=", b"A=1", b"AB=2", b"EMPTY="]
+        result = self.run_entry([b"/bin/sh", b"-c", b"true"], envp)
+        self.assertEqual(result["env"], [x.decode("ascii") for x in kept])
+        self.assertEqual(result["env_sha"], self.digest(kept))
 
     def test_job_entry_failed_exec_errors_and_never_falls_back_to_a_shell(self):
         with tmpdir() as td:
