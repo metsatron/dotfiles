@@ -77,6 +77,13 @@ def die(message: str, code: int = 1):
     raise SystemExit(code)
 
 
+def forge_source_files(source_dir: Path) -> list[Path]:
+    return sorted(
+        p for p in source_dir.iterdir()
+        if p.is_file() and (p.name.startswith("forge-") or p.name == "forge_common.py")
+    )
+
+
 class Setup:
     def __init__(self, root: Path, role: str, host: str, apply: bool, operator: str, purge_data: bool, forge_origin: str | None = None, woodpecker_origin: str | None = None, grpc_host: str | None = None, backup_repo: str | None = None, forge_admin: str | None = None, backup_client_address: str | None = None):
         self.root = root
@@ -569,13 +576,12 @@ class Setup:
 
     def install_scripts(self) -> None:
         source_dir = Path(__file__).resolve().parent
-        scripts = sorted(source_dir.glob("forge-*"))
+        scripts = forge_source_files(source_dir)
         if not scripts:
             die(f"no forge scripts found beside {source_dir}")
         for src in scripts:
-            if not src.is_file():
-                continue
-            self.ensure_file(f"{INSTALL_DIR}/{src.name}", src.read_bytes(), 0o755, "root", "root")
+            mode = 0o644 if src.name == "forge_common.py" else 0o755
+            self.ensure_file(f"{INSTALL_DIR}/{src.name}", src.read_bytes(), mode, "root", "root")
 
     def cron_content(self) -> str:
         lines = [
@@ -1038,7 +1044,7 @@ class Setup:
 
     def managed_file_paths(self) -> list[str]:
         source_dir = Path(__file__).resolve().parent
-        paths = [f"{INSTALL_DIR}/{p.name}" for p in sorted(source_dir.glob("forge-*")) if p.is_file()]
+        paths = [f"{INSTALL_DIR}/{p.name}" for p in forge_source_files(source_dir)]
         paths.append("/usr/local/lib/forge-setup/manifest.ssv")
         template_map = {
             "forge.env": ("/etc/forge/forge.env", ("server", "agent")),
@@ -1134,7 +1140,7 @@ class Setup:
                 )
         self.check_operator_home()
         source_dir = Path(__file__).resolve().parent
-        scripts = [p for p in sorted(source_dir.glob("forge-*")) if p.is_file()]
+        scripts = forge_source_files(source_dir)
         if not scripts:
             die(f"no forge scripts found beside {source_dir}")
         manifest_source = Path(__file__).resolve().parent.parent / "share/dotcortex/forge/manifest.ssv"
@@ -1738,6 +1744,51 @@ FORGE_VOLUME_ID=@VOLUME_ID@
 FORGE_VOLUME_MARKER_CONTENT=@VOLUME_ID@
 #+END_SRC
 
+** Shared configuration
+
+Every setup script reads =/etc/forge/forge.env= (or =FORGE_ENV_FILE=) through one small module, so values such as =FORGE_MIN_FREE_BYTES= are parsed in one place rather than reimplemented per caller.
+
+#+BEGIN_SRC python :tangle all/.local/bin/forge_common.py :tangle-mode (identity #o644)
+"""Shared settings reader for the Forgejo/Woodpecker setup scripts."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+DEFAULT_ENV_FILE = "/etc/forge/forge.env"
+DEFAULT_MIN_FREE_BYTES = "536870912"
+
+
+def load_env(path: Path | str | None = None) -> dict[str, str]:
+    if path is None:
+        path = Path(os.environ.get("FORGE_ENV_FILE", DEFAULT_ENV_FILE))
+    else:
+        path = Path(path)
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        values[key.strip()] = val.strip()
+    return values
+
+
+def config_value(config: dict[str, str], key: str, default: str = "") -> str:
+    return os.environ.get(key, config.get(key, default))
+
+
+def min_free_bytes(config: dict[str, str] | None = None) -> int:
+    if config is None:
+        config = load_env()
+    raw = config_value(config, "FORGE_MIN_FREE_BYTES", DEFAULT_MIN_FREE_BYTES)
+    if not str(raw).isdigit():
+        raise ValueError("FORGE_MIN_FREE_BYTES must be an integer")
+    return int(raw)
+#+END_SRC
+
 ** Volume check
 
 #+BEGIN_SRC python :tangle all/.local/bin/forge-volume-check :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
@@ -1749,6 +1800,11 @@ import os
 from pathlib import Path
 import shutil
 import sys
+
+SIBLING = Path(__file__).resolve().parent
+if str(SIBLING) not in sys.path:
+    sys.path.insert(0, str(SIBLING))
+from forge_common import DEFAULT_MIN_FREE_BYTES, load_env, min_free_bytes
 
 
 def unescape_mount(value: str) -> str:
@@ -1767,19 +1823,34 @@ def mountpoints_from(path: Path) -> set[str]:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Refuse to proceed unless the scratch mount and marker are present.")
-    parser.add_argument("--mount", default=os.environ.get("FORGE_VOLUME_MOUNT", "/srv/scratch"))
+    parser.add_argument("--env-file", default=os.environ.get("FORGE_ENV_FILE", "/etc/forge/forge.env"))
+    parser.add_argument("--mount", default=None)
     parser.add_argument("--marker", default=None)
-    parser.add_argument("--expect", default=os.environ.get("FORGE_VOLUME_ID") or os.environ.get("FORGE_VOLUME_MARKER_CONTENT", "forge-scratch-v1"))
-    parser.add_argument("--mountinfo", default=os.environ.get("FORGE_MOUNTINFO_FILE", "/proc/self/mountinfo"))
-    parser.add_argument("--min-free-bytes", default=os.environ.get("FORGE_MIN_FREE_BYTES", "536870912"))
+    parser.add_argument("--expect", default=None)
+    parser.add_argument("--mountinfo", default=None)
+    parser.add_argument("--min-free-bytes", default=None)
     args = parser.parse_args(argv[1:])
-    if not str(args.min_free_bytes).isdigit():
-        print("forge-volume-check: --min-free-bytes must be an integer", file=sys.stderr)
-        return 2
-    min_free_bytes = int(args.min_free_bytes)
-    mount = args.mount.rstrip("/") or "/"
-    marker = Path(args.marker) if args.marker else Path(mount) / ".forge-volume"
-    mountinfo = Path(args.mountinfo)
+    config = load_env(args.env_file)
+
+    def value(key: str, default: str = "") -> str:
+        return os.environ.get(key, config.get(key, default))
+
+    mount = (args.mount if args.mount is not None else value("FORGE_VOLUME_MOUNT", "/srv/scratch")).rstrip("/") or "/"
+    marker_text = args.marker if args.marker is not None else value("FORGE_VOLUME_MARKER", value("FORGE_SCRATCH_MARKER", mount + "/.forge-volume"))
+    marker = Path(marker_text)
+    expect = args.expect if args.expect is not None else value("FORGE_VOLUME_ID", value("FORGE_VOLUME_MARKER_CONTENT", "forge-scratch-v1"))
+    mountinfo = Path(args.mountinfo if args.mountinfo is not None else value("FORGE_MOUNTINFO_FILE", "/proc/self/mountinfo"))
+    if args.min_free_bytes is not None:
+        if not str(args.min_free_bytes).isdigit():
+            print("forge-volume-check: --min-free-bytes must be an integer", file=sys.stderr)
+            return 2
+        minimum_free = int(args.min_free_bytes)
+    else:
+        try:
+            minimum_free = min_free_bytes(config)
+        except ValueError as exc:
+            print(f"forge-volume-check: {exc}", file=sys.stderr)
+            return 2
     try:
         mounts = mountpoints_from(mountinfo)
     except OSError as exc:
@@ -1799,17 +1870,17 @@ def main(argv: list[str]) -> int:
     except OSError as exc:
         print(f"forge-volume-check: REFUSED: marker unreadable: {exc}", file=sys.stderr)
         return 4
-    if content != args.expect:
+    if content != expect:
         print(f"forge-volume-check: REFUSED: marker {marker} content mismatch", file=sys.stderr)
         return 4
-    if min_free_bytes > 0:
+    if minimum_free > 0:
         try:
             free_bytes = shutil.disk_usage(mount).free
         except OSError as exc:
             print(f"forge-volume-check: REFUSED: cannot read free space on {mount}: {exc}", file=sys.stderr)
             return 4
-        if free_bytes < min_free_bytes:
-            print(f"forge-volume-check: REFUSED: {mount} has only {free_bytes} bytes free (minimum {min_free_bytes})", file=sys.stderr)
+        if free_bytes < minimum_free:
+            print(f"forge-volume-check: REFUSED: {mount} has only {free_bytes} bytes free (minimum {minimum_free})", file=sys.stderr)
             return 6
     print(f"forge-volume-check: {mount} mounted, marker ok")
     return 0
@@ -2092,19 +2163,10 @@ import subprocess
 import sys
 
 TAG = "forge-status"
-
-
-def load_env(path: Path) -> dict[str, str]:
-    values: dict[str, str] = {}
-    if not path.is_file():
-        return values
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        values[key.strip()] = value.strip()
-    return values
+SIBLING = Path(__file__).resolve().parent
+if str(SIBLING) not in sys.path:
+    sys.path.insert(0, str(SIBLING))
+from forge_common import load_env, min_free_bytes
 
 
 def main() -> int:
@@ -2140,15 +2202,24 @@ def main() -> int:
             red = True
         print(f"{label}: {'GREEN' if ok else 'RED'} ({detail})")
 
-    # Volume check: delegate to the sibling read-only checker.
-    sibling = Path(__file__).resolve().parent / "forge-volume-check"
+    # Volume check: delegate to the sibling read-only checker with the shared configured limit.
+    sibling = SIBLING / "forge-volume-check"
     if role == "server":
-        vol_env = os.environ.copy()
-        vol_env.setdefault("FORGE_VOLUME_MOUNT", value("FORGE_SCRATCH_MOUNT", "/srv/scratch"))
-        vol_env.setdefault("FORGE_VOLUME_MARKER", value("FORGE_SCRATCH_MARKER", "/srv/scratch/.forge-volume"))
-        vol_env.setdefault("FORGE_VOLUME_ID", value("FORGE_VOLUME_ID", value("FORGE_VOLUME_MARKER_CONTENT", "forge-scratch-v1")))
-        vol = subprocess.run([sys.executable, str(sibling)], env=vol_env, text=True, capture_output=True, check=False)
-        emit("volume", vol.returncode == 0, vol.stderr.strip().splitlines()[-1] if vol.returncode != 0 and vol.stderr.strip() else (vol.stdout.strip() or "key"))
+        try:
+            minimum_free = min_free_bytes(config)
+        except ValueError as exc:
+            emit("volume", False, str(exc))
+        else:
+            vol_env = os.environ.copy()
+            vol_env["FORGE_ENV_FILE"] = str(env_file)
+            vol_env.setdefault("FORGE_VOLUME_MOUNT", value("FORGE_SCRATCH_MOUNT", "/srv/scratch"))
+            vol_env.setdefault("FORGE_VOLUME_MARKER", value("FORGE_SCRATCH_MARKER", "/srv/scratch/.forge-volume"))
+            vol_env.setdefault("FORGE_VOLUME_ID", value("FORGE_VOLUME_ID", value("FORGE_VOLUME_MARKER_CONTENT", "forge-scratch-v1")))
+            vol = subprocess.run(
+                [sys.executable, str(sibling), "--min-free-bytes", str(minimum_free)],
+                env=vol_env, text=True, capture_output=True, check=False,
+            )
+            emit("volume", vol.returncode == 0, vol.stderr.strip().splitlines()[-1] if vol.returncode != 0 and vol.stderr.strip() else (vol.stdout.strip() or "key"))
     else:
         emit("volume", True, "not used by agent host")
 
@@ -2439,6 +2510,9 @@ import time
 
 TAG = "forge-supervise"
 SIBLING = Path(__file__).resolve().parent
+if str(SIBLING) not in sys.path:
+    sys.path.insert(0, str(SIBLING))
+from forge_common import load_env, min_free_bytes
 ROLES = ("forgejo", "woodpecker", "agent")
 SERVICE_USER = {"forgejo": "forgejo", "woodpecker": "woodpecker", "agent": "woodpecker-agent"}
 SERVICE_HOME = {"forgejo": "/var/lib/forgejo", "woodpecker": "/var/lib/woodpecker", "agent": "/var/lib/woodpecker-agent"}
@@ -2455,24 +2529,11 @@ ROLE_ENV = {
 }
 
 
-def load_env(path: Path) -> dict[str, str]:
-    values: dict[str, str] = {}
-    if not path.is_file():
-        return values
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, val = line.split("=", 1)
-        values[key.strip()] = val.strip()
-    return values
-
-
 class Supervisor:
     def __init__(self, role: str):
         self.role = role
-        config_path = Path(os.environ.get("FORGE_ENV_FILE", "/etc/forge/forge.env"))
-        self.config = load_env(config_path)
+        self.env_file = Path(os.environ.get("FORGE_ENV_FILE", "/etc/forge/forge.env"))
+        self.config = load_env(self.env_file)
         self.state_dir = Path(self.value("FORGE_STATE_DIR", "/run/forge"))
         self.state_dir.mkdir(parents=True, exist_ok=True)
         if os.geteuid() == 0:
@@ -2559,11 +2620,20 @@ class Supervisor:
             return True
         mount = self.value("FORGE_SCRATCH_MOUNT", "/srv/scratch")
         marker = self.value("FORGE_SCRATCH_MARKER", mount + "/.forge-volume")
+        try:
+            minimum_free = min_free_bytes(self.config)
+        except ValueError as exc:
+            print(f"{TAG}: {exc}", file=sys.stderr)
+            return False
         env = os.environ.copy()
+        env["FORGE_ENV_FILE"] = str(self.env_file)
         env["FORGE_MOUNTINFO_FILE"] = self.value("FORGE_MOUNTINFO_FILE", "/proc/self/mountinfo")
         expect = self.value("FORGE_VOLUME_ID", self.value("FORGE_VOLUME_MARKER_CONTENT", "forge-scratch-v1"))
         result = subprocess.run(
-            [sys.executable, str(SIBLING / "forge-volume-check"), "--mount", mount, "--marker", marker, "--expect", expect],
+            [
+                sys.executable, str(SIBLING / "forge-volume-check"), "--mount", mount, "--marker", marker,
+                "--expect", expect, "--min-free-bytes", str(minimum_free),
+            ],
             env=env, text=True, capture_output=True, check=False,
         )
         if result.returncode != 0:
@@ -2926,19 +2996,9 @@ import time
 
 TAG = "forge-ctl"
 SIBLING = Path(__file__).resolve().parent
-
-
-def load_env(path: Path) -> dict[str, str]:
-    values: dict[str, str] = {}
-    if not path.is_file():
-        return values
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, val = line.split("=", 1)
-        values[key.strip()] = val.strip()
-    return values
+if str(SIBLING) not in sys.path:
+    sys.path.insert(0, str(SIBLING))
+from forge_common import load_env
 
 
 def pid_alive(pid: int) -> bool:
@@ -3696,21 +3756,10 @@ import sys
 
 TAG = "forge-agent-sandbox"
 SIBLING = Path(__file__).resolve().parent
+if str(SIBLING) not in sys.path:
+    sys.path.insert(0, str(SIBLING))
+from forge_common import load_env
 SECRET_MARKERS = ("SECRET", "TOKEN", "PASSWORD", "PASSWD", "PRIVATE_KEY", "BORG_PASSCOMMAND")
-
-
-def load_env_file() -> dict[str, str]:
-    path = Path(os.environ.get("FORGE_ENV_FILE", "/etc/forge/forge.env"))
-    values: dict[str, str] = {}
-    if not path.is_file():
-        return values
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, val = line.split("=", 1)
-        values[key.strip()] = val.strip()
-    return values
 
 
 def outer_environment(agent_mode: bool, workspace: str, timeout: str, disk_limit: str) -> dict[str, str]:
@@ -3762,7 +3811,7 @@ def main(argv: list[str]) -> int:
     if not command:
         parser.error("a command after -- is required")
     agent_mode = args.agent_mode or Path(command[0]).name == "woodpecker-agent"
-    config = load_env_file()
+    config = load_env()
     def value(key: str, default: str) -> str:
         return os.environ.get(key, config.get(key, default))
     workspace = value("FORGE_AGENT_WORKSPACE", "/var/lib/forge-agent/workspace")

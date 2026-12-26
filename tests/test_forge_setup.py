@@ -1144,6 +1144,61 @@ class VolumeAndStorageTests(unittest.TestCase):
             self.assertIn("FORGE_BACKUP_KNOWN_HOSTS=/etc/forge/backup/known_hosts", env_text)
             self.assertTrue((root / "etc/forge/volume.env").is_file())
 
+    def test_min_free_bytes_from_config_is_read_by_every_program_through_one_shared_reader(self):
+        with tmpdir() as td:
+            base = Path(td)
+            scratch = base / "scratch"
+            scratch.mkdir()
+            (scratch / ".forge-volume").write_text("forge-scratch-v1\n", encoding="utf-8")
+            mountinfo = base / "mountinfo"
+            mountinfo.write_text(f"1 0 8:1 / {scratch} rw - ext4 /dev/loop0 rw\n", encoding="utf-8")
+            env_file = base / "forge.env"
+            env_file.write_text("FORGE_MIN_FREE_BYTES=999999999999999\n", encoding="utf-8")
+            # Direct checker reads the configured limit.
+            direct = run([str(script("forge-volume-check")), "--mount", str(scratch)], env={
+                "FORGE_ENV_FILE": str(env_file),
+                "FORGE_MOUNTINFO_FILE": str(mountinfo),
+            })
+            self.assertEqual(direct.returncode, 6, direct.stdout + direct.stderr)
+            self.assertIn("minimum 999999999999999", direct.stderr)
+            # Backup refuses at the volume check and records a failed receipt.
+            backup_env = BackupRestoreTests().make_backup_fixture(base / "backup")
+            backup_env["FORGE_ENV_FILE"] = str(env_file)
+            backup = run([str(script("forge-backup"))], env=backup_env)
+            self.assertNotEqual(backup.returncode, 0, backup.stdout + backup.stderr)
+            self.assertIn("minimum 999999999999999", backup.stderr)
+            backup_receipt = json.loads((Path(backup_env["FORGE_BACKUP_RECEIPT"])).read_text(encoding="utf-8"))
+            self.assertEqual(backup_receipt["status"], "failed")
+            # Status reports the volume red with the configured limit.
+            (base / "status").mkdir()
+            status_env = StatusTests().fixture(base / "status", {"status": "ok", "finished_at": "2026-12-25T12:00:00Z"})
+            Path(status_env["FORGE_ENV_FILE"]).write_text(
+                Path(status_env["FORGE_ENV_FILE"]).read_text(encoding="utf-8") + "FORGE_MIN_FREE_BYTES=999999999999999\n",
+                encoding="utf-8",
+            )
+            status = run([str(script("forge-status"))], env=status_env)
+            self.assertEqual(status.returncode, 1, status.stdout + status.stderr)
+            self.assertIn("volume: RED", status.stdout)
+            self.assertIn("minimum 999999999999999", status.stdout)
+            self.assertIn("overall=RED", status.stdout)
+            # Supervisor refuses to start the service when the configured limit is not met.
+            (base / "supervisor").mkdir()
+            sup_env, _scratch, _mountinfo, _db_dir = SupervisionTests().make_supervisor_fixture(base / "supervisor")
+            sup_env["FORGE_ENV_FILE"] = str(env_file)
+            sup_env["FORGE_SERVICE_BINARY"] = str(base / "fake-service")
+            Path(sup_env["FORGE_SERVICE_BINARY"]).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(sup_env["FORGE_SERVICE_BINARY"], 0o755)
+            sup = run([str(script("forge-supervise")), "--role", "forgejo", "--once"], env=sup_env)
+            self.assertEqual(sup.returncode, 3, sup.stdout + sup.stderr)
+            self.assertIn("999999999999999", sup.stderr)
+            self.assertFalse((base / "supervisor/run/forgejo.pid").exists())
+            # The limit is read in one shared helper in every script, not reimplemented per caller.
+            for name in ("forge-volume-check", "forge-supervise", "forge-backup", "forge-status"):
+                text = script(name).read_text(encoding="utf-8")
+                self.assertIn("forge_common", text, name)
+            common = ROOT / "all/.local/bin/forge_common.py"
+            self.assertTrue(common.is_file())
+
     def test_db_check_accepts_good_sqlite_and_refuses_corrupt(self):
         with tmpdir() as td:
             base = Path(td)
