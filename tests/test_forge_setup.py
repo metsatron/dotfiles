@@ -2307,7 +2307,7 @@ class SettingsTests(unittest.TestCase):
         for table, lines in tables.items():
             (pnd / table).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    def test_port_in_use_check_ignores_own_services_and_checks_only_role_tcp_ports(self):
+    def test_port_in_use_check_refuses_every_listener_and_has_no_record_exception(self):
         with tmpdir() as td:
             base = Path(td)
             root, home = RootSetupTests.make_root(RootSetupTests(), base / "server")
@@ -2320,44 +2320,60 @@ class SettingsTests(unittest.TestCase):
                 parts = line.split(":")
                 if len(parts) > 3 and parts[0] in ("forgejo", "woodpecker"):
                     uids[parts[0]] = int(parts[2])
-            # The setup's own running services and published tailnet fronts are not foreign users.
-            entries = [
-                ("tcp", 8010, uids["forgejo"], "0A"),
-                ("tcp", 8011, uids["woodpecker"], "0A"),
-                ("tcp", 8012, uids["woodpecker"], "0A"),
-                ("tcp", 8220, 0, "0A"),
-                ("tcp", 8221, 0, "0A"),
-                ("tcp", 8222, 0, "0A"),
-            ]
-            self.write_proc_net(root, entries)
-            again = run(args + ["--dry-run"])
-            self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
-            self.assertIn("PLAN: no changes; wanted state matches the recorded last run", again.stdout)
-            # A listener on a new port owned by one of the setup's own service users is also ours.
             env_file = root / "etc/forge/forge.env"
             original = env_file.read_text(encoding="utf-8")
-            self.replace_env_values(env_file, {"FORGE_FORGEJO_PORT": "19110"})
-            entries.append(("tcp", 19110, 0, "0A"))
-            self.write_proc_net(root, entries)
-            foreign_new = run(args + ["--dry-run"])
-            self.assertEqual(foreign_new.returncode, 3, foreign_new.stdout + foreign_new.stderr)
-            self.assertIn("FORGE_FORGEJO_PORT=19110", foreign_new.stderr)
-            entries[-1] = ("tcp", 19110, uids["forgejo"], "0A")
-            self.write_proc_net(root, entries)
-            own_new_ok = run(args + ["--dry-run"])
-            self.assertEqual(own_new_ok.returncode, 0, own_new_ok.stdout + own_new_ok.stderr)
-            # A foreign owner on a new desired port refuses, while a UDP socket on the same port does not.
-            self.replace_env_values(env_file, {"FORGE_FORGEJO_PORT": "8010", "FORGE_GRPC_PORT": "19912"})
-            entries_for_udp = [("udp", 19912, 0, "07")]
-            self.write_proc_net(root, entries_for_udp)
+            # A listener on a previously recorded port is somebody else because services are stopped,
+            # even when the listener has the service user's uid.
+            for uid in (0, 1234, uids["forgejo"], uids["woodpecker"]):
+                self.write_proc_net(root, [("tcp", 8010, uid, "0A")])
+                before = tree_snapshot(root)
+                refused = run(args + ["--dry-run"])
+                self.assertEqual(refused.returncode, 3, refused.stdout + refused.stderr)
+                self.assertIn("FORGE_FORGEJO_PORT=8010", refused.stderr)
+                self.assertIn("already in use by another process", refused.stderr)
+                self.assertIn(f"uid {uid}", refused.stderr)
+                self.assertEqual(tree_snapshot(root), before)
+            # A listener on a public tailnet setting is also somebody else.
+            self.write_proc_net(root, [("tcp", 8220, 0, "0A")])
+            refused_front = run(args + ["--dry-run"])
+            self.assertEqual(refused_front.returncode, 3, refused_front.stdout + refused_front.stderr)
+            self.assertIn("FORGE_FORGEJO_TAILNET_PORT=8220", refused_front.stderr)
+            # UDP sockets and non-role TCP ports are not listeners on the wanted TCP ports.
+            self.write_proc_net(root, [("udp", 8010, 0, "07")])
             udp_ok = run(args + ["--dry-run"])
             self.assertEqual(udp_ok.returncode, 0, udp_ok.stdout + udp_ok.stderr)
-            entries_for_udp.append(("tcp", 19912, 0, "0A"))
-            self.write_proc_net(root, entries_for_udp)
-            foreign = run(args + ["--dry-run"])
-            self.assertEqual(foreign.returncode, 3, foreign.stdout + foreign.stderr)
-            self.assertIn("FORGE_GRPC_PORT=19912 is already in use by another process", foreign.stderr)
+            self.assertIn("PLAN: no changes; wanted state matches the recorded last run", udp_ok.stdout)
+            # A verified running service on its unchanged port is genuinely the role's listener.
+            self.write_proc_net(root, [])
+            fake_sup = make_fake_supervisor(base / "server")
+            ctl_env = fixture_ctl_env(root, fake_sup)
+            ctl = str(script("forge-ctl"))
+            try:
+                for role in ("forgejo", "woodpecker"):
+                    started = run([ctl, "start", "--role", role], env=ctl_env)
+                    self.assertEqual(started.returncode, 0, started.stdout + started.stderr)
+                running_dry = run(args + ["--dry-run"])
+                self.assertEqual(running_dry.returncode, 0, running_dry.stdout + running_dry.stderr)
+                self.assertIn("PLAN: no changes; wanted state matches the recorded last run", running_dry.stdout)
+                # A foreign listener on a new wanted port is refused while services run.
+                self.replace_env_values(env_file, {"FORGE_FORGEJO_PORT": "19110"})
+                self.write_proc_net(root, [("tcp", 19110, 0, "0A")])
+                foreign_new = run(args + ["--dry-run"])
+                self.assertEqual(foreign_new.returncode, 3, foreign_new.stdout + foreign_new.stderr)
+                self.assertIn("FORGE_FORGEJO_PORT=19110", foreign_new.stderr)
+                self.write_proc_net(root, [("tcp", 19110, uids["forgejo"], "0A")])
+                own_new_still_foreign = run(args + ["--dry-run"])
+                self.assertEqual(own_new_still_foreign.returncode, 3, own_new_still_foreign.stdout + own_new_still_foreign.stderr)
+                self.assertIn("FORGE_FORGEJO_PORT=19110", own_new_still_foreign.stderr)
+            finally:
+                for role in ("forgejo", "woodpecker"):
+                    run([ctl, "stop", "--role", role], env=ctl_env)
+            # When stopped, even a service-uid listener on that port is somebody else.
+            self.write_proc_net(root, [("tcp", 8010, uids["forgejo"], "0A")])
             env_file.write_text(original, encoding="utf-8")
+            stopped_refuse = run(args + ["--dry-run"])
+            self.assertEqual(stopped_refuse.returncode, 3, stopped_refuse.stdout + stopped_refuse.stderr)
+            self.assertIn("FORGE_FORGEJO_PORT=8010", stopped_refuse.stderr)
 
             # The agent binds no listening ports, so local TCP/UDP listeners on those numbers do not refuse it.
             root2, home2 = RootSetupTests.make_root(RootSetupTests(), base / "agent")
@@ -2367,7 +2383,6 @@ class SettingsTests(unittest.TestCase):
             agent_dry = run(agent_args + ["--dry-run"])
             self.assertEqual(agent_dry.returncode, 0, agent_dry.stdout + agent_dry.stderr)
             self.assertIn("PLAN: no changes; wanted state matches the recorded last run", agent_dry.stdout)
-
 
 class NetworkSurfaceTests(unittest.TestCase):
     def test_chosen_ports_are_free_of_tracked_listeners(self):
