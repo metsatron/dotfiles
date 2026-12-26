@@ -471,6 +471,29 @@ class RootSetupTests(unittest.TestCase):
             self.assertEqual(refused2.returncode, 3, refused2.stdout + refused2.stderr)
             record_path.write_text(original, encoding="utf-8")
 
+    def test_undo_removes_or_names_backup_receipt_and_reapply_works_after_backup(self):
+        with tmpdir() as td:
+            base = Path(td)
+            root, home = self.make_root(base)
+            args = self.base_args(root, home, "kikin-kushi") + ["--backup-client-address", "203.0.113.5"]
+            applied = run(args + ["--apply"])
+            self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
+            receipt = root / "var/lib/forge-setup/backup-last.json"
+            receipt.write_text(json.dumps({"schema": "forge.backup.receipt.v1", "status": "ok", "finished_at": "2026-12-26T03:00:00+00:00"}) + "\n", encoding="utf-8")
+            dry = run(args + ["--undo"])
+            self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+            self.assertTrue(receipt.is_file(), "dry-run undo must not remove the receipt")
+            self.assertIn("backup receipt", dry.stdout)
+            undone = run(args + ["--undo", "--apply"])
+            self.assertEqual(undone.returncode, 0, undone.stdout + undone.stderr)
+            self.assertIn("remove backup receipt: /var/lib/forge-setup/backup-last.json", undone.stdout)
+            self.assertFalse(receipt.exists())
+            self.assertFalse((root / "var/lib/forge-setup").exists())
+            reapplied = run(args + ["--apply"])
+            self.assertEqual(reapplied.returncode, 0, reapplied.stdout + reapplied.stderr)
+            self.assertIn("applied state", reapplied.stdout)
+            self.assertFalse(receipt.exists())
+
     def load_root_setup_module(self):
         loader = importlib.machinery.SourceFileLoader("forge_root_setup_test_mod", str(script("forge-root-setup")))
         spec = importlib.util.spec_from_loader("forge_root_setup_test_mod", loader)
