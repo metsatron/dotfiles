@@ -1409,6 +1409,18 @@ class Setup:
                     receipt_tmp.unlink()
                 except OSError:
                     pass
+        for state_role in (["forgejo", "woodpecker"] if self.role == "server" else ["agent"]):
+            sup_abs = f"/var/lib/forge-setup/supervise-{state_role}.json"
+            sup_path = self.path(sup_abs)
+            if sup_path.is_symlink() or (sup_path.exists() and not sup_path.is_file()):
+                print(f"KEEP: supervisor state {sup_abs} is not a regular file; left in place")
+            elif sup_path.is_file():
+                self.log("remove supervisor state", sup_abs)
+                if self.apply:
+                    try:
+                        sup_path.unlink()
+                    except OSError as exc:
+                        print(f"KEEP: supervisor state {sup_abs} could not be removed ({exc})")
         if self.apply:
             self.write_kept_record(new_record)
             for state_candidate in (self.state_file, self.state_file.with_suffix(".tmp")):
@@ -2175,20 +2187,29 @@ def main() -> int:
                 emit(label, False, f"permission denied reading {path}; run with sudo for the full database check", unchecked=True)
                 continue
             if not present:
-                emit(label, False, f"missing {path}")
+                emit(label, False, f"missing database {path}")
                 continue
             if not os.access(path, os.R_OK):
                 emit(label, False, f"permission denied reading {path}; run with sudo for the full database check", unchecked=True)
                 continue
             try:
+                if path.stat().st_size == 0:
+                    emit(label, False, f"empty database {path} has no tables")
+                    continue
                 conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
                 try:
                     rows = conn.execute("PRAGMA integrity_check").fetchall()
+                    tables = conn.execute("SELECT count(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
                 finally:
                     conn.close()
-                emit(label, rows == [("ok",)], f"{path} intact" if rows == [("ok",)] else f"{path} integrity failed")
+                if rows != [("ok",)]:
+                    emit(label, False, f"database {path} integrity_check failed")
+                elif tables == 0:
+                    emit(label, False, f"empty database {path} has no tables")
+                else:
+                    emit(label, True, f"{path} intact")
             except sqlite3.Error as exc:
-                emit(label, False, f"{path}: {exc}")
+                emit(label, False, f"database {path}: {exc}")
 
     if role != "server":
         emit("backup", True, "not used by agent host")
@@ -2398,7 +2419,7 @@ if __name__ == "__main__":
 
 * Supervision, start/stop/status/restart and memory limits
 
-Because kikin-kushi is not a systemd host, the services are supervised the way the neighbouring cron-managed services are: =/etc/cron.d/helmcortex-forge= starts =forge-supervise= at boot and every minute. Root setup writes start gates (=/run/forge/<role>.stop= and a persistent =/var/lib/forge-setup/hold-<role>=) so cron starts nothing until the operator runs =forge-ctl start= once by hand for each role; =forge-ctl stop= writes the same gates so a stopped role stays stopped across a reboot until the operator starts it again. The supervisor is a flock singleton per role, so the liveness cron never forks a second copy. It drops to the dedicated service user, places the child in the memory cgroup when root created it, enforces the mount check every 15 seconds so loss of the USB-backed scratch volume stops the service well within a minute, and checks the databases before any start after the volume returns. =forge-ctl= gives the operator start, stop, restart and status, and =forge-status= is the read-only status view.
+Because kikin-kushi is not a systemd host, the services are supervised the way the neighbouring cron-managed services are: =/etc/cron.d/helmcortex-forge= starts =forge-supervise= at boot and every minute. Root setup writes start gates (=/run/forge/<role>.stop= and a persistent =/var/lib/forge-setup/hold-<role>=) so cron starts nothing until the operator runs =forge-ctl start= once by hand for each role; =forge-ctl stop= writes the same gates so a stopped role stays stopped across a reboot until the operator starts it again. The supervisor is a flock singleton per role, so the liveness cron never forks a second copy. It drops to the dedicated service user, places the child in the memory cgroup when root created it, enforces the mount check every 15 seconds so loss of the USB-backed scratch volume stops the service well within a minute, and checks the databases before any start after the volume returns. The record that a role has started before lives on disk in =/var/lib/forge-setup/supervise-<role>.json=, not in =/run=, so after a reboot a missing or empty database still stops the start and turns status red with one clear sentence, while a genuine first start on a fresh machine still works; undo removes the record by name. =forge-ctl= gives the operator start, stop, restart and status, and =forge-status= is the read-only status view.
 
 #+BEGIN_SRC python :tangle all/.local/bin/forge-supervise :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
 """Cron-safe singleton supervisor for Forgejo/Woodpecker with mount, DB, battery and memory rules."""
@@ -2463,7 +2484,11 @@ class Supervisor:
         self.pid_file = self.state_dir / f"{role}.pid"
         self.stop_flag = self.state_dir / f"{role}.stop"
         self.hold_flag = Path(self.value("FORGE_START_GATE_DIR", "/var/lib/forge-setup")) / f"hold-{role}"
+        self.persistent_file = Path(self.value("FORGE_PERSISTENT_STATE_DIR", "/var/lib/forge-setup")) / f"supervise-{role}.json"
+        self.persistent = self.load_persistent_state()
         self.state = self.load_state()
+        if self.persistent.get("started_before") and not self.state.get("started_before"):
+            self.state["started_before"] = True
         self.stop_requested = False
         self.agent_net_ready = False
 
@@ -2480,11 +2505,40 @@ class Supervisor:
                 pass
         return {}
 
+    def load_persistent_state(self) -> dict:
+        if not self.persistent_file.exists() and not self.persistent_file.is_symlink():
+            return {}
+        if self.persistent_file.is_symlink() or not self.persistent_file.is_file():
+            print(f"{TAG}: persistent state {self.persistent_file} is not a regular file; requiring existing databases", file=sys.stderr)
+            return {"started_before": True}
+        try:
+            value = json.loads(self.persistent_file.read_text(encoding="utf-8"))
+            if not isinstance(value, dict):
+                raise ValueError("not a JSON object")
+            return value
+        except (OSError, ValueError) as exc:
+            print(f"{TAG}: persistent state {self.persistent_file} is unreadable ({exc}); requiring existing databases", file=sys.stderr)
+            return {"started_before": True}
+
+    def save_persistent_state(self) -> None:
+        if not self.state.get("started_before"):
+            return
+        payload = {"schema": "forge.supervisor.state.v1", "role": self.role, "started_before": True}
+        try:
+            self.persistent_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.persistent_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self.persistent_file)
+        except OSError as exc:
+            print(f"{TAG}: warning: cannot persist supervisor state {self.persistent_file}: {exc}", file=sys.stderr)
+
     def save_state(self) -> None:
         tmp = self.state_file.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         os.chmod(tmp, 0o644)
         os.replace(tmp, self.state_file)
+        self.save_persistent_state()
 
     def alert(self, kind: str, severity: str, title: str, body: str, payload: dict) -> None:
         spool = self.value("FORGE_ALERT_SPOOL", "")
@@ -2529,6 +2583,7 @@ class Supervisor:
         require_existing = (
             self.value("FORGE_DB_REQUIRE_EXISTING", "0") == "1"
             or bool(self.state.get("started_before"))
+            or bool(self.persistent.get("started_before"))
             or bool(self.state.get("needs_db_check"))
         )
         if require_existing:

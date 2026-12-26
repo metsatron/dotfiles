@@ -1487,6 +1487,7 @@ class SupervisionTests(unittest.TestCase):
             "FORGE_ALERT_AUDIENCE": "operator-test",
             "FORGE_SECRETS_DIR": str(base / "secrets"),
             "FORGE_STOP_WAIT_SECONDS": "0.3",
+            "FORGE_PERSISTENT_STATE_DIR": str(base / "persist"),
         }
         return env, scratch, mountinfo, db_dir
 
@@ -1601,6 +1602,98 @@ class SupervisionTests(unittest.TestCase):
             empty = run([str(script("forge-supervise")), "--role", "forgejo", "--once"], env=env)
             self.assertEqual(empty.returncode, 5, empty.stderr + empty.stdout)
             self.assertFalse(marker.exists(), "service must not start on an empty database")
+
+    def test_started_before_survives_reboot_and_missing_or_empty_db_stops_start_and_turns_status_red(self):
+        with tmpdir() as td:
+            base = Path(td)
+            env, scratch, mountinfo, db_dir = self.make_supervisor_fixture(base)
+            marker = base / "child-started"
+            child = base / "fake-service"
+            child.write_text("#!/bin/sh\necho started > '" + str(marker) + "'\nexec sleep 30\n")
+            child.chmod(0o755)
+            env.update({"FORGE_SERVICE_BINARY": str(child), "FORGE_AGENT_NO_SANDBOX": "1"})
+            run_dir = base / "run"
+            # Fresh machine: missing databases are allowed on the first start.
+            (db_dir / "forgejo.db").unlink()
+            (db_dir / "woodpecker.db").unlink()
+            first = run([str(script("forge-supervise")), "--role", "forgejo", "--once"], env=env)
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+            pid = int((run_dir / "forgejo.pid").read_text(encoding="utf-8"))
+            try:
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline and not marker.exists():
+                    time.sleep(0.05)
+                self.assertTrue(marker.exists())
+            finally:
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline and pid_alive_pid(pid):
+                    time.sleep(0.05)
+            persistent = base / "persist/supervise-forgejo.json"
+            self.assertTrue(persistent.is_file(), "started_before was not written to disk outside /run")
+            self.assertTrue(json.loads(persistent.read_text(encoding="utf-8")).get("started_before"))
+            # Reboot: /run is wiped, only disk state remains. Missing database refuses start.
+            shutil.rmtree(run_dir)
+            marker.unlink(missing_ok=True)
+            missing = run([str(script("forge-supervise")), "--role", "forgejo", "--once"], env=env)
+            self.assertEqual(missing.returncode, 5, missing.stdout + missing.stderr)
+            self.assertIn("missing database", missing.stderr)
+            self.assertFalse(marker.exists())
+            self.assertFalse((run_dir / "forgejo.pid").exists())
+            # status turns red with one clear sentence for the missing database.
+            receipt = base / "receipt.json"
+            receipt.write_text(json.dumps({"status": "ok", "finished_at": "2026-12-26T00:00:00Z"}), encoding="utf-8")
+            env_file = base / "forge.env"
+            env_file.write_text("FORGE_ROLE=server\n", encoding="utf-8")
+            status_env = {
+                "FORGE_ENV_FILE": str(env_file),
+                "FORGE_STATE_DIR": str(run_dir),
+                "FORGE_SCRATCH_MOUNT": str(scratch),
+                "FORGE_SCRATCH_MARKER": str(scratch / ".forge-volume"),
+                "FORGE_MOUNTINFO_FILE": str(mountinfo),
+                "FORGE_FORGEJO_DB": str(db_dir / "forgejo.db"),
+                "FORGE_WOODPECKER_DB": str(db_dir / "woodpecker.db"),
+                "FORGE_BACKUP_RECEIPT": str(receipt),
+                "FORGE_NOW": "2026-12-26T01:00:00Z",
+            }
+            status_missing = run([str(script("forge-status"))], env=status_env)
+            self.assertEqual(status_missing.returncode, 1, status_missing.stdout + status_missing.stderr)
+            self.assertIn("forgejo-db: RED (missing database", status_missing.stdout)
+            self.assertIn("overall=RED", status_missing.stdout)
+            # A zero-byte database is also refused after a reboot and shown red.
+            zero = db_dir / "woodpecker.db"
+            zero.write_bytes(b"")
+            empty = run([str(script("forge-supervise")), "--role", "forgejo", "--once"], env=env)
+            self.assertEqual(empty.returncode, 5, empty.stdout + empty.stderr)
+            self.assertIn("empty database", empty.stderr)
+            self.assertFalse(marker.exists())
+            status_empty = run([str(script("forge-status"))], env=status_env)
+            self.assertEqual(status_empty.returncode, 1, status_empty.stdout + status_empty.stderr)
+            self.assertIn("woodpecker-db: RED (empty database", status_empty.stdout)
+            self.assertIn("overall=RED", status_empty.stdout)
+            # Repairing both databases lets the same persistent state start normally again.
+            for db in (db_dir / "forgejo.db", db_dir / "woodpecker.db"):
+                db.unlink(missing_ok=True)
+                conn = sqlite3.connect(db)
+                conn.execute("CREATE TABLE t (id INTEGER)")
+                conn.commit()
+                conn.close()
+            started = run([str(script("forge-supervise")), "--role", "forgejo", "--once"], env=env)
+            self.assertEqual(started.returncode, 0, started.stdout + started.stderr)
+            pid2 = int((run_dir / "forgejo.pid").read_text(encoding="utf-8"))
+            try:
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline and not marker.exists():
+                    time.sleep(0.05)
+                self.assertTrue(marker.exists())
+            finally:
+                try:
+                    os.killpg(pid2, signal.SIGKILL)
+                except OSError:
+                    pass
 
     def test_agent_does_not_start_without_egress_rules_and_loads_them_first(self):
         with tmpdir() as td:
