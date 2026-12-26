@@ -161,8 +161,10 @@ def make_fake_supervisor(base: Path) -> Path:
         "    sockets.append(sock)\n"
         "state_dir = Path(os.environ['FORGE_STATE_DIR'])\n"
         "state_dir.mkdir(parents=True, exist_ok=True)\n"
-        "(state_dir / (role + '.pid')).write_text(str(os.getpid()) + '\\n')\n"
-        "(state_dir / (role + '.supervisor.pid')).write_text(str(os.getpid()) + '\\n')\n"
+        "sys.path.insert(0, str(root / 'usr/local/lib/forge-setup/bin'))\n"
+        "from forge_common import write_process_record\n"
+        "assert write_process_record(state_dir / (role + '.pid'), os.getpid(), role, 'service', expected_uid=os.geteuid())\n"
+        "assert write_process_record(state_dir / (role + '.supervisor.pid'), os.getpid(), role, 'supervisor', expected_uid=os.geteuid())\n"
         "persist = Path(os.environ.get('FORGE_PERSISTENT_STATE_DIR', '/var/lib/forge-setup'))\n"
         "persist.mkdir(parents=True, exist_ok=True)\n"
         "(persist / ('supervise-' + role + '.json')).write_text('{\"started_before\": true}\\n')\n"
@@ -1784,7 +1786,7 @@ class SettingsTests(unittest.TestCase):
             self.assertEqual(settled.returncode, 0, settled.stdout + settled.stderr)
             self.assertIn("PLAN: no changes; wanted state matches the recorded last run", settled.stdout)
 
-    def test_changed_port_or_limit_restarts_only_running_affected_service_through_ctl(self):
+    def test_running_service_change_refuses_before_changes_and_prints_three_commands(self):
         with tmpdir() as td:
             base = Path(td)
             root, home = RootSetupTests.make_root(RootSetupTests(), base)
@@ -1792,7 +1794,6 @@ class SettingsTests(unittest.TestCase):
             fake_sup = make_fake_supervisor(base)
             env = fixture_ctl_env(root, fake_sup)
             env["FORGE_SUPERVISE_BIN"] = str(fake_sup)
-            env["FORGE_PORT_WAIT_SECONDS"] = "0.5"
             ctl = str(script("forge-ctl"))
             applied = run(args + ["--apply"], env=env)
             self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
@@ -1803,108 +1804,61 @@ class SettingsTests(unittest.TestCase):
                 for port in (8010, 8011, 8012):
                     self.assertTrue(tcp_port_answers(port), port)
                 env_file = root / "etc/forge/forge.env"
-                self.replace_env_values(env_file, {"FORGE_FORGEJO_PORT": "19110"})
-                moved = run(args + ["--apply"], env=env)
-                self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
-                self.assertIn("ACTION: stop service: forgejo through forge-ctl stop --role forgejo", moved.stdout)
-                self.assertIn("ACTION: start service: forgejo through forge-ctl start --role forgejo", moved.stdout)
-                self.assertNotIn("ACTION: stop service: woodpecker", moved.stdout)
-                self.assertNotIn("ACTION: start service: woodpecker", moved.stdout)
-                self.assertFalse(tcp_port_answers(8010))
-                self.assertTrue(tcp_port_answers(19110))
-                self.assertTrue(tcp_port_answers(8011) and tcp_port_answers(8012))
-                self.replace_env_values(env_file, {"FORGE_MEMORY_WOODPECKER_BYTES": "222222222"})
-                limited = run(args + ["--apply"], env=env)
-                self.assertEqual(limited.returncode, 0, limited.stdout + limited.stderr)
-                self.assertIn("ACTION: stop service: woodpecker through forge-ctl stop --role woodpecker", limited.stdout)
-                self.assertIn("ACTION: start service: woodpecker through forge-ctl start --role woodpecker", limited.stdout)
-                self.assertNotIn("ACTION: stop service: forgejo", limited.stdout)
-                self.assertNotIn("ACTION: start service: forgejo", limited.stdout)
-                for old, new in (
-                    ("FORGE_FORGEJO_PORT=19110", "FORGE_FORGEJO_PORT=19210"),
-                    ("FORGE_WOODPECKER_PORT=8011", "FORGE_WOODPECKER_PORT=19211"),
-                    ("FORGE_GRPC_PORT=8012", "FORGE_GRPC_PORT=19212"),
-                    ("FORGE_FORGEJO_TAILNET_PORT=8220", "FORGE_FORGEJO_TAILNET_PORT=19320"),
-                    ("FORGE_WOODPECKER_TAILNET_PORT=8221", "FORGE_WOODPECKER_TAILNET_PORT=19321"),
-                    ("FORGE_GRPC_TAILNET_PORT=8222", "FORGE_GRPC_TAILNET_PORT=19322"),
-                ):
-                    text = env_file.read_text(encoding="utf-8")
-                    self.assertIn(old, text)
-                    env_file.write_text(text.replace(old, new), encoding="utf-8")
-                all_six = run(args + ["--apply"], env=env)
-                self.assertEqual(all_six.returncode, 0, all_six.stdout + all_six.stderr)
-                stop_wood = all_six.stdout.index("ACTION: stop service: woodpecker")
-                stop_forge = all_six.stdout.index("ACTION: stop service: forgejo")
-                start_forge = all_six.stdout.index("ACTION: start service: forgejo")
-                start_wood = all_six.stdout.index("ACTION: start service: woodpecker")
-                self.assertLess(stop_wood, stop_forge)
-                self.assertLess(stop_forge, start_forge)
-                self.assertLess(start_forge, start_wood)
-                self.assertIn("19320->19210, 19321->19211, 19322->19212", all_six.stdout)
-                for port in (19210, 19211, 19212):
-                    self.assertTrue(tcp_port_answers(port), port)
-                # Stopped by hand: a limit change is applied but the service stays stopped.
-                stopped = run([ctl, "stop", "--role", "forgejo"], env=fixture_ctl_env(root, fake_sup))
-                self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
-                self.assertFalse(tcp_port_answers(19210))
-                self.replace_env_values(env_file, {"FORGE_MEMORY_FORGEJO_BYTES": "444444444"})
-                stopped_limit = run(args + ["--apply"], env=env)
-                self.assertEqual(stopped_limit.returncode, 0, stopped_limit.stdout + stopped_limit.stderr)
-                self.assertIn("PLAN: leave service forgejo stopped", stopped_limit.stdout)
-                self.assertNotIn("ACTION: start service: forgejo", stopped_limit.stdout)
-                self.assertFalse(tcp_port_answers(19210))
-                self.assertTrue((root / "run/forge/forgejo.stop").is_file())
-                # A port change while stopped cannot publish a front to a silent port: old state restored.
-                self.replace_env_values(env_file, {"FORGE_FORGEJO_PORT": "19410"})
-                silent = run(args + ["--apply"], env=env)
-                self.assertNotEqual(silent.returncode, 0)
-                self.assertIn("ROLLBACK:", silent.stdout)
-                self.assertIn("did not answer", silent.stdout + silent.stderr)
-                self.assertIn("HTTP_PORT = 19210", (root / "etc/forgejo/app.ini").read_text(encoding="utf-8"))
-                state = json.loads((root / "var/lib/forge-setup/state.json").read_text(encoding="utf-8"))
-                self.assertEqual(state["ports"]["forgejo"], 19210)
-                self.assertEqual(state["tailnet_mapping"][0], [19320, 19210])
-                self.assertFalse(tcp_port_answers(19410))
-                self.assertTrue((root / "run/forge/forgejo.stop").is_file())
-            finally:
-                for role in ("forgejo", "woodpecker"):
-                    run([ctl, "stop", "--role", role], env=fixture_ctl_env(root, fake_sup))
-            self.assertFalse(tcp_port_answers(19211))
-            self.assertFalse(tcp_port_answers(19212))
-
-    def test_new_front_not_published_when_new_port_does_not_answer_and_old_state_restored(self):
-        with tmpdir() as td:
-            base = Path(td)
-            root, home = RootSetupTests.make_root(RootSetupTests(), base)
-            args = RootSetupTests.base_args(RootSetupTests(), root, home, "kikin-kushi")
-            fake_sup = make_fake_supervisor(base)
-            env = fixture_ctl_env(root, fake_sup)
-            env["FORGE_SUPERVISE_BIN"] = str(fake_sup)
-            env["FORGE_PORT_WAIT_SECONDS"] = "0.3"
-            ctl = str(script("forge-ctl"))
-            self.assertEqual(run(args + ["--apply"], env=env).returncode, 0)
-            try:
-                for role in ("forgejo", "woodpecker"):
-                    self.assertEqual(run([ctl, "start", "--role", role], env=fixture_ctl_env(root, fake_sup)).returncode, 0)
-                self.replace_env_values(root / "etc/forge/forge.env", {"FORGE_FORGEJO_PORT": "19110"})
-                failing_env = dict(env, FAKE_FAIL_PORT="19110")
-                failed = run(args + ["--apply"], env=failing_env)
-                self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
-                self.assertIn("ROLLBACK:", failed.stdout)
-                self.assertIn("19110", failed.stdout + failed.stderr)
-                self.assertIn("did not answer", failed.stdout + failed.stderr)
-                self.assertNotIn("publish tailnet HTTPS front: tailscale serve https 8220->19110", failed.stdout)
+                self.replace_env_values(env_file, {
+                    "FORGE_FORGEJO_PORT": "19110",
+                    "FORGE_MEMORY_WOODPECKER_BYTES": "222222222",
+                })
+                before = tree_snapshot(root)
+                dry = run(args + ["--dry-run"], env=env)
+                self.assertEqual(dry.returncode, 3, dry.stdout + dry.stderr)
+                self.assertIn("PLAN: change port FORGE_FORGEJO_PORT: 8010 -> 19110", dry.stdout)
+                self.assertIn("PLAN: change memory limit FORGE_MEMORY_WOODPECKER_BYTES: 536870912 -> 222222222", dry.stdout)
+                self.assertIn("running service forgejo", dry.stderr)
+                self.assertIn("running service woodpecker", dry.stderr)
+                self.assertEqual(tree_snapshot(root), before)
+                refused = run(args + ["--apply"], env=env)
+                self.assertEqual(refused.returncode, 3, refused.stdout + refused.stderr)
+                self.assertEqual(tree_snapshot(root), before, "refusal must happen before any change")
+                self.assertIn("running service forgejo", refused.stderr)
+                self.assertIn("running service woodpecker", refused.stderr)
+                command_lines = [line for line in refused.stderr.splitlines() if line.startswith("COMMAND: ")]
+                stop_lines = [line for line in command_lines if "forge-ctl stop --role" in line]
+                apply_lines = [line for line in command_lines if "forge-root-setup" in line and "--apply" in line]
+                start_lines = [line for line in command_lines if "forge-ctl start --role" in line]
+                self.assertTrue(stop_lines and apply_lines and start_lines, refused.stderr)
+                stop_pos = max(refused.stderr.index(line) for line in stop_lines)
+                apply_pos = min(refused.stderr.index(line) for line in apply_lines)
+                start_pos = min(refused.stderr.index(line) for line in start_lines)
+                self.assertLess(stop_pos, apply_pos)
+                self.assertLess(apply_pos, start_pos)
+                self.assertNotIn("ACTION:", refused.stdout)
                 self.assertIn("HTTP_PORT = 8010", (root / "etc/forgejo/app.ini").read_text(encoding="utf-8"))
                 state = json.loads((root / "var/lib/forge-setup/state.json").read_text(encoding="utf-8"))
                 self.assertEqual(state["ports"]["forgejo"], 8010)
-                self.assertEqual(state["tailnet_mapping"][0], [8220, 8010])
-                self.assertTrue(tcp_port_answers(8010))
+                self.assertEqual(state["memory_limits"]["woodpecker"], 536870912)
+                self.assertTrue(tcp_port_answers(8010) and tcp_port_answers(8011))
+                # Stop both by hand, then the same apply writes the files and touches no service.
+                for role in ("woodpecker", "forgejo"):
+                    stopped = run([ctl, "stop", "--role", role], env=fixture_ctl_env(root, fake_sup))
+                    self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+                stopped_apply = run(args + ["--apply"], env=env)
+                self.assertEqual(stopped_apply.returncode, 0, stopped_apply.stdout + stopped_apply.stderr)
+                self.assertIn("PLAN: leave service forgejo stopped", stopped_apply.stdout)
+                self.assertIn("PLAN: leave service woodpecker stopped", stopped_apply.stdout)
+                self.assertNotIn("ACTION: stop service", stopped_apply.stdout)
+                self.assertNotIn("ACTION: start service", stopped_apply.stdout)
+                self.assertIn("HTTP_PORT = 19110", (root / "etc/forgejo/app.ini").read_text(encoding="utf-8"))
                 self.assertFalse(tcp_port_answers(19110))
-                self.assertTrue(tcp_port_answers(8011) and tcp_port_answers(8012))
+                state2 = json.loads((root / "var/lib/forge-setup/state.json").read_text(encoding="utf-8"))
+                self.assertEqual(state2["ports"]["forgejo"], 19110)
+                self.assertEqual(state2["memory_limits"]["woodpecker"], 222222222)
+                started = run([ctl, "start", "--role", "forgejo"], env=fixture_ctl_env(root, fake_sup))
+                self.assertEqual(started.returncode, 0, started.stdout + started.stderr)
+                self.assertTrue(tcp_port_answers(19110))
+                self.assertFalse(tcp_port_answers(8010))
             finally:
                 for role in ("forgejo", "woodpecker"):
                     run([ctl, "stop", "--role", role], env=fixture_ctl_env(root, fake_sup))
-
     def test_full_reapply_round_with_fake_listeners_for_both_roles(self):
         with tmpdir() as td:
             base = Path(td)
@@ -1915,7 +1869,6 @@ class SettingsTests(unittest.TestCase):
                 fake_sup = make_fake_supervisor(base / role)
                 env = fixture_ctl_env(root, fake_sup)
                 env["FORGE_SUPERVISE_BIN"] = str(fake_sup)
-                env["FORGE_PORT_WAIT_SECONDS"] = "0.3"
                 ctl_env = fixture_ctl_env(root, fake_sup)
                 env_file = root / "etc/forge/forge.env"
                 roles = ("forgejo", "woodpecker") if role == "server" else ("agent",)
@@ -1932,39 +1885,50 @@ class SettingsTests(unittest.TestCase):
                     dry = run(args + ["--dry-run"], env=env)
                     self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
                     self.assertIn("PLAN: no changes; wanted state matches the recorded last run", dry.stdout)
-                    # Edit one port.
+                    # Edit one port while running: refused, then stop/apply/start.
                     if role == "server":
                         self.replace_env_values(env_file, {"FORGE_FORGEJO_PORT": "19110"})
+                        affected = ("forgejo",)
                     else:
                         self.replace_env_values(env_file, {"FORGE_GRPC_TAILNET_PORT": "19222"})
-                    one_port = run(args + ["--apply"], env=env)
-                    self.assertEqual(one_port.returncode, 0, one_port.stdout + one_port.stderr)
+                        affected = ("agent",)
+                    refused = run(args + ["--apply"], env=env)
+                    self.assertEqual(refused.returncode, 3, refused.stdout + refused.stderr)
+                    self.assertIn(f"running service {affected[0]}", refused.stderr)
+                    for item in affected:
+                        self.assertEqual(run([ctl, "stop", "--role", item], env=ctl_env).returncode, 0)
+                    applied = run(args + ["--apply"], env=env)
+                    self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
+                    self.assertNotIn("ACTION: stop service", applied.stdout)
+                    self.assertNotIn("ACTION: start service", applied.stdout)
+                    for item in affected:
+                        started = run([ctl, "start", "--role", item], env=ctl_env)
+                        self.assertEqual(started.returncode, 0, started.stdout + started.stderr)
                     if role == "server":
-                        self.assertIn("ACTION: start service: forgejo", one_port.stdout)
-                        self.assertNotIn("ACTION: start service: woodpecker", one_port.stdout)
                         self.assertTrue(tcp_port_answers(19110))
                         self.assertFalse(tcp_port_answers(8010))
                     else:
-                        self.assertIn("ACTION: start service: agent", one_port.stdout)
                         self.assertIn("WOODPECKER_SERVER=forge.test:19222", (root / "etc/woodpecker/agent.env").read_text(encoding="utf-8"))
-                    # Edit one limit.
+                    # Edit one limit while running: refused, then stop/apply/start.
                     if role == "server":
                         self.replace_env_values(env_file, {"FORGE_MEMORY_WOODPECKER_BYTES": "222222222"})
+                        limit_role = "woodpecker"
                     else:
                         self.replace_env_values(env_file, {"FORGE_MEMORY_AGENT_BYTES": "400000000"})
+                        limit_role = "agent"
+                    refused_limit = run(args + ["--apply"], env=env)
+                    self.assertEqual(refused_limit.returncode, 3, refused_limit.stdout + refused_limit.stderr)
+                    self.assertIn(f"running service {limit_role}", refused_limit.stderr)
+                    self.assertEqual(run([ctl, "stop", "--role", limit_role], env=ctl_env).returncode, 0)
                     one_limit = run(args + ["--apply"], env=env)
                     self.assertEqual(one_limit.returncode, 0, one_limit.stdout + one_limit.stderr)
-                    if role == "server":
-                        self.assertIn("ACTION: start service: woodpecker", one_limit.stdout)
-                        self.assertNotIn("ACTION: start service: forgejo", one_limit.stdout)
-                    else:
-                        self.assertIn("ACTION: start service: agent", one_limit.stdout)
+                    self.assertEqual(run([ctl, "start", "--role", limit_role], env=ctl_env).returncode, 0)
                     state_limit = json.loads((root / "var/lib/forge-setup/state.json").read_text(encoding="utf-8"))
                     if role == "server":
                         self.assertEqual(state_limit["memory_limits"]["woodpecker"], 222222222)
                     else:
                         self.assertEqual(state_limit["memory_limits"]["agent"], 400000000)
-                    # Edit all six ports.
+                    # Edit all six ports while running: refused; stop all, apply, start all.
                     updates = {
                         "FORGE_FORGEJO_PORT": "19210",
                         "FORGE_WOODPECKER_PORT": "19211",
@@ -1983,6 +1947,11 @@ class SettingsTests(unittest.TestCase):
                                 lines.append(line)
                         current = "\n".join(lines) + "\n"
                     env_file.write_text(current, encoding="utf-8")
+                    refused_all = run(args + ["--apply"], env=env)
+                    self.assertEqual(refused_all.returncode, 3, refused_all.stdout + refused_all.stderr)
+                    for item in roles:
+                        self.assertIn(f"running service {item}", refused_all.stderr)
+                        self.assertEqual(run([ctl, "stop", "--role", item], env=ctl_env).returncode, 0)
                     all_six = run(args + ["--apply"], env=env)
                     self.assertEqual(all_six.returncode, 0, all_six.stdout + all_six.stderr)
                     state_all = json.loads((root / "var/lib/forge-setup/state.json").read_text(encoding="utf-8"))
@@ -1990,18 +1959,28 @@ class SettingsTests(unittest.TestCase):
                         self.assertEqual(state_all["ports"]["forgejo"], 19210)
                         self.assertEqual(state_all["ports"]["woodpecker"], 19211)
                         self.assertEqual(state_all["ports"]["grpc"], 19212)
-                        self.assertEqual(state_all["tailnet_mapping"], [[19320, 19210], [19321, 19211], [19322, 19212]])
+                        for item in roles:
+                            started = run([ctl, "start", "--role", item], env=ctl_env)
+                            self.assertEqual(started.returncode, 0, started.stdout + started.stderr)
                         for port in (19210, 19211, 19212):
                             self.assertTrue(tcp_port_answers(port), port)
-                        self.assertIn("19320->19210, 19321->19211, 19322->19212", all_six.stdout)
                     else:
                         self.assertEqual(state_all["ports"]["forgejo"], 19210)
                         self.assertEqual(state_all["ports"]["grpc_tailnet"], 19322)
                         self.assertIn("WOODPECKER_SERVER=forge.test:19322", (root / "etc/woodpecker/agent.env").read_text(encoding="utf-8"))
                         self.assertIn("forge.test 19322", (root / "etc/forge/agent-allowlist.txt").read_text(encoding="utf-8"))
-                    # Undo with the edited forge.env and running services.
+                        self.assertEqual(run([ctl, "start", "--role", "agent"], env=ctl_env).returncode, 0)
+                    # Undo refuses while services run and never stops them; after stopping it works.
                     if role == "server":
                         marker_before = (root / "srv/scratch/.forge-volume").read_text(encoding="utf-8")
+                    refused_undo = run(args + ["--undo", "--apply"], env=env)
+                    self.assertEqual(refused_undo.returncode, 3, refused_undo.stdout + refused_undo.stderr)
+                    for item in roles:
+                        self.assertIn(f"COMMAND: ", refused_undo.stderr)
+                    if role == "server":
+                        self.assertTrue(tcp_port_answers(19210))
+                    for item in roles:
+                        self.assertEqual(run([ctl, "stop", "--role", item], env=ctl_env).returncode, 0)
                     undone = run(args + ["--undo", "--apply"], env=env)
                     self.assertEqual(undone.returncode, 0, undone.stdout + undone.stderr)
                     self.assertTrue(env_file.is_file())
@@ -2022,7 +2001,6 @@ class SettingsTests(unittest.TestCase):
                     state_again = json.loads((root / "var/lib/forge-setup/state.json").read_text(encoding="utf-8"))
                     self.assertEqual(state_again["ports"]["forgejo"], 19210)
                     if role == "server":
-                        self.assertEqual(state_again["tailnet_mapping"], [[19320, 19210], [19321, 19211], [19322, 19212]])
                         self.assertEqual((root / "srv/scratch/.forge-volume").read_text(encoding="utf-8"), marker_before)
                     settled = run(args + ["--dry-run"], env=env)
                     self.assertEqual(settled.returncode, 0, settled.stdout + settled.stderr)
@@ -2030,7 +2008,6 @@ class SettingsTests(unittest.TestCase):
                 finally:
                     for item in roles:
                         run([ctl, "stop", "--role", item], env=ctl_env)
-
     def test_undo_withdraws_tailnet_front_recorded_at_apply_not_current_file(self):
         with tmpdir() as td:
             base = Path(td)

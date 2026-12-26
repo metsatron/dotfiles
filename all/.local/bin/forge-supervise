@@ -18,7 +18,7 @@ TAG = "forge-supervise"
 SIBLING = Path(__file__).resolve().parent
 if str(SIBLING) not in sys.path:
     sys.path.insert(0, str(SIBLING))
-from forge_common import load_env, memory_limit_bytes, min_free_bytes
+from forge_common import load_env, memory_limit_bytes, min_free_bytes, remove_process_record, verified_pid, write_process_record
 ROLES = ("forgejo", "woodpecker", "agent")
 SERVICE_USER = {"forgejo": "forgejo", "woodpecker": "woodpecker", "agent": "woodpecker-agent"}
 SERVICE_HOME = {"forgejo": "/var/lib/forgejo", "woodpecker": "/var/lib/woodpecker", "agent": "/var/lib/woodpecker-agent"}
@@ -204,24 +204,19 @@ class Supervisor:
         except (OSError, ValueError):
             return None
 
+    def verified_pid(self) -> int | None:
+        return verified_pid(self.pid_file, role=self.role, kind="service")
+
     def pid_alive(self, pid: int | None = None) -> bool:
+        current = self.verified_pid()
         if pid is None:
-            pid = self.read_pid()
-        if not pid:
-            return False
-        try:
-            os.kill(pid, 0)
-            return True
-        except OSError:
-            return False
+            return current is not None
+        return current == pid
 
     def stop_child(self) -> None:
-        pid = self.read_pid()
+        pid = self.verified_pid()
         if not pid:
-            try:
-                self.pid_file.unlink()
-            except OSError:
-                pass
+            remove_process_record(self.pid_file)
             return
         def signal_child(sig: int) -> None:
             try:
@@ -238,10 +233,7 @@ class Supervisor:
             time.sleep(0.1)
         if self.pid_alive(pid):
             signal_child(signal.SIGKILL)
-        try:
-            self.pid_file.unlink()
-        except OSError:
-            pass
+        remove_process_record(self.pid_file)
 
     def secrets_path(self) -> Path:
         override = self.value("FORGE_SECRETS_FILE", "")
@@ -324,11 +316,20 @@ class Supervisor:
             print(f"{TAG}: failed to start {self.role}: {exc}", file=sys.stderr)
             self.alert("service_start_failed", "critical", f"{self.role} failed to start", str(exc), {"role": self.role})
             return False
-        self.pid_file.write_text(str(proc.pid) + "\n", encoding="utf-8")
-        try:
-            os.chmod(self.pid_file, 0o644)
-        except OSError:
-            pass
+        if os.geteuid() == 0:
+            try:
+                expected_uid = pwd.getpwnam(SERVICE_USER[self.role]).pw_uid
+            except KeyError:
+                expected_uid = 0
+        else:
+            expected_uid = os.geteuid()
+        if not write_process_record(self.pid_file, proc.pid, self.role, "service", expected_uid=expected_uid):
+            print(f"{TAG}: could not record identity of started {self.role} process", file=sys.stderr)
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            return False
         if os.geteuid() == 0:
             cgroup = Path(self.value("FORGE_CGROUP_BASE", "/sys/fs/cgroup/forge")) / self.role / "cgroup.procs"
             if cgroup.parent.is_dir():
@@ -434,11 +435,9 @@ class Supervisor:
                 pass
             return 0
         sup_pid_file = self.state_dir / f"{self.role}.supervisor.pid"
-        sup_pid_file.write_text(str(os.getpid()) + "\n", encoding="utf-8")
-        try:
-            os.chmod(sup_pid_file, 0o644)
-        except OSError:
-            pass
+        if not write_process_record(sup_pid_file, os.getpid(), self.role, "supervisor", expected_uid=os.geteuid()):
+            print(f"{TAG}: could not record supervisor identity", file=sys.stderr)
+            return 1
         def request_stop(_signum, _frame):
             self.stop_requested = True
         signal.signal(signal.SIGTERM, request_stop)
@@ -460,10 +459,7 @@ class Supervisor:
                 time.sleep(interval)
         finally:
             self.stop_child()
-            try:
-                sup_pid_file.unlink()
-            except OSError:
-                pass
+            remove_process_record(sup_pid_file)
             try:
                 lock.close()
             except OSError:
