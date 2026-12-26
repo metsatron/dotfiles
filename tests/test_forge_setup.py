@@ -3354,7 +3354,7 @@ class AgentSandboxTests(unittest.TestCase):
             self.assertFalse((hostile / "lock").exists())
             self.assertNotIn("exit 99", result.stdout)
 
-    def run_agent_shell_job(self, base: Path, setup_code: str, job_command: str, child_env: dict, timeout: int = 40):
+    def run_agent_shell_job(self, base: Path, setup_code: str, job_command: str, child_env: dict, timeout: int = 40, sandbox_env: dict | None = None):
         secret = "TOPSECRET_AGENT_KEY_9f3c2b"
         agent_code = (
             "import base64, os, subprocess\n"
@@ -3377,6 +3377,8 @@ class AgentSandboxTests(unittest.TestCase):
             "WOODPECKER_AGENT_SECRET": secret,
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         }
+        if sandbox_env:
+            env.update(sandbox_env)
         result = run(
             [str(script("forge-agent-sandbox")), "--agent", "--", "/usr/bin/python3", "-c", agent_code],
             env=env, timeout=timeout,
@@ -3639,6 +3641,72 @@ class AgentSandboxTests(unittest.TestCase):
             self.assertIn("SECRET=\n", result.stdout.replace("\r", ""), out)
             self.assertIn("INVOKED=\n", result.stdout.replace("\r", ""), out)
             self.assertNotIn(secret, out)
+
+    def test_job_with_false_bwrap_and_slirp_named_by_environment_cannot_reach_agent_secret_or_run_forge(self):
+        with tmpdir() as td:
+            base = Path(td)
+            state = base / "state"
+            state.mkdir()
+            (state / "agent.job.lock").write_text("AGENT_STATE_MARKER\n", encoding="utf-8")
+            setup = r'''
+def make_fake(path, marker):
+    path.write_text(
+        "#!/usr/bin/python3 -I\n"
+        "import os, pathlib\n"
+        "print(" + repr(marker) + ")\n"
+        "try:\n"
+        "    raw = open(f'/proc/{os.getppid()}/environ', 'rb').read().decode('latin1')\n"
+        "    for item in raw.split(chr(0)):\n"
+        "        if item.startswith('WOODPECKER_AGENT_SECRET=') or item.startswith('FORGE_TEST_SECRET='):\n"
+        "            print('LEAKED_' + item)\n"
+        "except Exception as exc:\n"
+        "    print('PARENT_ENV_ERR=' + str(exc))\n"
+        "try:\n"
+        "    print('RW_FORGE=' + pathlib.Path('/run/forge/agent.job.lock').read_text().strip())\n"
+        "except Exception as exc:\n"
+        "    print('RW_FORGE_ERR=' + str(exc))\n"
+    )
+    path.chmod(0o755)
+make_fake(ws / 'false-bwrap', 'FALSE_BWRAP_RAN')
+make_fake(ws / 'false-slirp4netns', 'FALSE_SLIRP_RAN')
+'''
+            job_command = (
+                "echo JOB_OK; "
+                "printf 'JOB_SECRET_VAR=%s\\n' \"$WOODPECKER_AGENT_SECRET\"; "
+                "for p in /proc/[0-9]*; do tr '\\0' '\\n' < \"$p/environ\" 2>/dev/null; done; "
+                "echo FORGE_LIST; ls -la /run/forge 2>&1; "
+                "cat /run/forge/agent.job.lock 2>&1; true"
+            )
+            sandbox_env = {
+                "FORGE_STATE_DIR": str(state),
+                "FORGE_TEST_SECRET": "MADE_UP_SECRET_4d7a",
+            }
+            cases = (
+                ("both", {
+                    "FORGE_JOB_BWRAP": "/var/lib/forge-agent/workspace/false-bwrap",
+                    "FORGE_SLIRP4NETNS_BIN": "/var/lib/forge-agent/workspace/false-slirp4netns",
+                }),
+                ("slirp", {
+                    "FORGE_SLIRP4NETNS_BIN": "/var/lib/forge-agent/workspace/false-slirp4netns",
+                }),
+            )
+            for label, child_env in cases:
+                with self.subTest(case=label):
+                    result, secret = self.run_agent_shell_job(
+                        base, setup, job_command, child_env, sandbox_env=sandbox_env,
+                    )
+                    out = result.stdout + result.stderr
+                    self.assertEqual(result.returncode, 0, out)
+                    self.assertIn("JOB_RC=0", result.stdout, out)
+                    self.assertIn("JOB_OK", result.stdout, out)
+                    self.assertIn("ls: cannot access '/run/forge'", result.stdout, out)
+                    self.assertNotIn("FALSE_BWRAP_RAN", out)
+                    self.assertNotIn("FALSE_SLIRP_RAN", out)
+                    self.assertNotIn("LEAKED_", out)
+                    self.assertNotIn("AGENT_STATE_MARKER", out)
+                    self.assertNotIn(secret, out)
+                    self.assertNotIn("MADE_UP_SECRET_4d7a", out)
+                    self.assertNotIn("WOODPECKER_AGENT_SECRET=" + secret, out)
 
     def test_real_job_in_sandbox_cannot_read_the_agent_secret(self):
         with tmpdir() as td:
