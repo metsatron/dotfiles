@@ -1497,6 +1497,21 @@ class SettingsTests(unittest.TestCase):
             self.assertIn("forge.test 19222", allow)
             self.assertNotIn("forge.test 8222", allow)
 
+    def test_every_setting_in_forge_env_template_is_used_by_a_program(self):
+        template = (ROOT / "all/.local/share/dotcortex/forge/templates/forge.env").read_text(encoding="utf-8")
+        keys = re.findall(r"^(FORGE_[A-Z0-9_]+)=", template, re.M)
+        self.assertGreater(len(keys), 0)
+        program_text = {}
+        for path in sorted((ROOT / "all/.local/bin").glob("forge*")):
+            if path.is_file():
+                lines = [line for line in path.read_text(encoding="utf-8").splitlines() if not line.lstrip().startswith("#")]
+                program_text[path.name] = "\n".join(lines)
+        unused = [
+            key for key in keys
+            if not any(re.search(rf"\b{re.escape(key)}\b", text) for text in program_text.values())
+        ]
+        self.assertEqual(unused, [], f"template settings not read by any program: {unused}")
+
     def test_ports_refuse_duplicates_low_and_in_use_before_changes(self):
         with tmpdir() as td:
             base = Path(td)
