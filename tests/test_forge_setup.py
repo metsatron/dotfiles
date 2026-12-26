@@ -320,6 +320,29 @@ class RootSetupTests(unittest.TestCase):
             self.assertEqual(cron.read_text(encoding="utf-8"), "EXISTING=1\n")
             self.assertNotIn("forgejo:", (root3 / "etc/passwd").read_text(encoding="utf-8"))
 
+    def test_refuses_preexisting_group_before_any_change_and_never_deletes_it(self):
+        with tmpdir() as td:
+            base = Path(td)
+            root, home = self.make_root(base / "server-group")
+            group_file = root / "etc/group"
+            group_file.write_text(group_file.read_text(encoding="utf-8") + "forgejo:x:1500:\n", encoding="utf-8")
+            before = tree_snapshot(root)
+            args = self.base_args(root, home, "kikin-kushi")
+            res = run(args + ["--apply"])
+            self.assertEqual(res.returncode, 3, res.stdout + res.stderr)
+            self.assertIn("REFUSED: group forgejo", res.stderr)
+            self.assertEqual(tree_snapshot(root), before)
+
+            root2, home2 = self.make_root(base / "agent-group")
+            group_file2 = root2 / "etc/group"
+            group_file2.write_text(group_file2.read_text(encoding="utf-8") + "woodpecker-agent:x:1501:\n", encoding="utf-8")
+            before2 = tree_snapshot(root2)
+            args2 = self.base_args(root2, home2, "t480s")
+            res2 = run(args2 + ["--apply"])
+            self.assertEqual(res2.returncode, 3, res2.stdout + res2.stderr)
+            self.assertIn("REFUSED: group woodpecker-agent", res2.stderr)
+            self.assertEqual(tree_snapshot(root2), before2)
+
     def test_operator_edit_after_install_is_kept_and_new_version_is_written_beside_it(self):
         with tmpdir() as td:
             base = Path(td)
