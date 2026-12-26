@@ -1543,6 +1543,36 @@ class SettingsTests(unittest.TestCase):
             finally:
                 listener.close()
 
+    def test_changed_tailnet_target_publishes_again_and_state_records_pairs(self):
+        with tmpdir() as td:
+            base = Path(td)
+            root, home = RootSetupTests.make_root(RootSetupTests(), base)
+            args = RootSetupTests.base_args(RootSetupTests(), root, home, "kikin-kushi")
+            applied = run(args + ["--apply"])
+            self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
+            self.assertIn("publish tailnet HTTPS front: tailscale serve https 8220->8010, 8221->8011, 8222->8012", applied.stdout)
+            state = json.loads((root / "var/lib/forge-setup/state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["tailnet_mapping"], [[8220, 8010], [8221, 8011], [8222, 8012]])
+            env_file = root / "etc/forge/forge.env"
+            self.replace_env_values(env_file, {"FORGE_FORGEJO_PORT": "19110"})
+            moved = run(args + ["--apply"])
+            self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+            self.assertIn("publish tailnet HTTPS front: tailscale serve https 8220->19110, 8221->8011, 8222->8012", moved.stdout)
+            self.assertNotIn("KEEP: tailnet HTTPS front 8220->8010", moved.stdout)
+            state2 = json.loads((root / "var/lib/forge-setup/state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state2["tailnet_mapping"], [[8220, 19110], [8221, 8011], [8222, 8012]])
+            self.replace_env_values(env_file, {"FORGE_FORGEJO_TAILNET_PORT": "19220"})
+            front = run(args + ["--apply"])
+            self.assertEqual(front.returncode, 0, front.stdout + front.stderr)
+            self.assertIn("withdraw previous tailnet HTTPS front: tailscale serve --https=8220 off", front.stdout)
+            self.assertIn("publish tailnet HTTPS front: tailscale serve https 19220->19110, 8221->8011, 8222->8012", front.stdout)
+            state3 = json.loads((root / "var/lib/forge-setup/state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state3["tailnet_mapping"], [[19220, 19110], [8221, 8011], [8222, 8012]])
+            self.assertEqual(state3["tailnet_ports"], [19220, 8221, 8222])
+            settled = run(args + ["--dry-run"])
+            self.assertEqual(settled.returncode, 0, settled.stdout + settled.stderr)
+            self.assertIn("PLAN: no changes; wanted state matches the recorded last run", settled.stdout)
+
     def test_undo_withdraws_tailnet_front_recorded_at_apply_not_current_file(self):
         with tmpdir() as td:
             base = Path(td)
