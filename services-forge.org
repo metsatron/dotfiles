@@ -3829,7 +3829,69 @@ TAG = "forge-ctl"
 SIBLING = Path(__file__).resolve().parent
 if str(SIBLING) not in sys.path:
     sys.path.insert(0, str(SIBLING))
-from forge_common import load_env, port_settings, remove_process_record, verified_pid
+from forge_common import load_env, port_settings, process_identity, read_process_record, remove_process_record, verified_pid
+
+
+def open_verified_handles(entries: list[tuple[Path, str, str]]) -> list[tuple[int, int, dict]]:
+    """Open each pidfd before checking the recorded identity against the live process."""
+    handles: list[tuple[int, int, dict]] = []
+    seen: set[int] = set()
+    for pid_file, role, kind in entries:
+        found = read_process_record(pid_file)
+        if found is None:
+            continue
+        pid, record = found
+        if record.get("role") != role or record.get("kind") != kind:
+            continue
+        if pid in seen:
+            continue
+        try:
+            pidfd = os.pidfd_open(pid)
+        except OSError:
+            continue
+        live = process_identity(pid)
+        if (
+            live is None
+            or str(live["start_time"]) != str(record.get("start_time"))
+            or live["uid"] != record.get("uid")
+            or live["cmdline"] != record.get("cmdline")
+        ):
+            try:
+                os.close(pidfd)
+            except OSError:
+                pass
+            continue
+        seen.add(pid)
+        handles.append((pid, pidfd, record))
+    return handles
+
+
+def send_verified_signal(handle: tuple[int, int, dict], sig: int) -> None:
+    _pid, pidfd, _record = handle
+    try:
+        signal.pidfd_send_signal(pidfd, sig)
+    except OSError:
+        pass
+
+
+def handle_alive(handle: tuple[int, int, dict]) -> bool:
+    pid, _pidfd, record = handle
+    live = process_identity(pid)
+    if live is None:
+        return False
+    return (
+        str(live["start_time"]) == str(record.get("start_time"))
+        and live["uid"] == record.get("uid")
+        and live["cmdline"] == record.get("cmdline")
+    )
+
+
+def close_handles(handles: list[tuple[int, int, dict]]) -> None:
+    for _pid, pidfd, _record in handles:
+        try:
+            os.close(pidfd)
+        except OSError:
+            pass
 
 
 def port_answers(port: int, timeout: float = 0.25) -> bool:
@@ -4015,34 +4077,26 @@ def main(argv: list[str]) -> int:
             os.chmod(hold_flag, 0o644)
         except OSError:
             pass
-        def verified_targets() -> list[int]:
-            targets = []
-            for pid in (
-                verified_pid(sup_pid_file, role=item, kind="supervisor"),
-                verified_pid(pid_file, role=item, kind="service"),
-            ):
-                if pid and pid not in targets:
-                    targets.append(pid)
-            return targets
-        targets = verified_targets()
-        if not targets and ((sup_pid_file.exists() or sup_pid_file.is_symlink()) or (pid_file.exists() or pid_file.is_symlink())):
+        entries = [
+            (sup_pid_file, item, "supervisor"),
+            (pid_file, item, "service"),
+        ]
+        handles = open_verified_handles(entries)
+        if not handles and ((sup_pid_file.exists() or sup_pid_file.is_symlink()) or (pid_file.exists() or pid_file.is_symlink())):
             print(f"{TAG}: {item}: pid record does not match a running {item} process; not signalling it", file=sys.stderr)
-        for pid in targets:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except OSError:
-                pass
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            alive = [pid for pid in verified_targets() if pid in targets]
-            if not alive:
-                break
-            time.sleep(0.1)
-        for pid in sorted(set(verified_targets()) & set(targets)):
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
+        try:
+            for handle in handles:
+                send_verified_signal(handle, signal.SIGTERM)
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if not any(handle_alive(handle) for handle in handles):
+                    break
+                time.sleep(0.1)
+            for handle in handles:
+                if handle_alive(handle):
+                    send_verified_signal(handle, signal.SIGKILL)
+        finally:
+            close_handles(handles)
         remove_process_record(sup_pid_file)
         remove_process_record(pid_file)
         print(f"{TAG}: stopped {item}")

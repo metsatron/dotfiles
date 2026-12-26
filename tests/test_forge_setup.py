@@ -1466,6 +1466,82 @@ class ProcessIdentityTests(unittest.TestCase):
                     victim.kill()
                     victim.wait()
 
+    def test_ctl_opens_pidfd_before_identity_check_and_signals_only_through_it(self):
+        with tmpdir() as td:
+            base = Path(td)
+            loader = importlib.machinery.SourceFileLoader("forge_ctl_pidfd_test", str(script("forge-ctl")))
+            spec = importlib.util.spec_from_loader(loader.name, loader)
+            mod = importlib.util.module_from_spec(spec)
+            loader.exec_module(mod)
+            child = subprocess.Popen(["sleep", "120"])
+            pid_file = base / "forgejo.pid"
+            write_service_identity(pid_file, child.pid, "forgejo", "service")
+            events = []
+            real_pidfd_open = mod.os.pidfd_open
+            real_identity = mod.process_identity
+            real_kill = mod.os.kill
+            real_send = mod.signal.pidfd_send_signal
+
+            def traced_open(pid):
+                events.append(("pidfd_open", pid))
+                return real_pidfd_open(pid)
+
+            def traced_identity(pid):
+                events.append(("identity", pid))
+                return real_identity(pid)
+
+            handles = []
+            try:
+                mod.os.pidfd_open = traced_open
+                mod.process_identity = traced_identity
+                handles = mod.open_verified_handles([(pid_file, "forgejo", "service")])
+                self.assertEqual(len(handles), 1)
+                self.assertEqual(events[0], ("pidfd_open", child.pid))
+                self.assertIn(("identity", child.pid), events)
+                self.assertLess(events.index(("pidfd_open", child.pid)), events.index(("identity", child.pid)))
+                handle = handles[0]
+                self.assertEqual(handle[0], child.pid)
+                sent = []
+
+                def fake_send(fd, sig):
+                    sent.append((fd, sig))
+
+                def forbidden_kill(*_args, **_kwargs):
+                    raise AssertionError("forge-ctl used os.kill instead of the pidfd")
+
+                mod.signal.pidfd_send_signal = fake_send
+                mod.os.kill = forbidden_kill
+                mod.send_verified_signal(handle, signal.SIGTERM)
+                self.assertEqual(sent, [(handle[1], signal.SIGTERM)])
+                # The pidfd is opened before the identity check, and a mismatch returns no handle.
+                events.clear()
+
+                def mismatch_identity(pid):
+                    events.append(("identity", pid))
+                    return {
+                        "pid": pid, "start_time": "0", "uid": os.geteuid(), "cmdline": ["sleep", "120"],
+                    }
+
+                mod.process_identity = mismatch_identity
+                mismatched = mod.open_verified_handles([(pid_file, "forgejo", "service")])
+                self.assertEqual(mismatched, [])
+                self.assertEqual([event[0] for event in events[:2]], ["pidfd_open", "identity"])
+                mod.process_identity = real_identity
+                mod.signal.pidfd_send_signal = real_send
+                mod.close_handles(handles)
+                handles = mod.open_verified_handles([(pid_file, "forgejo", "service")])
+                self.assertEqual(len(handles), 1)
+                mod.send_verified_signal(handles[0], 0)
+            finally:
+                mod.close_handles(handles)
+                mod.os.pidfd_open = real_pidfd_open
+                mod.process_identity = real_identity
+                mod.os.kill = real_kill
+                mod.signal.pidfd_send_signal = real_send
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+
 
 class VolumeAndStorageTests(unittest.TestCase):
     def test_volume_check_refuses_unmounted_or_wrong_marker(self):
