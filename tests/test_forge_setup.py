@@ -50,6 +50,29 @@ def script(name: str) -> Path:
     return path
 
 
+def job_shell_with_config(base: Path, **overrides) -> Path:
+    """Copy forge-job-shell beside a read-only-style config for direct tests."""
+    base.mkdir(parents=True, exist_ok=True)
+    target = base / "forge-job-shell"
+    shutil.copy2(script("forge-job-shell"), target)
+    workspace = overrides.get("workspace", str(base / "workspace"))
+    Path(workspace).mkdir(parents=True, exist_ok=True)
+    values = {
+        "bwrap": "/usr/bin/bwrap",
+        "slirp": "/usr/bin/slirp4netns",
+        "real_sh": "/bin/sh",
+        "real_bash": "/bin/bash",
+        "sysroot": "",
+        "workspace": workspace,
+        "root_bytes": "67108864",
+        "build_lock": "",
+    }
+    values.update(overrides)
+    config = base / "forge-job-shell.conf"
+    config.write_text("".join(f"{key}={value}\n" for key, value in values.items()), encoding="utf-8")
+    return target
+
+
 def write_service_identity(pid_file: Path, pid: int, role: str, kind: str = "service") -> None:
     bin_dir = str(ROOT / "all/.local/bin")
     if bin_dir not in sys.path:
@@ -3282,6 +3305,7 @@ class AgentSandboxTests(unittest.TestCase):
         self.assertIn("--size 67108864 --tmpfs /", cmd)
         self.assertIn("--remount-ro /dev", cmd)
         self.assertIn("--setenv FORGE_JOB_ROOT_BYTES 67108864", cmd)
+        self.assertIn("/run/forge-job/config", cmd)
         self.assertIn("--chdir /var/lib/forge-agent/workspace", cmd)
         self.assertIn("--setenv HOME /var/lib/forge-agent/workspace", cmd)
         self.assertIn("--setenv FORGE_AGENT_JOB_TIMEOUT 30m", cmd)
@@ -3293,6 +3317,42 @@ class AgentSandboxTests(unittest.TestCase):
         # inbound protection comes from the input chain in forge-agent-net instead.
         self.assertNotIn("--unshare-net", cmd)
         self.assertTrue(cmd.rstrip().endswith("/bin/echo hello"))
+
+    def test_job_shell_uses_config_not_job_environment_for_programs_limits_and_workspace(self):
+        with tmpdir() as td:
+            base = Path(td)
+            ws = base / "trusted-ws"
+            helper = job_shell_with_config(base / "helper", workspace=str(ws), root_bytes="1048576")
+            hostile = base / "hostile"
+            hostile.mkdir()
+            fake = hostile / "fake"
+            fake.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+            fake.chmod(0o755)
+            job_env = {
+                "PATH": str(hostile) + ":/usr/bin:/bin",
+                "FORGE_JOB_BWRAP": str(fake),
+                "FORGE_SLIRP4NETNS_BIN": str(fake),
+                "FORGE_JOB_REAL_SH": str(fake),
+                "FORGE_JOB_REAL_BASH": str(fake),
+                "FORGE_JOB_SYSROOT": str(hostile),
+                "FORGE_JOB_ROOT_BYTES": "999",
+                "FORGE_AGENT_WORKSPACE": str(hostile),
+                "FORGE_BUILD_LOCK": str(hostile / "lock"),
+                "REPO_ORDINARY": "kept",
+            }
+            probe = (
+                "printf 'PWD=%s\\n' \"$PWD\"; "
+                "grep -E ' / ' /proc/mounts | head -1; "
+                "printf 'ORDINARY=%s\\n' \"$REPO_ORDINARY\""
+            )
+            result = run(["unshare", "-Ur", sys.executable, str(helper), "--", "/bin/sh", "-c", probe], env=job_env, timeout=30)
+            out = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, out)
+            self.assertIn(f"PWD={ws}", result.stdout)
+            self.assertIn("size=1024k", result.stdout)
+            self.assertIn("ORDINARY=kept", result.stdout)
+            self.assertFalse((hostile / "lock").exists())
+            self.assertNotIn("exit 99", result.stdout)
 
     def test_real_job_in_sandbox_cannot_read_the_agent_secret(self):
         with tmpdir() as td:
@@ -3505,6 +3565,7 @@ class AgentSandboxTests(unittest.TestCase):
             # The runtime job shell also refuses instead of running a job in the host network.
             workspace = base / "workspace"
             workspace.mkdir()
+            helper = job_shell_with_config(base / "job-helper", workspace=str(workspace), slirp=str(empty_bin / "slirp4netns"))
             job_env = {
                 "PATH": str(empty_bin),
                 "FORGE_AGENT_WORKSPACE": str(workspace),
@@ -3512,7 +3573,7 @@ class AgentSandboxTests(unittest.TestCase):
                 "FORGE_JOB_REAL_BASH": "/bin/bash",
                 "FORGE_BATTERY_ROOT": str(base / "no-battery"),
             }
-            refused_job = run([sys.executable, str(script("forge-job-shell")), "--", "/bin/true"], env=job_env)
+            refused_job = run([sys.executable, str(helper), "--", "/bin/true"], env=job_env)
             self.assertEqual(refused_job.returncode, 3, refused_job.stdout + refused_job.stderr)
             self.assertIn("slirp4netns", refused_job.stderr)
             self.assertIn("package slirp4netns", refused_job.stderr)
@@ -3548,6 +3609,7 @@ class AgentSandboxTests(unittest.TestCase):
             # The job shell never falls back to pasta, even when only pasta is present.
             workspace = base / "workspace"
             workspace.mkdir()
+            helper = job_shell_with_config(base / "job-helper", workspace=str(workspace), slirp=str(fake_bin / "slirp4netns"))
             job_env = {
                 "PATH": str(fake_bin),
                 "FORGE_AGENT_WORKSPACE": str(workspace),
@@ -3555,7 +3617,7 @@ class AgentSandboxTests(unittest.TestCase):
                 "FORGE_JOB_REAL_BASH": "/bin/bash",
                 "FORGE_BATTERY_ROOT": str(base / "no-battery"),
             }
-            refused_job = run([sys.executable, str(script("forge-job-shell")), "--", "/bin/true"], env=job_env)
+            refused_job = run([sys.executable, str(helper), "--", "/bin/true"], env=job_env)
             self.assertEqual(refused_job.returncode, 3, refused_job.stdout + refused_job.stderr)
             self.assertIn("slirp4netns", refused_job.stderr)
             self.assertIn("package slirp4netns", refused_job.stderr)
@@ -3838,6 +3900,19 @@ udp(53, "DNS_OTHER", dns_bad)
 ws = os.path.join(work, "ws"); os.makedirs(ws, exist_ok=True)
 client_path = os.path.join(ws, "client.py")
 open(client_path, "w").write(client_src)
+job_helper = os.path.join(work, "forge-job-shell")
+import shutil
+shutil.copy2(os.path.join(repo, "all/.local/bin/forge-job-shell"), job_helper)
+open(os.path.join(work, "forge-job-shell.conf"), "w").write(
+    "bwrap=/usr/bin/bwrap\n"
+    "slirp=/usr/bin/slirp4netns\n"
+    "real_sh=/bin/sh\n"
+    "real_bash=/bin/bash\n"
+    "sysroot=\n"
+    f"workspace={ws}\n"
+    "root_bytes=67108864\n"
+    "build_lock=\n"
+)
 job_env = dict(os.environ)
 job_env.update({
     "FORGE_AGENT_WORKSPACE": ws,
@@ -3846,7 +3921,7 @@ job_env.update({
     "FORGE_JOB_REAL_BASH": "/bin/bash",
     "PATH": "/usr/local/lib/forge-setup/bin:/usr/local/bin:/usr/bin:/bin",
 })
-job = subprocess.run([sys.executable, os.path.join(repo, "all/.local/bin/forge-job-shell"),
+job = subprocess.run([sys.executable, job_helper,
                       "--", sys.executable, client_path, "203.0.113.1", "203.0.113.3", "203.0.113.1"],
                      env=job_env, text=True, capture_output=True, timeout=30)
 print(job.stdout)

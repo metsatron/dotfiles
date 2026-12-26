@@ -4367,19 +4367,58 @@ import os
 from pathlib import Path
 import re
 import select
-import shutil
 import subprocess
 import sys
 import tempfile
 import time
 
 SECRET_MARKERS = ("SECRET", "TOKEN", "PASSWORD", "PASSWD", "PRIVATE_KEY", "BORG_PASSCOMMAND")
+HOSTILE_ENV_PREFIXES = ("LD_",)
+HOSTILE_ENV_NAMES = ("GLIBC_TUNABLES", "GCONV_PATH", "BASH_ENV", "ENV", "FORGE_JOB_INVOKED")
+DEFAULT_CONFIG = {
+    "bwrap": "/usr/bin/bwrap",
+    "slirp": "/usr/bin/slirp4netns",
+    "real_sh": "/run/forge-job/real-sh",
+    "real_bash": "/run/forge-job/real-bash",
+    "sysroot": "/run/forge-job/sys",
+    "workspace": "/var/lib/forge-agent/workspace",
+    "root_bytes": "67108864",
+    "build_lock": "",
+}
+
+
+def load_config() -> dict[str, str]:
+    values = dict(DEFAULT_CONFIG)
+    candidates = [Path("/run/forge-job/config")]
+    if Path(__file__).name == "forge-job-shell":
+        candidates.append(Path(__file__).resolve().with_name("forge-job-shell.conf"))
+    for path in candidates:
+        if not path.is_file():
+            continue
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            if key in values:
+                values[key] = value.strip()
+        break
+    return values
+
+
+CONFIG = load_config()
+
+
+def hostile_name(key: str) -> bool:
+    return key in HOSTILE_ENV_NAMES or any(key.startswith(prefix) for prefix in HOSTILE_ENV_PREFIXES)
 
 
 def safe_env(workspace: str) -> dict[str, str]:
     env: dict[str, str] = {}
     for key, value in os.environ.items():
         upper = key.upper()
+        if hostile_name(key):
+            continue
         if any(marker in upper for marker in SECRET_MARKERS):
             continue
         env[key] = value
@@ -4391,16 +4430,16 @@ def safe_env(workspace: str) -> dict[str, str]:
 
 
 def find_program(configured: str) -> str | None:
-    if os.path.sep in configured:
-        path = Path(configured)
-        if path.is_file() and os.access(path, os.X_OK):
-            return str(path)
+    if not configured or os.path.sep not in configured:
         return None
-    return shutil.which(configured)
+    path = Path(configured)
+    if path.is_file() and os.access(path, os.X_OK):
+        return str(path)
+    return None
 
 
 def require_slirp() -> str | None:
-    slirp = os.environ.get("FORGE_SLIRP4NETNS_BIN", "slirp4netns")
+    slirp = CONFIG["slirp"]
     found = find_program(slirp)
     if found:
         return found
@@ -4413,10 +4452,10 @@ def require_slirp() -> str | None:
 
 
 def build_nested(command: list[str], workspace: str, info_fd: int | None = None, ready_file: str | None = None) -> list[str]:
-    bwrap = os.environ.get("FORGE_JOB_BWRAP", "bwrap")
-    real_sh = os.environ.get("FORGE_JOB_REAL_SH", "/run/forge-job/real-sh")
-    real_bash = os.environ.get("FORGE_JOB_REAL_BASH", "/run/forge-job/real-bash")
-    root_bytes = os.environ.get("FORGE_JOB_ROOT_BYTES", "67108864")
+    bwrap = CONFIG["bwrap"]
+    real_sh = CONFIG["real_sh"]
+    real_bash = CONFIG["real_bash"]
+    root_bytes = CONFIG["root_bytes"]
     cmd = [
         bwrap,
         "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try",
@@ -4429,7 +4468,7 @@ def build_nested(command: list[str], workspace: str, info_fd: int | None = None,
     for source, target in ((real_sh, real_sh), (real_bash, real_bash)):
         if source and os.path.exists(source):
             cmd.extend(["--ro-bind", source, target])
-    sysroot = os.environ.get("FORGE_JOB_SYSROOT", "")
+    sysroot = CONFIG["sysroot"]
     sys_dirs = ("/usr", "/bin", "/lib", "/lib64", "/usr/local", "/etc/ssl", "/etc/alternatives")
     if sysroot and os.path.isdir(sysroot):
         for name in ("usr", "lib", "lib64", "bin", "sbin"):
@@ -4470,7 +4509,7 @@ def build_nested(command: list[str], workspace: str, info_fd: int | None = None,
         "--clearenv",
     ])
     for key, value in sorted(safe_env(workspace).items()):
-        if key.startswith("FORGE_JOB_"):
+        if key.startswith("FORGE_JOB_") or hostile_name(key):
             continue
         cmd.extend(["--setenv", key, value])
     if info_fd is not None:
@@ -4593,10 +4632,10 @@ def run_slirp(slirp_bin: str, command: list[str], workspace: str, env: dict[str,
 
 
 def main(argv: list[str]) -> int:
-    invoked = Path(argv[0]).name
+    invoked = os.environ.get("FORGE_JOB_INVOKED") or Path(argv[0]).name
     input_data = None
     if invoked in ("sh", "dash", "ash", "bash"):
-        real = os.environ.get("FORGE_JOB_REAL_BASH" if invoked == "bash" else "FORGE_JOB_REAL_SH")
+        real = CONFIG["real_bash"] if invoked == "bash" else CONFIG["real_sh"]
         if not real:
             print("forge-job-shell: real shell path is not configured", file=sys.stderr)
             return 127
@@ -4615,16 +4654,19 @@ def main(argv: list[str]) -> int:
             print("forge-job-shell: a command is required", file=sys.stderr)
             return 2
         command = args
-    root_bytes = os.environ.get("FORGE_JOB_ROOT_BYTES", "67108864")
+    root_bytes = CONFIG["root_bytes"]
     if not root_bytes.isdigit():
-        print("forge-job-shell: FORGE_JOB_ROOT_BYTES must be an integer", file=sys.stderr)
+        print("forge-job-shell: root size limit must be an integer", file=sys.stderr)
         return 2
     slirp_bin = require_slirp()
     if slirp_bin is None:
         return 3
-    workspace = os.environ.get("FORGE_AGENT_WORKSPACE", "/var/lib/forge-agent/workspace")
+    workspace = CONFIG["workspace"]
+    if not workspace or not workspace.startswith("/"):
+        print("forge-job-shell: workspace must be an absolute path", file=sys.stderr)
+        return 2
     build_lock = None
-    lock_value = os.environ.get("FORGE_BUILD_LOCK", "")
+    lock_value = CONFIG["build_lock"]
     if lock_value:
         try:
             lock_path = Path(lock_value)
@@ -4743,7 +4785,7 @@ def main(argv: list[str]) -> int:
             if check.returncode != 0:
                 print(f"{TAG}: {check.stdout.strip() or check.stderr.strip()}", file=sys.stderr)
                 return check.returncode
-    bwrap = value("FORGE_BWRAP_BIN", "bwrap")
+    bwrap = "/usr/bin/bwrap"
     helper = SIBLING / "forge-job-shell"
     if not helper.is_file():
         print(f"{TAG}: missing job shell helper {helper}", file=sys.stderr)
@@ -4774,21 +4816,32 @@ def main(argv: list[str]) -> int:
     cmd.extend(["--ro-bind", real_sh, "/run/forge-job/real-sh"])
     cmd.extend(["--ro-bind", real_bash, "/run/forge-job/real-bash"])
     helper_bytes = helper.read_bytes()
+    config_bytes = (
+        f"workspace={workspace}\n"
+        f"root_bytes={root_bytes}\n"
+        f"build_lock={'/run/forge/agent.job.lock' if build_lock_visible else ''}\n"
+        "bwrap=/usr/bin/bwrap\n"
+        "slirp=/usr/bin/slirp4netns\n"
+        "real_sh=/run/forge-job/real-sh\n"
+        "real_bash=/run/forge-job/real-bash\n"
+        "sysroot=/run/forge-job/sys\n"
+    ).encode("utf-8")
     helper_fds: list[int] = []
 
-    def bind_helper(dest: str) -> None:
-        fd = os.memfd_create("forge-job-shell")
-        os.write(fd, helper_bytes)
+    def bind_data(data: bytes, dest: str, mode: str = "0755") -> None:
+        fd = os.memfd_create(Path(dest).name)
+        os.write(fd, data)
         os.lseek(fd, 0, os.SEEK_SET)
         os.set_inheritable(fd, True)
         helper_fds.append(fd)
-        cmd.extend(["--perms", "0755", "--ro-bind-data", str(fd), dest])
+        cmd.extend(["--perms", mode, "--ro-bind-data", str(fd), dest])
 
-    bind_helper("/run/forge-job/helper")
+    bind_data(config_bytes, "/run/forge-job/config", "0444")
+    bind_data(helper_bytes, "/run/forge-job/helper")
     # Intercept shell calls by the agent so every job step runs in a separate clean namespace.
     for target in ("/usr/bin/dash", "/bin/dash", "/usr/bin/bash", "/bin/bash"):
         if Path(target).is_file() and not Path(target).is_symlink():
-            bind_helper(target)
+            bind_data(helper_bytes, target)
     cmd.extend(["--proc", "/proc", "--dev", "/dev"])
     if Path("/dev/net/tun").exists():
         cmd.extend(["--dir", "/dev/net", "--dev-bind", "/dev/net/tun", "/dev/net/tun"])
