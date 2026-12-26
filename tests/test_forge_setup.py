@@ -1538,6 +1538,9 @@ class AgentSandboxTests(unittest.TestCase):
         self.assertNotIn("/root", cmd)
         self.assertNotIn("--bind /home", cmd)
         self.assertNotIn("--share-net", cmd)
+        # The job stays in the host network namespace so named hosts remain reachable;
+        # inbound protection comes from the input chain in forge-agent-net instead.
+        self.assertNotIn("--unshare-net", cmd)
         self.assertTrue(cmd.rstrip().endswith("/bin/echo hello"))
 
     def test_real_job_in_sandbox_cannot_read_the_agent_secret(self):
@@ -1659,6 +1662,18 @@ class AgentSandboxTests(unittest.TestCase):
             self.assertNotIn("meta skuid 390 udp dport 53 accept", rules)
             self.assertIn("meta skuid 390 drop", rules)
             self.assertIn("meta skuid != 390 accept", rules)
+            # Inbound direction: named hosts can answer the job's own outbound connections,
+            # but a new connection from outside to a listener owned by the agent uid is dropped.
+            self.assertIn("chain input {", rules)
+            self.assertIn("type filter hook input priority 0; policy accept;", rules)
+            self.assertEqual(rules.count("meta skuid 390 drop"), 2)
+            self.assertEqual(rules.count("meta skuid 390 ct state established,related accept"), 2)
+            self.assertEqual(rules.count("meta skuid != 390 accept"), 2)
+            input_block = rules.split("chain input {", 1)[1]
+            self.assertLess(input_block.index("meta skuid 390 ct state established,related accept"), input_block.index("meta skuid 390 drop"))
+            output_block = rules.split("chain output {", 1)[1].split("chain input {", 1)[0]
+            self.assertIn("meta skuid 390 ip daddr @allowed_v4_8222 tcp dport 8222 accept", output_block)
+            self.assertIn("meta skuid 390 drop", output_block)
             # unknown host fails closed instead of emitting a weak allowlist
             allow.write_text("unknown.invalid\n", encoding="utf-8")
             bad = run([str(script("forge-agent-net")), "--allowlist", str(allow), "--uid", "390"], env=env)
