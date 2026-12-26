@@ -3117,7 +3117,6 @@ class Round11QueuedItemsTests(AlarmLeakGuard):
         self.assertFalse(obj.transcript_gate_blocked)
         self.assertEqual(obj.post_compact_baseline_tokens, 4321)
 
-
 class CapacityTriggerTests(AlarmLeakGuard):
     @classmethod
     def setUpClass(cls):
@@ -3607,7 +3606,8 @@ class ContextFullRecordEndsTurnTests(AlarmLeakGuard):
     record arrives and no Stop follows.  The fold must start within seconds of
     quiet, never at the 30-minute busy backstop; further prompts that get the
     same answer each get their own single fold.  The record only ends a turn
-    while newest, tool-closed, subagent-quiet and nobody typing.
+    while newest, tool-closed and nobody typing; R-0070 keeps background
+    agents from delaying it.
     """
 
     @classmethod
@@ -3901,7 +3901,7 @@ class ContextFullRecordEndsTurnTests(AlarmLeakGuard):
                     f.get("reason") for f in obj.guard.find("offline-compact:turn-ended")
                 ], name)
 
-    def test_open_tool_subagent_and_typing_block_turn_end_until_clear(self):
+    def test_open_tool_and_typing_block_turn_end_but_recent_sidechain_does_not(self):
         warm = self.warm
         # An unanswered tool call before the record keeps the turn open.
         harness = self.make_harness()
@@ -3921,7 +3921,9 @@ class ContextFullRecordEndsTurnTests(AlarmLeakGuard):
             self.assertTrue(obj.turn_open)
             self.assertTrue(obj._context_full_pending())
 
-        # A writing subagent blocks the turn end until its sidechain is quiet.
+        # R-0070: a recent subagent sidechain write never blocks the turn end;
+        # only an unanswered main-transcript tool call does.  A background
+        # agent writing therefore cannot delay a full seat.
         harness = self.make_harness()
         obj = harness.obj
         clock = obj._warm_clock
@@ -3940,11 +3942,6 @@ class ContextFullRecordEndsTurnTests(AlarmLeakGuard):
         with mock.patch.object(warm, "now", lambda: clock[0]), \
                 mock.patch.object(time, "time", lambda: clock[0]):
             obj._tail_transcript()
-            self.assertTrue(obj.turn_open)
-            self.assertTrue(obj._context_full_pending())
-            old = clock[0] - (warm.TRANSCRIPT_TURN_QUIET_MINUTES * 60 + 60)
-            os.utime(agent_file, (old, old))
-            self.assertTrue(obj._context_full_pending())
             self.assertFalse(obj.turn_open)
             self.assertEqual(obj.status, "idle")
             self.assertIn("prompt-too-long-record", [
@@ -5224,6 +5221,230 @@ class CompactionBusyTests(unittest.TestCase):
                 self.assertIsNone(warm.compaction_busy(self.owner(transcript_path=str(path))))
                 self.assertEqual(warm.compaction_busy(self.owner(transcript_path=str(path), turn_open=True)),
                                  "turn-open")
+
+class SubagentAndLastMomentPassGateTests(AlarmLeakGuard):
+    """R-0070 busy proof and the last-moment pass gate.
+
+    A foreground subagent is still writing only while its main-transcript
+    tool call has no result: that open call blocks arming and the pass (also
+    when several parallel calls share a message and one remains open).  A
+    background agent's recent sidechain write blocks neither.  A prompt or a
+    tool call beginning at the last moment before the armed pass fires still
+    makes the pass give way through the existing gates.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "claude_warm_subagent_busy")
+        cls.module = cls.warm._offline_compact_module()
+        assert cls.module is not None and cls.module.__file__ == str(MODULE)
+
+    def setUp(self):
+        super().setUp()
+        self.directory = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.directory.name)
+        self.harnesses = []
+
+    def tearDown(self):
+        for harness in self.harnesses:
+            harness.close()
+        self.directory.cleanup()
+
+    def seat(self, name):
+        harness = Harness(self.warm, self.tmp / name, mode="deterministic", tokens=820_000)
+        self.harnesses.append(harness)
+        obj = harness.obj
+        obj.current_context_window_tokens = 1_000_000
+        obj.current_tokens = 820_000
+        obj.completed_turn_epoch = 3
+        obj.last_normal_stop = time.time() - 10.0
+        obj.last_local_input = None
+        obj.last_lifecycle_activity = None
+        obj.transcript_activity_at = None
+        obj.status = "idle"
+        obj.turn_open = False
+        obj.activity_only_active = False
+        obj.dirty = True
+        obj.cache_idle_seconds = 3300
+        obj.cache_ttl_seconds = 3600
+        obj.cache_policy = {"mode": "test"}
+        obj.current_model = "claude-test"
+        obj.timer_deadline = None
+        obj.timer_kind = None
+        obj.hold_timer = None
+        obj.dialog_timer = None
+        obj.offline_size_attempt_epoch = None
+        obj.offline_compact_stage = None
+        obj.status_snapshot_epoch = None
+        obj.status_snapshot_error_epoch = None
+        obj.transcript_inode = harness.transcript.stat().st_ino
+        obj.transcript_offset = harness.transcript.stat().st_size
+        obj.transcript_partial = b""
+        return harness
+
+    def append_main_record(self, harness, record):
+        with harness.transcript.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(record) + "\n")
+        harness.obj.transcript_offset = harness.transcript.stat().st_size
+
+    def append_open_tool(self, harness, *, parallel=False):
+        if parallel:
+            blocks = [
+                {"type": "tool_use", "id": "toolu_closed_%d" % index,
+                 "name": "Task", "input": {"prompt": "parallel work"}}
+                for index in range(2)
+            ] + [{"type": "tool_use", "id": "toolu_open",
+                  "name": "Task", "input": {"prompt": "still running"}}]
+        else:
+            blocks = [{"type": "tool_use", "id": "toolu_open",
+                       "name": "Task", "input": {"prompt": "foreground work"}}]
+        self.append_main_record(harness, {
+            "type": "assistant",
+            "uuid": "assistant-open-%s" % ("parallel" if parallel else "single"),
+            "parentUuid": harness.rows[-1]["uuid"],
+            "sessionId": SESSION,
+            "message": {"role": "assistant", "id": "msg-open", "content": blocks},
+        })
+        if parallel:
+            self.append_main_record(harness, {
+                "type": "user",
+                "uuid": "user-results-two",
+                "parentUuid": "assistant-open-parallel",
+                "sessionId": SESSION,
+                "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_closed_%d" % index,
+                     "content": "done"}
+                    for index in range(2)
+                ]},
+            })
+
+    def append_background_agent(self, harness):
+        self.append_main_record(harness, {
+            "type": "assistant",
+            "uuid": "assistant-background",
+            "parentUuid": harness.rows[-1]["uuid"],
+            "sessionId": SESSION,
+            "message": {"role": "assistant", "id": "msg-background", "content": [
+                {"type": "tool_use", "id": "toolu_background", "name": "Task",
+                 "input": {"prompt": "background work", "run_in_background": True}},
+            ]},
+        })
+        self.append_main_record(harness, {
+            "type": "user",
+            "uuid": "user-background-result",
+            "parentUuid": "assistant-background",
+            "sessionId": SESSION,
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_background",
+                 "content": "started in background"},
+            ]},
+        })
+
+    def write_sidechain(self, harness):
+        folder = harness.transcript.with_suffix("") / "subagents"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / "agent-writing.jsonl"
+        path.write_text(json.dumps({
+            "type": "assistant", "isSidechain": True,
+            "message": {"content": [{"type": "text", "text": "still writing"}]},
+        }) + "\n", encoding="utf-8")
+        stamp = time.time()
+        os.utime(path, (stamp, stamp))
+
+    def test_foreground_writing_subagent_blocks_arming_and_pass(self):
+        settings = self.warm._compaction_settings_module()
+        for parallel in (False, True):
+            with self.subTest(parallel=parallel):
+                arm = self.seat("foreground-arm-%s" % parallel)
+                self.append_open_tool(arm, parallel=parallel)
+                self.write_sidechain(arm)
+                self.assertFalse(settings.schedule_size_compaction(arm.obj))
+                self.assertIsNone(arm.obj.timer_deadline)
+                self.assertEqual(
+                    self.warm.compaction_busy(arm.obj, time.time()), "tool-use-open")
+
+                pas = self.seat("foreground-pass-%s" % parallel)
+                self.append_open_tool(pas, parallel=parallel)
+                self.write_sidechain(pas)
+                self.assertEqual(
+                    self.warm.Supervisor._offline_compact_pass(pas.obj),
+                    ("refused", "tool-use-open"))
+                self.assertEqual(pas.stops, 0)
+                self.assertEqual(pas.installed_sessions(), [])
+
+    def test_background_writing_agent_blocks_neither_arming_nor_pass(self):
+        settings = self.warm._compaction_settings_module()
+        arm = self.seat("background-arm")
+        self.append_background_agent(arm)
+        self.write_sidechain(arm)
+        self.assertIsNone(self.warm.compaction_busy(arm.obj, time.time()))
+        self.assertTrue(settings.schedule_size_compaction(arm.obj))
+        self.assertIsNotNone(arm.obj.timer_deadline)
+
+        pas = self.seat("background-pass")
+        self.append_background_agent(pas)
+        self.write_sidechain(pas)
+        self.assertIsNone(self.warm.compaction_busy(pas.obj, time.time()))
+        outcome, reason = self.warm.Supervisor._offline_compact_pass(pas.obj)
+        self.assertEqual(outcome, "landed", reason)
+        self.assertEqual(pas.stops, 1)
+        self.assertEqual(len(pas.installed_sessions()), 1)
+
+    def test_prompt_just_before_the_armed_pass_fires_refuses_it(self):
+        harness = self.seat("last-moment-prompt")
+        obj = harness.obj
+        self.assertTrue(
+            self.warm._compaction_settings_module().schedule_size_compaction(obj))
+        generation = obj.timer_generation
+        reply = obj._handle_event({
+            "kind": "event", "channel": obj.channel,
+            "event": "user-prompt-submit", "session_id": SESSION,
+        })
+        self.assertTrue(reply.get("ok"), reply)
+        self.assertTrue(obj.turn_open)
+        self.assertEqual(obj.status, "active")
+        self.assertEqual(obj.timer_generation, generation + 1)
+        self.assertEqual(self.warm.compaction_busy(obj), "turn-open")
+        self.assertFalse(obj.attempt(generation, command="/compact", purpose="compact"))
+        self.assertEqual(obj.last_gate_rejection_reason, "stale-timer")
+        self.assertEqual(harness.stops, 0)
+        self.assertEqual(harness.installed_sessions(), [])
+
+    def test_tool_call_just_before_the_armed_pass_fires_refuses_it(self):
+        harness = self.seat("last-moment-tool")
+        obj = harness.obj
+        self.assertTrue(
+            self.warm._compaction_settings_module().schedule_size_compaction(obj))
+        generation = obj.timer_generation
+        self.append_open_tool(harness)
+        self.write_sidechain(harness)
+        self.assertEqual(self.warm.compaction_busy(obj), "tool-use-open")
+        self.assertFalse(obj.attempt(generation, command="/compact", purpose="compact"))
+        self.assertEqual(obj.last_gate_rejection_reason, "tool-use-open")
+        self.assertEqual(harness.stops, 0)
+        self.assertEqual(harness.installed_sessions(), [])
+
+    def test_prompt_submit_after_install_still_aborts_before_child_stop(self):
+        harness = self.seat("last-moment-post-install")
+        obj = harness.obj
+        original_install = self.module.install_as_session
+
+        def install_while_prompt_arrives(*args, **kwargs):
+            installed = original_install(*args, **kwargs)
+            obj._handle_event({
+                "kind": "event", "channel": obj.channel,
+                "event": "user-prompt-submit", "session_id": SESSION,
+            })
+            return installed
+
+        with mock.patch.object(self.module, "install_as_session",
+                               install_while_prompt_arrives):
+            outcome, reason = self.warm.Supervisor._offline_compact_pass(obj)
+        self.assertEqual(
+            (outcome, reason), ("failed", "source-or-input-changed-before-stop"))
+        self.assertEqual(harness.stops, 0)
+        self.assertEqual(harness.installed_sessions(), [])
+
 
 class NoCountdownTests(AlarmLeakGuard):
     """R-0093: compaction follows real idle; nothing counts down while in use."""

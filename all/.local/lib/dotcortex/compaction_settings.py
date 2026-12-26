@@ -410,8 +410,9 @@ def offline_compact_due(
     ``manual`` (a person asked for the pass now) skips only the WAIT: the cache
     window and the size trigger are waits, not safety checks, so a manual pass
     runs on a warm cache.  The seat-active check above still refuses, and the
-    supervisor's busy read -- an open turn, an unanswered tool, a writing
-    subagent -- runs before this function is reached.
+    supervisor's busy read -- an open turn or an unanswered tool in the main
+    transcript -- runs before this function is reached (R-0070: never a
+    background agent or shell).
     """
     if status == "active":
         return False, "seat-active"
