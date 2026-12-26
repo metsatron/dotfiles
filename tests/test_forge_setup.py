@@ -13,6 +13,7 @@ import lzma
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
 import sqlite3
@@ -433,8 +434,9 @@ class RootSetupTests(unittest.TestCase):
         mod = self.load_root_setup_module()
         wrap_methods = (
             "ensure_user", "ensure_dir", "ensure_volume_marker", "ensure_file",
-            "ensure_backup_key", "ensure_agent_net", "publish_tailnet",
-            "ensure_cgroup", "print_backup_target_line",
+            "ensure_backup_key", "ensure_agent_net", "ensure_start_gate",
+            "ensure_cron", "publish_tailnet", "ensure_cgroup",
+            "print_backup_target_line",
         )
         originals = {name: getattr(mod.Setup, name) for name in wrap_methods}
         real_fsync = mod.os.fsync
@@ -529,6 +531,76 @@ class RootSetupTests(unittest.TestCase):
                     os.environ["FORGE_MOUNTINFO_FILE"] = old_env
         finally:
             mod.os.fsync = real_fsync
+
+    def test_root_setup_holds_cron_start_until_operator_starts_and_walk_through_order(self):
+        with tmpdir() as td:
+            base = Path(td)
+            root, home = self.make_root(base)
+            args = self.base_args(root, home, "kikin-kushi") + ["--backup-client-address", "203.0.113.5"]
+            applied = run(args + ["--apply"])
+            self.assertEqual(applied.returncode, 0, applied.stderr + applied.stdout)
+            for role in ("forgejo", "woodpecker"):
+                self.assertTrue((root / f"run/forge/{role}.stop").is_file())
+                self.assertTrue((root / f"var/lib/forge-setup/hold-{role}").is_file())
+            self.assertIn("hold cron start", applied.stdout)
+            self.assertTrue((root / "etc/cron.d/helmcortex-forge").is_file())
+            again = run(args + ["--apply"])
+            self.assertEqual(again.returncode, 0, again.stderr + again.stdout)
+            self.assertIn("nothing changed", again.stdout)
+            for role in ("forgejo", "woodpecker"):
+                self.assertTrue((root / f"run/forge/{role}.stop").is_file())
+            # After the operator starts by hand, a later apply must not re-arm the gates.
+            for role in ("forgejo", "woodpecker"):
+                (root / f"run/forge/{role}.stop").unlink()
+                (root / f"var/lib/forge-setup/hold-{role}").unlink()
+            after_start = run(args + ["--apply"])
+            self.assertEqual(after_start.returncode, 0, after_start.stderr + after_start.stdout)
+            for role in ("forgejo", "woodpecker"):
+                self.assertFalse((root / f"run/forge/{role}.stop").exists())
+                self.assertFalse((root / f"var/lib/forge-setup/hold-{role}").exists())
+
+            # Walk the page order on this made-up root: secrets exist, services started, status is red
+            # until the first backup receipt exists, then green.
+            backup_secret = run([str(script("forge-secrets-init")), "--role", "backup", "--secrets-dir", str(root / "etc/forge/backup")])
+            self.assertEqual(backup_secret.returncode, 0, backup_secret.stderr)
+            self.assertTrue((root / "etc/forge/backup/borg.pass").is_file())
+            for role in ("forgejo", "woodpecker"):
+                result = run([str(script("forge-secrets-init")), "--role", role, "--secrets-dir", str(root / f"etc/{'forgejo' if role == 'forgejo' else 'woodpecker'}/secrets")])
+                self.assertEqual(result.returncode, 0, result.stderr)
+            db_paths = (root / "srv/scratch/forge/forgejo/data/forgejo.db", root / "srv/scratch/forge/woodpecker/woodpecker.db")
+            for db in db_paths:
+                conn = sqlite3.connect(db)
+                conn.execute("CREATE TABLE t (id INTEGER)")
+                conn.commit()
+                conn.close()
+            state_dir = root / "run/forge"
+            (state_dir / "forgejo.pid").write_text(str(os.getpid()) + "\n", encoding="utf-8")
+            (state_dir / "woodpecker.pid").write_text(str(os.getpid()) + "\n", encoding="utf-8")
+            env_text = (root / "etc/forge/forge.env").read_text(encoding="utf-8")
+            volume_id = next(line.split("=", 1)[1] for line in env_text.splitlines() if line.startswith("FORGE_VOLUME_ID="))
+            receipt = root / "var/lib/forge-setup/backup-last.json"
+            status_mountinfo = base / "status.mountinfo"
+            status_mountinfo.write_text(f"1 0 8:1 / {root / 'srv/scratch'} rw - ext4 /dev/loop0 rw\n", encoding="utf-8")
+            status_env = {
+                "FORGE_ENV_FILE": str(root / "etc/forge/forge.env"),
+                "FORGE_STATE_DIR": str(state_dir),
+                "FORGE_SCRATCH_MOUNT": str(root / "srv/scratch"),
+                "FORGE_SCRATCH_MARKER": str(root / "srv/scratch/.forge-volume"),
+                "FORGE_VOLUME_ID": volume_id,
+                "FORGE_MOUNTINFO_FILE": str(status_mountinfo),
+                "FORGE_BACKUP_RECEIPT": str(receipt),
+                "FORGE_FORGEJO_DB": str(db_paths[0]),
+                "FORGE_WOODPECKER_DB": str(db_paths[1]),
+                "FORGE_NOW": "2026-12-26T01:00:00Z",
+            }
+            before_backup = run([str(script("forge-status"))], env=status_env)
+            self.assertEqual(before_backup.returncode, 1, before_backup.stdout + before_backup.stderr)
+            self.assertIn("overall=RED", before_backup.stdout)
+            receipt.write_text(json.dumps({"status": "ok", "finished_at": "2026-12-26T00:00:00Z"}), encoding="utf-8")
+            after_backup = run([str(script("forge-status"))], env=status_env)
+            self.assertEqual(after_backup.returncode, 0, after_backup.stdout + after_backup.stderr)
+            self.assertIn("backup: GREEN", after_backup.stdout)
+            self.assertIn("overall=GREEN", after_backup.stdout)
 
     def test_operator_edit_after_install_is_kept_and_new_version_is_written_beside_it(self):
         with tmpdir() as td:
@@ -1456,6 +1528,51 @@ class SupervisionTests(unittest.TestCase):
                     except OSError:
                         pass
 
+    def test_start_gates_stop_cron_until_operator_removes_them(self):
+        with tmpdir() as td:
+            base = Path(td)
+            env, _scratch, _mountinfo, _db = self.make_supervisor_fixture(base)
+            marker = base / "child-started"
+            child = base / "fake-service"
+            child.write_text("#!/bin/sh\necho started > '" + str(marker) + "'\nexec sleep 30\n")
+            child.chmod(0o755)
+            env.update({
+                "FORGE_SERVICE_BINARY": str(child),
+                "FORGE_AGENT_NO_SANDBOX": "1",
+                "FORGE_START_GATE_DIR": str(base / "gate"),
+            })
+            gate_dir = base / "gate"
+            gate_dir.mkdir()
+            # Persistent hold gate: cron invocation does nothing even with no runtime stop flag.
+            (gate_dir / "hold-forgejo").write_text("held\n", encoding="utf-8")
+            held = run([str(script("forge-supervise")), "--role", "forgejo", "--once"], env=env)
+            self.assertEqual(held.returncode, 0, held.stderr + held.stdout)
+            self.assertFalse(marker.exists())
+            self.assertFalse((base / "run/forgejo.pid").exists())
+            # Runtime stop gate also holds the role.
+            (gate_dir / "hold-forgejo").unlink()
+            run_dir = base / "run"
+            run_dir.mkdir(exist_ok=True)
+            (run_dir / "forgejo.stop").write_text("held\n", encoding="utf-8")
+            still_held = run([str(script("forge-supervise")), "--role", "forgejo", "--once"], env=env)
+            self.assertEqual(still_held.returncode, 0, still_held.stderr + still_held.stdout)
+            self.assertFalse(marker.exists())
+            # Operator hand start removes the gate; the next run starts the service.
+            (run_dir / "forgejo.stop").unlink()
+            started = run([str(script("forge-supervise")), "--role", "forgejo", "--once"], env=env)
+            self.assertEqual(started.returncode, 0, started.stderr + started.stdout)
+            pid = int((run_dir / "forgejo.pid").read_text(encoding="utf-8"))
+            try:
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline and not marker.exists():
+                    time.sleep(0.05)
+                self.assertTrue(marker.exists())
+            finally:
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
     def test_agent_supervisor_stops_itself_on_battery(self):
         with tmpdir() as td:
             base = Path(td)
@@ -1977,6 +2094,27 @@ class BackupRestoreTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("borg"), "real borg is required for this test")
 class RealBorgBackupRestoreTests(unittest.TestCase):
+    def test_generated_backup_passphrase_before_repo_init_matches_first_backup(self):
+        with tmpdir() as td:
+            base = Path(td)
+            env = BackupRestoreTests().make_backup_fixture(base)
+            env["FORGE_BORG_BIN"] = shutil.which("borg")
+            repo = base / "real-borg-repo"
+            env["FORGE_BACKUP_REPO"] = str(repo)
+            env["FORGE_BACKUP_ALLOW_INIT"] = "0"
+            env["FORGE_BACKUP_PRUNE"] = "0"
+            pass_file = Path(env["FORGE_BACKUP_PASS_FILE"])
+            generated = run([str(script("forge-secrets-init")), "--role", "backup", "--secrets-dir", str(pass_file.parent)])
+            self.assertEqual(generated.returncode, 0, generated.stderr)
+            self.assertTrue(pass_file.is_file())
+            init_env = dict(os.environ, BORG_PASSCOMMAND="cat " + shlex.quote(str(pass_file)))
+            initialised = subprocess.run([shutil.which("borg"), "init", "--encryption=repokey-blake2", str(repo)], env=init_env, text=True, capture_output=True)
+            self.assertEqual(initialised.returncode, 0, initialised.stderr)
+            backed_up = run([str(script("forge-backup"))], env=env, timeout=90)
+            self.assertEqual(backed_up.returncode, 0, backed_up.stderr + backed_up.stdout)
+            receipt = json.loads((base / "receipt/backup-last.json").read_text(encoding="utf-8"))
+            self.assertEqual(receipt["status"], "ok")
+
     def test_real_borg_archive_restores_into_empty_folder_with_owners_modes_databases_and_repositories(self):
         with tmpdir() as td:
             base = Path(td)
@@ -2096,6 +2234,32 @@ class DocsTests(unittest.TestCase):
         self.assertNotIn("systemctl", doc)
         self.assertNotIn("root ssh", doc.lower())
         self.assertNotIn("through the local tailnet URL", doc)
+
+    def test_operator_page_is_in_the_order_that_works(self):
+        doc = (ROOT / "docs/forge-setup.md").read_text(encoding="utf-8")
+        anchors = [
+            "repeat the same command with `--apply`",
+            "forge-install-pins --role server",
+            "forge-secrets-init --role backup",
+            "borg init --encryption=repokey-blake2",
+            "forge-secrets-init --role forgejo --owner forgejo",
+            "forgejo admin user create",
+            "Then start the server roles by hand with `sudo /usr/local/lib/forge-setup/bin/forge-ctl start`",
+            "run one manual `sudo /usr/local/lib/forge-setup/bin/forge-backup`",
+            "forge-status` shows `overall=GREEN`",
+            "copy the server's generated `WOODPECKER_AGENT_SECRET`",
+            "forge-ctl start --role agent",
+            "Run `sudo /usr/local/lib/forge-setup/bin/forge-ctl status`",
+        ]
+        positions = []
+        for anchor in anchors:
+            position = doc.find(anchor)
+            self.assertNotEqual(position, -1, f"missing ordered anchor: {anchor}")
+            positions.append(position)
+        self.assertEqual(positions, sorted(positions), f"operator page order is wrong: {positions}")
+        self.assertEqual(len(positions), len(set(positions)))
+        self.assertIn("start gates", doc)
+        self.assertIn("hold-", doc)
 
     def test_admin_create_command_never_puts_password_on_command_line(self):
         doc = (ROOT / "docs/forge-setup.md").read_text(encoding="utf-8")

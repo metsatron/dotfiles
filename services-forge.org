@@ -16,7 +16,7 @@ All values that belong to the machine or the operator live in =YOUR_*= placehold
 
 * Root setup, users and undo
 
-One small script is everything root has to do. It is dry-run by default and prints every planned step; =--apply= creates the three locked system users without login, their private directories under =/srv/scratch/forge= and =/etc=, the installed helper scripts under =/usr/local/lib/forge-setup/bin=, the managed =/etc/cron.d/helmcortex-forge= entry, the memory cgroup limits and the tailnet front. Existing users, directories and files of the same name that the setup did not create are refused before any change; a managed file that somebody changed after installation is left untouched and the new version is written beside it with a =.new= suffix. It does nothing twice because each action checks the existing state first, and =--undo= reverses only what it created. The setup never changes the operator's home, its mode or its owner; if the home's mode would let other users in, the setup stops before any change and prints the one command the operator can run himself. Service users are created with their own primary group and no supplementary groups, so they cannot traverse into the operator's home, keys, mail or vaults.
+One small script is everything root has to do. It is dry-run by default and prints every planned step; =--apply= creates the three locked system users without login, their private directories under =/srv/scratch/forge= and =/etc=, the installed helper scripts under =/usr/local/lib/forge-setup/bin=, the managed =/etc/cron.d/helmcortex-forge= entry, the memory cgroup limits and the tailnet front. Existing users, groups, directories and files of the same name that the setup did not create are refused before any change; a managed file that somebody changed after installation is left untouched and the new version is written beside it with a =.new= suffix. It does nothing twice because each action checks the existing state first, and =--undo= reverses only what it created. First-start secrets and data are kept by undo instead of deleted silently: undo names each kept path, and a later apply accepts those same kept paths as its own. The cron entries are installed held behind start gates so nothing starts from cron until the operator has run =forge-ctl start= once by hand. The setup never changes the operator's home, its mode or its owner; if the home's mode would let other users in, the setup stops before any change and prints the one command the operator can run himself. Service users are created with their own primary group and no supplementary groups, so they cannot traverse into the operator's home, keys, mail or vaults.
 
 #+BEGIN_SRC python :tangle all/.local/bin/forge-root-setup :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
 """Idempotent, dry-run-first root setup and undo for the Forgejo/Woodpecker services."""
@@ -355,6 +355,15 @@ class Setup:
             return
         self.log("create directory", f"{abs_path} mode {oct(mode)} owner {owner or 'root'}:{group or 'root'}")
         if self.apply:
+            missing_parents = []
+            cur = path.parent
+            while cur != self.root and cur != Path("/") and not cur.exists():
+                missing_parents.append(cur)
+                cur = cur.parent
+            for parent in reversed(missing_parents):
+                abs_parent = self.abs_state_path(parent)
+                if abs_parent not in self.state["created_dirs"]:
+                    self.state["created_dirs"].append(abs_parent)
             if abs_path not in self.state["created_dirs"]:
                 self.state["created_dirs"].append(abs_path)
             self.save_state()
@@ -499,6 +508,37 @@ class Setup:
 
     def ensure_cron(self) -> None:
         self.ensure_file(CRON_PATH, self.cron_content().encode("utf-8"), 0o644, "root", "root")
+
+    def ensure_start_gate(self) -> None:
+        roles = ["forgejo", "woodpecker"] if self.role == "server" else ["agent"]
+        cron_installed = CRON_PATH in self.state.get("files", {}) and self.path(CRON_PATH).exists()
+        for role in roles:
+            for abs_path in (f"/run/forge/{role}.stop", f"/var/lib/forge-setup/hold-{role}"):
+                path = self.path(abs_path)
+                recorded = abs_path in self.state.setdefault("stop_flags", [])
+                if path.is_symlink() or (path.exists() and not path.is_file()):
+                    die(f"REFUSED: start gate {abs_path} exists and is not a regular file", 3)
+                if path.exists():
+                    if not recorded:
+                        self.state["stop_flags"].append(abs_path)
+                        if self.apply:
+                            self.save_state()
+                    self.keep(f"start gate {abs_path} (held stopped until forge-ctl start)")
+                    continue
+                if recorded and cron_installed:
+                    self.keep(f"start gate {abs_path} released by operator (cron is installed)")
+                    continue
+                self.log("hold cron start", f"{abs_path} (role {role} starts only after manual forge-ctl start)")
+                if self.apply:
+                    if not recorded:
+                        self.state["stop_flags"].append(abs_path)
+                        self.save_state()
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    with open(path, "w", encoding="utf-8") as handle:
+                        handle.write("held stopped until forge-ctl start\n")
+                    os.chmod(path, 0o644)
+                    self.save_state()
+                self.changed = True
 
     def read_existing_volume_id(self) -> str | None:
         for abs_path in ("/etc/forge/volume.env", "/etc/forge/forge.env"):
@@ -795,6 +835,7 @@ class Setup:
     def managed_dirs(self) -> list[tuple[str, int, str, str]]:
         if self.role == "server":
             return [
+                ("/run/forge", 0o755, "root", "root"),
                 ("/srv/scratch/forge", 0o750, "root", "root"),
                 ("/srv/scratch/forge/forgejo", 0o750, "forgejo", "forgejo"),
                 ("/srv/scratch/forge/forgejo/data", 0o700, "forgejo", "forgejo"),
@@ -816,6 +857,7 @@ class Setup:
                 ("/var/log/forge", 0o750, "root", "root"),
             ]
         return [
+            ("/run/forge", 0o755, "root", "root"),
             ("/etc/forge", 0o755, "root", "root"),
             ("/etc/woodpecker", 0o750, "root", "woodpecker-agent"),
             ("/etc/woodpecker/secrets", 0o700, "woodpecker-agent", "woodpecker-agent"),
@@ -1062,6 +1104,7 @@ class Setup:
         if self.role == "server":
             self.ensure_backup_key()
         self.ensure_agent_net()
+        self.ensure_start_gate()
         self.ensure_cron()
         self.publish_tailnet()
         self.ensure_cgroup()
@@ -1110,6 +1153,15 @@ class Setup:
                 if self.apply:
                     try:
                         temp_path.unlink()
+                    except OSError:
+                        pass
+        for gate_abs in self.state.get("stop_flags", []):
+            gate_path = self.path(gate_abs)
+            if gate_path.is_file() and not gate_path.is_symlink():
+                self.log("remove start gate", gate_abs)
+                if self.apply:
+                    try:
+                        gate_path.unlink()
                     except OSError:
                         pass
         marker_meta = self.state.get("volume_marker")
@@ -1519,6 +1571,7 @@ FORGE_MEMORY_AGENT_BYTES=1610612736
 FORGE_AGENT_DISK_BYTES=1073741824
 FORGE_AGENT_JOB_TIMEOUT=30m
 FORGE_JOB_ROOT_BYTES=67108864
+FORGE_START_GATE_DIR=/var/lib/forge-setup
 FORGE_SCRATCH_MOUNT=/srv/scratch
 FORGE_SCRATCH_MARKER=/srv/scratch/.forge-volume
 FORGE_VOLUME_ID=@VOLUME_ID@
@@ -2189,7 +2242,7 @@ if __name__ == "__main__":
 
 * Supervision, start/stop/status/restart and memory limits
 
-Because kikin-kushi is not a systemd host, the services are supervised the way the neighbouring cron-managed services are: =/etc/cron.d/helmcortex-forge= starts =forge-supervise= at boot and every minute. The supervisor is a flock singleton per role, so the liveness cron never forks a second copy. It drops to the dedicated service user, places the child in the memory cgroup when root created it, enforces the mount check every 15 seconds so loss of the USB-backed scratch volume stops the service well within a minute, and checks the databases before any start after the volume returns. =forge-ctl= gives the operator start, stop, restart and status, and =forge-status= is the read-only status view.
+Because kikin-kushi is not a systemd host, the services are supervised the way the neighbouring cron-managed services are: =/etc/cron.d/helmcortex-forge= starts =forge-supervise= at boot and every minute. Root setup writes start gates (=/run/forge/<role>.stop= and a persistent =/var/lib/forge-setup/hold-<role>=) so cron starts nothing until the operator runs =forge-ctl start= once by hand for each role; =forge-ctl stop= writes the same gates so a stopped role stays stopped across a reboot until the operator starts it again. The supervisor is a flock singleton per role, so the liveness cron never forks a second copy. It drops to the dedicated service user, places the child in the memory cgroup when root created it, enforces the mount check every 15 seconds so loss of the USB-backed scratch volume stops the service well within a minute, and checks the databases before any start after the volume returns. =forge-ctl= gives the operator start, stop, restart and status, and =forge-status= is the read-only status view.
 
 #+BEGIN_SRC python :tangle all/.local/bin/forge-supervise :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
 """Cron-safe singleton supervisor for Forgejo/Woodpecker with mount, DB, battery and memory rules."""
@@ -2253,6 +2306,7 @@ class Supervisor:
         self.state_file = self.state_dir / f"{role}.state.json"
         self.pid_file = self.state_dir / f"{role}.pid"
         self.stop_flag = self.state_dir / f"{role}.stop"
+        self.hold_flag = Path(self.value("FORGE_START_GATE_DIR", "/var/lib/forge-setup")) / f"hold-{role}"
         self.state = self.load_state()
         self.stop_requested = False
         self.agent_net_ready = False
@@ -2570,12 +2624,24 @@ class Supervisor:
         self.save_state()
         return 0
 
+    def is_start_gated(self) -> bool:
+        return self.stop_flag.exists() or self.hold_flag.exists()
+
     def run_forever(self) -> int:
+        if self.is_start_gated():
+            return 0
         lock_path = self.state_dir / f"{self.role}.lock"
         lock = open(lock_path, "a+")
         try:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
+            lock.close()
+            return 0
+        if self.is_start_gated():
+            try:
+                lock.close()
+            except OSError:
+                pass
             return 0
         sup_pid_file = self.state_dir / f"{self.role}.supervisor.pid"
         sup_pid_file.write_text(str(os.getpid()) + "\n", encoding="utf-8")
@@ -2591,7 +2657,7 @@ class Supervisor:
         rc = 0
         try:
             while not self.stop_requested:
-                if self.stop_flag.exists():
+                if self.is_start_gated():
                     self.stop_child()
                     break
                 try:
@@ -2621,6 +2687,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--once", action="store_true", help="run one iteration and exit")
     args = parser.parse_args(argv[1:])
     sup = Supervisor(args.role)
+    if sup.is_start_gated():
+        return 0
     if args.once:
         return sup.one_iteration()
     return sup.run_forever()
@@ -2708,19 +2776,24 @@ def main(argv: list[str]) -> int:
     else:
         roles = [role]
 
+    gate_dir = Path(os.environ.get("FORGE_START_GATE_DIR", config.get("FORGE_START_GATE_DIR", "/var/lib/forge-setup")))
+
     def start_one(item: str) -> None:
         stop_flag = state_dir / f"{item}.stop"
+        hold_flag = gate_dir / f"hold-{item}"
         sup_pid_file = state_dir / f"{item}.supervisor.pid"
         cmd = [str(supervise_bin), "--role", item]
         if args.dry_run:
             print(f"{TAG}: would remove {stop_flag}")
+            print(f"{TAG}: would remove {hold_flag}")
             print(f"{TAG}: would start {' '.join(shlex.quote(part) for part in cmd)}")
             return
         state_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            stop_flag.unlink()
-        except OSError:
-            pass
+        for flag in (stop_flag, hold_flag):
+            try:
+                flag.unlink()
+            except OSError:
+                pass
         if pid_alive(read_pid(sup_pid_file) or 0):
             print(f"{TAG}: {item} supervisor already running pid {read_pid(sup_pid_file)}")
             return
@@ -2737,14 +2810,22 @@ def main(argv: list[str]) -> int:
 
     def stop_one(item: str) -> None:
         stop_flag = state_dir / f"{item}.stop"
+        hold_flag = gate_dir / f"hold-{item}"
         sup_pid_file = state_dir / f"{item}.supervisor.pid"
         pid_file = state_dir / f"{item}.pid"
         if args.dry_run:
             print(f"{TAG}: would create {stop_flag}")
+            print(f"{TAG}: would create {hold_flag}")
             print(f"{TAG}: would terminate supervisor and child for {item}")
             return
         state_dir.mkdir(parents=True, exist_ok=True)
         stop_flag.write_text("stopped by forge-ctl\n", encoding="utf-8")
+        try:
+            gate_dir.mkdir(parents=True, exist_ok=True)
+            hold_flag.write_text("stopped by forge-ctl\n", encoding="utf-8")
+            os.chmod(hold_flag, 0o644)
+        except OSError:
+            pass
         for pid_path in (sup_pid_file, pid_file):
             pid = read_pid(pid_path)
             if pid and pid_alive(pid):
