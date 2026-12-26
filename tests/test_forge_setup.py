@@ -2189,7 +2189,9 @@ class AgentSandboxTests(unittest.TestCase):
             refused = run(args, env={"PATH": str(empty_bin), "FORGE_AGENT_NET_RESOLVE_FILE": str(base / "resolve")})
             self.assertEqual(refused.returncode, 3, refused.stdout + refused.stderr)
             self.assertIn("slirp4netns", refused.stderr)
-            self.assertIn("passt", refused.stderr)
+            self.assertIn("package slirp4netns", refused.stderr)
+            self.assertNotIn("pasta", refused.stderr.lower())
+            self.assertNotIn("passt", refused.stderr.lower())
             self.assertEqual(tree_snapshot(root), before)
             # The runtime job shell also refuses instead of running a job in the host network.
             workspace = base / "workspace"
@@ -2204,7 +2206,59 @@ class AgentSandboxTests(unittest.TestCase):
             refused_job = run([sys.executable, str(script("forge-job-shell")), "--", "/bin/true"], env=job_env)
             self.assertEqual(refused_job.returncode, 3, refused_job.stdout + refused_job.stderr)
             self.assertIn("slirp4netns", refused_job.stderr)
-            self.assertIn("passt", refused_job.stderr)
+            self.assertIn("package slirp4netns", refused_job.stderr)
+            self.assertNotIn("pasta", refused_job.stderr.lower())
+            self.assertNotIn("passt", refused_job.stderr.lower())
+
+    def test_pasta_is_gone_and_slirp4netns_is_the_only_job_network(self):
+        with tmpdir() as td:
+            base = Path(td)
+            fake_bin = base / "fake-bin"
+            fake_bin.mkdir()
+            marker = base / "pasta-was-run"
+            fake_pasta = fake_bin / "pasta"
+            fake_pasta.write_text("#!/bin/sh\necho ran > '" + str(marker) + "'\nexit 0\n", encoding="utf-8")
+            fake_pasta.chmod(0o755)
+            # Setup on the agent must ask only for slirp4netns and name its package.
+            root, home = RootSetupTests.make_root(RootSetupTests(), base)
+            (base / "resolve").write_text("forge.test 203.0.113.10\n", encoding="utf-8")
+            before = tree_snapshot(root)
+            refused = run(
+                [sys.executable, str(script("forge-root-setup")), "--root", str(root), "--host", "t480s",
+                 "--operator", "operator", "--forge-origin", "https://forge.test",
+                 "--woodpecker-origin", "https://ci.test", "--grpc-host", "forge.test",
+                 "--forge-admin", "admin-test", "--apply"],
+                env={"PATH": str(fake_bin), "FORGE_AGENT_NET_RESOLVE_FILE": str(base / "resolve")},
+            )
+            self.assertEqual(refused.returncode, 3, refused.stdout + refused.stderr)
+            self.assertIn("slirp4netns", refused.stderr)
+            self.assertIn("package slirp4netns", refused.stderr)
+            self.assertNotIn("pasta", refused.stderr.lower())
+            self.assertNotIn("passt", refused.stderr.lower())
+            self.assertEqual(tree_snapshot(root), before)
+            # The job shell never falls back to pasta, even when only pasta is present.
+            workspace = base / "workspace"
+            workspace.mkdir()
+            job_env = {
+                "PATH": str(fake_bin),
+                "FORGE_AGENT_WORKSPACE": str(workspace),
+                "FORGE_JOB_REAL_SH": "/bin/sh",
+                "FORGE_JOB_REAL_BASH": "/bin/bash",
+                "FORGE_BATTERY_ROOT": str(base / "no-battery"),
+            }
+            refused_job = run([sys.executable, str(script("forge-job-shell")), "--", "/bin/true"], env=job_env)
+            self.assertEqual(refused_job.returncode, 3, refused_job.stdout + refused_job.stderr)
+            self.assertIn("slirp4netns", refused_job.stderr)
+            self.assertIn("package slirp4netns", refused_job.stderr)
+            self.assertNotIn("pasta", refused_job.stderr.lower())
+            self.assertNotIn("passt", refused_job.stderr.lower())
+            self.assertFalse(marker.exists(), "pasta was executed as a job-network fallback")
+            # No script, source recipe or operator page offers pasta or passt anymore.
+            for path in list((ROOT / "all/.local/bin").glob("forge*")) + list(ROOT.glob("services-forge*.org")) + [ROOT / "docs/forge-setup.md"]:
+                if path.is_file():
+                    text = path.read_text(encoding="utf-8").lower()
+                    self.assertNotIn("pasta", text, path.name)
+                    self.assertNotIn("passt", text, path.name)
 
     def _host_ipv4(self) -> str:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
