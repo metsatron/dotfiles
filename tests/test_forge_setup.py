@@ -688,7 +688,7 @@ class RootSetupTests(unittest.TestCase):
         wrap_methods = (
             "ensure_user", "ensure_dir", "ensure_volume_marker", "ensure_file",
             "ensure_backup_key", "ensure_agent_net", "ensure_start_gate",
-            "ensure_cron", "publish_tailnet", "ensure_cgroup",
+            "ensure_cron", "ensure_cgroup",
             "print_backup_target_line",
         )
         originals = {name: getattr(mod.Setup, name) for name in wrap_methods}
@@ -1185,7 +1185,7 @@ class RootSetupTests(unittest.TestCase):
                 "loader = importlib.machinery.SourceFileLoader('m', script)\n"
                 "spec = importlib.util.spec_from_loader('m', loader)\n"
                 "mod = importlib.util.module_from_spec(spec); loader.exec_module(mod)\n"
-                "names = ['cleanup_stale_temp_files', 'ensure_user', 'ensure_dir', 'ensure_volume_marker', 'ensure_file', 'ensure_backup_key', 'ensure_agent_net', 'ensure_start_gate', 'ensure_cron', 'ensure_cgroup', 'publish_tailnet', 'print_backup_target_line']\n"
+                "names = ['cleanup_stale_temp_files', 'ensure_user', 'ensure_dir', 'ensure_volume_marker', 'ensure_file', 'ensure_backup_key', 'ensure_agent_net', 'ensure_start_gate', 'ensure_cron', 'ensure_cgroup', 'print_backup_target_line']\n"
                 "originals = {name: getattr(mod.Setup, name) for name in names}\n"
                 "counter = {'n': 0}\n"
                 "def wrap(name, orig):\n"
@@ -1771,7 +1771,8 @@ class SettingsTests(unittest.TestCase):
             self.assertIn("WOODPECKER_SERVER_ADDR=127.0.0.1:19111", server_env)
             self.assertIn("WOODPECKER_GRPC_ADDR=127.0.0.1:19112", server_env)
             state = json.loads((root / "var/lib/forge-setup/state.json").read_text(encoding="utf-8"))
-            self.assertEqual(state.get("tailnet_ports"), [19220, 19221, 19222])
+            self.assertNotIn("tailnet_mapping", state)
+            self.assertNotIn("publish tailnet", reapplied.stdout)
             # The tailnet publish helper reads the same file.
             tailnet = run([str(script("forge-tailnet-publish")), "--print"], env={"FORGE_ENV_FILE": str(env_file)})
             self.assertEqual(tailnet.returncode, 0, tailnet.stdout + tailnet.stderr)
@@ -1872,35 +1873,44 @@ class SettingsTests(unittest.TestCase):
             finally:
                 listener.close()
 
-    def test_changed_tailnet_target_publishes_again_and_state_records_pairs(self):
+    def test_setup_never_publishes_tailnet_and_helper_uses_current_ports(self):
         with tmpdir() as td:
             base = Path(td)
             root, home = RootSetupTests.make_root(RootSetupTests(), base)
             args = RootSetupTests.base_args(RootSetupTests(), root, home, "kikin-kushi")
-            applied = run(args + ["--apply"])
+            log = base / "tailscale.log"
+            fake = base / "tailscale"
+            fake.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"" + str(log) + "\"\n")
+            fake.chmod(0o755)
+            env = {"FORGE_TAILSCALE_BIN": str(fake)}
+            applied = run(args + ["--apply"], env=env)
             self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
-            self.assertIn("publish tailnet HTTPS front: tailscale serve https 8220->8010, 8221->8011, 8222->8012", applied.stdout)
+            self.assertNotIn("publish tailnet", applied.stdout)
+            self.assertNotIn("withdraw tailnet", applied.stdout)
+            def serve_calls():
+                if not log.exists():
+                    return []
+                return [line for line in log.read_text(encoding="utf-8").splitlines() if "serve" in line]
+            self.assertEqual(serve_calls(), [], "setup must never publish or withdraw a tailnet front")
             state = json.loads((root / "var/lib/forge-setup/state.json").read_text(encoding="utf-8"))
-            self.assertEqual(state["tailnet_mapping"], [[8220, 8010], [8221, 8011], [8222, 8012]])
+            self.assertNotIn("tailnet_mapping", state)
             env_file = root / "etc/forge/forge.env"
             self.replace_env_values(env_file, {"FORGE_FORGEJO_PORT": "19110"})
-            moved = run(args + ["--apply"])
+            moved = run(args + ["--apply"], env=env)
             self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
-            self.assertIn("publish tailnet HTTPS front: tailscale serve https 8220->19110, 8221->8011, 8222->8012", moved.stdout)
-            self.assertNotIn("KEEP: tailnet HTTPS front 8220->8010", moved.stdout)
-            state2 = json.loads((root / "var/lib/forge-setup/state.json").read_text(encoding="utf-8"))
-            self.assertEqual(state2["tailnet_mapping"], [[8220, 19110], [8221, 8011], [8222, 8012]])
+            self.assertEqual(serve_calls(), [], "setup must never publish or withdraw a tailnet front")
+            self.assertIn("HTTP_PORT = 19110", (root / "etc/forgejo/app.ini").read_text(encoding="utf-8"))
+            helper = run([str(script("forge-tailnet-publish")), "--print"], env={"FORGE_ENV_FILE": str(env_file)})
+            self.assertEqual(helper.returncode, 0, helper.stdout + helper.stderr)
+            self.assertIn("--https=8220 http://127.0.0.1:19110", helper.stdout)
+            self.assertNotIn("--https=8220 http://127.0.0.1:8010", helper.stdout)
             self.replace_env_values(env_file, {"FORGE_FORGEJO_TAILNET_PORT": "19220"})
-            front = run(args + ["--apply"])
+            front = run(args + ["--apply"], env=env)
             self.assertEqual(front.returncode, 0, front.stdout + front.stderr)
-            self.assertIn("withdraw previous tailnet HTTPS front: tailscale serve --https=8220 off", front.stdout)
-            self.assertIn("publish tailnet HTTPS front: tailscale serve https 19220->19110, 8221->8011, 8222->8012", front.stdout)
-            state3 = json.loads((root / "var/lib/forge-setup/state.json").read_text(encoding="utf-8"))
-            self.assertEqual(state3["tailnet_mapping"], [[19220, 19110], [8221, 8011], [8222, 8012]])
-            self.assertEqual(state3["tailnet_ports"], [19220, 8221, 8222])
-            settled = run(args + ["--dry-run"])
-            self.assertEqual(settled.returncode, 0, settled.stdout + settled.stderr)
-            self.assertIn("PLAN: no changes; wanted state matches the recorded last run", settled.stdout)
+            self.assertEqual(serve_calls(), [])
+            helper2 = run([str(script("forge-tailnet-publish")), "--print"], env={"FORGE_ENV_FILE": str(env_file)})
+            self.assertIn("--https=19220 http://127.0.0.1:19110", helper2.stdout)
+            self.assertNotIn("--https=8220", helper2.stdout)
 
     def test_running_service_change_refuses_before_changes_and_prints_three_commands(self):
         with tmpdir() as td:
@@ -2124,7 +2134,7 @@ class SettingsTests(unittest.TestCase):
                 finally:
                     for item in roles:
                         run([ctl, "stop", "--role", item], env=ctl_env)
-    def test_undo_withdraws_tailnet_front_recorded_at_apply_not_current_file(self):
+    def test_undo_does_not_touch_tailnet_and_helper_withdraws_current_ports(self):
         with tmpdir() as td:
             base = Path(td)
             root, home = RootSetupTests.make_root(RootSetupTests(), base)
@@ -2132,26 +2142,26 @@ class SettingsTests(unittest.TestCase):
             applied = run(args + ["--apply"])
             self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
             env_file = root / "etc/forge/forge.env"
-            state = json.loads((root / "var/lib/forge-setup/state.json").read_text(encoding="utf-8"))
-            self.assertEqual(state.get("tailnet_ports"), [8220, 8221, 8222])
-            # The file now names other front ports, but no new apply was run.
             self.replace_env_values(env_file, {
                 "FORGE_FORGEJO_TAILNET_PORT": "19330",
                 "FORGE_WOODPECKER_TAILNET_PORT": "19331",
                 "FORGE_GRPC_TAILNET_PORT": "19332",
             })
-            dry = run(args + ["--undo"])
-            self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
-            for old in ("8220", "8221", "8222"):
-                self.assertIn(f"--https={old} off", dry.stdout)
-            for new in ("19330", "19331", "19332"):
-                self.assertNotIn(f"--https={new} off", dry.stdout)
-            undone = run(args + ["--undo", "--apply"])
+            # Undo removes setup files only; it never runs tailscale.
+            log = base / "tailscale.log"
+            fake = base / "tailscale"
+            fake.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"" + str(log) + "\"\n")
+            fake.chmod(0o755)
+            undone = run(args + ["--undo", "--apply"], env={"FORGE_TAILSCALE_BIN": str(fake)})
             self.assertEqual(undone.returncode, 0, undone.stdout + undone.stderr)
-            for old in ("8220", "8221", "8222"):
-                self.assertIn(f"--https={old} off", undone.stdout)
-            for new in ("19330", "19331", "19332"):
-                self.assertNotIn(f"--https={new} off", undone.stdout)
+            self.assertFalse(log.exists())
+            # The helper withdraws the fronts that stand in the current file.
+            dry = run([str(script("forge-tailnet-publish")), "--undo", "--print"], env={"FORGE_ENV_FILE": str(env_file)})
+            self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+            for current in ("19330", "19331", "19332"):
+                self.assertIn(f"--https={current} off", dry.stdout)
+            for new in ("19331", "19332"):
+                self.assertIn(f"--https={new} off", dry.stdout)
 
     def test_memory_limits_from_forge_env_reach_cgroup_and_service_environment(self):
         with tmpdir() as td:
@@ -2212,14 +2222,16 @@ class SettingsTests(unittest.TestCase):
             self.assertIn("PLAN: set port FORGE_FORGEJO_PORT=8010", first_dry.stdout)
             self.assertIn("PLAN: set memory limit FORGE_MEMORY_AGENT_BYTES=1610612736", first_dry.stdout)
             self.assertIn("PLAN: install file /etc/forge/forge.env", first_dry.stdout)
-            self.assertIn("PLAN: publish tailnet front 8220->8010", first_dry.stdout)
+            self.assertNotIn("publish tailnet", first_dry.stdout)
+            self.assertNotIn("change tailnet front", first_dry.stdout)
+            self.assertNotIn("withdraw tailnet front", first_dry.stdout)
             self.assertFalse((root / "var/lib/forge-setup/state.json").exists())
             applied = run(args + ["--apply"])
             self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
             state = json.loads((root / "var/lib/forge-setup/state.json").read_text(encoding="utf-8"))
             self.assertEqual(state["ports"]["forgejo"], 8010)
             self.assertEqual(state["memory_limits"]["woodpecker"], 536870912)
-            self.assertEqual(state["tailnet_mapping"], [[8220, 8010], [8221, 8011], [8222, 8012]])
+            self.assertNotIn("tailnet_mapping", state)
             second_dry = run(args + ["--dry-run"])
             self.assertEqual(second_dry.returncode, 0, second_dry.stdout + second_dry.stderr)
             self.assertIn("PLAN: no changes; wanted state matches the recorded last run", second_dry.stdout)
@@ -2233,7 +2245,8 @@ class SettingsTests(unittest.TestCase):
             self.assertEqual(planned.returncode, 0, planned.stdout + planned.stderr)
             self.assertIn("PLAN: change port FORGE_FORGEJO_PORT: 8010 -> 19110", planned.stdout)
             self.assertIn("PLAN: change memory limit FORGE_MEMORY_WOODPECKER_BYTES: 536870912 -> 222222222", planned.stdout)
-            self.assertIn("PLAN: change tailnet front 8220: target 8010 -> 19110", planned.stdout)
+            self.assertNotIn("publish tailnet", planned.stdout)
+            self.assertNotIn("change tailnet front", planned.stdout)
             self.assertIn("PLAN: update file /etc/forgejo/app.ini", planned.stdout)
             self.assertEqual(tree_snapshot(root), before, "dry-run plan must change nothing")
             reapplied = run(args + ["--apply"])
@@ -2241,14 +2254,13 @@ class SettingsTests(unittest.TestCase):
             for expected in (
                 "PLAN: change port FORGE_FORGEJO_PORT: 8010 -> 19110",
                 "PLAN: change memory limit FORGE_MEMORY_WOODPECKER_BYTES: 536870912 -> 222222222",
-                "PLAN: change tailnet front 8220: target 8010 -> 19110",
                 "PLAN: update file /etc/forgejo/app.ini",
             ):
                 self.assertIn(expected, reapplied.stdout)
             state2 = json.loads((root / "var/lib/forge-setup/state.json").read_text(encoding="utf-8"))
             self.assertEqual(state2["ports"]["forgejo"], 19110)
             self.assertEqual(state2["memory_limits"]["woodpecker"], 222222222)
-            self.assertEqual(state2["tailnet_mapping"], [[8220, 19110], [8221, 8011], [8222, 8012]])
+            self.assertNotIn("tailnet_mapping", state2)
             self.assertIn("HTTP_PORT = 19110", (root / "etc/forgejo/app.ini").read_text(encoding="utf-8"))
             settled = run(args + ["--dry-run"])
             self.assertEqual(settled.returncode, 0, settled.stdout + settled.stderr)
@@ -2422,15 +2434,63 @@ class NetworkSurfaceTests(unittest.TestCase):
             fake = base / "tailscale"
             fake.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FAKE_LOG\"\n")
             fake.chmod(0o755)
-            env = {"FORGE_TAILSCALE_BIN": str(fake), "FAKE_LOG": str(log)}
-            applied = run([str(script("forge-tailnet-publish")), "--apply"], env=env)
-            self.assertEqual(applied.returncode, 0, applied.stderr)
-            undone = run([str(script("forge-tailnet-publish")), "--undo"], env=env)
-            self.assertEqual(undone.returncode, 0, undone.stderr)
-            calls = log.read_text(encoding="utf-8").splitlines()
-            self.assertTrue(any("--https=8220 http://127.0.0.1:8010" in call for call in calls))
-            self.assertTrue(any("--https=8222 http://127.0.0.1:8012" in call for call in calls))
-            self.assertTrue(any("--https=8221 off" in call for call in calls))
+            env_file = base / "forge.env"
+            record = base / "tailnet.json"
+            env = {
+                "FORGE_ENV_FILE": str(env_file),
+                "FORGE_TAILSCALE_BIN": str(fake),
+                "FAKE_LOG": str(log),
+                "FORGE_TAILNET_RECORD": str(record),
+            }
+            listeners = {}
+            def listen(port: int):
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind(("127.0.0.1", port))
+                sock.listen(1)
+                listeners[port] = sock
+            def write_env(local: int, public: int):
+                env_file.write_text(
+                    "FORGE_ROLE=server\n"
+                    f"FORGE_FORGEJO_PORT={local}\nFORGE_WOODPECKER_PORT={local + 1}\nFORGE_GRPC_PORT={local + 2}\n"
+                    f"FORGE_FORGEJO_TAILNET_PORT={public}\nFORGE_WOODPECKER_TAILNET_PORT={public + 1}\nFORGE_GRPC_TAILNET_PORT={public + 2}\n",
+                    encoding="utf-8",
+                )
+            try:
+                local_base = 29100
+                public_base = 29200
+                write_env(local_base, public_base)
+                # Silent targets are refused before any tailscale command runs.
+                silent = run([str(script("forge-tailnet-publish")), "--apply"], env=env)
+                self.assertEqual(silent.returncode, 3, silent.stdout + silent.stderr)
+                self.assertIn("not answering", silent.stderr)
+                self.assertFalse(log.exists(), "must not publish a front to a silent port")
+                for offset in (0, 1, 2):
+                    listen(local_base + offset)
+                applied = run([str(script("forge-tailnet-publish")), "--apply"], env=env)
+                self.assertEqual(applied.returncode, 0, applied.stderr)
+                calls = log.read_text(encoding="utf-8").splitlines()
+                self.assertTrue(any(f"--https={public_base} http://127.0.0.1:{local_base}" in call for call in calls))
+                self.assertTrue(any(f"--https={public_base + 2} http://127.0.0.1:{local_base + 2}" in call for call in calls))
+                # Moving the target port withdraws the old front before pointing to the new port.
+                for offset in (0, 1, 2):
+                    listeners.pop(local_base + offset).close()
+                for offset in (0, 1, 2):
+                    listen(local_base + 10 + offset)
+                write_env(local_base + 10, public_base)
+                moved = run([str(script("forge-tailnet-publish")), "--apply"], env=env)
+                self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+                lines = log.read_text(encoding="utf-8").splitlines()
+                off_index = lines.index(f"serve --https={public_base} off")
+                new_index = lines.index(f"serve --bg --https={public_base} http://127.0.0.1:{local_base + 10}")
+                self.assertLess(off_index, new_index)
+                undone = run([str(script("forge-tailnet-publish")), "--undo"], env=env)
+                self.assertEqual(undone.returncode, 0, undone.stderr)
+                calls = log.read_text(encoding="utf-8").splitlines()
+                self.assertTrue(any(f"--https={public_base + 1} off" in call for call in calls))
+            finally:
+                for sock in listeners.values():
+                    sock.close()
 
     def test_root_setup_renders_network_templates_per_role(self):
         with tmpdir() as td:

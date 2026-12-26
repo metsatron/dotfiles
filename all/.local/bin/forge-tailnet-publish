@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-#!/usr/bin/env python3
 """Publish or withdraw the loopback services through the tailnet HTTPS front."""
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shlex
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -27,13 +28,75 @@ def entries(config: dict[str, str] | None = None) -> tuple:
     )
 
 
-def commands(tailscale: str, undo: bool = False, config: dict[str, str] | None = None) -> list[list[str]]:
+def port_answers(port: int, timeout: float = 0.3) -> bool:
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        try:
+            return sock.connect_ex(("127.0.0.1", port)) == 0
+        finally:
+            sock.close()
+    except OSError:
+        return False
+
+
+def record_path() -> Path:
+    return Path(os.environ.get("FORGE_TAILNET_RECORD", "/var/lib/forge-setup/tailnet.json"))
+
+
+def load_record() -> list[list[int]]:
+    path = record_path()
+    if not path.is_file() or path.is_symlink():
+        return []
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
     result = []
-    for public, local, _name in entries(config):
-        if undo:
-            result.append([tailscale, "serve", f"--https={public}", "off"])
-        else:
+    if isinstance(value, dict) and isinstance(value.get("mapping"), list):
+        for item in value["mapping"]:
+            if isinstance(item, (list, tuple)) and len(item) == 2:
+                try:
+                    result.append([int(item[0]), int(item[1])])
+                except (TypeError, ValueError):
+                    return []
+    return result
+
+
+def save_record(mapping: list[list[int]]) -> None:
+    path = record_path()
+    if not path.parent.is_dir():
+        return
+    try:
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"mapping": mapping}, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError as exc:
+        print(f"{TAG}: warning: cannot record published front mapping at {path}: {exc}", file=sys.stderr)
+
+
+def commands(tailscale: str, undo: bool = False, config: dict[str, str] | None = None) -> list[list[str]]:
+    current = entries(config)
+    if not undo:
+        mapping = {public: target for public, target, _name in current}
+        result = []
+        for public, target in load_record():
+            if public not in mapping or mapping[public] != target:
+                result.append([tailscale, "serve", f"--https={public}", "off"])
+        for public, local, _name in current:
             result.append([tailscale, "serve", "--bg", f"--https={public}", f"http://127.0.0.1:{local}"])
+        return result
+    result = []
+    seen = set()
+    for public, _local, _name in current:
+        if public not in seen:
+            seen.add(public)
+            result.append([tailscale, "serve", f"--https={public}", "off"])
+    for public, _target in load_record():
+        if public not in seen:
+            seen.add(public)
+            result.append([tailscale, "serve", f"--https={public}", "off"])
     return result
 
 
@@ -44,8 +107,10 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--print", dest="print_only", action="store_true")
     parser.add_argument("--tailscale-bin", default=os.environ.get("FORGE_TAILSCALE_BIN", "tailscale"))
     args = parser.parse_args(argv[1:])
+    config = load_env(Path(os.environ.get("FORGE_ENV_FILE", "/etc/forge/forge.env")))
     try:
-        cmds = commands(args.tailscale_bin, undo=args.undo)
+        current = entries(config)
+        cmds = commands(args.tailscale_bin, undo=args.undo, config=config)
     except ValueError as exc:
         print(f"{TAG}: REFUSED: {exc}", file=sys.stderr)
         return 3
@@ -53,12 +118,25 @@ def main(argv: list[str]) -> int:
         for cmd in cmds:
             print(" ".join(shlex.quote(part) for part in cmd))
         return 0
+    if args.apply and not args.undo:
+        missing = [(local, name) for _public, local, name in current if not port_answers(local)]
+        if missing:
+            detail = ", ".join(f"{name} on 127.0.0.1:{port}" for port, name in missing)
+            print(
+                f"{TAG}: REFUSED: {detail} is not answering; a tailnet front is never pointed at a silent port. Start the service first.",
+                file=sys.stderr,
+            )
+            return 3
     for cmd in cmds:
         print(f"{TAG}: {' '.join(shlex.quote(part) for part in cmd)}")
         result = subprocess.run(cmd, check=False)
         if result.returncode != 0:
             print(f"{TAG}: command failed with exit {result.returncode}", file=sys.stderr)
             return result.returncode
+    if args.undo:
+        save_record([])
+    else:
+        save_record([[public, local] for public, local, _name in current])
     return 0
 
 
