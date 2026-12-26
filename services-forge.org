@@ -915,12 +915,47 @@ class Setup:
             self.save_state()
         self.changed = True
 
+    def own_service_uids(self) -> set[int]:
+        if self.role == "server":
+            names = ("forgejo", "woodpecker")
+        else:
+            names = ("woodpecker-agent",)
+        uids = set()
+        for name in names:
+            uid, _gid = self.user_ids(name)
+            if uid:
+                uids.add(uid)
+        return uids
+
+    def recorded_port_numbers(self) -> set[int]:
+        recorded: set[int] = set()
+        if self.state.get("role") not in (None, self.role):
+            return recorded
+        for value in (self.state.get("ports") or {}).values():
+            if isinstance(value, int):
+                recorded.add(value)
+        for value in self.state.get("tailnet_ports") or []:
+            try:
+                recorded.add(int(value))
+            except (TypeError, ValueError):
+                pass
+        for pair in self.state.get("tailnet_mapping") or []:
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                try:
+                    recorded.add(int(pair[0]))
+                except (TypeError, ValueError):
+                    pass
+        return recorded
+
     def check_ports_free(self, ports: dict[str, int]) -> None:
-        used: set[int] = set()
+        if self.role != "server":
+            return
+        bound_slots = ("forgejo", "woodpecker", "grpc", "forgejo_tailnet", "woodpecker_tailnet", "grpc_tailnet")
         proc_net = self.path("/proc/net")
         if not proc_net.is_dir():
             proc_net = Path("/proc/net")
-        for table in ("tcp", "tcp6", "udp", "udp6"):
+        listeners: dict[int, set[int]] = {}
+        for table in ("tcp", "tcp6"):
             path = proc_net / table
             if not path.is_file():
                 continue
@@ -930,18 +965,28 @@ class Setup:
                 continue
             for line in lines:
                 fields = line.split()
-                if len(fields) < 4:
-                    continue
-                if table.startswith("tcp") and fields[3] != "0A":
+                if len(fields) < 8 or fields[3] != "0A":
                     continue
                 try:
-                    used.add(int(fields[1].split(":")[1], 16))
+                    port = int(fields[1].split(":")[1], 16)
                 except (IndexError, ValueError):
                     continue
+                uid = int(fields[7]) if fields[7].isdigit() else None
+                uids = listeners.setdefault(port, set())
+                if uid is not None:
+                    uids.add(uid)
+        own_uids = self.own_service_uids()
+        own_recorded = self.recorded_port_numbers()
         conflicts = []
-        for slot, port in ports.items():
+        for slot in bound_slots:
+            port = ports[slot]
             key = PORT_KEYS[slot][0]
-            if port in used:
+            if port in own_recorded:
+                continue
+            if port in listeners:
+                uids = listeners[port]
+                if uids and all(uid in own_uids for uid in uids):
+                    continue
                 conflicts.append(f"{key}={port} is already in use by another process")
                 continue
             reason = self.socket_port_busy(port)
@@ -952,23 +997,23 @@ class Setup:
 
     def socket_port_busy(self, port: int) -> str | None:
         for family, address in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
-            for socktype, label in ((socket.SOCK_STREAM, "tcp"), (socket.SOCK_DGRAM, "udp")):
-                try:
-                    sock = socket.socket(family, socktype)
-                except OSError:
-                    continue
-                try:
-                    if family == socket.AF_INET6:
-                        try:
-                            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-                        except OSError:
-                            pass
-                    sock.bind((address, port))
-                except OSError as exc:
-                    if exc.errno == errno.EADDRINUSE:
-                        return f"{label} {address}:{port}"
-                finally:
-                    sock.close()
+            socktype = socket.SOCK_STREAM
+            try:
+                sock = socket.socket(family, socktype)
+            except OSError:
+                continue
+            try:
+                if family == socket.AF_INET6:
+                    try:
+                        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                    except OSError:
+                        pass
+                sock.bind((address, port))
+            except OSError as exc:
+                if exc.errno == errno.EADDRINUSE:
+                    return f"tcp {address}:{port}"
+            finally:
+                sock.close()
         return None
 
     def check_operator_home(self) -> None:

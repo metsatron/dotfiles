@@ -1697,6 +1697,83 @@ class SettingsTests(unittest.TestCase):
                     self.assertEqual(tree_snapshot(root), before, f"{key}={bad_value} changed files before refusing")
 
 
+    def write_proc_net(self, root: Path, entries: list[tuple[str, int, int, str]]) -> None:
+        pnd = root / "proc/net"
+        pnd.mkdir(parents=True, exist_ok=True)
+        tables = {
+            "tcp": ["  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"],
+            "tcp6": ["  sl  local_address remote_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode"],
+            "udp": ["  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"],
+        }
+        for table, port, uid, state in entries:
+            tables[table].append(
+                f"   0: 0100007F:{port:04X} 00000000:0000 {state} 00000000:00000000 00:00000000 00000000  {uid:10d}        0 12345 1"
+            )
+        for table, lines in tables.items():
+            (pnd / table).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def test_port_in_use_check_ignores_own_services_and_checks_only_role_tcp_ports(self):
+        with tmpdir() as td:
+            base = Path(td)
+            root, home = RootSetupTests.make_root(RootSetupTests(), base / "server")
+            args = RootSetupTests.base_args(RootSetupTests(), root, home, "kikin-kushi")
+            applied = run(args + ["--apply"])
+            self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
+            passwd_lines = (root / "etc/passwd").read_text(encoding="utf-8").splitlines()
+            uids = {}
+            for line in passwd_lines:
+                parts = line.split(":")
+                if len(parts) > 3 and parts[0] in ("forgejo", "woodpecker"):
+                    uids[parts[0]] = int(parts[2])
+            # The setup's own running services and published tailnet fronts are not foreign users.
+            entries = [
+                ("tcp", 8010, uids["forgejo"], "0A"),
+                ("tcp", 8011, uids["woodpecker"], "0A"),
+                ("tcp", 8012, uids["woodpecker"], "0A"),
+                ("tcp", 8220, 0, "0A"),
+                ("tcp", 8221, 0, "0A"),
+                ("tcp", 8222, 0, "0A"),
+            ]
+            self.write_proc_net(root, entries)
+            again = run(args + ["--dry-run"])
+            self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+            self.assertIn("PLAN: no changes; wanted state matches the recorded last run", again.stdout)
+            # A listener on a new port owned by one of the setup's own service users is also ours.
+            env_file = root / "etc/forge/forge.env"
+            original = env_file.read_text(encoding="utf-8")
+            self.replace_env_values(env_file, {"FORGE_FORGEJO_PORT": "19110"})
+            entries.append(("tcp", 19110, 0, "0A"))
+            self.write_proc_net(root, entries)
+            foreign_new = run(args + ["--dry-run"])
+            self.assertEqual(foreign_new.returncode, 3, foreign_new.stdout + foreign_new.stderr)
+            self.assertIn("FORGE_FORGEJO_PORT=19110", foreign_new.stderr)
+            entries[-1] = ("tcp", 19110, uids["forgejo"], "0A")
+            self.write_proc_net(root, entries)
+            own_new_ok = run(args + ["--dry-run"])
+            self.assertEqual(own_new_ok.returncode, 0, own_new_ok.stdout + own_new_ok.stderr)
+            # A foreign owner on a new desired port refuses, while a UDP socket on the same port does not.
+            self.replace_env_values(env_file, {"FORGE_FORGEJO_PORT": "8010", "FORGE_GRPC_PORT": "19912"})
+            entries_for_udp = [("udp", 19912, 0, "07")]
+            self.write_proc_net(root, entries_for_udp)
+            udp_ok = run(args + ["--dry-run"])
+            self.assertEqual(udp_ok.returncode, 0, udp_ok.stdout + udp_ok.stderr)
+            entries_for_udp.append(("tcp", 19912, 0, "0A"))
+            self.write_proc_net(root, entries_for_udp)
+            foreign = run(args + ["--dry-run"])
+            self.assertEqual(foreign.returncode, 3, foreign.stdout + foreign.stderr)
+            self.assertIn("FORGE_GRPC_PORT=19912 is already in use by another process", foreign.stderr)
+            env_file.write_text(original, encoding="utf-8")
+
+            # The agent binds no listening ports, so local TCP/UDP listeners on those numbers do not refuse it.
+            root2, home2 = RootSetupTests.make_root(RootSetupTests(), base / "agent")
+            agent_args = RootSetupTests.base_args(RootSetupTests(), root2, home2, "t480s")
+            self.assertEqual(run(agent_args + ["--apply"]).returncode, 0)
+            self.write_proc_net(root2, [("tcp", 8010, 0, "0A"), ("tcp", 8011, 0, "0A"), ("udp", 8012, 0, "07")])
+            agent_dry = run(agent_args + ["--dry-run"])
+            self.assertEqual(agent_dry.returncode, 0, agent_dry.stdout + agent_dry.stderr)
+            self.assertIn("PLAN: no changes; wanted state matches the recorded last run", agent_dry.stdout)
+
+
 class NetworkSurfaceTests(unittest.TestCase):
     def test_chosen_ports_are_free_of_tracked_listeners(self):
         ours = {8010, 8011, 8012, 8220, 8221, 8222}
