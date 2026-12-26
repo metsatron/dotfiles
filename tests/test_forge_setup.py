@@ -868,6 +868,11 @@ class VolumeAndStorageTests(unittest.TestCase):
             self.assertEqual(other_drive.returncode, 4)
             self.assertIn("marker", other_drive.stderr)
 
+            # A nearly full drive is reported as low free space before services or backup proceed.
+            low_space = run([str(script("forge-volume-check")), "--mount", str(scratch), "--expect", "a" * 32, "--min-free-bytes", "999999999999999999"], env=env)
+            self.assertEqual(low_space.returncode, 6)
+            self.assertIn("bytes free", low_space.stderr)
+
     def test_refuses_server_apply_when_scratch_unmounted_before_any_mutation(self):
         with tmpdir() as td:
             base = Path(td)
@@ -2024,7 +2029,7 @@ class BackupRestoreTests(unittest.TestCase):
             self.assertEqual((restored / "etc/forgejo/secrets/forgejo.env").stat().st_mode & 0o777, 0o600)
             self.assertEqual((restored / "etc/woodpecker/server.env").read_text(encoding="utf-8"), "WOODPECKER_OPEN=false\n")
 
-    def test_restore_refuses_corrupt_database_and_failed_backup_sets_no_receipt(self):
+    def test_restore_refuses_corrupt_database_and_failed_backup_records_failure(self):
         with tmpdir() as td:
             base = Path(td)
             env = self.make_backup_fixture(base)
@@ -2038,13 +2043,16 @@ class BackupRestoreTests(unittest.TestCase):
             self.assertEqual(bad.returncode, 5)
             self.assertIn("restored database", bad.stderr.lower())
 
-            # A failed backup must not write a success receipt.
+            # A failed backup records a failure receipt (never a success receipt) so status turns red at once.
             base2 = base / "second"
             env2 = self.make_backup_fixture(base2)
             env2["FAKE_BORG_FAIL"] = "create"
             failed = run([str(script("forge-backup"))], env=env2)
             self.assertNotEqual(failed.returncode, 0)
-            self.assertFalse((base2 / "receipt/backup-last.json").exists())
+            failed_receipt = json.loads((base2 / "receipt/backup-last.json").read_text(encoding="utf-8"))
+            self.assertEqual(failed_receipt["status"], "failed")
+            self.assertTrue(failed_receipt.get("error"))
+            self.assertNotIn("archive", failed_receipt)
 
 
     def test_backup_uses_restricted_ssh_key_and_skips_prune_in_append_only_mode(self):
@@ -2087,7 +2095,9 @@ class BackupRestoreTests(unittest.TestCase):
             result = run([str(script("forge-backup"))], env=env)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("refusing to initialise", result.stderr)
-            self.assertFalse((base / "receipt/backup-last.json").exists())
+            receipt = json.loads((base / "receipt/backup-last.json").read_text(encoding="utf-8"))
+            self.assertEqual(receipt["status"], "failed")
+            self.assertIn("refusing to initialise", receipt["error"])
             calls = [json.loads(line)["args"] for line in (base / "borg.log").read_text(encoding="utf-8").splitlines()]
             self.assertFalse(any(cmd[0] == "init" for cmd in calls))
 

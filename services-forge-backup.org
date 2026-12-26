@@ -6,12 +6,13 @@
 
 * Nightly encrypted backup to x230 and restore
 
-The backup destination is =x230= because it carries the external IronWolf drive at =/mnt/ironwolf02=. Borg writes an encrypted =repokey-blake2= repository at =ssh://borgforge@x230/mnt/ironwolf02/backups/forgejo-woodpecker= with its passphrase generated at first backup into a root-only 0600 file; the passphrase is never on a command line and never printed. Root setup creates a root-only =/etc/forge/backup/id_ed25519= key on the server and prints the exact =authorized_keys= line for =x230=, which uses a dedicated restricted account whose minimal =/bin/sh= login shell is needed only so OpenSSH can run the one forced command =borg serve --restrict-to-path /mnt/ironwolf02/backups/forgejo-woodpecker --append-only= (the key's =restrict=, =from= and forced =command= allow no interactive shell); the setup does nothing on =x230= itself. The client pins =known_hosts= and never asks for a password or creates a new repository automatically; retention pruning runs locally on =x230= because the forced command is append-only. Each nightly run makes a consistent SQLite copy of both databases by SQLite's online backup API, copies the repositories and the =/etc= settings, and archives from the stage root. The restore script is tested with real borg against made-up data into an empty folder, restores owners and modes, opens both databases and checks restored repositories.
+The backup destination is =x230= because it carries the external IronWolf drive at =/mnt/ironwolf02=. Borg writes an encrypted =repokey-blake2= repository at =ssh://borgforge@x230/mnt/ironwolf02/backups/forgejo-woodpecker= with its passphrase generated at first backup into a root-only 0600 file; the passphrase is never on a command line and never printed. Root setup creates a root-only =/etc/forge/backup/id_ed25519= key on the server and prints the exact =authorized_keys= line for =x230=, which uses a dedicated restricted account whose minimal =/bin/sh= login shell is needed only so OpenSSH can run the one forced command =borg serve --restrict-to-path /mnt/ironwolf02/backups/forgejo-woodpecker --append-only= (the key's =restrict=, =from= and forced =command= allow no interactive shell); the setup does nothing on =x230= itself. The client pins =known_hosts= and never asks for a password or creates a new repository automatically; retention pruning runs locally on =x230= because the forced command is append-only. Each nightly run makes a consistent SQLite copy of both databases by SQLite's online backup API, copies the repositories and the =/etc= settings, and archives from the stage root. The restore script is tested with real borg against made-up data into an empty folder, restores owners and modes, opens both databases and checks restored repositories. Every attempt writes a status receipt, including a failed one with a non-secret error, so status turns red immediately when a nightly backup fails; the volume check also refuses a drive with less free space than =FORGE_MIN_FREE_BYTES= (512 MiB default).
 
 #+BEGIN_SRC python :tangle all/.local/bin/forge-backup :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
 """Consistent nightly SQLite + repositories + settings snapshot encrypted with borg to x230."""
 from __future__ import annotations
 
+import atexit
 import datetime as dt
 import json
 import os
@@ -41,9 +42,22 @@ def load_env(path: Path) -> dict[str, str]:
     return values
 
 
+LAST_ERROR = ""
+
+
 def die(message: str, code: int = 1):
+    global LAST_ERROR
+    LAST_ERROR = message
     print(f"{TAG}: {message}", file=sys.stderr)
     raise SystemExit(code)
+
+
+def write_receipt(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
 
 
 def backup_sqlite(src: Path, dst: Path) -> None:
@@ -98,6 +112,34 @@ def main() -> int:
     role = value("FORGE_ROLE", "server")
     if role != "server":
         die("backup runs only on the server host", 2)
+    now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+    if os.environ.get("FORGE_NOW"):
+        stamp = os.environ["FORGE_NOW"]
+        now = dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=dt.timezone.utc)
+    receipt_path = Path(value("FORGE_BACKUP_RECEIPT", "/var/lib/forge-setup/backup-last.json"))
+    repo = value("FORGE_BACKUP_REPO", "ssh://borgforge@x230/mnt/ironwolf02/backups/forgejo-woodpecker")
+    succeeded = {"ok": False}
+
+    def failed_payload() -> dict:
+        return {
+            "schema": "forge.backup.receipt.v1",
+            "status": "failed",
+            "finished_at": now.isoformat(timespec="seconds"),
+            "repo": repo,
+            "error": LAST_ERROR or "backup did not complete",
+        }
+
+    def finalize() -> None:
+        if not succeeded["ok"]:
+            try:
+                write_receipt(receipt_path, failed_payload())
+            except OSError:
+                pass
+
+    atexit.register(finalize)
+    write_receipt(receipt_path, failed_payload())
     mount = value("FORGE_SCRATCH_MOUNT", "/srv/scratch")
     marker = value("FORGE_SCRATCH_MARKER", mount + "/.forge-volume")
     vol_env = os.environ.copy()
@@ -156,12 +198,6 @@ def main() -> int:
             shutil.copytree(source, stage / rel, symlinks=True)
             settings.append({"canonical": canonical, "snapshot": rel})
 
-        now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
-        if os.environ.get("FORGE_NOW"):
-            stamp = os.environ["FORGE_NOW"]
-            now = dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-            if now.tzinfo is None:
-                now = now.replace(tzinfo=dt.timezone.utc)
         manifest = {
             "schema": "forge.backup.snapshot.v1",
             "created_at": now.isoformat(timespec="seconds"),
@@ -188,7 +224,6 @@ def main() -> int:
         borg_env = os.environ.copy()
         borg_env["BORG_PASSCOMMAND"] = "cat " + shlex.quote(str(pass_file))
         borg = value("FORGE_BORG_BIN", "borg")
-        repo = value("FORGE_BACKUP_REPO", "ssh://borgforge@x230/mnt/ironwolf02/backups/forgejo-woodpecker")
         keep_days = value("FORGE_BACKUP_KEEP_DAYS", "14")
         prune_enabled = value("FORGE_BACKUP_PRUNE", "0") == "1"
         if repo.startswith("ssh://"):
@@ -221,8 +256,6 @@ def main() -> int:
             run_borg(["prune", "--list", f"--keep-within={keep_days}d", f"--keep-daily={keep_days}", repo])
             run_borg(["compact", repo])
 
-        receipt_path = Path(value("FORGE_BACKUP_RECEIPT", "/var/lib/forge-setup/backup-last.json"))
-        receipt_path.parent.mkdir(parents=True, exist_ok=True)
         receipt = {
             "schema": "forge.backup.receipt.v1",
             "status": "ok",
@@ -232,10 +265,8 @@ def main() -> int:
             "keep_days": int(keep_days),
             "databases": ["forgejo", "woodpecker"],
         }
-        tmp = receipt_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, receipt_path)
+        write_receipt(receipt_path, receipt)
+        succeeded["ok"] = True
         print(f"{TAG}: backup ok {archive} -> {repo} (keep {keep_days} days)")
         return 0
     finally:

@@ -2,6 +2,7 @@
 """Consistent nightly SQLite + repositories + settings snapshot encrypted with borg to x230."""
 from __future__ import annotations
 
+import atexit
 import datetime as dt
 import json
 import os
@@ -31,9 +32,22 @@ def load_env(path: Path) -> dict[str, str]:
     return values
 
 
+LAST_ERROR = ""
+
+
 def die(message: str, code: int = 1):
+    global LAST_ERROR
+    LAST_ERROR = message
     print(f"{TAG}: {message}", file=sys.stderr)
     raise SystemExit(code)
+
+
+def write_receipt(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
 
 
 def backup_sqlite(src: Path, dst: Path) -> None:
@@ -88,6 +102,34 @@ def main() -> int:
     role = value("FORGE_ROLE", "server")
     if role != "server":
         die("backup runs only on the server host", 2)
+    now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+    if os.environ.get("FORGE_NOW"):
+        stamp = os.environ["FORGE_NOW"]
+        now = dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=dt.timezone.utc)
+    receipt_path = Path(value("FORGE_BACKUP_RECEIPT", "/var/lib/forge-setup/backup-last.json"))
+    repo = value("FORGE_BACKUP_REPO", "ssh://borgforge@x230/mnt/ironwolf02/backups/forgejo-woodpecker")
+    succeeded = {"ok": False}
+
+    def failed_payload() -> dict:
+        return {
+            "schema": "forge.backup.receipt.v1",
+            "status": "failed",
+            "finished_at": now.isoformat(timespec="seconds"),
+            "repo": repo,
+            "error": LAST_ERROR or "backup did not complete",
+        }
+
+    def finalize() -> None:
+        if not succeeded["ok"]:
+            try:
+                write_receipt(receipt_path, failed_payload())
+            except OSError:
+                pass
+
+    atexit.register(finalize)
+    write_receipt(receipt_path, failed_payload())
     mount = value("FORGE_SCRATCH_MOUNT", "/srv/scratch")
     marker = value("FORGE_SCRATCH_MARKER", mount + "/.forge-volume")
     vol_env = os.environ.copy()
@@ -146,12 +188,6 @@ def main() -> int:
             shutil.copytree(source, stage / rel, symlinks=True)
             settings.append({"canonical": canonical, "snapshot": rel})
 
-        now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
-        if os.environ.get("FORGE_NOW"):
-            stamp = os.environ["FORGE_NOW"]
-            now = dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-            if now.tzinfo is None:
-                now = now.replace(tzinfo=dt.timezone.utc)
         manifest = {
             "schema": "forge.backup.snapshot.v1",
             "created_at": now.isoformat(timespec="seconds"),
@@ -178,7 +214,6 @@ def main() -> int:
         borg_env = os.environ.copy()
         borg_env["BORG_PASSCOMMAND"] = "cat " + shlex.quote(str(pass_file))
         borg = value("FORGE_BORG_BIN", "borg")
-        repo = value("FORGE_BACKUP_REPO", "ssh://borgforge@x230/mnt/ironwolf02/backups/forgejo-woodpecker")
         keep_days = value("FORGE_BACKUP_KEEP_DAYS", "14")
         prune_enabled = value("FORGE_BACKUP_PRUNE", "0") == "1"
         if repo.startswith("ssh://"):
@@ -211,8 +246,6 @@ def main() -> int:
             run_borg(["prune", "--list", f"--keep-within={keep_days}d", f"--keep-daily={keep_days}", repo])
             run_borg(["compact", repo])
 
-        receipt_path = Path(value("FORGE_BACKUP_RECEIPT", "/var/lib/forge-setup/backup-last.json"))
-        receipt_path.parent.mkdir(parents=True, exist_ok=True)
         receipt = {
             "schema": "forge.backup.receipt.v1",
             "status": "ok",
@@ -222,10 +255,8 @@ def main() -> int:
             "keep_days": int(keep_days),
             "databases": ["forgejo", "woodpecker"],
         }
-        tmp = receipt_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, receipt_path)
+        write_receipt(receipt_path, receipt)
+        succeeded["ok"] = True
         print(f"{TAG}: backup ok {archive} -> {repo} (keep {keep_days} days)")
         return 0
     finally:
