@@ -1621,6 +1621,58 @@ class SettingsTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(result.stdout.strip(), str(expected), role)
 
+    def test_reapply_plan_compares_wanted_state_item_by_item_before_changes(self):
+        with tmpdir() as td:
+            base = Path(td)
+            root, home = RootSetupTests.make_root(RootSetupTests(), base)
+            args = RootSetupTests.base_args(RootSetupTests(), root, home, "kikin-kushi")
+            first_dry = run(args + ["--dry-run"])
+            self.assertEqual(first_dry.returncode, 0, first_dry.stdout + first_dry.stderr)
+            self.assertIn("PLAN: set port FORGE_FORGEJO_PORT=8010", first_dry.stdout)
+            self.assertIn("PLAN: set memory limit FORGE_MEMORY_AGENT_BYTES=1610612736", first_dry.stdout)
+            self.assertIn("PLAN: install file /etc/forge/forge.env", first_dry.stdout)
+            self.assertIn("PLAN: publish tailnet front 8220->8010", first_dry.stdout)
+            self.assertFalse((root / "var/lib/forge-setup/state.json").exists())
+            applied = run(args + ["--apply"])
+            self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
+            state = json.loads((root / "var/lib/forge-setup/state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["ports"]["forgejo"], 8010)
+            self.assertEqual(state["memory_limits"]["woodpecker"], 536870912)
+            self.assertEqual(state["tailnet_mapping"], [[8220, 8010], [8221, 8011], [8222, 8012]])
+            second_dry = run(args + ["--dry-run"])
+            self.assertEqual(second_dry.returncode, 0, second_dry.stdout + second_dry.stderr)
+            self.assertIn("PLAN: no changes; wanted state matches the recorded last run", second_dry.stdout)
+            env_file = root / "etc/forge/forge.env"
+            self.replace_env_values(env_file, {
+                "FORGE_FORGEJO_PORT": "19110",
+                "FORGE_MEMORY_WOODPECKER_BYTES": "222222222",
+            })
+            before = tree_snapshot(root)
+            planned = run(args + ["--dry-run"])
+            self.assertEqual(planned.returncode, 0, planned.stdout + planned.stderr)
+            self.assertIn("PLAN: change port FORGE_FORGEJO_PORT: 8010 -> 19110", planned.stdout)
+            self.assertIn("PLAN: change memory limit FORGE_MEMORY_WOODPECKER_BYTES: 536870912 -> 222222222", planned.stdout)
+            self.assertIn("PLAN: change tailnet front 8220: target 8010 -> 19110", planned.stdout)
+            self.assertIn("PLAN: update file /etc/forgejo/app.ini", planned.stdout)
+            self.assertEqual(tree_snapshot(root), before, "dry-run plan must change nothing")
+            reapplied = run(args + ["--apply"])
+            self.assertEqual(reapplied.returncode, 0, reapplied.stdout + reapplied.stderr)
+            for expected in (
+                "PLAN: change port FORGE_FORGEJO_PORT: 8010 -> 19110",
+                "PLAN: change memory limit FORGE_MEMORY_WOODPECKER_BYTES: 536870912 -> 222222222",
+                "PLAN: change tailnet front 8220: target 8010 -> 19110",
+                "PLAN: update file /etc/forgejo/app.ini",
+            ):
+                self.assertIn(expected, reapplied.stdout)
+            state2 = json.loads((root / "var/lib/forge-setup/state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state2["ports"]["forgejo"], 19110)
+            self.assertEqual(state2["memory_limits"]["woodpecker"], 222222222)
+            self.assertEqual(state2["tailnet_mapping"], [[8220, 19110], [8221, 8011], [8222, 8012]])
+            self.assertIn("HTTP_PORT = 19110", (root / "etc/forgejo/app.ini").read_text(encoding="utf-8"))
+            settled = run(args + ["--dry-run"])
+            self.assertEqual(settled.returncode, 0, settled.stdout + settled.stderr)
+            self.assertIn("PLAN: no changes; wanted state matches the recorded last run", settled.stdout)
+
     def test_memory_limits_refuse_non_number_and_too_small_before_changes(self):
         cases = (
             ("FORGE_MEMORY_AGENT_BYTES", "not-a-number", ("must be an integer",)),

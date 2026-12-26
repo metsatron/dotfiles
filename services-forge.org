@@ -44,7 +44,7 @@ from urllib.parse import urlparse
 SIBLING = Path(__file__).resolve().parent
 if str(SIBLING) not in sys.path:
     sys.path.insert(0, str(SIBLING))
-from forge_common import PORT_KEYS, load_env, memory_limits, parse_env_text, port_settings
+from forge_common import MEMORY_KEYS, PORT_KEYS, load_env, memory_limits, parse_env_text, port_settings
 
 TAG = "forge-root-setup"
 BACKUP_KEY = "/etc/forge/backup/id_ed25519"
@@ -114,6 +114,9 @@ class Setup:
         self.changed = False
         self.config: dict[str, str] = {}
         self.ports: dict[str, int] = {slot: int(default) for slot, (_key, default) in PORT_KEYS.items()}
+        self.memory: dict[str, int] = {role: int(default) for role, (_key, default) in MEMORY_KEYS.items()}
+        self.plan_lines: list[str] = []
+        self._desired_files: dict[str, tuple[bytes, int]] = {}
         self._rendered_templates: dict[str, bytes] = {}
         self._egress_rules: str | None = None
         self._egress_need_uid = False
@@ -793,6 +796,8 @@ class Setup:
         }
         for slot, (key, _default) in PORT_KEYS.items():
             replacements[f"@{key}@"] = str(self.ports[slot])
+        for role, (key, _default) in MEMORY_KEYS.items():
+            replacements[f"@{key}@"] = str(self.memory[role])
         for key, val in replacements.items():
             text = text.replace(key, val)
         return text.encode("utf-8")
@@ -1157,6 +1162,144 @@ class Setup:
             paths.append("/etc/forge/agent-egress.nft")
         return paths
 
+    def desired_tailnet_mapping(self) -> list[list[int]]:
+        if self.role != "server":
+            return []
+        return [
+            [int(self.ports["forgejo_tailnet"]), int(self.ports["forgejo"])],
+            [int(self.ports["woodpecker_tailnet"]), int(self.ports["woodpecker"])],
+            [int(self.ports["grpc_tailnet"]), int(self.ports["grpc"])],
+        ]
+
+    def desired_static_files(self) -> dict[str, tuple[bytes, int]]:
+        source_dir = Path(__file__).resolve().parent
+        files: dict[str, tuple[bytes, int]] = {}
+        for src in forge_source_files(source_dir):
+            mode = 0o644 if src.name == "forge_common.py" else 0o755
+            files[f"{INSTALL_DIR}/{src.name}"] = (src.read_bytes(), mode)
+        manifest = Path(__file__).resolve().parent.parent / "share/dotcortex/forge/manifest.ssv"
+        if manifest.is_file():
+            files["/usr/local/lib/forge-setup/manifest.ssv"] = (manifest.read_bytes(), 0o644)
+        mapping = {
+            "forge.env": ("/etc/forge/forge.env", 0o644, ("server", "agent")),
+            "volume.env": ("/etc/forge/volume.env", 0o644, ("server",)),
+            "forgejo.app.ini": ("/etc/forgejo/app.ini", 0o640, ("server",)),
+            "woodpecker-server.env": ("/etc/woodpecker/server.env", 0o640, ("server",)),
+            "woodpecker-agent.env": ("/etc/woodpecker/agent.env", 0o640, ("agent",)),
+            "agent-allowlist.txt": ("/etc/forge/agent-allowlist.txt", 0o644, ("agent",)),
+        }
+        for _name, (dest, mode, roles) in mapping.items():
+            if self.role in roles:
+                content = self._rendered_templates.get(dest)
+                if content is not None:
+                    files[dest] = (content, mode)
+        files[CRON_PATH] = (self.cron_content().encode("utf-8"), 0o644)
+        if self.role == "agent" and self._egress_rules is not None:
+            files["/etc/forge/agent-egress.nft"] = (self._egress_rules.encode("utf-8"), 0o644)
+        return files
+
+    def file_change_label(self, abs_path: str, content: bytes, mode: int) -> str | None:
+        import hashlib
+        path = self.path(abs_path)
+        digest = hashlib.sha256(content).hexdigest()
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            return "refuse"
+        if not path.exists():
+            return "install"
+        recorded = self.state.get("files", {})
+        if abs_path not in recorded:
+            if self.kept_path_matches(abs_path):
+                return "adopt"
+            return "refuse"
+        meta = recorded[abs_path]
+        disk = path.read_bytes()
+        disk_digest = hashlib.sha256(disk).hexdigest()
+        installed = meta.get("installed_sha256")
+        if installed is None or disk_digest != installed:
+            sidecar = Path(str(path) + ".new")
+            if sidecar.is_file() and not sidecar.is_symlink():
+                side_data = sidecar.read_bytes()
+                side_digest = hashlib.sha256(side_data).hexdigest()
+                side_meta = self.state.get("sidecars", {}).get(abs_path + ".new")
+                if side_meta is None:
+                    return "refuse"
+                if side_digest != side_meta.get("installed_sha256") and side_data != content:
+                    return "refuse"
+                if side_data == content:
+                    return None
+            return "sidecar"
+        if disk == content and (path.stat().st_mode & 0o7777) == mode:
+            return None
+        return "update"
+
+    def build_plan(self) -> None:
+        lines: list[str] = []
+        previous_ports = self.state.get("ports") if isinstance(self.state.get("ports"), dict) else None
+        for slot, (key, _default) in PORT_KEYS.items():
+            if previous_ports is None:
+                lines.append(f"set port {key}={self.ports[slot]}")
+            else:
+                old = previous_ports.get(slot)
+                if old != self.ports[slot]:
+                    lines.append(f"change port {key}: {old} -> {self.ports[slot]}")
+        previous_memory = self.state.get("memory_limits") if isinstance(self.state.get("memory_limits"), dict) else None
+        for role, (key, _default) in MEMORY_KEYS.items():
+            if previous_memory is None:
+                lines.append(f"set memory limit {key}={self.memory[role]}")
+            else:
+                old = previous_memory.get(role)
+                if old != self.memory[role]:
+                    lines.append(f"change memory limit {key}: {old} -> {self.memory[role]}")
+        if self.role == "server":
+            desired = self.desired_tailnet_mapping()
+            previous_raw = self.state.get("tailnet_mapping")
+            previous = None
+            if isinstance(previous_raw, list):
+                previous = []
+                for item in previous_raw:
+                    if isinstance(item, (list, tuple)) and len(item) == 2:
+                        try:
+                            previous.append([int(item[0]), int(item[1])])
+                        except (TypeError, ValueError):
+                            previous = None
+                            break
+            if previous is not None and not self.state.get("tailnet_published"):
+                previous = None
+            if previous is None:
+                for public, target in desired:
+                    lines.append(f"publish tailnet front {public}->{target}")
+            else:
+                old_by_public = {pair[0]: pair[1] for pair in previous}
+                new_by_public = {pair[0]: pair[1] for pair in desired}
+                for public, target in desired:
+                    if public not in old_by_public:
+                        lines.append(f"publish tailnet front {public}->{target}")
+                    elif old_by_public[public] != target:
+                        lines.append(f"change tailnet front {public}: target {old_by_public[public]} -> {target}")
+                for public, old_target in previous:
+                    if public not in new_by_public:
+                        lines.append(f"withdraw tailnet front {public} (was {old_target})")
+        desired_files = self.desired_static_files()
+        for abs_path in sorted(desired_files):
+            content, mode = desired_files[abs_path]
+            label = self.file_change_label(abs_path, content, mode)
+            if label == "install":
+                lines.append(f"install file {abs_path}")
+            elif label == "update":
+                lines.append(f"update file {abs_path}")
+            elif label == "adopt":
+                lines.append(f"adopt kept file {abs_path}")
+            elif label == "sidecar":
+                lines.append(f"keep changed file {abs_path}; write new version at {abs_path}.new")
+        self._desired_files = desired_files
+        if not lines:
+            lines.append("no changes; wanted state matches the recorded last run")
+        self.plan_lines = lines
+
+    def print_plan(self) -> None:
+        for line in self.plan_lines:
+            print(f"PLAN: {line}")
+
     def preflight_collisions(self) -> None:
         import hashlib
         users = SERVER_USERS if self.role == "server" else AGENT_USERS
@@ -1260,7 +1403,7 @@ class Setup:
         self.config = defaults
         try:
             self.ports = port_settings(self.config)
-            memory_limits(self.config)
+            self.memory = memory_limits(self.config)
         except ValueError as exc:
             die(f"REFUSED: {exc}", 3)
         self.check_ports_free(self.ports)
@@ -1305,11 +1448,13 @@ class Setup:
                     except OSError:
                         pass
         self.preflight_collisions()
+        self.build_plan()
 
     def apply_all(self) -> int:
         if self.real_root and self.apply and os.geteuid() != 0:
             die("--apply must run as root (or use --root for test staging)", 1)
         self.preflight()
+        self.print_plan()
         users = SERVER_USERS if self.role == "server" else AGENT_USERS
         for name in users:
             self.ensure_user(name, SERVICE_USERS[name]["home"])
@@ -1329,6 +1474,12 @@ class Setup:
         self.publish_tailnet()
         self.ensure_cgroup()
         self.print_backup_target_line()
+        self.state["ports"] = {slot: int(self.ports[slot]) for slot in PORT_KEYS}
+        self.state["memory_limits"] = {role: int(self.memory[role]) for role in MEMORY_KEYS}
+        if self.role == "server":
+            mapping = self.desired_tailnet_mapping()
+            self.state["tailnet_mapping"] = mapping
+            self.state["tailnet_ports"] = [public for public, _target in mapping]
         if self.changed:
             self.save_state()
             print(f"{TAG}: applied state for {self.host} role {self.role}")
@@ -1822,12 +1973,12 @@ FORGE_FORGEJO_DATA=/srv/scratch/forge/forgejo
 FORGE_FORGEJO_DB=/srv/scratch/forge/forgejo/data/forgejo.db
 FORGE_WOODPECKER_DATA=/srv/scratch/forge/woodpecker
 FORGE_WOODPECKER_DB=/srv/scratch/forge/woodpecker/woodpecker.db
-FORGE_FORGEJO_PORT=8010
-FORGE_WOODPECKER_PORT=8011
-FORGE_GRPC_PORT=8012
-FORGE_FORGEJO_TAILNET_PORT=8220
-FORGE_WOODPECKER_TAILNET_PORT=8221
-FORGE_GRPC_TAILNET_PORT=8222
+FORGE_FORGEJO_PORT=@FORGE_FORGEJO_PORT@
+FORGE_WOODPECKER_PORT=@FORGE_WOODPECKER_PORT@
+FORGE_GRPC_PORT=@FORGE_GRPC_PORT@
+FORGE_FORGEJO_TAILNET_PORT=@FORGE_FORGEJO_TAILNET_PORT@
+FORGE_WOODPECKER_TAILNET_PORT=@FORGE_WOODPECKER_TAILNET_PORT@
+FORGE_GRPC_TAILNET_PORT=@FORGE_GRPC_TAILNET_PORT@
 FORGE_OPERATOR=@OPERATOR@
 FORGE_ALERT_SPOOL=@OPERATOR_HOME@/.local/state/helmcortex-notifications/spool
 FORGE_ALERT_AUDIENCE=@OPERATOR@
@@ -1837,9 +1988,9 @@ FORGE_BACKUP_KNOWN_HOSTS=/etc/forge/backup/known_hosts
 FORGE_BACKUP_KEEP_DAYS=14
 FORGE_BACKUP_STALE_DAYS=3
 FORGE_BACKUP_RECEIPT=/var/lib/forge-setup/backup-last.json
-FORGE_MEMORY_FORGEJO_BYTES=1073741824
-FORGE_MEMORY_WOODPECKER_BYTES=536870912
-FORGE_MEMORY_AGENT_BYTES=1610612736
+FORGE_MEMORY_FORGEJO_BYTES=@FORGE_MEMORY_FORGEJO_BYTES@
+FORGE_MEMORY_WOODPECKER_BYTES=@FORGE_MEMORY_WOODPECKER_BYTES@
+FORGE_MEMORY_AGENT_BYTES=@FORGE_MEMORY_AGENT_BYTES@
 FORGE_AGENT_DISK_BYTES=1073741824
 FORGE_AGENT_JOB_TIMEOUT=30m
 FORGE_JOB_ROOT_BYTES=67108864
