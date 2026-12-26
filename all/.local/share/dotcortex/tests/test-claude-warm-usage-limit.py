@@ -155,10 +155,11 @@ class OfflinePassHold(unittest.TestCase):
         self.assertTrue(seat.trigger()[0])
 
     def test_capacity_and_quota_never_shortcut_a_warm_main_session(self):
-        # R-0299 and R-0419: 82% of the reported window starts the pass at the
-        # safe end of the turn, not after 55 quiet minutes, and a usage limit
-        # never holds it back. The old expectation here demanded the full
-        # cache window for the size rule; that is the bug being repaired.
+        # R-0299, R-0419 and R-0449: 90% of the reported window (above the 85%
+        # trigger) starts the pass at the safe end of the turn, not after 55
+        # quiet minutes, and a usage limit never holds it back. The old
+        # expectation here demanded the full cache window for the size rule;
+        # that is the bug being repaired.
         seat = Seat()
         seat.idle_anchor = warm.now() - 10
         seat.current_tokens = 900000
