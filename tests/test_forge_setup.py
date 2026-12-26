@@ -1258,6 +1258,44 @@ class RootSetupTests(unittest.TestCase):
                         self.assertIn("WOODPECKER_SERVER=forge.test:8222", (iter_root / "etc/woodpecker/agent.env").read_text(encoding="utf-8"))
                     shutil.rmtree(iter_root)
 
+    def test_unknown_or_older_state_record_is_refused_and_nothing_migrated(self):
+        cases = [
+            {"version": 1, "role": "server", "host": "kikin-kushi", "created_users": ["forgejo"], "files": {}, "tailnet_ports": [8220]},
+            {"version": 0, "role": "server", "host": "kikin-kushi", "files": {}},
+            {"version": 3, "role": "server", "host": "kikin-kushi", "files": {}},
+            {"version": "2", "role": "server", "host": "kikin-kushi", "files": {}},
+            {"role": "server", "host": "kikin-kushi", "files": {}},
+        ]
+        with tmpdir() as td:
+            base = Path(td)
+            for index, record in enumerate(cases):
+                root, home = self.make_root(base / f"root-{index}")
+                args = self.base_args(root, home, "kikin-kushi")
+                state_path = root / "var/lib/forge-setup/state.json"
+                state_path.parent.mkdir(parents=True, exist_ok=True)
+                original = json.dumps(record, indent=2, sort_keys=True) + "\n"
+                state_path.write_text(original, encoding="utf-8")
+                before = tree_snapshot(root)
+                for extra in (["--dry-run"], ["--apply"], ["--undo", "--apply"]):
+                    refused = run(args + extra)
+                    self.assertEqual(refused.returncode, 3, f"{record}: {extra}: {refused.stdout}{refused.stderr}")
+                    self.assertIn("REFUSED", refused.stderr)
+                    self.assertIn("version", refused.stderr)
+                    self.assertIn("brings nothing over", refused.stderr)
+                    self.assertEqual(tree_snapshot(root), before, f"{record}: {extra} changed files")
+                    self.assertEqual(state_path.read_text(encoding="utf-8"), original)
+            # A kept-path record with an unknown schema is refused the same way.
+            root, home = self.make_root(base / "kept")
+            args = self.base_args(root, home, "kikin-kushi")
+            kept = root / "var/lib/forge-setup-kept.json"
+            kept.write_text(json.dumps({"schema": "forge.kept-paths.v0", "entries": {}}) + "\n", encoding="utf-8")
+            before = tree_snapshot(root)
+            refused = run(args + ["--apply"])
+            self.assertEqual(refused.returncode, 3, refused.stdout + refused.stderr)
+            self.assertIn("unknown schema", refused.stderr)
+            self.assertIn("brings nothing over", refused.stderr)
+            self.assertEqual(tree_snapshot(root), before)
+
     def test_sidecar_exact_content_is_adopted_as_own_after_lost_record_or_kill(self):
         with tmpdir() as td:
             base = Path(td)
