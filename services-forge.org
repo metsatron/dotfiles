@@ -16,7 +16,7 @@ All values that belong to the machine or the operator live in =YOUR_*= placehold
 
 * Root setup, users and undo
 
-One small script is everything root has to do. It is dry-run by default and prints every planned step; =--apply= creates the three locked system users without login, their private directories under =/srv/scratch/forge= and =/etc=, the installed helper scripts under =/usr/local/lib/forge-setup/bin=, the managed =/etc/cron.d/helmcortex-forge= entry, the memory cgroup limits and the tailnet front. Existing users, groups, directories and files of the same name that the setup did not create are refused before any change; a managed file that somebody changed after installation is left untouched and the new version is written beside it with a =.new= suffix. It does nothing twice because each action checks the existing state first, and =--undo= reverses only what it created. First-start secrets and data are kept by undo instead of deleted silently: undo names each kept path, and a later apply accepts those same kept paths as its own. The cron entries are installed held behind start gates so nothing starts from cron until the operator has run =forge-ctl start= once by hand. The setup never changes the operator's home, its mode or its owner; if the home's mode would let other users in, the setup stops before any change and prints the one command the operator can run himself. Service users are created with their own primary group and no supplementary groups, so they cannot traverse into the operator's home, keys, mail or vaults.
+One small script is everything root has to do. It is dry-run by default and prints every planned step; =--apply= creates the three locked system users without login, their private directories under =/srv/scratch/forge= and =/etc=, the installed helper scripts under =/usr/local/lib/forge-setup/bin=, the managed =/etc/cron.d/helmcortex-forge= entry, the memory cgroup limits and the tailnet front. Existing users, groups, directories and files of the same name that the setup did not create are refused before any change, including an empty pre-existing data or workspace directory; a managed file that somebody changed after installation is left untouched and the new version is written beside it with a =.new= suffix. It does nothing twice because each action checks the existing state first, and =--undo= reverses only what it created. First-start secrets and data are kept by undo instead of deleted silently: undo names each kept path and writes it with its path, inode and owner into =/var/lib/forge-setup-kept.json= outside the kept folders, and a later apply takes back only a path that matches that record; =--purge-data= deletes only what the setup state records as made by it. The cron entries are installed held behind start gates so nothing starts from cron until the operator has run =forge-ctl start= once by hand. The setup never changes the operator's home, its mode or its owner; if the home's mode would let other users in, the setup stops before any change and prints the one command the operator can run himself. Service users are created with their own primary group and no supplementary groups, so they cannot traverse into the operator's home, keys, mail or vaults.
 
 #+BEGIN_SRC python :tangle all/.local/bin/forge-root-setup :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
 """Idempotent, dry-run-first root setup and undo for the Forgejo/Woodpecker services."""
@@ -32,6 +32,7 @@ import pwd
 import grp
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -46,6 +47,7 @@ BACKUP_TARGET_PATH = "/mnt/ironwolf02/backups/forgejo-woodpecker"
 LEGACY_SCRATCH_MARK = "forge-scratch-v1"
 STATE_PATH = "/var/lib/forge-setup/state.json"
 STATE_DIR = "/var/lib/forge-setup"
+KEPT_RECORD_PATH = "/var/lib/forge-setup-kept.json"
 INSTALL_DIR = "/usr/local/lib/forge-setup/bin"
 CRON_PATH = "/etc/cron.d/helmcortex-forge"
 SECRET_FILES = {
@@ -92,6 +94,8 @@ class Setup:
         self.operator_home = self.resolve_operator_home()
         self.state_file = self.path(STATE_PATH)
         self.state = self.load_state()
+        self.kept_file = self.path(KEPT_RECORD_PATH)
+        self.kept_record = self.load_kept_record()
         self.changed = False
         self._rendered_templates: dict[str, bytes] = {}
         self._egress_rules: str | None = None
@@ -171,6 +175,91 @@ class Setup:
         if not isinstance(value, dict):
             raise ValueError("state is not a JSON object")
         return value
+
+    def load_kept_record(self) -> dict:
+        import json
+        if self.kept_file.is_symlink() or (self.kept_file.exists() and not self.kept_file.is_file()):
+            die(f"REFUSED: kept path record {KEPT_RECORD_PATH} is not a regular file", 3)
+        if not self.kept_file.exists():
+            return {"schema": "forge.kept-paths.v1", "entries": {}}
+        try:
+            value = json.loads(self.kept_file.read_text(encoding="utf-8"))
+            if not isinstance(value, dict) or not isinstance(value.get("entries"), dict):
+                raise ValueError("wrong shape")
+            return value
+        except (OSError, ValueError) as exc:
+            die(f"REFUSED: kept path record {KEPT_RECORD_PATH} is unreadable ({exc})", 3)
+
+    def kept_path_matches(self, abs_path: str) -> bool:
+        entry = self.kept_record.get("entries", {}).get(abs_path)
+        if not isinstance(entry, dict):
+            return False
+        path = self.path(abs_path)
+        if path.is_symlink():
+            return False
+        try:
+            st = path.lstat()
+        except OSError:
+            return False
+        if stat.S_ISDIR(st.st_mode):
+            kind = "dir"
+        elif stat.S_ISREG(st.st_mode):
+            kind = "file"
+        else:
+            kind = "other"
+        return (
+            entry.get("role") == self.role
+            and entry.get("inode") == st.st_ino
+            and entry.get("uid") == st.st_uid
+            and entry.get("gid") == st.st_gid
+            and entry.get("dev") == st.st_dev
+            and entry.get("kind") == kind
+        )
+
+    def kept_entry(self, abs_path: str) -> dict | None:
+        path = self.path(abs_path)
+        if path.is_symlink():
+            return None
+        try:
+            st = path.lstat()
+        except OSError:
+            return None
+        if stat.S_ISDIR(st.st_mode):
+            kind = "dir"
+        elif stat.S_ISREG(st.st_mode):
+            kind = "file"
+        else:
+            kind = "other"
+        return {
+            "path": abs_path,
+            "role": self.role,
+            "inode": st.st_ino,
+            "uid": st.st_uid,
+            "gid": st.st_gid,
+            "dev": st.st_dev,
+            "kind": kind,
+        }
+
+    def write_kept_record(self, entries: dict) -> None:
+        import json
+        if not self.apply:
+            return
+        if not entries:
+            try:
+                if self.kept_file.is_file() and not self.kept_file.is_symlink():
+                    self.kept_file.unlink()
+            except OSError:
+                pass
+            return
+        self.kept_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.kept_file.with_suffix(".tmp")
+        data = json.dumps({"schema": "forge.kept-paths.v1", "entries": entries}, indent=2, sort_keys=True) + "\n"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, self.kept_file)
 
     def log(self, action: str, detail: str) -> None:
         prefix = "ACTION" if self.apply else "DRY-RUN"
@@ -321,11 +410,8 @@ class Setup:
         )
 
     def accepted_existing_dir(self, abs_path: str) -> bool:
-        return (
-            self.is_data_path(abs_path)
-            or self.has_kept_data_under(abs_path)
-            or self.has_kept_secret_under(abs_path)
-        )
+        path = self.path(abs_path)
+        return path.is_dir() and not path.is_symlink() and self.kept_path_matches(abs_path)
 
     def ensure_dir(self, abs_path: str, mode: int, owner: str | None = None, group: str | None = None) -> None:
         path = self.path(abs_path)
@@ -336,7 +422,7 @@ class Setup:
                 die(f"REFUSED: {abs_path} exists and is not a directory", 3)
             if abs_path not in self.state["created_dirs"]:
                 if not self.accepted_existing_dir(abs_path):
-                    die(f"REFUSED: directory {abs_path} already exists and was not created by this setup", 3)
+                    die(f"REFUSED: directory {abs_path} already exists and was not created by this setup and does not match the kept-path record (path, inode and owner)", 3)
                 self.state["created_dirs"].append(abs_path)
                 if self.apply:
                     self.save_state()
@@ -985,7 +1071,17 @@ class Setup:
                 if not path.is_dir():
                     die(f"REFUSED: {abs_path} exists and is not a directory", 3)
                 if abs_path not in self.state["created_dirs"] and not self.accepted_existing_dir(abs_path):
-                    die(f"REFUSED: directory {abs_path} already exists and was not created by this setup", 3)
+                    die(f"REFUSED: directory {abs_path} already exists and was not created by this setup and does not match the kept-path record (path, inode and owner)", 3)
+        for secret in self.kept_secret_paths():
+            path = self.path(secret)
+            if path.is_symlink():
+                die(f"REFUSED: kept secret path {secret} is a symlink", 3)
+            if path.exists():
+                if not path.is_file():
+                    die(f"REFUSED: kept secret path {secret} exists and is not a regular file", 3)
+                parent_abs = str(Path(secret).parent)
+                if parent_abs not in self.state["created_dirs"] and not self.kept_path_matches(secret):
+                    die(f"REFUSED: secret file {secret} already exists and does not match the kept-path record (path, inode and owner)", 3)
         for abs_path in self.managed_file_paths():
             path = self.path(abs_path)
             if path.is_symlink():
@@ -1227,35 +1323,50 @@ class Setup:
                 self.log("remove file", abs_path)
                 if self.apply:
                     path.unlink()
+        existing_record = self.kept_record.get("entries", {})
+        new_record = {key: val for key, val in existing_record.items() if isinstance(val, dict) and val.get("role") != self.role}
+        def record_kept(abs_path: str) -> None:
+            entry = self.kept_entry(abs_path)
+            if entry is not None:
+                new_record[abs_path] = entry
         kept_secret_abs = [s for s in self.kept_secret_paths() if self.kept_secret_exists(s)]
         for secret in kept_secret_abs:
             print(f"KEEP-SECRET: {secret} (kept; remove it yourself when you no longer need it)")
+            record_kept(secret)
         for abs_path in reversed(self.state.get("created_dirs", [])):
             if abs_path == STATE_DIR:
                 continue
             path = self.path(abs_path)
             if not path.exists():
                 continue
+            if path.is_symlink():
+                print(f"KEEP-LINK: {abs_path} (changed to a symlink; left in place)")
+                record_kept(abs_path)
+                continue
             if self.is_data_path(abs_path):
                 if self.purge_data:
                     self.log("remove data directory tree", abs_path)
                     if self.apply:
-                        if path.is_dir() and not path.is_symlink():
+                        if path.is_dir():
                             shutil.rmtree(path)
                         else:
                             path.unlink()
                     continue
                 print(f"KEEP-DATA: {abs_path} (use --purge-data to remove)")
+                record_kept(abs_path)
                 continue
             if any(secret == abs_path or secret.startswith(abs_path.rstrip("/") + "/") for secret in kept_secret_abs):
                 print(f"KEEP-DIR: {abs_path} holds a kept secret")
+                record_kept(abs_path)
                 continue
             if self.has_kept_data_under(abs_path):
                 print(f"KEEP-DIR: {abs_path} holds kept data")
+                record_kept(abs_path)
                 continue
             if path.is_dir():
                 if any(path.iterdir()):
                     print(f"KEEP-NONEMPTY: {abs_path}")
+                    record_kept(abs_path)
                     continue
                 self.log("remove directory", abs_path)
                 if self.apply:
@@ -1280,6 +1391,7 @@ class Setup:
             if forge.exists() and not any(forge.iterdir()):
                 forge.rmdir()
         if self.apply:
+            self.write_kept_record(new_record)
             for state_candidate in (self.state_file, self.state_file.with_suffix(".tmp")):
                 try:
                     state_candidate.unlink()

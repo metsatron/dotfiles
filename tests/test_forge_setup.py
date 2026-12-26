@@ -349,6 +349,128 @@ class RootSetupTests(unittest.TestCase):
             self.assertIn("REFUSED: group woodpecker-agent", res2.stderr)
             self.assertEqual(tree_snapshot(root2), before2)
 
+    def test_first_apply_refuses_preexisting_empty_and_data_directories_before_any_change(self):
+        with tmpdir() as td:
+            base = Path(td)
+            cases = (
+                ("server-empty", "kikin-kushi", "srv/scratch/forge", None),
+                ("server-data", "kikin-kushi", "srv/scratch/forge", "PRE_EXISTING_USER_DATA.txt"),
+                ("agent-empty", "t480s", "var/lib/forge-agent/workspace", None),
+                ("agent-data", "t480s", "var/lib/forge-agent/workspace", "PRE_EXISTING_WS.txt"),
+            )
+            for name, host, rel, filename in cases:
+                root, home = self.make_root(base / name)
+                existing = root / rel
+                existing.mkdir(parents=True)
+                if filename:
+                    (existing / filename).write_text("was here before setup\n", encoding="utf-8")
+                before = tree_snapshot(root)
+                result = run(self.base_args(root, home, host) + ["--apply"])
+                self.assertEqual(result.returncode, 3, f"{name}: {result.stdout}{result.stderr}")
+                self.assertIn("REFUSED: directory", result.stderr)
+                self.assertIn("kept-path record", result.stderr)
+                self.assertNotIn("adopt kept directory", result.stdout)
+                self.assertEqual(tree_snapshot(root), before, f"{name} changed pre-existing tree")
+                if filename:
+                    self.assertEqual((existing / filename).read_text(encoding="utf-8"), "was here before setup\n")
+            # A pre-existing secret-bearing directory is refused as well, not adopted.
+            root, home = self.make_root(base / "secret-dir")
+            secret = root / "etc/forgejo/secrets/forgejo.env"
+            secret.parent.mkdir(parents=True)
+            secret.write_text("SECRET=pre-existing\n", encoding="utf-8")
+            before = tree_snapshot(root)
+            refused = run(self.base_args(root, home, "kikin-kushi") + ["--apply"])
+            self.assertEqual(refused.returncode, 3, refused.stdout + refused.stderr)
+            self.assertEqual(tree_snapshot(root), before)
+            self.assertEqual(secret.read_text(encoding="utf-8"), "SECRET=pre-existing\n")
+
+    def test_pre_existing_data_survives_every_order_of_apply_stop_undo_and_purge(self):
+        with tmpdir() as td:
+            base = Path(td)
+            root, home = self.make_root(base)
+            data_dir = root / "srv/scratch/forge"
+            data_dir.mkdir(parents=True)
+            marker = data_dir / "PRE_EXISTING_KEEP.txt"
+            marker.write_text("keep before setup\n", encoding="utf-8")
+            args = self.base_args(root, home, "kikin-kushi")
+            before = tree_snapshot(root)
+            # Stop before any mutation: simulate a crash at the first ensure_user call.
+            old_env = os.environ.get("FORGE_MOUNTINFO_FILE")
+            os.environ["FORGE_MOUNTINFO_FILE"] = str(root / "proc/self/mountinfo")
+            mod = self.load_root_setup_module()
+            orig_ensure_user = mod.Setup.ensure_user
+            def stop_now(self, *a, **kw):
+                raise RuntimeError("stop")
+            mod.Setup.ensure_user = stop_now
+            try:
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit):
+                        mod.Setup(root, "server", "kikin-kushi", True, "operator", True,
+                                  "https://forge.test", "https://ci.test", "forge.test",
+                                  None, "admin-test", "203.0.113.5").apply_all()
+            finally:
+                mod.Setup.ensure_user = orig_ensure_user
+                if old_env is None:
+                    os.environ.pop("FORGE_MOUNTINFO_FILE", None)
+                else:
+                    os.environ["FORGE_MOUNTINFO_FILE"] = old_env
+            self.assertEqual(tree_snapshot(root), before)
+            for extra in (["--apply"], ["--undo", "--apply"], ["--undo", "--purge-data", "--apply"],
+                          ["--apply"], ["--undo", "--purge-data", "--apply"]):
+                result = run(args + extra)
+                if "--undo" in extra and "--apply" in extra and "no state" in result.stdout:
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+                self.assertTrue(marker.is_file(), f"pre-existing data disappeared after {extra}")
+                self.assertEqual(marker.read_text(encoding="utf-8"), "keep before setup\n")
+                self.assertEqual(tree_snapshot(root), before, f"tree changed after {extra}")
+
+    def test_undo_records_kept_paths_with_inode_and_owner_and_only_matching_paths_are_taken_back(self):
+        with tmpdir() as td:
+            base = Path(td)
+            root, home = self.make_root(base)
+            args = self.base_args(root, home, "kikin-kushi")
+            self.assertEqual(run(args + ["--apply"]).returncode, 0)
+            secret = root / "etc/forgejo/secrets/forgejo.env"
+            secret.write_text("SECRET=keep\n", encoding="utf-8")
+            os.chmod(secret, 0o600)
+            (root / "srv/scratch/forge/forgejo/USER_DATA.txt").write_text("data\n", encoding="utf-8")
+            undone = run(args + ["--undo", "--apply"])
+            self.assertEqual(undone.returncode, 0, undone.stdout + undone.stderr)
+            record_path = root / "var/lib/forge-setup-kept.json"
+            self.assertTrue(record_path.is_file())
+            record = json.loads(record_path.read_text(encoding="utf-8"))
+            self.assertEqual(record["schema"], "forge.kept-paths.v1")
+            for abs_path in ("/srv/scratch/forge", "/etc/forgejo/secrets", "/etc/forgejo/secrets/forgejo.env"):
+                self.assertIn(abs_path, record["entries"])
+                entry = record["entries"][abs_path]
+                st = (root / abs_path.lstrip("/")).lstat()
+                self.assertEqual(entry["path"], abs_path)
+                self.assertEqual(entry["inode"], st.st_ino)
+                self.assertEqual(entry["uid"], st.st_uid)
+                self.assertEqual(entry["gid"], st.st_gid)
+            # A different inode at the same path does not fit the record and stops apply before changes.
+            data_dir = root / "srv/scratch/forge"
+            saved = {name: (data_dir / name).read_bytes() for name in ("forgejo/USER_DATA.txt",)}
+            shutil.rmtree(data_dir)
+            data_dir.mkdir(mode=0o750)
+            (data_dir / "forgejo").mkdir()
+            (data_dir / "forgejo/USER_DATA.txt").write_bytes(saved["forgejo/USER_DATA.txt"])
+            before = tree_snapshot(root)
+            refused = run(args + ["--apply"])
+            self.assertEqual(refused.returncode, 3, refused.stdout + refused.stderr)
+            self.assertIn("kept-path record", refused.stderr)
+            self.assertEqual(tree_snapshot(root), before)
+            # A record whose owner differs from the directory also refuses.
+            original = record_path.read_text(encoding="utf-8")
+            record["entries"]["/srv/scratch/forge"]["inode"] = data_dir.lstat().st_ino
+            record["entries"]["/srv/scratch/forge"]["uid"] = data_dir.lstat().st_uid + 1
+            record_path.write_text(json.dumps(record), encoding="utf-8")
+            refused2 = run(args + ["--apply"])
+            self.assertEqual(refused2.returncode, 3, refused2.stdout + refused2.stderr)
+            record_path.write_text(original, encoding="utf-8")
+
     def load_root_setup_module(self):
         loader = importlib.machinery.SourceFileLoader("forge_root_setup_test_mod", str(script("forge-root-setup")))
         spec = importlib.util.spec_from_loader("forge_root_setup_test_mod", loader)
