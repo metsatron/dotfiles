@@ -1263,11 +1263,13 @@ class AgentSandboxTests(unittest.TestCase):
             self.assertNotIn(secret, output, "the job found the agent secret in env, /proc, or files")
             self.assertNotIn("WOODPECKER_AGENT_SECRET=" + secret, output)
 
-            # A simulated agent keeps its secret; its child job (through /bin/sh) still cannot read it.
+            # A simulated agent keeps its secret; its child job (through /bin/sh) still cannot read it,
+            # and the child shell step must actually run and report its own exit status and output.
             agent_code = (
                 "import os, subprocess; "
                 "print('AGENT_HAS_SECRET=' + str(os.environ.get('WOODPECKER_AGENT_SECRET') == " + repr(secret) + ")); "
-                "r = subprocess.run(['/bin/sh', '-c', 'env; cat /proc/[0-9]*/environ; ls -l /proc'], capture_output=True); "
+                "r = subprocess.run(['/bin/sh', '-c', 'echo JOB_SHELL_RAN; env; cat /proc/[0-9]*/environ; ls -l /proc'], capture_output=True); "
+                "print('JOB_RC=' + str(r.returncode)); "
                 "print(r.stdout.decode('utf-8', 'replace')); print(r.stderr.decode('utf-8', 'replace'))"
             )
             agent = run(
@@ -1277,7 +1279,34 @@ class AgentSandboxTests(unittest.TestCase):
             agent_out = agent.stdout + agent.stderr
             self.assertEqual(agent.returncode, 0, agent_out)
             self.assertIn("AGENT_HAS_SECRET=True", agent.stdout)
+            self.assertIn("JOB_RC=0", agent.stdout, agent_out)
+            self.assertIn("JOB_SHELL_RAN", agent.stdout, agent_out)
+            self.assertNotIn("No such file or directory", agent_out)
             self.assertNotIn(secret, agent_out, "a job spawned by the agent read the agent secret")
+
+    def test_agent_shell_step_returns_output_and_exit_code(self):
+        with tmpdir() as td:
+            base = Path(td)
+            env = {
+                "FORGE_AGENT_WORKSPACE": "/var/lib/forge-agent/workspace",
+                "FORGE_AGENT_JOB_TIMEOUT": "30m",
+                "FORGE_BATTERY_ROOT": str(base / "no-battery"),
+                "WOODPECKER_AGENT_SECRET": "TOPSECRET_AGENT_KEY_9f3c2b",
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            }
+            ok = run(
+                [str(script("forge-agent-sandbox")), "--agent", "--", "/bin/sh", "-c", "echo HELLO_FROM_JOB; pwd"],
+                env=env, timeout=40,
+            )
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+            self.assertIn("HELLO_FROM_JOB", ok.stdout)
+            self.assertIn("/var/lib/forge-agent/workspace", ok.stdout)
+            failed = run(
+                [str(script("forge-agent-sandbox")), "--agent", "--", "/bin/sh", "-c", "echo STEP_FAILS; exit 7"],
+                env=env, timeout=40,
+            )
+            self.assertEqual(failed.returncode, 7, failed.stdout + failed.stderr)
+            self.assertIn("STEP_FAILS", failed.stdout)
 
     def test_sandbox_refuses_to_start_on_battery(self):
         with tmpdir() as td:
