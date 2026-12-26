@@ -311,6 +311,19 @@ def schedule_size_compaction(owner):
             and not mailcortex_latch_vetoes_compaction(owner)
             and not getattr(owner, "offline_compact_retry_count", 0)):
         return False
+    blocker = getattr(owner, "_size_trigger_blocked", None)
+    if callable(blocker):
+        try:
+            if blocker():
+                return False
+        except Exception:
+            return False
+    last_input = getattr(owner, "last_local_input", None)
+    last_stop = getattr(owner, "last_normal_stop", None)
+    if (isinstance(last_input, (int, float)) and not isinstance(last_input, bool)
+            and (last_stop is None or last_input > last_stop)
+            and time.time() - float(last_input) < 60.0):
+        return False
     # "idle is idle" (2026-12-11): the screen reader never gates arming.  A
     # draft, a Tip line, a banner or an unrecognised screen is not a refusal;
     # the supervisor captures a readable draft and types it back unsubmitted

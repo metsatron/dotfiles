@@ -5711,14 +5711,12 @@ class Supervisor:
             self.usage_limit_turn_pending = False
         if not manual:
             # A warm cache postpones ordinary maintenance, not a measured
-            # context-capacity limit. The caller still requires a genuine Stop
-            # and checks running tools/turns before reaching this decision.
+            # context-capacity limit. R-0419: a usage or quota limit never
+            # holds back, delays or re-times the offline pass.
             idle_age = self._offline_idle_age()
             if idle_age is None:
                 return False, "cache-unmeasured"
             if idle_age < CACHE_WINDOW_COMPACT_SECONDS:
-                if usage_limited and getattr(self, "usage_limit_turn_pending", False):
-                    return False, "usage-limit-turn-wait"
                 settings = _compaction_settings_module()
                 if settings is None or not settings.size_due(self):
                     return False, "cache-warm"
@@ -5731,7 +5729,7 @@ class Supervisor:
             status=status,
             idle_age=self._offline_idle_age(),
             cache_idle_seconds=CACHE_WINDOW_COMPACT_SECONDS,
-            usage_limited=usage_limited,
+            usage_limited=False,
             current_tokens=self.current_tokens,
             context_window_tokens=getattr(self, "current_context_window_tokens", None),
             manual=manual,
@@ -8101,6 +8099,28 @@ class Supervisor:
             elif self.transcript_path and name == self.transcript_path.name:
                 self._record_transcript_activity()
 
+    def _size_trigger_blocked(self) -> bool:
+        """Safety checks kept in front of the 80% arming: never during an open
+        turn, an unanswered tool call, or while keys are still being typed."""
+        if compaction_busy(self) is not None:
+            return True
+        if getattr(self, "turn_open", False):
+            return True
+        last_input = getattr(self, "last_local_input", None)
+        stop = getattr(self, "last_normal_stop", None)
+        if (isinstance(last_input, (int, float)) and not isinstance(last_input, bool)
+                and (stop is None or last_input > stop)
+                and now() - float(last_input) < 60.0):
+            return True
+        return False
+
+    def _arm_by_size(self) -> None:
+        """R-0299/R-0419: the 80% capacity trigger is checked at every safe
+        end of turn, never gated behind the 55-minute idle deadline."""
+        size_settings = _compaction_settings_module()
+        if size_settings is not None:
+            size_settings.schedule_size_compaction(self)
+
     def run(self) -> int:
         """Run the PTY proxy until Claude exits, then restore and clean up."""
         settings = _compaction_settings_module()
@@ -8203,9 +8223,7 @@ class Supervisor:
                     self.rearm("compaction-timeout")
                     self._write_state()
                 self._rearm_main_idle_wait()
-                size_settings = _compaction_settings_module()
-                if size_settings is not None and self._idle_compaction_pending():
-                    size_settings.schedule_size_compaction(self)
+                self._arm_by_size()
                 if self.timer_deadline is not None and now() >= self.timer_deadline:
                     generation = self.timer_generation
                     kind = self.timer_kind

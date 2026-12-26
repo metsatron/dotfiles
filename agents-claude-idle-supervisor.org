@@ -6006,14 +6006,12 @@ class Supervisor:
             self.usage_limit_turn_pending = False
         if not manual:
             # A warm cache postpones ordinary maintenance, not a measured
-            # context-capacity limit. The caller still requires a genuine Stop
-            # and checks running tools/turns before reaching this decision.
+            # context-capacity limit. R-0419: a usage or quota limit never
+            # holds back, delays or re-times the offline pass.
             idle_age = self._offline_idle_age()
             if idle_age is None:
                 return False, "cache-unmeasured"
             if idle_age < CACHE_WINDOW_COMPACT_SECONDS:
-                if usage_limited and getattr(self, "usage_limit_turn_pending", False):
-                    return False, "usage-limit-turn-wait"
                 settings = _compaction_settings_module()
                 if settings is None or not settings.size_due(self):
                     return False, "cache-warm"
@@ -6026,7 +6024,7 @@ class Supervisor:
             status=status,
             idle_age=self._offline_idle_age(),
             cache_idle_seconds=CACHE_WINDOW_COMPACT_SECONDS,
-            usage_limited=usage_limited,
+            usage_limited=False,
             current_tokens=self.current_tokens,
             context_window_tokens=getattr(self, "current_context_window_tokens", None),
             manual=manual,
@@ -8399,6 +8397,28 @@ class Supervisor:
             elif self.transcript_path and name == self.transcript_path.name:
                 self._record_transcript_activity()
 
+    def _size_trigger_blocked(self) -> bool:
+        """Safety checks kept in front of the 80% arming: never during an open
+        turn, an unanswered tool call, or while keys are still being typed."""
+        if compaction_busy(self) is not None:
+            return True
+        if getattr(self, "turn_open", False):
+            return True
+        last_input = getattr(self, "last_local_input", None)
+        stop = getattr(self, "last_normal_stop", None)
+        if (isinstance(last_input, (int, float)) and not isinstance(last_input, bool)
+                and (stop is None or last_input > stop)
+                and now() - float(last_input) < 60.0):
+            return True
+        return False
+
+    def _arm_by_size(self) -> None:
+        """R-0299/R-0419: the 80% capacity trigger is checked at every safe
+        end of turn, never gated behind the 55-minute idle deadline."""
+        size_settings = _compaction_settings_module()
+        if size_settings is not None:
+            size_settings.schedule_size_compaction(self)
+
     def run(self) -> int:
         """Run the PTY proxy until Claude exits, then restore and clean up."""
         settings = _compaction_settings_module()
@@ -8501,9 +8521,7 @@ class Supervisor:
                     self.rearm("compaction-timeout")
                     self._write_state()
                 self._rearm_main_idle_wait()
-                size_settings = _compaction_settings_module()
-                if size_settings is not None and self._idle_compaction_pending():
-                    size_settings.schedule_size_compaction(self)
+                self._arm_by_size()
                 if self.timer_deadline is not None and now() >= self.timer_deadline:
                     generation = self.timer_generation
                     kind = self.timer_kind
@@ -20555,6 +20573,33 @@ class CapacityTriggerTests(AlarmLeakGuard):
         owner=self.owner();owner.offline_size_attempt_epoch=("other-session",owner.completed_turn_epoch+1)
         self.assertTrue(self.mod.schedule_size_compaction(owner))
 
+    def test_pressure_safety_keeps_open_turn_unanswered_tool_and_typing_out(self):
+        owner = self.owner()
+        owner.turn_open = True
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        owner = self.owner()
+        owner.last_local_input = time.time() - 5.0
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "t.jsonl"
+            path.write_text(json.dumps({
+                "type": "assistant",
+                "message": {"id": "m", "content": [
+                    {"type": "tool_use", "id": "t", "name": "Bash", "input": {}}]},
+            }) + "\n", encoding="utf-8")
+            owner = self.owner()
+            owner.transcript_path = path
+            owner._size_trigger_blocked = (
+                self.warm.Supervisor._size_trigger_blocked.__get__(owner))
+            self.assertFalse(self.mod.schedule_size_compaction(owner))
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps({
+                    "type": "user",
+                    "message": {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "t", "content": "ok"}]},
+                }) + "\n")
+            self.assertTrue(self.mod.schedule_size_compaction(owner))
+
     def test_failed_unsubmitted_wake_releases_arming_only_after_a_later_turn(self):
         delivery = {"request_id": "req", "status": "unknown", "epoch": 1,
                     "stage": "render", "reason": "draft-not-observed",
@@ -23852,6 +23897,19 @@ def schedule_size_compaction(owner):
             and not mailcortex_latch_vetoes_compaction(owner)
             and not getattr(owner, "offline_compact_retry_count", 0)):
         return False
+    blocker = getattr(owner, "_size_trigger_blocked", None)
+    if callable(blocker):
+        try:
+            if blocker():
+                return False
+        except Exception:
+            return False
+    last_input = getattr(owner, "last_local_input", None)
+    last_stop = getattr(owner, "last_normal_stop", None)
+    if (isinstance(last_input, (int, float)) and not isinstance(last_input, bool)
+            and (last_stop is None or last_input > last_stop)
+            and time.time() - float(last_input) < 60.0):
+        return False
     # "idle is idle" (2026-12-11): the screen reader never gates arming.  A
     # draft, a Tip line, a banner or an unrecognised screen is not a refusal;
     # the supervisor captures a readable draft and types it back unsubmitted
@@ -25054,15 +25112,15 @@ class OfflinePassHold(unittest.TestCase):
         due, reason = Seat().trigger()
         self.assertTrue(due, reason)
 
-    def test_a_live_turn_limit_holds_only_while_the_main_cache_is_warm(self):
+    def test_a_live_turn_limit_never_holds_the_offline_pass(self):
         seat = Seat()
         seat.idle_anchor = warm.now() - 50
         seat.hold(LIMIT_RECORD["message"]["content"][0]["text"], turn=True)
         self.assertTrue(seat.usage_limit_turn_pending)
-        self.assertEqual(seat.logged[-1][1]["source"], "turn")
         due, reason = seat.trigger()
+        # R-0419: warm cache wait is cache-warm, never usage-limit-turn-wait.
         self.assertFalse(due)
-        self.assertEqual(reason, "usage-limit-turn-wait")
+        self.assertEqual(reason, "cache-warm")
 
     def test_after_the_reset_the_pass_is_due_again_and_the_mark_clears(self):
         seat = Seat()
@@ -25113,12 +25171,17 @@ class OfflinePassHold(unittest.TestCase):
         self.assertTrue(seat.trigger()[0])
 
     def test_capacity_and_quota_never_shortcut_a_warm_main_session(self):
+        # R-0299 and R-0419: 82% of the reported window starts the pass at the
+        # safe end of the turn, not after 55 quiet minutes, and a usage limit
+        # never holds it back. The old expectation here demanded the full
+        # cache window for the size rule; that is the bug being repaired.
         seat = Seat()
         seat.idle_anchor = warm.now() - 10
         seat.current_tokens = 900000
         seat.current_context_window_tokens = 1000000
         seat.usage_limit_until = warm.now() + 3600
-        self.assertEqual(seat.trigger(), (False, "cache-warm"))
+        seat.usage_limit_turn_pending = True
+        self.assertEqual(seat.trigger(), (True, "size-trigger"))
 
     def test_a_compact_limit_keeps_its_old_meaning(self):
         seat = Seat()
@@ -25158,26 +25221,21 @@ class QuotaResetIntegration(unittest.TestCase):
         seat.offline_retry_timer = False
         seat.offline_stall_due_at = 999.0
         seat.session_id = "synthetic-quota-reset"
+        # R-0419: the usage hold no longer re-times the offline trigger; the
+        # ordinary main-idle deadline (950 + 3300) is retained.
         with patch.object(warm, "now", return_value=1000.0), \
                 patch.object(warm, "_compaction_settings_module", return_value=None):
             self.assertFalse(seat.attempt(7))
         self.assertEqual((seat.timer_deadline, seat.timer_kind, seat.timer_generation),
-                         (2001.0, "compact", 8))
+                         (4250.0, "compact", 8))
         self.assertTrue(seat.usage_limit_turn_pending)
         generation = seat.timer_generation
         seat.timer_deadline = None
         seat.timer_kind = None
-        with patch.object(warm, "now", return_value=2001.0), \
-                patch.object(warm, "_compaction_settings_module", return_value=None):
-            self.assertFalse(seat.attempt(generation))
-        self.assertFalse(seat.usage_limit_turn_pending)
-        self.assertEqual(seat.last_state_transition, "offline-compact:not-due:cache-warm")
-        self.assertEqual(seat.timer_deadline, 4250.0)
-        generation = seat.timer_generation
-        seat.timer_deadline = seat.timer_kind = None
         with patch.object(warm, "now", return_value=4250.0), \
                 patch.object(warm, "_compaction_settings_module", return_value=None):
             self.assertFalse(seat.attempt(generation))
+        self.assertFalse(seat.usage_limit_turn_pending)
         self.assertEqual(seat.last_state_transition, "offline-compact:not-needed")
 
 

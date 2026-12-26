@@ -3218,6 +3218,33 @@ class CapacityTriggerTests(AlarmLeakGuard):
         owner=self.owner();owner.offline_size_attempt_epoch=("other-session",owner.completed_turn_epoch+1)
         self.assertTrue(self.mod.schedule_size_compaction(owner))
 
+    def test_pressure_safety_keeps_open_turn_unanswered_tool_and_typing_out(self):
+        owner = self.owner()
+        owner.turn_open = True
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        owner = self.owner()
+        owner.last_local_input = time.time() - 5.0
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "t.jsonl"
+            path.write_text(json.dumps({
+                "type": "assistant",
+                "message": {"id": "m", "content": [
+                    {"type": "tool_use", "id": "t", "name": "Bash", "input": {}}]},
+            }) + "\n", encoding="utf-8")
+            owner = self.owner()
+            owner.transcript_path = path
+            owner._size_trigger_blocked = (
+                self.warm.Supervisor._size_trigger_blocked.__get__(owner))
+            self.assertFalse(self.mod.schedule_size_compaction(owner))
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps({
+                    "type": "user",
+                    "message": {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "t", "content": "ok"}]},
+                }) + "\n")
+            self.assertTrue(self.mod.schedule_size_compaction(owner))
+
     def test_failed_unsubmitted_wake_releases_arming_only_after_a_later_turn(self):
         delivery = {"request_id": "req", "status": "unknown", "epoch": 1,
                     "stage": "render", "reason": "draft-not-observed",
