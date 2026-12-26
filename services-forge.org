@@ -3775,6 +3775,7 @@ if __name__ == "__main__":
 from __future__ import annotations
 
 import argparse
+import fcntl
 import os
 from pathlib import Path
 import shlex
@@ -3788,22 +3789,46 @@ TAG = "forge-ctl"
 SIBLING = Path(__file__).resolve().parent
 if str(SIBLING) not in sys.path:
     sys.path.insert(0, str(SIBLING))
-from forge_common import load_env, remove_process_record, verified_pid
+from forge_common import load_env, port_settings, remove_process_record, verified_pid
 
 
-def pid_alive(pid: int) -> bool:
+def port_answers(port: int, timeout: float = 0.25) -> bool:
     try:
-        os.kill(pid, 0)
-        return True
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        try:
+            return sock.connect_ex(("127.0.0.1", port)) == 0
+        finally:
+            sock.close()
     except OSError:
         return False
 
 
-def read_pid(path: Path) -> int | None:
+def lock_held(path: Path) -> bool:
+    if not path.exists():
+        return False
     try:
-        return int(path.read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
-        return None
+        handle = open(path, "r+")
+    except OSError:
+        try:
+            handle = open(path, "r")
+        except OSError:
+            return True
+    try:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError:
+            return True
+        finally:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        return False
+    finally:
+        handle.close()
 
 
 def main(argv: list[str]) -> int:
@@ -3811,6 +3836,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("action", choices=("start", "stop", "restart", "status"))
     parser.add_argument("--role", default="auto", choices=("auto", "forgejo", "woodpecker", "agent", "all"))
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--force", "--force-stop", dest="force", action="store_true", help="stop even when a build or backup is running")
     args = parser.parse_args(argv[1:])
     config = load_env(Path(os.environ.get("FORGE_ENV_FILE", "/etc/forge/forge.env")))
     state_dir = Path(os.environ.get("FORGE_STATE_DIR", config.get("FORGE_STATE_DIR", "/run/forge")))
@@ -3840,16 +3866,50 @@ def main(argv: list[str]) -> int:
 
     gate_dir = Path(os.environ.get("FORGE_START_GATE_DIR", config.get("FORGE_START_GATE_DIR", "/var/lib/forge-setup")))
 
-    def start_one(item: str) -> None:
+    try:
+        ports = port_settings(config)
+    except ValueError as exc:
+        ports = None
+        if args.action in ("start", "restart") and not args.dry_run:
+            print(f"{TAG}: REFUSED: {exc}", file=sys.stderr)
+            return 3
+
+    def role_ports(item: str) -> list[int]:
+        if ports is None:
+            return []
+        return {
+            "forgejo": [ports["forgejo"]],
+            "woodpecker": [ports["woodpecker"], ports["grpc"]],
+            "agent": [],
+        }[item]
+
+    if args.action in ("stop", "restart"):
+        build_lock = Path(os.environ.get("FORGE_BUILD_LOCK", config.get("FORGE_BUILD_LOCK", str(state_dir / "agent.job.lock"))))
+        backup_lock = Path(os.environ.get("FORGE_BACKUP_LOCK", config.get("FORGE_BACKUP_LOCK", str(state_dir / "backup.lock"))))
+        busy = []
+        if "agent" in roles and lock_held(build_lock):
+            busy.append("a build is running on the agent")
+        if any(item in ("forgejo", "woodpecker") for item in roles) and lock_held(backup_lock):
+            busy.append("a backup is running on the server")
+        if busy:
+            if not args.force:
+                for message in busy:
+                    print(f"{TAG}: REFUSED: {message}; pass --force to stop anyway", file=sys.stderr)
+                return 1
+            for message in busy:
+                print(f"{TAG}: warning: {message}; stopping anyway because --force was given", file=sys.stderr)
+
+    def start_one(item: str) -> bool:
         stop_flag = state_dir / f"{item}.stop"
         hold_flag = gate_dir / f"hold-{item}"
         sup_pid_file = state_dir / f"{item}.supervisor.pid"
+        pid_file = state_dir / f"{item}.pid"
         cmd = [str(supervise_bin), "--role", item]
         if args.dry_run:
             print(f"{TAG}: would remove {stop_flag}")
             print(f"{TAG}: would remove {hold_flag}")
             print(f"{TAG}: would start {' '.join(shlex.quote(part) for part in cmd)}")
-            return
+            return True
         state_dir.mkdir(parents=True, exist_ok=True)
         for flag in (stop_flag, hold_flag):
             try:
@@ -3857,23 +3917,47 @@ def main(argv: list[str]) -> int:
             except OSError:
                 pass
         existing_sup = verified_pid(sup_pid_file, role=item, kind="supervisor")
-        if existing_sup:
-            print(f"{TAG}: {item} supervisor already running pid {existing_sup}")
-            return
-        log_dir = Path(os.environ.get("FORGE_LOG_DIR", "/var/log/forge"))
-        log_dir.mkdir(parents=True, exist_ok=True)
-        log = open(log_dir / f"{item}.log", "a", encoding="utf-8")
-        proc = subprocess.Popen(cmd, start_new_session=True, stdout=log, stderr=subprocess.STDOUT)
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline:
-            sup_pid = verified_pid(sup_pid_file, role=item, kind="supervisor")
-            child_pid = verified_pid(state_dir / f"{item}.pid", role=item, kind="service")
-            if sup_pid or child_pid:
+        proc = None
+        if not existing_sup:
+            log_dir = Path(os.environ.get("FORGE_LOG_DIR", config.get("FORGE_LOG_DIR", "/var/log/forge")))
+            log_dir.mkdir(parents=True, exist_ok=True)
+            log_path = log_dir / f"{item}.log"
+            with open(log_path, "a", encoding="utf-8") as log:
+                proc = subprocess.Popen(cmd, start_new_session=True, stdout=log, stderr=subprocess.STDOUT)
+        else:
+            log_path = Path(os.environ.get("FORGE_LOG_DIR", config.get("FORGE_LOG_DIR", "/var/log/forge"))) / f"{item}.log"
+        try:
+            timeout = float(os.environ.get("FORGE_START_WAIT_SECONDS", config.get("FORGE_START_WAIT_SECONDS", "5")))
+        except ValueError:
+            timeout = 5.0
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            child = verified_pid(pid_file, role=item, kind="service")
+            wanted_ports = role_ports(item)
+            missing = [port for port in wanted_ports if child is not None and not port_answers(port)]
+            if child is not None and not missing:
+                if existing_sup:
+                    print(f"{TAG}: {item} already running pid {child}")
+                else:
+                    print(f"{TAG}: started {item} (supervisor pid {proc.pid})")
+                return True
+            if proc is not None and proc.poll() is not None:
+                detail = f"supervisor exited with exit {proc.returncode}"
                 break
-            time.sleep(0.05)
-        print(f"{TAG}: started {item} (supervisor pid {proc.pid})")
+            if time.monotonic() >= deadline:
+                if child is None:
+                    detail = "service process is not alive"
+                else:
+                    detail = "service is not answering on 127.0.0.1:" + ",".join(str(port) for port in missing)
+                break
+            time.sleep(0.1)
+        print(
+            f"{TAG}: error: {item} did not stay running: {detail}; see log {log_path}",
+            file=sys.stderr,
+        )
+        return False
 
-    def stop_one(item: str) -> None:
+    def stop_one(item: str) -> bool:
         stop_flag = state_dir / f"{item}.stop"
         hold_flag = gate_dir / f"hold-{item}"
         sup_pid_file = state_dir / f"{item}.supervisor.pid"
@@ -3882,7 +3966,7 @@ def main(argv: list[str]) -> int:
             print(f"{TAG}: would create {stop_flag}")
             print(f"{TAG}: would create {hold_flag}")
             print(f"{TAG}: would terminate supervisor and child for {item}")
-            return
+            return True
         state_dir.mkdir(parents=True, exist_ok=True)
         stop_flag.write_text("stopped by forge-ctl\n", encoding="utf-8")
         try:
@@ -3922,16 +4006,23 @@ def main(argv: list[str]) -> int:
         remove_process_record(sup_pid_file)
         remove_process_record(pid_file)
         print(f"{TAG}: stopped {item}")
+        return True
 
+    rc = 0
     for item in roles:
         if args.action == "start":
-            start_one(item)
+            if not start_one(item):
+                rc = 1
         elif args.action == "stop":
-            stop_one(item)
+            if not stop_one(item):
+                rc = 1
         else:
-            stop_one(item)
-            start_one(item)
-    return 0
+            if stop_one(item):
+                if not start_one(item):
+                    rc = 1
+            else:
+                rc = 1
+    return rc
 
 
 if __name__ == "__main__":
@@ -4231,6 +4322,7 @@ if __name__ == "__main__":
 """Run one build job in its own PID/user/network namespace with a secret-free environment."""
 from __future__ import annotations
 
+import fcntl
 import os
 from pathlib import Path
 import re
@@ -4491,8 +4583,30 @@ def main(argv: list[str]) -> int:
     if slirp_bin is None:
         return 3
     workspace = os.environ.get("FORGE_AGENT_WORKSPACE", "/var/lib/forge-agent/workspace")
+    build_lock = None
+    lock_value = os.environ.get("FORGE_BUILD_LOCK", "")
+    if lock_value:
+        try:
+            lock_path = Path(lock_value)
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            handle = open(lock_path, "a+")
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                handle.close()
+            else:
+                build_lock = handle
+        except OSError:
+            build_lock = None
     env = safe_env(workspace)
-    return run_slirp(slirp_bin, command, workspace, env, input_data)
+    try:
+        return run_slirp(slirp_bin, command, workspace, env, input_data)
+    finally:
+        if build_lock is not None:
+            try:
+                build_lock.close()
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":
@@ -4572,6 +4686,7 @@ def main(argv: list[str]) -> int:
     def value(key: str, default: str) -> str:
         return os.environ.get(key, config.get(key, default))
     workspace = value("FORGE_AGENT_WORKSPACE", "/var/lib/forge-agent/workspace")
+    host_state_dir = Path(value("FORGE_STATE_DIR", "/run/forge"))
     disk_limit = value("FORGE_AGENT_DISK_BYTES", "1073741824")
     root_bytes = value("FORGE_JOB_ROOT_BYTES", "67108864")
     timeout = value("FORGE_AGENT_JOB_TIMEOUT", "30m")
@@ -4610,6 +4725,9 @@ def main(argv: list[str]) -> int:
         if Path(item).exists():
             cmd.extend(["--ro-bind", item, item])
     cmd.extend(["--dir", "/run", "--dir", "/run/forge-job", "--dir", "/run/forge-job/sys"])
+    build_lock_visible = agent_mode and host_state_dir.is_dir()
+    if build_lock_visible:
+        cmd.extend(["--dir", "/run/forge", "--bind", str(host_state_dir), "/run/forge"])
     for sys_name in ("usr", "lib", "lib64", "bin", "sbin"):
         if Path("/" + sys_name).exists():
             cmd.extend(["--ro-bind", "/" + sys_name, "/run/forge-job/sys/" + sys_name])
@@ -4653,6 +4771,8 @@ def main(argv: list[str]) -> int:
         "--setenv", "FORGE_JOB_REAL_BASH", "/run/forge-job/real-bash",
         "--setenv", "FORGE_JOB_SYSROOT", "/run/forge-job/sys",
     ])
+    if build_lock_visible:
+        cmd.extend(["--setenv", "FORGE_BUILD_LOCK", "/run/forge/agent.job.lock"])
     if agent_mode:
         inner_command = command
     else:

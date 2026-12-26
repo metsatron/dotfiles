@@ -3011,6 +3011,126 @@ class SupervisionTests(unittest.TestCase):
             self.assertFalse((base / "agent-run" / "agent.pid").exists())
             self.assertEqual(json.loads((base / "agent-run" / "agent.state.json").read_text(encoding="utf-8"))["battery"], "discharging")
 
+    def test_ctl_start_requires_alive_service_answering_port_and_reports_log(self):
+        with tmpdir() as td:
+            base = Path(td)
+            root, home = RootSetupTests.make_root(RootSetupTests(), base / "root")
+            args = RootSetupTests.base_args(RootSetupTests(), root, home, "kikin-kushi")
+            fake_sup = make_fake_supervisor(base / "root")
+            ctl_env = fixture_ctl_env(root, fake_sup)
+            ctl_env["FORGE_START_WAIT_SECONDS"] = "0.6"
+            ctl = str(script("forge-ctl"))
+            self.assertEqual(run(args + ["--apply"], env=ctl_env).returncode, 0)
+            log_path = root / "var/log/forge/forgejo.log"
+            # Port never answers (supervisor dies before binding).
+            failing_env = dict(ctl_env, FAKE_FAIL_PORT="8010")
+            failed = run([ctl, "start", "--role", "forgejo"], env=failing_env)
+            self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
+            self.assertIn("did not stay running", failed.stderr)
+            self.assertIn(str(log_path), failed.stderr)
+            self.assertIn("log", failed.stderr)
+            # Process is alive and recorded but the port stays silent: still an error with the log path.
+            silent = base / "silent-supervise"
+            silent.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, sys, time\n"
+                "from pathlib import Path\n"
+                "role = sys.argv[sys.argv.index('--role') + 1]\n"
+                "root = Path(os.environ['FORGE_ENV_FILE']).resolve().parents[2]\n"
+                "state = Path(os.environ['FORGE_STATE_DIR']); state.mkdir(parents=True, exist_ok=True)\n"
+                "sys.path.insert(0, str(root / 'usr/local/lib/forge-setup/bin'))\n"
+                "from forge_common import write_process_record\n"
+                "write_process_record(state / (role + '.pid'), os.getpid(), role, 'service', expected_uid=os.geteuid())\n"
+                "write_process_record(state / (role + '.supervisor.pid'), os.getpid(), role, 'supervisor', expected_uid=os.geteuid())\n"
+                "time.sleep(60)\n"
+            )
+            silent.chmod(0o755)
+            silent_env = fixture_ctl_env(root, silent)
+            silent_env["FORGE_START_WAIT_SECONDS"] = "0.4"
+            try:
+                silent_result = run([ctl, "start", "--role", "forgejo"], env=silent_env)
+                self.assertNotEqual(silent_result.returncode, 0, silent_result.stdout + silent_result.stderr)
+                self.assertIn("is not answering on 127.0.0.1:8010", silent_result.stderr)
+                self.assertIn(str(log_path), silent_result.stderr)
+            finally:
+                run([ctl, "stop", "--role", "forgejo", "--force"], env=silent_env)
+            # A normal supervisor that binds and answers succeeds.
+            started = run([ctl, "start", "--role", "forgejo"], env=ctl_env)
+            self.assertEqual(started.returncode, 0, started.stdout + started.stderr)
+            self.assertIn("started forgejo", started.stdout)
+            self.assertTrue(tcp_port_answers(8010))
+            run([ctl, "stop", "--role", "forgejo"], env=ctl_env)
+
+    def test_ctl_stop_warns_running_build_or_backup_and_needs_force(self):
+        import fcntl
+        with tmpdir() as td:
+            base = Path(td)
+            ctl = str(script("forge-ctl"))
+            # Server: a running backup refuses stop until --force.
+            root, home = RootSetupTests.make_root(RootSetupTests(), base / "server")
+            args = RootSetupTests.base_args(RootSetupTests(), root, home, "kikin-kushi")
+            fake_sup = make_fake_supervisor(base / "server")
+            ctl_env = fixture_ctl_env(root, fake_sup)
+            self.assertEqual(run(args + ["--apply"], env=ctl_env).returncode, 0)
+            self.assertEqual(run([ctl, "start", "--role", "forgejo"], env=ctl_env).returncode, 0)
+            backup_lock = root / "run/forge/backup.lock"
+            backup_lock.parent.mkdir(parents=True, exist_ok=True)
+            handle = open(backup_lock, "a+")
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                refused = run([ctl, "stop", "--role", "forgejo"], env=ctl_env)
+                self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+                self.assertIn("backup is running on the server", refused.stderr)
+                self.assertIn("--force", refused.stderr)
+                self.assertTrue(tcp_port_answers(8010), "refused stop must leave the service running")
+                forced = run([ctl, "stop", "--role", "forgejo", "--force"], env=ctl_env)
+                self.assertEqual(forced.returncode, 0, forced.stdout + forced.stderr)
+                self.assertIn("warning: a backup is running", forced.stderr)
+                self.assertFalse(tcp_port_answers(8010))
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                handle.close()
+            # Agent: a running build refuses stop until --force.
+            root2, home2 = RootSetupTests.make_root(RootSetupTests(), base / "agent")
+            agent_args = RootSetupTests.base_args(RootSetupTests(), root2, home2, "t480s")
+            fake_agent = make_fake_supervisor(base / "agent")
+            agent_env = fixture_ctl_env(root2, fake_agent)
+            self.assertEqual(run(agent_args + ["--apply"], env=agent_env).returncode, 0)
+            self.assertEqual(run([ctl, "start", "--role", "agent"], env=agent_env).returncode, 0)
+            build_lock = root2 / "run/forge/agent.job.lock"
+            build_lock.parent.mkdir(parents=True, exist_ok=True)
+            handle2 = open(build_lock, "a+")
+            fcntl.flock(handle2.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                refused2 = run([ctl, "stop", "--role", "agent"], env=agent_env)
+                self.assertEqual(refused2.returncode, 1, refused2.stdout + refused2.stderr)
+                self.assertIn("build is running on the agent", refused2.stderr)
+                self.assertIn("--force", refused2.stderr)
+                self.assertTrue((root2 / "run/forge/agent.pid").is_file())
+                forced2 = run([ctl, "stop", "--role", "agent", "--force"], env=agent_env)
+                self.assertEqual(forced2.returncode, 0, forced2.stdout + forced2.stderr)
+                self.assertFalse((root2 / "run/forge/agent.pid").exists())
+            finally:
+                fcntl.flock(handle2.fileno(), fcntl.LOCK_UN)
+                handle2.close()
+
+    def test_backup_refuses_when_another_backup_holds_the_lock(self):
+        import fcntl
+        with tmpdir() as td:
+            base = Path(td)
+            env = BackupRestoreTests.make_backup_fixture(BackupRestoreTests(), base)
+            lock = Path(env["FORGE_STATE_DIR"]) / "backup.lock"
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            handle = open(lock, "a+")
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                result = run([str(script("forge-backup"))], env=env)
+                self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+                self.assertIn("another backup is already running", result.stderr)
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                handle.close()
+
     def test_cron_supervision_memory_limits_and_ctl_dry_run(self):
         with tmpdir() as td:
             base = Path(td)
@@ -3781,6 +3901,7 @@ class BackupRestoreTests(unittest.TestCase):
             "FAKE_BORG_MARKER": str(base / "repo.init"),
             "FAKE_BORG_ARCHIVE": str(base / "archive-copy"),
             "FORGE_NOW": "2026-12-26T03:00:00Z",
+            "FORGE_STATE_DIR": str(base / "run"),
         }
         return env
 
