@@ -4833,6 +4833,19 @@ class DocsTests(unittest.TestCase):
         self.assertNotIn("no-login user", backup_prose)
         self.assertIn("/bin/sh", backup_prose)
 
+    def test_operator_page_says_in_one_sentence_what_a_job_can_and_cannot_reach(self):
+        doc = (ROOT / "docs/forge-setup.md").read_text(encoding="utf-8")
+        org = (ROOT / "services-forge.org").read_text(encoding="utf-8")
+        sentence = (
+            "A job can reach only its workspace, its bounded `/tmp`, the read-only system binaries "
+            "and certificates, and the named hosts through its own network namespace; it cannot "
+            "reach the operator's home, mail, vaults, `/run/forge`, the agent's environment or "
+            "secret, the host network or another job."
+        )
+        self.assertIn(sentence, doc)
+        self.assertIn(sentence.replace("`", "="), org)
+        self.assertEqual(sentence.count("."), 1)
+
     def test_operator_page_is_honest_about_service_secrets_and_missing_per_job_memory_limit(self):
         doc = (ROOT / "docs/forge-setup.md").read_text(encoding="utf-8")
         org = (ROOT / "services-forge.org").read_text(encoding="utf-8")
