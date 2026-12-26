@@ -1707,6 +1707,24 @@ class DocsTests(unittest.TestCase):
         self.assertNotIn("root ssh", doc.lower())
         self.assertNotIn("through the local tailnet URL", doc)
 
+    def test_backup_account_shell_runs_forced_command_and_ssh_dir_modes_are_given(self):
+        doc = (ROOT / "docs/forge-setup.md").read_text(encoding="utf-8")
+        match = re.search(r"useradd[^`]*--shell\s+(\S+)\s+borgforge", doc)
+        self.assertIsNotNone(match, "page must give the borgforge useradd command")
+        shell = match.group(1)
+        self.assertEqual(shell, "/bin/sh")
+        # The documented shell must be able to execute sshd's `shell -c <forced command>`.
+        smoke = subprocess.run([shell, "-c", "printf '%s\\n' FORCED_OUTPUT"], text=True, capture_output=True)
+        self.assertEqual(smoke.returncode, 0, smoke.stderr)
+        self.assertEqual(smoke.stdout.strip(), "FORCED_OUTPUT")
+        self.assertIn("~borgforge/.ssh", doc)
+        self.assertIn("0700 ~borgforge/.ssh", doc)
+        self.assertIn("authorized_keys", doc)
+        self.assertIn("mode `0600`", doc)
+        backup_prose = (ROOT / "services-forge-backup.org").read_text(encoding="utf-8")
+        self.assertNotIn("no-login user", backup_prose)
+        self.assertIn("/bin/sh", backup_prose)
+
 
 class PublicPrivacyTests(unittest.TestCase):
     def test_forge_files_have_no_third_party_personal_note(self):
