@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+#!/usr/bin/env python3
+"""Publish one helmcortex.notification.v1 event to the fleet alert spool."""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+import tempfile
+import uuid
+
+TAG = "forge-alert"
+SCHEMA = "helmcortex.notification.v1"
+SOURCE = "forge_services"
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Publish a Forgejo/Woodpecker alert into the notification spool.")
+    parser.add_argument("--kind", required=True)
+    parser.add_argument("--severity", choices=("info", "warning", "critical"), default="critical")
+    parser.add_argument("--title", required=True)
+    parser.add_argument("--body", required=True)
+    parser.add_argument("--dedupe-key", default=None)
+    parser.add_argument("--spool", default=os.environ.get("FORGE_ALERT_SPOOL"))
+    parser.add_argument("--audience", default=os.environ.get("FORGE_ALERT_AUDIENCE", "YOUR_OPERATOR"))
+    parser.add_argument("--payload-json", default="{}")
+    args = parser.parse_args(argv[1:])
+    if not args.spool:
+        print(f"{TAG}: FORGE_ALERT_SPOOL is not configured", file=sys.stderr)
+        return 2
+    try:
+        payload = json.loads(args.payload_json)
+        if not isinstance(payload, dict):
+            raise ValueError("payload must be an object")
+    except ValueError as exc:
+        print(f"{TAG}: invalid payload-json: {exc}", file=sys.stderr)
+        return 2
+    now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+    spool = Path(args.spool)
+    existed = spool.exists()
+    spool.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not existed and os.geteuid() == 0:
+        uid = os.environ.get("FORGE_ALERT_UID")
+        gid = os.environ.get("FORGE_ALERT_GID")
+        if uid and gid:
+            os.chown(spool, int(uid), int(gid))
+    event = {
+        "schema": SCHEMA,
+        "source": SOURCE,
+        "kind": args.kind,
+        "severity": args.severity,
+        "dedupe_key": args.dedupe_key or f"forge:{args.kind}",
+        "title": args.title,
+        "body": args.body,
+        "link": None,
+        "audience": [args.audience],
+        "occurred_at": now.isoformat(timespec="seconds"),
+        "expires_at": None,
+        "payload": payload,
+    }
+    token = uuid.uuid4().hex
+    tmp = spool / f".tmp-{token}.json"
+    final = spool / f"{SOURCE}-{now.strftime('%Y%m%dT%H%M%SZ')}-{token}.json"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, 0o600)
+        if os.geteuid() == 0:
+            st = spool.stat()
+            try:
+                os.chown(tmp, st.st_uid, st.st_gid)
+            except OSError:
+                pass
+        os.replace(tmp, final)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    print(f"{TAG}: published {args.kind} to {spool}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

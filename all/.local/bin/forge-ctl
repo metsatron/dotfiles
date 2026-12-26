@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+#!/usr/bin/env python3
+"""Root control for cron-supervised Forgejo/Woodpecker services: start, stop, restart, status."""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import os
+from pathlib import Path
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+TAG = "forge-ctl"
+SIBLING = Path(__file__).resolve().parent
+if str(SIBLING) not in sys.path:
+    sys.path.insert(0, str(SIBLING))
+from forge_common import load_env, port_settings, process_identity, read_process_record, remove_process_record, verified_pid
+
+
+def open_verified_handles(entries: list[tuple[Path, str, str]]) -> list[tuple[int, int, dict]]:
+    """Open each pidfd before checking the recorded identity against the live process."""
+    handles: list[tuple[int, int, dict]] = []
+    seen: set[int] = set()
+    for pid_file, role, kind in entries:
+        found = read_process_record(pid_file)
+        if found is None:
+            continue
+        pid, record = found
+        if record.get("role") != role or record.get("kind") != kind:
+            continue
+        if pid in seen:
+            continue
+        try:
+            pidfd = os.pidfd_open(pid)
+        except OSError:
+            continue
+        live = process_identity(pid)
+        if (
+            live is None
+            or str(live["start_time"]) != str(record.get("start_time"))
+            or live["uid"] != record.get("uid")
+            or live["cmdline"] != record.get("cmdline")
+        ):
+            try:
+                os.close(pidfd)
+            except OSError:
+                pass
+            continue
+        seen.add(pid)
+        handles.append((pid, pidfd, record))
+    return handles
+
+
+def send_verified_signal(handle: tuple[int, int, dict], sig: int) -> None:
+    _pid, pidfd, _record = handle
+    try:
+        signal.pidfd_send_signal(pidfd, sig)
+    except OSError:
+        pass
+
+
+def handle_alive(handle: tuple[int, int, dict]) -> bool:
+    pid, _pidfd, record = handle
+    live = process_identity(pid)
+    if live is None:
+        return False
+    return (
+        str(live["start_time"]) == str(record.get("start_time"))
+        and live["uid"] == record.get("uid")
+        and live["cmdline"] == record.get("cmdline")
+    )
+
+
+def close_handles(handles: list[tuple[int, int, dict]]) -> None:
+    for _pid, pidfd, _record in handles:
+        try:
+            os.close(pidfd)
+        except OSError:
+            pass
+
+
+def port_answers(port: int, timeout: float = 0.25) -> bool:
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        try:
+            return sock.connect_ex(("127.0.0.1", port)) == 0
+        finally:
+            sock.close()
+    except OSError:
+        return False
+
+
+def lock_held(path: Path) -> bool:
+    if not path.exists():
+        return False
+    try:
+        handle = open(path, "r+")
+    except OSError:
+        try:
+            handle = open(path, "r")
+        except OSError:
+            return True
+    try:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError:
+            return True
+        finally:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        return False
+    finally:
+        handle.close()
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Start, stop, restart or report Forgejo/Woodpecker services.")
+    parser.add_argument("action", choices=("start", "stop", "restart", "status"))
+    parser.add_argument("--role", default="auto", choices=("auto", "forgejo", "woodpecker", "agent", "all"))
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--force", "--force-stop", dest="force", action="store_true", help="stop even when a build or backup is running")
+    args = parser.parse_args(argv[1:])
+    config = load_env(Path(os.environ.get("FORGE_ENV_FILE", "/etc/forge/forge.env")))
+    state_dir = Path(os.environ.get("FORGE_STATE_DIR", config.get("FORGE_STATE_DIR", "/run/forge")))
+    supervise_bin = Path(os.environ.get("FORGE_SUPERVISE_BIN", str(SIBLING / "forge-supervise")))
+    if args.action == "status":
+        status_bin = SIBLING / "forge-status"
+        if args.dry_run:
+            print(f"{TAG}: would run {status_bin}")
+            return 0
+        result = subprocess.run([sys.executable, str(status_bin)])
+        return result.returncode
+    fixture_root = os.environ.get("FORGE_SETUP_ROOT")
+    if os.geteuid() != 0 and not args.dry_run and not fixture_root:
+        print(f"{TAG}: {args.action} must run as root (use --dry-run to inspect)", file=sys.stderr)
+        return 1
+    role = args.role
+    if role == "auto":
+        setting = os.environ.get("FORGE_ROLE") or config.get("FORGE_ROLE")
+        if not setting:
+            host = os.uname().nodename.split(".")[0]
+            setting = "server" if host in ("kikin-kushi", "t1700") else "agent"
+        roles = ["forgejo", "woodpecker"] if setting == "server" else ["agent"]
+    elif role == "all":
+        roles = ["forgejo", "woodpecker", "agent"]
+    else:
+        roles = [role]
+
+    gate_dir = Path(os.environ.get("FORGE_START_GATE_DIR", config.get("FORGE_START_GATE_DIR", "/var/lib/forge-setup")))
+
+    try:
+        ports = port_settings(config)
+    except ValueError as exc:
+        ports = None
+        if args.action in ("start", "restart") and not args.dry_run:
+            print(f"{TAG}: REFUSED: {exc}", file=sys.stderr)
+            return 3
+
+    def role_ports(item: str) -> list[int]:
+        if ports is None:
+            return []
+        return {
+            "forgejo": [ports["forgejo"]],
+            "woodpecker": [ports["woodpecker"], ports["grpc"]],
+            "agent": [],
+        }[item]
+
+    if args.action in ("stop", "restart"):
+        build_lock = Path(os.environ.get("FORGE_BUILD_LOCK", config.get("FORGE_BUILD_LOCK", str(state_dir / "agent.job.lock"))))
+        backup_lock = Path(os.environ.get("FORGE_BACKUP_LOCK", config.get("FORGE_BACKUP_LOCK", str(state_dir / "backup.lock"))))
+        busy = []
+        if "agent" in roles and lock_held(build_lock):
+            busy.append("a build is running on the agent")
+        if any(item in ("forgejo", "woodpecker") for item in roles) and lock_held(backup_lock):
+            busy.append("a backup is running on the server")
+        if busy:
+            if not args.force:
+                for message in busy:
+                    print(f"{TAG}: REFUSED: {message}; pass --force to stop anyway", file=sys.stderr)
+                return 1
+            for message in busy:
+                print(f"{TAG}: warning: {message}; stopping anyway because --force was given", file=sys.stderr)
+
+    def start_one(item: str) -> bool:
+        stop_flag = state_dir / f"{item}.stop"
+        hold_flag = gate_dir / f"hold-{item}"
+        sup_pid_file = state_dir / f"{item}.supervisor.pid"
+        pid_file = state_dir / f"{item}.pid"
+        cmd = [str(supervise_bin), "--role", item]
+        if args.dry_run:
+            print(f"{TAG}: would remove {stop_flag}")
+            print(f"{TAG}: would remove {hold_flag}")
+            print(f"{TAG}: would start {' '.join(shlex.quote(part) for part in cmd)}")
+            return True
+        state_dir.mkdir(parents=True, exist_ok=True)
+        for flag in (stop_flag, hold_flag):
+            try:
+                flag.unlink()
+            except OSError:
+                pass
+        existing_sup = verified_pid(sup_pid_file, role=item, kind="supervisor")
+        proc = None
+        if not existing_sup:
+            log_dir = Path(os.environ.get("FORGE_LOG_DIR", config.get("FORGE_LOG_DIR", "/var/log/forge")))
+            log_dir.mkdir(parents=True, exist_ok=True)
+            log_path = log_dir / f"{item}.log"
+            with open(log_path, "a", encoding="utf-8") as log:
+                proc = subprocess.Popen(cmd, start_new_session=True, stdout=log, stderr=subprocess.STDOUT)
+        else:
+            log_path = Path(os.environ.get("FORGE_LOG_DIR", config.get("FORGE_LOG_DIR", "/var/log/forge"))) / f"{item}.log"
+        try:
+            timeout = float(os.environ.get("FORGE_START_WAIT_SECONDS", config.get("FORGE_START_WAIT_SECONDS", "5")))
+        except ValueError:
+            timeout = 5.0
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            child = verified_pid(pid_file, role=item, kind="service")
+            wanted_ports = role_ports(item)
+            missing = [port for port in wanted_ports if child is not None and not port_answers(port)]
+            if child is not None and not missing:
+                if existing_sup:
+                    print(f"{TAG}: {item} already running pid {child}")
+                else:
+                    print(f"{TAG}: started {item} (supervisor pid {proc.pid})")
+                return True
+            if proc is not None and proc.poll() is not None:
+                detail = f"supervisor exited with exit {proc.returncode}"
+                break
+            if time.monotonic() >= deadline:
+                if child is None:
+                    detail = "service process is not alive"
+                else:
+                    detail = "service is not answering on 127.0.0.1:" + ",".join(str(port) for port in missing)
+                break
+            time.sleep(0.1)
+        print(
+            f"{TAG}: error: {item} did not stay running: {detail}; see log {log_path}",
+            file=sys.stderr,
+        )
+        return False
+
+    def stop_one(item: str) -> bool:
+        stop_flag = state_dir / f"{item}.stop"
+        hold_flag = gate_dir / f"hold-{item}"
+        sup_pid_file = state_dir / f"{item}.supervisor.pid"
+        pid_file = state_dir / f"{item}.pid"
+        if args.dry_run:
+            print(f"{TAG}: would create {stop_flag}")
+            print(f"{TAG}: would create {hold_flag}")
+            print(f"{TAG}: would terminate supervisor and child for {item}")
+            return True
+        state_dir.mkdir(parents=True, exist_ok=True)
+        stop_flag.write_text("stopped by forge-ctl\n", encoding="utf-8")
+        try:
+            gate_dir.mkdir(parents=True, exist_ok=True)
+            hold_flag.write_text("stopped by forge-ctl\n", encoding="utf-8")
+            os.chmod(hold_flag, 0o644)
+        except OSError:
+            pass
+        entries = [
+            (sup_pid_file, item, "supervisor"),
+            (pid_file, item, "service"),
+        ]
+        handles = open_verified_handles(entries)
+        if not handles and ((sup_pid_file.exists() or sup_pid_file.is_symlink()) or (pid_file.exists() or pid_file.is_symlink())):
+            print(f"{TAG}: {item}: pid record does not match a running {item} process; not signalling it", file=sys.stderr)
+        try:
+            for handle in handles:
+                send_verified_signal(handle, signal.SIGTERM)
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if not any(handle_alive(handle) for handle in handles):
+                    break
+                time.sleep(0.1)
+            for handle in handles:
+                if handle_alive(handle):
+                    send_verified_signal(handle, signal.SIGKILL)
+        finally:
+            close_handles(handles)
+        remove_process_record(sup_pid_file)
+        remove_process_record(pid_file)
+        print(f"{TAG}: stopped {item}")
+        return True
+
+    rc = 0
+    for item in roles:
+        if args.action == "start":
+            if not start_one(item):
+                rc = 1
+        elif args.action == "stop":
+            if not stop_one(item):
+                rc = 1
+        else:
+            if stop_one(item):
+                if not start_one(item):
+                    rc = 1
+            else:
+                rc = 1
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

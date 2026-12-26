@@ -1,0 +1,338 @@
+#!/usr/bin/python3 -I
+#!/usr/bin/python3 -I
+"""Run one build job in its own PID/user/network namespace with a secret-free environment."""
+from __future__ import annotations
+
+import fcntl
+import os
+from pathlib import Path
+import re
+import select
+import subprocess
+import sys
+import tempfile
+import time
+
+SECRET_MARKERS = ("SECRET", "TOKEN", "PASSWORD", "PASSWD", "PRIVATE_KEY", "BORG_PASSCOMMAND")
+HOSTILE_ENV_PREFIXES = ("LD_",)
+HOSTILE_ENV_NAMES = ("GLIBC_TUNABLES", "GCONV_PATH", "BASH_ENV", "ENV", "FORGE_JOB_INVOKED")
+DEFAULT_CONFIG = {
+    "bwrap": "/usr/bin/bwrap",
+    "slirp": "/usr/bin/slirp4netns",
+    "real_sh": "/run/forge-job/real-sh",
+    "real_bash": "/run/forge-job/real-bash",
+    "sysroot": "/run/forge-job/sys",
+    "workspace": "/var/lib/forge-agent/workspace",
+    "root_bytes": "67108864",
+    "build_lock": "",
+}
+
+
+def load_config() -> dict[str, str]:
+    values = dict(DEFAULT_CONFIG)
+    candidates = [Path("/run/forge-job/config")]
+    if Path(__file__).name == "forge-job-shell":
+        candidates.append(Path(__file__).resolve().with_name("forge-job-shell.conf"))
+    for path in candidates:
+        if not path.is_file():
+            continue
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            if key in values:
+                values[key] = value.strip()
+        break
+    return values
+
+
+CONFIG = load_config()
+
+
+def hostile_name(key: str) -> bool:
+    return key in HOSTILE_ENV_NAMES or any(key.startswith(prefix) for prefix in HOSTILE_ENV_PREFIXES)
+
+
+def safe_env(workspace: str) -> dict[str, str]:
+    env: dict[str, str] = {}
+    for key, value in os.environ.items():
+        upper = key.upper()
+        if hostile_name(key):
+            continue
+        if any(marker in upper for marker in SECRET_MARKERS):
+            continue
+        env[key] = value
+    env.setdefault("PATH", "/usr/local/lib/forge-setup/bin:/usr/local/bin:/usr/bin:/bin")
+    env["HOME"] = workspace
+    env["TMPDIR"] = "/tmp"
+    env.setdefault("LANG", "C.UTF-8")
+    return env
+
+
+def find_program(configured: str) -> str | None:
+    if not configured or os.path.sep not in configured:
+        return None
+    path = Path(configured)
+    if path.is_file() and os.access(path, os.X_OK):
+        return str(path)
+    return None
+
+
+def require_slirp() -> str | None:
+    slirp = CONFIG["slirp"]
+    found = find_program(slirp)
+    if found:
+        return found
+    print(
+        "forge-job-shell: REFUSED: slirp4netns is not installed (package slirp4netns); "
+        "refusing to run a job without its own network namespace",
+        file=sys.stderr,
+    )
+    return None
+
+
+def build_nested(command: list[str], workspace: str, info_fd: int | None = None, ready_file: str | None = None) -> list[str]:
+    bwrap = CONFIG["bwrap"]
+    real_sh = CONFIG["real_sh"]
+    real_bash = CONFIG["real_bash"]
+    root_bytes = CONFIG["root_bytes"]
+    cmd = [
+        bwrap,
+        "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try",
+        "--new-session", "--die-with-parent", "--cap-drop", "ALL", "--unshare-net",
+    ]
+    cmd.extend(["--size", root_bytes, "--tmpfs", "/"])
+    cmd.extend(["--dir", "/run", "--dir", "/run/forge-job"])
+    if ready_file:
+        cmd.extend(["--ro-bind", ready_file, "/run/forge-job/net-ready"])
+    for source, target in ((real_sh, real_sh), (real_bash, real_bash)):
+        if source and os.path.exists(source):
+            cmd.extend(["--ro-bind", source, target])
+    sysroot = CONFIG["sysroot"]
+    sys_dirs = ("/usr", "/bin", "/lib", "/lib64", "/usr/local", "/etc/ssl", "/etc/alternatives")
+    if sysroot and os.path.isdir(sysroot):
+        for name in ("usr", "lib", "lib64", "bin", "sbin"):
+            source = os.path.join(sysroot, name)
+            if os.path.exists(source):
+                cmd.extend(["--ro-bind", source, "/" + name])
+        if os.path.isdir(os.path.join(sysroot, "usr", "local")):
+            cmd.extend(["--ro-bind", os.path.join(sysroot, "usr", "local"), "/usr/local"])
+        for extra in ("/etc/ssl", "/etc/alternatives"):
+            if os.path.exists(extra):
+                cmd.extend(["--ro-bind", extra, extra])
+    else:
+        for ro in sys_dirs:
+            if os.path.exists(ro):
+                cmd.extend(["--ro-bind", ro, ro])
+    for item in ("/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/localtime", "/etc/timezone"):
+        if os.path.exists(item):
+            cmd.extend(["--ro-bind", item, item])
+    # Restore the real shells inside the job namespace so a job's own shell calls stay normal.
+    shell_targets = [
+        (real_sh, ("/usr/bin/dash", "/bin/dash")),
+        (real_bash, ("/usr/bin/bash", "/bin/bash")),
+    ]
+    for source, targets in shell_targets:
+        if source and os.path.exists(source):
+            for target in targets:
+                if os.path.exists(target) and not os.path.islink(target):
+                    cmd.extend(["--ro-bind", source, target])
+    cmd.extend(["--proc", "/proc", "--dev", "/dev", "--remount-ro", "/dev"])
+    cmd.extend(["--size", "268435456", "--tmpfs", "/tmp"])
+    acc = Path("/")
+    for part in workspace.strip("/").split("/"):
+        acc = acc / part
+        cmd.extend(["--dir", str(acc)])
+    cmd.extend(["--bind", workspace, workspace])
+    cmd.extend([
+        "--chdir", workspace,
+        "--clearenv",
+    ])
+    for key, value in sorted(safe_env(workspace).items()):
+        if key.startswith("FORGE_JOB_") or hostile_name(key):
+            continue
+        cmd.extend(["--setenv", key, value])
+    if info_fd is not None:
+        cmd.extend(["--info-fd", str(info_fd)])
+    if ready_file:
+        wait = 'while [ "$(cat /run/forge-job/net-ready 2>/dev/null)" != ready ]; do sleep 0.02; done; exec "$@"'
+        nested_command = ["/bin/sh", "-c", wait, "forge-job-net-wait"] + command
+    else:
+        nested_command = command
+    cmd.append("--")
+    cmd.extend(nested_command)
+    return cmd
+
+
+class NetworkStartError(Exception):
+    pass
+
+
+def close_quiet(fd: int | None) -> None:
+    if fd is None:
+        return
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def run_slirp(slirp_bin: str, command: list[str], workspace: str, env: dict[str, str]) -> int:
+    info_r = info_w = ready_r = ready_w = exit_r = exit_w = None
+    ready_path = None
+    proc = None
+    slirp = None
+    try:
+        info_r, info_w = os.pipe()
+        handle = tempfile.NamedTemporaryFile(prefix="forge-net-ready-", dir="/tmp", delete=False)
+        ready_path = handle.name
+        handle.close()
+        os.chmod(ready_path, 0o644)
+        bwrap_cmd = build_nested(command, workspace, info_fd=info_w, ready_file=ready_path)
+        proc = subprocess.Popen(bwrap_cmd, env=env, pass_fds=(info_w,))
+        close_quiet(info_w); info_w = None
+        data = b""
+        deadline = time.monotonic() + 10.0
+        while b"child-pid" not in data or b"}" not in data:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            ready, _, _ = select.select([info_r], [], [], min(0.2, remaining))
+            if ready:
+                chunk = os.read(info_r, 4096)
+                if not chunk:
+                    break
+                data += chunk
+            elif proc.poll() is not None:
+                break
+        close_quiet(info_r); info_r = None
+        match = re.search(rb'"child-pid":\s*(\d+)', data)
+        if not match:
+            raise NetworkStartError("nested job network namespace did not start")
+        child_pid = int(match.group(1))
+        ready_r, ready_w = os.pipe()
+        exit_r, exit_w = os.pipe()
+        slirp_cmd = [
+            slirp_bin, "--configure", "--disable-host-loopback", "--disable-dns", "--enable-ipv6",
+            "--ready-fd", str(ready_w), "--exit-fd", str(exit_r), str(child_pid), "tap0",
+        ]
+        slirp = subprocess.Popen(slirp_cmd, env=env, pass_fds=(ready_w, exit_r), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        close_quiet(ready_w); ready_w = None
+        close_quiet(exit_r); exit_r = None
+        ready_data = b""
+        deadline = time.monotonic() + 10.0
+        while b"1" not in ready_data:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            ready, _, _ = select.select([ready_r], [], [], min(0.2, remaining))
+            if ready:
+                chunk = os.read(ready_r, 64)
+                if not chunk:
+                    break
+                ready_data += chunk
+            elif slirp.poll() is not None:
+                break
+        close_quiet(ready_r); ready_r = None
+        if slirp.poll() is not None or b"1" not in ready_data:
+            detail = ""
+            if slirp.poll() is not None and slirp.stderr is not None:
+                detail = slirp.stderr.read().decode("utf-8", "replace").strip()
+            raise NetworkStartError(f"could not start the job network via slirp4netns: {detail}")
+        with open(ready_path, "w", encoding="utf-8") as marker:
+            marker.write("ready\n")
+        return proc.wait()
+    except OSError as exc:
+        print(f"forge-job-shell: cannot execute nested sandbox: {exc}", file=sys.stderr)
+        return 127
+    finally:
+        close_quiet(info_r); close_quiet(info_w); close_quiet(ready_r); close_quiet(ready_w); close_quiet(exit_r)
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill(); proc.wait()
+        close_quiet(exit_w)
+        if slirp is not None:
+            try:
+                slirp.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                slirp.terminate()
+                try:
+                    slirp.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    slirp.kill(); slirp.wait()
+        if ready_path:
+            try:
+                os.unlink(ready_path)
+            except OSError:
+                pass
+
+
+def main(argv: list[str]) -> int:
+    args = list(argv[1:])
+    invoked = Path(argv[0]).name
+    if args and args[0].startswith("__forge_job_invoked="):
+        invoked = args.pop(0).split("=", 1)[1]
+    if invoked in ("sh", "dash", "ash", "bash"):
+        real = CONFIG["real_bash"] if invoked == "bash" else CONFIG["real_sh"]
+        if not real:
+            print("forge-job-shell: real shell path is not configured", file=sys.stderr)
+            return 127
+        command = [real] + args
+    else:
+        if args and args[0] == "--":
+            args = args[1:]
+        if not args:
+            print("forge-job-shell: a command is required", file=sys.stderr)
+            return 2
+        command = args
+    root_bytes = CONFIG["root_bytes"]
+    if not root_bytes.isdigit():
+        print("forge-job-shell: root size limit must be an integer", file=sys.stderr)
+        return 2
+    slirp_bin = require_slirp()
+    if slirp_bin is None:
+        return 3
+    workspace = CONFIG["workspace"]
+    if not workspace or not workspace.startswith("/"):
+        print("forge-job-shell: workspace must be an absolute path", file=sys.stderr)
+        return 2
+    build_lock = None
+    lock_value = CONFIG["build_lock"]
+    if lock_value:
+        try:
+            lock_path = Path(lock_value)
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            handle = open(lock_path, "a+")
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                handle.close()
+            else:
+                build_lock = handle
+        except OSError:
+            build_lock = None
+    env = safe_env(workspace)
+    try:
+        for attempt in range(3):
+            try:
+                return run_slirp(slirp_bin, command, workspace, env)
+            except NetworkStartError as exc:
+                if attempt == 2:
+                    print(f"forge-job-shell: REFUSED: {exc}", file=sys.stderr)
+                    return 3
+                time.sleep(0.05)
+        return 3
+    finally:
+        if build_lock is not None:
+            try:
+                build_lock.close()
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

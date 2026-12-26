@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Restore a forge backup snapshot or borg archive into a target directory and verify databases."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+
+TAG = "forge-restore"
+
+
+def die(message: str, code: int = 1):
+    print(f"{TAG}: {message}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def check_sqlite(path: Path) -> None:
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=15)
+        try:
+            rows = conn.execute("PRAGMA integrity_check").fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        die(f"restored database unreadable {path}: {exc}", 5)
+    if rows != [("ok",)]:
+        die(f"restored database integrity_check failed for {path}: {rows!r}", 5)
+
+
+def apply_metadata(path: Path, meta: dict | None) -> None:
+    if not meta or path.is_symlink():
+        return
+    if "mode" in meta:
+        os.chmod(path, meta["mode"])
+    if os.geteuid() == 0 and "uid" in meta:
+        os.chown(path, meta["uid"], meta["gid"])
+
+
+def apply_tree_owner(path: Path, meta: dict | None) -> None:
+    if not meta:
+        return
+    apply_metadata(path, meta)
+    if os.geteuid() != 0 or "uid" not in meta:
+        return
+    for dirpath, dirnames, filenames in os.walk(path):
+        for name in dirnames + filenames:
+            child = Path(dirpath) / name
+            try:
+                os.lchown(child, meta["uid"], meta["gid"])
+            except OSError:
+                pass
+
+
+def check_repositories(target: Path, paths: dict) -> None:
+    repos_dir = target / paths.get("forgejo_repos", "srv/scratch/forge/forgejo/repos")
+    if not repos_dir.is_dir():
+        return
+    git = shutil.which("git")
+    if not git:
+        die("git is required to check restored repositories", 6)
+    candidates = [repos_dir] + [p for p in repos_dir.rglob("*") if p.is_dir()]
+    found = 0
+    for repo in candidates:
+        if (repo / "HEAD").is_file() and (repo / "objects").is_dir():
+            found += 1
+            result = subprocess.run(
+                [git, "--git-dir", str(repo), "fsck", "--no-progress", "--no-dangling"],
+                text=True, capture_output=True, check=False,
+            )
+            if result.returncode != 0:
+                die(f"restored repository check failed for {repo}: {result.stderr.strip()[-400:]}", 6)
+    if candidates and found == 0 and any(repos_dir.iterdir()):
+        die(f"restored repositories directory has content but no checkable bare repository: {repos_dir}", 6)
+
+
+def restore_snapshot(snapshot: Path, target: Path, force: bool) -> int:
+    manifest_path = snapshot / "manifest.json"
+    if not manifest_path.is_file():
+        die(f"snapshot manifest missing: {manifest_path}", 2)
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest.get("schema") != "forge.backup.snapshot.v1":
+            raise ValueError("wrong schema")
+        paths = manifest["paths"]
+        databases = manifest["databases"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        die(f"invalid snapshot manifest: {exc}", 2)
+    if target.resolve() == Path("/"):
+        die("REFUSED: restore target must not be /", 2)
+    if target.exists() and any(target.iterdir()) and not force:
+        die(f"target {target} is not empty; pass --force to overwrite", 2)
+    target.mkdir(parents=True, exist_ok=True)
+    ownership = manifest.get("ownership", {})
+
+    for key, db_key, path_key in (
+        ("forgejo", "forgejo", "forgejo_db"),
+        ("woodpecker", "woodpecker", "woodpecker_db"),
+    ):
+        source = snapshot / databases[db_key]
+        destination = target / paths[path_key]
+        if not source.is_file():
+            die(f"snapshot database missing: {source}", 2)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, destination)
+        apply_metadata(destination, ownership.get(path_key))
+        if "mode" not in ownership.get(path_key, {}):
+            os.chmod(destination, 0o600)
+        check_sqlite(destination)
+
+    for folder, path_key in (
+        ("repos", "forgejo_repos"),
+        ("lfs", "forgejo_lfs"),
+        ("attachments", "forgejo_attachments"),
+    ):
+        source = snapshot / folder
+        if source.is_dir():
+            destination = target / paths[path_key]
+            if destination.exists():
+                shutil.rmtree(destination)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(source, destination, symlinks=True)
+            apply_tree_owner(destination, ownership.get(path_key))
+
+    settings_metadata = manifest.get("settings_metadata", {})
+    for item in manifest.get("settings", []):
+        source = snapshot / item["snapshot"]
+        if not source.is_dir():
+            die(f"snapshot settings missing: {source}", 2)
+        destination = target / item["canonical"].lstrip("/")
+        if destination.exists():
+            shutil.rmtree(destination)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(source, destination, symlinks=True)
+        entries = settings_metadata.get(item["canonical"], {}).get("entries", {})
+        for rel in sorted(entries, key=lambda value: (-len(value), value)):
+            meta = entries[rel]
+            path = destination if rel == "." else destination / rel
+            if path.is_symlink():
+                if os.geteuid() == 0 and "uid" in meta:
+                    try:
+                        os.lchown(path, meta["uid"], meta["gid"])
+                    except OSError:
+                        pass
+                continue
+            apply_metadata(path, meta)
+
+    check_repositories(target, paths)
+    print(f"{TAG}: restored snapshot into {target} (databases verified, repositories checked)")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Restore a forge backup snapshot into an empty/forced target directory.")
+    parser.add_argument("--snapshot", default=None, help="extracted snapshot directory")
+    parser.add_argument("--archive", default=None, help="borg archive name to extract and restore")
+    parser.add_argument("--repo", default=os.environ.get("FORGE_BACKUP_REPO", "ssh://borgforge@x230/mnt/ironwolf02/backups/forgejo-woodpecker"))
+    parser.add_argument("--pass-file", default=os.environ.get("FORGE_BACKUP_PASS_FILE", "/etc/forge/backup/borg.pass"))
+    parser.add_argument("--ssh-key", default=os.environ.get("FORGE_BACKUP_SSH_KEY", "/etc/forge/backup/id_ed25519"))
+    parser.add_argument("--known-hosts", default=os.environ.get("FORGE_BACKUP_KNOWN_HOSTS", "/etc/forge/backup/known_hosts"))
+    parser.add_argument("--borg", default=os.environ.get("FORGE_BORG_BIN", "borg"))
+    parser.add_argument("--target", required=True)
+    parser.add_argument("--force", action="store_true")
+    args = parser.parse_args(argv[1:])
+    target = Path(args.target)
+    if args.snapshot:
+        return restore_snapshot(Path(args.snapshot), target, args.force)
+    if not args.archive:
+        die("either --snapshot DIR or --archive NAME is required", 2)
+    pass_file = Path(args.pass_file)
+    if not pass_file.is_file():
+        die(f"backup passphrase file missing: {pass_file}", 2)
+    env = os.environ.copy()
+    env["BORG_PASSCOMMAND"] = "cat " + shlex.quote(str(pass_file))
+    if args.repo.startswith("ssh://"):
+        if not Path(args.ssh_key).is_file():
+            die(f"backup SSH key missing: {args.ssh_key}", 2)
+        if not Path(args.known_hosts).is_file():
+            die(f"pinned known_hosts missing: {args.known_hosts}", 2)
+        env["BORG_RSH"] = (
+            f"ssh -i {shlex.quote(args.ssh_key)} -o BatchMode=yes -o StrictHostKeyChecking=yes "
+            f"-o UserKnownHostsFile={shlex.quote(args.known_hosts)}"
+        )
+    with tempfile.TemporaryDirectory(prefix="forge-restore-") as tmp:
+        result = subprocess.run([args.borg, "extract", "--list", f"{args.repo}::{args.archive}"], cwd=tmp, env=env, text=True, capture_output=True, check=False)
+        if result.returncode != 0:
+            die(f"borg extract failed (exit {result.returncode}): {result.stderr.strip()[-400:]}", 4)
+        manifests = sorted(p for p in Path(tmp).rglob("manifest.json") if p.is_file())
+        if not manifests:
+            die(f"snapshot manifest missing under extracted archive {args.archive}", 2)
+        return restore_snapshot(manifests[0].parent, target, args.force)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

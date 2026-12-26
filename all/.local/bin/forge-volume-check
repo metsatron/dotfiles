@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Read-only mount and marker check for the scratch image volume."""
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import shutil
+import sys
+
+SIBLING = Path(__file__).resolve().parent
+if str(SIBLING) not in sys.path:
+    sys.path.insert(0, str(SIBLING))
+from forge_common import DEFAULT_MIN_FREE_BYTES, load_env, min_free_bytes
+
+
+def unescape_mount(value: str) -> str:
+    out = value.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
+    return out
+
+
+def mountpoints_from(path: Path) -> set[str]:
+    mounts: set[str] = set()
+    for line in path.read_text(encoding="utf-8").splitlines():
+        fields = line.split()
+        if len(fields) >= 5:
+            mounts.add(unescape_mount(fields[4]))
+    return mounts
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Refuse to proceed unless the scratch mount and marker are present.")
+    parser.add_argument("--env-file", default=os.environ.get("FORGE_ENV_FILE", "/etc/forge/forge.env"))
+    parser.add_argument("--mount", default=None)
+    parser.add_argument("--marker", default=None)
+    parser.add_argument("--expect", default=None)
+    parser.add_argument("--mountinfo", default=None)
+    parser.add_argument("--min-free-bytes", default=None)
+    args = parser.parse_args(argv[1:])
+    config = load_env(args.env_file)
+
+    def value(key: str, default: str = "") -> str:
+        return os.environ.get(key, config.get(key, default))
+
+    mount = (args.mount if args.mount is not None else value("FORGE_VOLUME_MOUNT", "/srv/scratch")).rstrip("/") or "/"
+    marker_text = args.marker if args.marker is not None else value("FORGE_VOLUME_MARKER", value("FORGE_SCRATCH_MARKER", mount + "/.forge-volume"))
+    marker = Path(marker_text)
+    expect = args.expect if args.expect is not None else value("FORGE_VOLUME_ID", value("FORGE_VOLUME_MARKER_CONTENT", "forge-scratch-v1"))
+    mountinfo = Path(args.mountinfo if args.mountinfo is not None else value("FORGE_MOUNTINFO_FILE", "/proc/self/mountinfo"))
+    if args.min_free_bytes is not None:
+        if not str(args.min_free_bytes).isdigit():
+            print("forge-volume-check: --min-free-bytes must be an integer", file=sys.stderr)
+            return 2
+        minimum_free = int(args.min_free_bytes)
+    else:
+        try:
+            minimum_free = min_free_bytes(config)
+        except ValueError as exc:
+            print(f"forge-volume-check: {exc}", file=sys.stderr)
+            return 2
+    try:
+        mounts = mountpoints_from(mountinfo)
+    except OSError as exc:
+        print(f"forge-volume-check: cannot read mount table {mountinfo}: {exc}", file=sys.stderr)
+        return 4
+    if "/" not in mounts and len(mounts) == 0:
+        print(f"forge-volume-check: empty mount table {mountinfo}", file=sys.stderr)
+        return 4
+    if mount not in mounts:
+        print(f"forge-volume-check: REFUSED: {mount} is not a mounted filesystem (empty mountpoint must stay untouched)", file=sys.stderr)
+        return 3
+    if marker.is_symlink() or not marker.is_file():
+        print(f"forge-volume-check: REFUSED: marker {marker} missing or not a regular file", file=sys.stderr)
+        return 4
+    try:
+        content = marker.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        print(f"forge-volume-check: REFUSED: marker unreadable: {exc}", file=sys.stderr)
+        return 4
+    if content != expect:
+        print(f"forge-volume-check: REFUSED: marker {marker} content mismatch", file=sys.stderr)
+        return 4
+    if minimum_free > 0:
+        try:
+            free_bytes = shutil.disk_usage(mount).free
+        except OSError as exc:
+            print(f"forge-volume-check: REFUSED: cannot read free space on {mount}: {exc}", file=sys.stderr)
+            return 4
+        if free_bytes < minimum_free:
+            print(f"forge-volume-check: REFUSED: {mount} has only {free_bytes} bytes free (minimum {minimum_free})", file=sys.stderr)
+            return 6
+    print(f"forge-volume-check: {mount} mounted, marker ok")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

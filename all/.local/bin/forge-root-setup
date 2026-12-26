@@ -1,0 +1,1995 @@
+#!/usr/bin/env python3
+"""Idempotent, dry-run-first root setup and undo for the Forgejo/Woodpecker services."""
+from __future__ import annotations
+
+import argparse
+import base64
+import errno
+import hashlib
+import ipaddress
+import os
+from pathlib import Path
+import pwd
+import grp
+import shlex
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+from urllib.parse import urlparse
+
+SIBLING = Path(__file__).resolve().parent
+if str(SIBLING) not in sys.path:
+    sys.path.insert(0, str(SIBLING))
+from forge_common import MEMORY_KEYS, PORT_KEYS, load_env, memory_limits, parse_env_text, port_settings, verified_pid
+
+TAG = "forge-root-setup"
+BACKUP_KEY = "/etc/forge/backup/id_ed25519"
+BACKUP_PUB = "/etc/forge/backup/id_ed25519.pub"
+BACKUP_USER = "borgforge"
+BACKUP_TARGET_PATH = "/mnt/ironwolf02/backups/forgejo-woodpecker"
+LEGACY_SCRATCH_MARK = "forge-scratch-v1"
+STATE_PATH = "/var/lib/forge-setup/state.json"
+STATE_VERSION = 2
+STATE_DIR = "/var/lib/forge-setup"
+KEPT_RECORD_PATH = "/var/lib/forge-setup-kept.json"
+BACKUP_RECEIPT_PATH = "/var/lib/forge-setup/backup-last.json"
+INSTALL_DIR = "/usr/local/lib/forge-setup/bin"
+CRON_PATH = "/etc/cron.d/helmcortex-forge"
+SECRET_FILES = {
+    "server": (
+        "/etc/forgejo/secrets/forgejo.env",
+        "/etc/woodpecker/secrets/woodpecker.env",
+        "/etc/forge/backup/borg.pass",
+    ),
+    "agent": ("/etc/woodpecker/secrets/agent.env",),
+}
+DATA_ROOTS = {
+    "server": ("/srv/scratch/forge",),
+    "agent": ("/var/lib/forge-agent/workspace",),
+}
+SERVICE_USERS = {
+    "forgejo": {"home": "/var/lib/forgejo"},
+    "woodpecker": {"home": "/var/lib/woodpecker"},
+    "woodpecker-agent": {"home": "/var/lib/woodpecker-agent"},
+}
+SERVER_USERS = ("forgejo", "woodpecker")
+AGENT_USERS = ("woodpecker-agent",)
+
+
+def die(message: str, code: int = 1):
+    print(f"{TAG}: {message}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def forge_source_files(source_dir: Path) -> list[Path]:
+    return sorted(
+        p for p in source_dir.iterdir()
+        if p.is_file() and (p.name.startswith("forge-") or p.name == "forge_common.py")
+    )
+
+
+class Setup:
+    def __init__(self, root: Path, role: str, host: str, apply: bool, operator: str, purge_data: bool, forge_origin: str | None = None, woodpecker_origin: str | None = None, grpc_host: str | None = None, backup_repo: str | None = None, forge_admin: str | None = None, backup_client_address: str | None = None):
+        self.root = root
+        self.real_root = root == Path("/")
+        self.role = role
+        self.host = host
+        self.apply = apply
+        self.operator = operator
+        self.purge_data = purge_data
+        self.forge_admin = forge_admin or operator
+        self.forge_origin = (forge_origin or "YOUR_FORGE_ORIGIN").rstrip("/")
+        self.woodpecker_origin = (woodpecker_origin or "YOUR_WOODPECKER_ORIGIN").rstrip("/")
+        self.grpc_host = grpc_host or "YOUR_GRPC_HOST"
+        self.backup_repo = backup_repo or f"ssh://{BACKUP_USER}@x230{BACKUP_TARGET_PATH}"
+        self.backup_client_address = backup_client_address
+        self.operator_home = self.resolve_operator_home()
+        self.state_file = self.path(STATE_PATH)
+        self.state = self.load_state()
+        self.kept_file = self.path(KEPT_RECORD_PATH)
+        self.kept_record = self.load_kept_record()
+        self.changed = False
+        self.config: dict[str, str] = {}
+        self.ports: dict[str, int] = {slot: int(default) for slot, (_key, default) in PORT_KEYS.items()}
+        self.memory: dict[str, int] = {role: int(default) for role, (_key, default) in MEMORY_KEYS.items()}
+        self.plan_lines: list[str] = []
+        self._desired_files: dict[str, tuple[bytes, int]] = {}
+        self._rendered_templates: dict[str, bytes] = {}
+        self._egress_rules: str | None = None
+        self._egress_need_uid = False
+        self.volume_id: str | None = None
+        self.volume_marker_plan: dict | None = None
+        self._file_labels: dict[str, str | None] = {}
+        self._running_affected: list[str] = []
+        self.invocation = [str(Path(__file__).resolve())]
+
+    def resolve_operator_home(self) -> Path:
+        if self.real_root:
+            try:
+                return Path(pwd.getpwnam(self.operator).pw_dir)
+            except KeyError:
+                die(f"REFUSED: operator user {self.operator} is not in the password database", 3)
+        passwd = self.path("/etc/passwd")
+        if not passwd.is_file():
+            die(f"REFUSED: fixture password database missing: {passwd}", 3)
+        for line in passwd.read_text(encoding="utf-8").splitlines():
+            parts = line.split(":")
+            if len(parts) >= 6 and parts[0] == self.operator:
+                home = parts[5]
+                if not home.startswith("/"):
+                    die(f"REFUSED: operator {self.operator} has a non-absolute home path", 3)
+                return self.path(home)
+        die(f"REFUSED: operator user {self.operator} is not in the fixture password database", 3)
+
+    def path(self, abs_path: str) -> Path:
+        if self.real_root:
+            return Path(abs_path)
+        return self.root / abs_path.lstrip("/")
+
+    def load_state(self) -> dict:
+        import json
+        candidates = [self.state_file]
+        if not self.state_file.exists():
+            candidates.append(self.state_file.with_suffix(".tmp"))
+        for candidate in candidates:
+            if not candidate.exists() and not candidate.is_symlink():
+                continue
+            if candidate.is_symlink() or not candidate.is_file():
+                die(f"REFUSED: setup state record {candidate} is not a regular file", 3)
+            try:
+                value = json.loads(candidate.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                die(f"REFUSED: setup state record {candidate} is unreadable ({exc}); keeping it", 3)
+            if not isinstance(value, dict):
+                die(f"REFUSED: setup state record {candidate} is not a JSON object; nothing is brought over", 3)
+            version = value.get("version")
+            if not isinstance(version, int) or isinstance(version, bool) or version != STATE_VERSION:
+                die(
+                    f"REFUSED: setup state record {candidate} has version {version!r}; "
+                    f"this setup only uses version {STATE_VERSION} and brings nothing over from an older or unknown record; "
+                    "move it aside or remove it",
+                    3,
+                )
+            return value
+        return {
+            "version": STATE_VERSION,
+            "role": self.role,
+            "host": self.host,
+            "created_users": [],
+            "created_groups": [],
+            "created_dirs": [],
+            "files": {},
+            "operator_home": {},
+        }
+
+    def save_state(self) -> None:
+        if not self.apply:
+            return
+        import json
+        state_dir_abs = STATE_DIR
+        if not self.state_file.parent.exists():
+            if state_dir_abs not in self.state.setdefault("created_dirs", []):
+                self.state["created_dirs"].append(state_dir_abs)
+        self.state_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.state_file.with_suffix(".tmp")
+        data = json.dumps(self.state, indent=2, sort_keys=True) + "\n"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, self.state_file)
+
+    def abs_state_path(self, path: Path) -> str:
+        if self.real_root:
+            return str(path)
+        return "/" + path.relative_to(self.root).as_posix()
+
+    def read_state_file(self, path: Path) -> dict:
+        import json
+        value = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(value, dict):
+            raise ValueError("state is not a JSON object")
+        return value
+
+    def load_kept_record(self) -> dict:
+        import json
+        if self.kept_file.is_symlink() or (self.kept_file.exists() and not self.kept_file.is_file()):
+            die(f"REFUSED: kept path record {KEPT_RECORD_PATH} is not a regular file", 3)
+        if not self.kept_file.exists():
+            return {"schema": "forge.kept-paths.v1", "entries": {}}
+        try:
+            value = json.loads(self.kept_file.read_text(encoding="utf-8"))
+            if not isinstance(value, dict) or not isinstance(value.get("entries"), dict):
+                raise ValueError("wrong shape")
+            if value.get("schema") != "forge.kept-paths.v1":
+                die(
+                    f"REFUSED: kept path record {KEPT_RECORD_PATH} has unknown schema {value.get('schema')!r}; "
+                    "this setup only uses forge.kept-paths.v1 and brings nothing over from an older or unknown record",
+                    3,
+                )
+            return value
+        except (OSError, ValueError) as exc:
+            die(f"REFUSED: kept path record {KEPT_RECORD_PATH} is unreadable ({exc})", 3)
+
+    def kept_path_matches(self, abs_path: str) -> bool:
+        entry = self.kept_record.get("entries", {}).get(abs_path)
+        if not isinstance(entry, dict):
+            return False
+        path = self.path(abs_path)
+        if path.is_symlink():
+            return False
+        try:
+            st = path.lstat()
+        except OSError:
+            return False
+        if stat.S_ISDIR(st.st_mode):
+            kind = "dir"
+        elif stat.S_ISREG(st.st_mode):
+            kind = "file"
+        else:
+            kind = "other"
+        return (
+            entry.get("role") == self.role
+            and entry.get("inode") == st.st_ino
+            and entry.get("uid") == st.st_uid
+            and entry.get("gid") == st.st_gid
+            and entry.get("dev") == st.st_dev
+            and entry.get("kind") == kind
+        )
+
+    def kept_entry(self, abs_path: str) -> dict | None:
+        path = self.path(abs_path)
+        if path.is_symlink():
+            return None
+        try:
+            st = path.lstat()
+        except OSError:
+            return None
+        if stat.S_ISDIR(st.st_mode):
+            kind = "dir"
+        elif stat.S_ISREG(st.st_mode):
+            kind = "file"
+        else:
+            kind = "other"
+        return {
+            "path": abs_path,
+            "role": self.role,
+            "inode": st.st_ino,
+            "uid": st.st_uid,
+            "gid": st.st_gid,
+            "dev": st.st_dev,
+            "kind": kind,
+        }
+
+    def write_kept_record(self, entries: dict) -> None:
+        import json
+        if not self.apply:
+            return
+        if not entries:
+            try:
+                if self.kept_file.is_file() and not self.kept_file.is_symlink():
+                    self.kept_file.unlink()
+            except OSError:
+                pass
+            return
+        self.kept_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.kept_file.with_suffix(".tmp")
+        data = json.dumps({"schema": "forge.kept-paths.v1", "entries": entries}, indent=2, sort_keys=True) + "\n"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, self.kept_file)
+
+    def log(self, action: str, detail: str) -> None:
+        prefix = "ACTION" if self.apply else "DRY-RUN"
+        print(f"{prefix}: {action}: {detail}")
+
+    def keep(self, detail: str) -> None:
+        print(f"KEEP: {detail}")
+
+    # --- fixture passwd/group helpers (root-prefix test mode) ---------------
+    def fixture_passwd(self) -> tuple[Path, Path]:
+        etc = self.path("/etc")
+        passwd = etc / "passwd"
+        group = etc / "group"
+        if not passwd.exists():
+            passwd.parent.mkdir(parents=True, exist_ok=True)
+            passwd.write_text("root:x:0:0:root:/root:/bin/sh\n", encoding="utf-8")
+        if not group.exists():
+            group.write_text("root:x:0:\n", encoding="utf-8")
+        return passwd, group
+
+    def fixture_user_exists(self, name: str) -> bool:
+        passwd, _ = self.fixture_passwd()
+        return any(line.split(":", 1)[0] == name for line in passwd.read_text(encoding="utf-8").splitlines())
+
+    def fixture_group_exists(self, name: str) -> bool:
+        _, group = self.fixture_passwd()
+        return any(line.split(":", 1)[0] == name for line in group.read_text(encoding="utf-8").splitlines())
+
+    def fixture_add_user(self, name: str, home: str) -> None:
+        passwd, group = self.fixture_passwd()
+        lines = group.read_text(encoding="utf-8").splitlines()
+        used_gids = {int(line.split(":")[2]) for line in lines if len(line.split(":")) > 2 and line.split(":")[2].isdigit()}
+        used_uids = {int(line.split(":")[2]) for line in passwd.read_text(encoding="utf-8").splitlines() if len(line.split(":")) > 2 and line.split(":")[2].isdigit()}
+        gid = next(n for n in range(390, 1000) if n not in used_gids and n not in used_uids)
+        uid = next(n for n in range(max(gid, 390), 1000) if n not in used_uids and n not in used_gids)
+        lines.append(f"{name}:x:{gid}:")
+        group.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        plines = passwd.read_text(encoding="utf-8").splitlines()
+        plines.append(f"{name}:x:{uid}:{gid}:{name}:{home}:/usr/sbin/nologin")
+        passwd.write_text("\n".join(plines) + "\n", encoding="utf-8")
+
+    def fixture_remove_user(self, name: str) -> None:
+        passwd, group = self.fixture_passwd()
+        plines = [line for line in passwd.read_text(encoding="utf-8").splitlines() if line.split(":", 1)[0] != name]
+        passwd.write_text("\n".join(plines) + "\n", encoding="utf-8")
+        glines = [line for line in group.read_text(encoding="utf-8").splitlines() if line.split(":", 1)[0] != name]
+        group.write_text("\n".join(glines) + "\n", encoding="utf-8")
+
+    def user_ids(self, name: str) -> tuple[int, int]:
+        if self.real_root:
+            try:
+                entry = pwd.getpwnam(name)
+                return entry.pw_uid, entry.pw_gid
+            except KeyError:
+                return 0, 0
+        passwd, group = self.fixture_passwd()
+        uid = gid = 0
+        for line in passwd.read_text(encoding="utf-8").splitlines():
+            parts = line.split(":")
+            if parts[0] == name and len(parts) > 3:
+                uid = int(parts[2])
+                gid = int(parts[3])
+        return uid, gid
+
+    def user_exists(self, name: str) -> bool:
+        if self.real_root:
+            try:
+                pwd.getpwnam(name)
+                return True
+            except KeyError:
+                return False
+        passwd = self.path("/etc/passwd")
+        if not passwd.is_file():
+            return False
+        return any(line.split(":", 1)[0] == name for line in passwd.read_text(encoding="utf-8").splitlines())
+
+    def group_exists(self, name: str) -> bool:
+        if self.real_root:
+            try:
+                grp.getgrnam(name)
+                return True
+            except KeyError:
+                return False
+        return self.fixture_group_exists(name)
+
+    def ensure_user(self, name: str, home: str) -> None:
+        if self.real_root:
+            try:
+                entry = pwd.getpwnam(name)
+                if entry.pw_shell != "/usr/sbin/nologin" and name in self.state["created_users"]:
+                    self.log("lock user", f"{name} shell -> /usr/sbin/nologin")
+                    if self.apply:
+                        subprocess.run(["usermod", "-s", "/usr/sbin/nologin", name], check=True)
+                if name not in self.state["created_users"]:
+                    die(f"REFUSED: user {name} already exists and was not created by this setup", 3)
+                return
+            except KeyError:
+                pass
+        else:
+            if self.fixture_user_exists(name):
+                if name not in self.state["created_users"]:
+                    die(f"REFUSED: user {name} already exists and was not created by this setup", 3)
+                return
+        self.log("ensure user", f"{name} (system, no login, home {home}, own group)")
+        if self.apply:
+            # Write-ahead: record the user before creating it so a stop at any point is undoable.
+            if name not in self.state["created_users"]:
+                self.state["created_users"].append(name)
+            if name not in self.state["created_groups"]:
+                self.state["created_groups"].append(name)
+            self.save_state()
+            if self.real_root:
+                subprocess.run([
+                    "useradd", "--system", "--user-group", "--home-dir", home,
+                    "--shell", "/usr/sbin/nologin", "--no-create-home", name,
+                ], check=True)
+                subprocess.run(["usermod", "--lock", name], check=True)
+            else:
+                self.fixture_add_user(name, home)
+            self.save_state()
+        self.changed = True
+
+    def kept_secret_paths(self) -> tuple[str, ...]:
+        return SECRET_FILES.get(self.role, ())
+
+    def kept_secret_exists(self, abs_path: str) -> bool:
+        path = self.path(abs_path)
+        return path.is_file() and not path.is_symlink()
+
+    def has_kept_secret_under(self, abs_dir: str) -> bool:
+        prefix = abs_dir.rstrip("/") + "/"
+        return any(
+            secret.startswith(prefix) and self.kept_secret_exists(secret)
+            for secret in self.kept_secret_paths()
+        )
+
+    def is_data_path(self, abs_path: str) -> bool:
+        for root in DATA_ROOTS.get(self.role, ()):
+            if abs_path == root or abs_path.startswith(root.rstrip("/") + "/"):
+                return True
+        return False
+
+    def has_kept_data_under(self, abs_dir: str) -> bool:
+        prefix = abs_dir.rstrip("/") + "/"
+        return any(
+            root.startswith(prefix) and self.path(root).is_dir()
+            for root in DATA_ROOTS.get(self.role, ())
+        )
+
+    def accepted_existing_dir(self, abs_path: str) -> bool:
+        path = self.path(abs_path)
+        return path.is_dir() and not path.is_symlink() and self.kept_path_matches(abs_path)
+
+    def ensure_dir(self, abs_path: str, mode: int, owner: str | None = None, group: str | None = None) -> None:
+        path = self.path(abs_path)
+        desired_owner = self.user_ids(owner)[0] if owner else None
+        desired_group = self.user_ids(group)[1] if group else None
+        if path.exists() or path.is_symlink():
+            if path.is_symlink() or not path.is_dir():
+                die(f"REFUSED: {abs_path} exists and is not a directory", 3)
+            if abs_path not in self.state["created_dirs"]:
+                if not self.accepted_existing_dir(abs_path):
+                    die(f"REFUSED: directory {abs_path} already exists and was not created by this setup and does not match the kept-path record (path, inode and owner)", 3)
+                self.state["created_dirs"].append(abs_path)
+                if self.apply:
+                    self.save_state()
+                self.log("adopt kept directory", abs_path)
+                self.changed = True
+            st = path.stat()
+            if oct(st.st_mode & 0o7777) != oct(mode):
+                self.log("set mode", f"{abs_path} {oct(st.st_mode & 0o7777)} -> {oct(mode)}")
+                if self.apply:
+                    os.chmod(path, mode)
+                self.changed = True
+            else:
+                self.keep(f"directory {abs_path}")
+            if self.apply and self.real_root and desired_owner is not None and (st.st_uid != desired_owner or st.st_gid != desired_group):
+                os.chown(path, desired_owner, desired_group)
+            return
+        self.log("create directory", f"{abs_path} mode {oct(mode)} owner {owner or 'root'}:{group or 'root'}")
+        if self.apply:
+            missing_parents = []
+            cur = path.parent
+            while cur != self.root and cur != Path("/") and not cur.exists():
+                missing_parents.append(cur)
+                cur = cur.parent
+            for parent in reversed(missing_parents):
+                abs_parent = self.abs_state_path(parent)
+                if abs_parent not in self.state["created_dirs"]:
+                    self.state["created_dirs"].append(abs_parent)
+            if abs_path not in self.state["created_dirs"]:
+                self.state["created_dirs"].append(abs_path)
+            self.save_state()
+            path.mkdir(parents=True, exist_ok=True)
+            os.chmod(path, mode)
+            if self.real_root and desired_group is not None:
+                os.chown(path, desired_owner if desired_owner is not None else 0, desired_group)
+            self.save_state()
+        self.changed = True
+
+    def write_managed_file(self, path: Path, content: bytes, mode: int, owner: str, group: str) -> None:
+        import secrets
+        while True:
+            tmp = path.parent / (".forge-" + secrets.token_hex(4))
+            if not tmp.exists():
+                break
+        tmp_abs = self.abs_state_path(tmp)
+        if self.apply:
+            self.state.setdefault("temp_files", []).append(tmp_abs)
+            self.save_state()
+        try:
+            with open(tmp, "wb") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp, mode)
+            if self.real_root:
+                uid, gid = 0, 0
+                try:
+                    if owner != "root":
+                        uid = self.user_ids(owner)[0]
+                    if group != "root":
+                        gid = self.user_ids(group)[1]
+                except Exception:
+                    uid, gid = 0, 0
+                os.chown(tmp, uid, gid)
+            os.replace(tmp, path)
+        finally:
+            if tmp.exists() or tmp.is_symlink():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+        if self.apply:
+            self.state["temp_files"] = [item for item in self.state.get("temp_files", []) if item != tmp_abs]
+            self.save_state()
+
+    def ensure_file(self, abs_path: str, content: bytes, mode: int, owner: str = "root", group: str = "root") -> None:
+        import hashlib
+        path = self.path(abs_path)
+        digest = hashlib.sha256(content).hexdigest()
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            die(f"REFUSED: {abs_path} exists and is not a regular file", 3)
+        if path.exists():
+            if abs_path not in self.state["files"]:
+                if not self.kept_path_matches(abs_path):
+                    die(f"REFUSED: file {abs_path} already exists and was not created by this setup", 3)
+                self.log("adopt kept file", abs_path)
+                self.state["files"][abs_path] = {
+                    "existed": False,
+                    "kept_file": True,
+                    "mode": mode,
+                }
+                if self.apply:
+                    self.save_state()
+                self.changed = True
+            meta = self.state["files"][abs_path]
+            old = path.read_bytes()
+            old_mode = path.stat().st_mode & 0o7777
+            disk_digest = hashlib.sha256(old).hexdigest()
+            installed = meta.get("installed_sha256")
+            if meta.get("kept_file") and old == content:
+                if installed != digest or meta.get("mode") != mode:
+                    meta["installed_sha256"] = digest
+                    meta["mode"] = mode
+                    if self.apply:
+                        self.save_state()
+                self.keep(f"file {abs_path} (adopted from kept-path record)")
+                return
+            if old == content:
+                # The wanted content is already on disk (including after an interrupted write).
+                if old_mode == mode:
+                    if meta.get("pending_sha256") == digest:
+                        # Finish recording our own interrupted write.
+                        meta["installed_sha256"] = digest
+                        meta["mode"] = mode
+                        meta.pop("pending_sha256", None)
+                        meta.pop("pending_mode", None)
+                        meta.pop("matched_wanted_sha256", None)
+                        if self.apply:
+                            self.save_state()
+                        self.keep(f"file {abs_path}")
+                        return
+                    if not meta.get("kept_file") and installed == digest and meta.get("mode") == mode:
+                        self.keep(f"file {abs_path}")
+                        return
+                    if not meta.get("kept_file") and meta.get("matched_wanted_sha256") != digest:
+                        # Content already matches wanted after an operator edit: keep the
+                        # original installed hash so undo still recognises the edit.
+                        meta["matched_wanted_sha256"] = digest
+                        if self.apply:
+                            self.save_state()
+                        self.changed = True
+                        self.keep(f"file {abs_path}")
+                        return
+                    self.keep(f"file {abs_path}")
+                    return
+                self.log("update file", f"{abs_path} mode {oct(mode)}")
+            elif installed is not None and disk_digest == installed:
+                # Matches the previously installed version: a normal update.
+                self.log("update file", f"{abs_path} mode {oct(mode)}")
+            else:
+                # Somebody changed this file after installation: never overwrite it.
+                sidecar = Path(str(path) + ".new")
+                side_abs = abs_path + ".new"
+                print(f"KEEP-SIDE: {abs_path} was changed after installation; left unchanged; new version at {side_abs}")
+                side_meta = self.state.setdefault("sidecars", {}).get(side_abs)
+                if sidecar.exists() or sidecar.is_symlink():
+                    if sidecar.is_symlink() or not sidecar.is_file():
+                        die(f"REFUSED: side-by-side file {side_abs} is not a regular file", 3)
+                    side_disk = sidecar.read_bytes()
+                    if side_disk == content:
+                        # A side-by-side file carrying exactly what setup would write is its own.
+                        if side_meta is None or side_meta.get("installed_sha256") != digest or side_meta.get("target") != abs_path:
+                            self.state["sidecars"][side_abs] = {"installed_sha256": digest, "target": abs_path}
+                            if self.apply:
+                                self.save_state()
+                        if (sidecar.stat().st_mode & 0o7777) != mode and self.apply:
+                            self.write_managed_file(sidecar, content, mode, owner, group)
+                        self.keep(f"side-by-side file {side_abs}")
+                        return
+                    if side_meta is None:
+                        die(f"REFUSED: side-by-side file {side_abs} already exists and was not created by this setup", 3)
+                    side_digest = hashlib.sha256(side_disk).hexdigest()
+                    if side_digest != side_meta.get("installed_sha256"):
+                        die(f"REFUSED: side-by-side file {side_abs} was changed after installation", 3)
+                if self.apply:
+                    self.write_managed_file(sidecar, content, mode, owner, group)
+                    self.state["sidecars"][side_abs] = {"installed_sha256": digest, "target": abs_path}
+                    self.save_state()
+                else:
+                    self.state["sidecars"][side_abs] = {"installed_sha256": digest, "target": abs_path}
+                self.changed = True
+                return
+        else:
+            if abs_path not in self.state["files"]:
+                self.state["files"][abs_path] = {"existed": False}
+            meta = self.state["files"][abs_path]
+            self.log("install file", f"{abs_path} mode {oct(mode)} owner {owner}:{group}")
+        if self.apply:
+            meta["pending_sha256"] = digest
+            meta["pending_mode"] = mode
+            self.save_state()
+            missing_parents = []
+            cur = path.parent
+            while cur != self.root and cur != Path("/") and not cur.exists():
+                missing_parents.append(cur)
+                cur = cur.parent
+            if missing_parents:
+                for parent in reversed(missing_parents):
+                    rel = parent.relative_to(self.root).as_posix() if not self.real_root else str(parent)
+                    abs_parent = "/" + rel.lstrip("/")
+                    if abs_parent not in self.state["created_dirs"]:
+                        self.state["created_dirs"].append(abs_parent)
+                self.save_state()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self.write_managed_file(path, content, mode, owner, group)
+            meta["installed_sha256"] = digest
+            meta["mode"] = mode
+            meta.pop("pending_sha256", None)
+            meta.pop("pending_mode", None)
+            meta.pop("matched_wanted_sha256", None)
+            self.save_state()
+        self.changed = True
+
+    def install_scripts(self) -> None:
+        source_dir = Path(__file__).resolve().parent
+        scripts = forge_source_files(source_dir)
+        if not scripts:
+            die(f"no forge scripts found beside {source_dir}")
+        for src in scripts:
+            mode = 0o644 if src.name == "forge_common.py" else 0o755
+            self.ensure_file(f"{INSTALL_DIR}/{src.name}", src.read_bytes(), mode, "root", "root")
+
+    def cron_content(self) -> str:
+        lines = [
+            f"# HelmCortex forge services on {self.host}; managed by {TAG}.",
+            "SHELL=/bin/sh",
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        ]
+        roles = ["forgejo", "woodpecker"] if self.role == "server" else ["agent"]
+        for role in roles:
+            log = f"/var/log/forge/{role}.log"
+            cmd = f"{INSTALL_DIR}/forge-supervise --role {role} >>{log} 2>&1"
+            lines.append(f"@reboot root {cmd}")
+            lines.append(f"* * * * * root {cmd}")
+        if self.role == "server":
+            lines.append(f"30 2 * * * root {INSTALL_DIR}/forge-backup >>/var/log/forge/backup.log 2>&1")
+        return "\n".join(lines) + "\n"
+
+    def ensure_cron(self) -> None:
+        self.ensure_file(CRON_PATH, self.cron_content().encode("utf-8"), 0o644, "root", "root")
+
+    def ensure_start_gate(self) -> None:
+        roles = ["forgejo", "woodpecker"] if self.role == "server" else ["agent"]
+        cron_installed = CRON_PATH in self.state.get("files", {}) and self.path(CRON_PATH).exists()
+        for role in roles:
+            for abs_path in (f"/run/forge/{role}.stop", f"/var/lib/forge-setup/hold-{role}"):
+                path = self.path(abs_path)
+                recorded = abs_path in self.state.setdefault("stop_flags", [])
+                if path.is_symlink() or (path.exists() and not path.is_file()):
+                    die(f"REFUSED: start gate {abs_path} exists and is not a regular file", 3)
+                if path.exists():
+                    if not recorded:
+                        self.state["stop_flags"].append(abs_path)
+                        if self.apply:
+                            self.save_state()
+                    self.keep(f"start gate {abs_path} (held stopped until forge-ctl start)")
+                    continue
+                if recorded and cron_installed:
+                    self.keep(f"start gate {abs_path} released by operator (cron is installed)")
+                    continue
+                self.log("hold cron start", f"{abs_path} (role {role} starts only after manual forge-ctl start)")
+                if self.apply:
+                    if not recorded:
+                        self.state["stop_flags"].append(abs_path)
+                        self.save_state()
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    with open(path, "w", encoding="utf-8") as handle:
+                        handle.write("held stopped until forge-ctl start\n")
+                    os.chmod(path, 0o644)
+                    self.save_state()
+                self.changed = True
+
+    def read_existing_volume_id(self) -> str | None:
+        for abs_path in ("/etc/forge/volume.env", "/etc/forge/forge.env"):
+            path = self.path(abs_path)
+            if not path.is_file():
+                continue
+            try:
+                for line in path.read_text(encoding="utf-8").splitlines():
+                    item = line.strip()
+                    if item.startswith("FORGE_VOLUME_ID="):
+                        value = item.split("=", 1)[1].strip()
+                        if value and not value.startswith("@"):
+                            return value
+            except OSError:
+                pass
+        if self.state.get("volume_id"):
+            return str(self.state["volume_id"])
+        return None
+
+    def ensure_volume_marker(self) -> None:
+        if self.role != "server" or not self.volume_marker_plan:
+            return
+        action = self.volume_marker_plan["action"]
+        marker = self.path("/srv/scratch/.forge-volume")
+        content = (self.volume_id + "\n").encode("utf-8")
+        if action == "keep":
+            self.keep("scratch volume mark already carries the saved random mark")
+            return
+        self.log("write scratch volume mark", "/srv/scratch/.forge-volume (random mark saved in settings)")
+        if not self.apply:
+            return
+        import hashlib
+        if action == "replace":
+            old = marker.read_bytes()
+            st = marker.stat()
+            meta = {
+                "path": "/srv/scratch/.forge-volume",
+                "existed": True,
+                "old_b64": base64.b64encode(old).decode("ascii"),
+                "old_mode": st.st_mode & 0o7777,
+                "installed_sha256": hashlib.sha256(content).hexdigest(),
+            }
+        else:
+            meta = {
+                "path": "/srv/scratch/.forge-volume",
+                "existed": False,
+                "installed_sha256": hashlib.sha256(content).hexdigest(),
+            }
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        import secrets
+        for stale in marker.parent.glob(".forge-mark-*"):
+            if stale.is_file() and not stale.is_symlink():
+                try:
+                    stale.unlink()
+                except OSError:
+                    pass
+        while True:
+            tmp = marker.parent / (".forge-mark-" + secrets.token_hex(4))
+            if not tmp.exists():
+                break
+        tmp_abs = self.abs_state_path(tmp)
+        self.state.setdefault("temp_files", []).append(tmp_abs)
+        self.save_state()
+        try:
+            with open(tmp, "wb") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, marker)
+        finally:
+            if tmp.exists() or tmp.is_symlink():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+        self.state["temp_files"] = [item for item in self.state.get("temp_files", []) if item != tmp_abs]
+        self.state["volume_marker"] = meta
+        self.state["volume_id"] = self.volume_id
+        self.save_state()
+        self.changed = True
+
+    def assert_volume_mounted(self) -> None:
+        mount = "/srv/scratch"
+        env_mi = os.environ.get("FORGE_MOUNTINFO_FILE")
+        if self.real_root:
+            mountinfo = Path(env_mi) if env_mi else Path("/proc/self/mountinfo")
+        else:
+            candidate = self.path("/proc/self/mountinfo")
+            mountinfo = Path(env_mi) if env_mi else candidate
+        try:
+            lines = mountinfo.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            die(f"REFUSED: cannot read mount table {mountinfo}; scratch volume mount cannot be verified", 3)
+        mounts = set()
+        for line in lines:
+            fields = line.split()
+            if len(fields) >= 5:
+                item = fields[4].replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
+                mounts.add(item)
+        if mount not in mounts:
+            die(f"REFUSED: {mount} is not mounted; refusing to write into the empty mountpoint", 3)
+        marker = self.path(mount + "/.forge-volume")
+        existing_mark = self.read_existing_volume_id()
+        if existing_mark:
+            if marker.is_symlink() or not marker.is_file():
+                die(f"REFUSED: scratch volume marker {mount}/.forge-volume is missing; the scratch volume identity cannot be verified", 3)
+            try:
+                content = marker.read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                die(f"REFUSED: scratch volume marker unreadable: {exc}", 3)
+            if content != existing_mark:
+                die(f"REFUSED: scratch volume mark at {mount}/.forge-volume does not match the saved random mark; refusing to use this drive as the saved scratch volume", 3)
+            self.volume_id = existing_mark
+            self.volume_marker_plan = {"action": "keep"}
+            print(f"VERIFY: scratch volume {mount} mounted with the saved random mark")
+            return
+        import secrets
+        self.volume_id = secrets.token_hex(16)
+        if marker.is_symlink() or (marker.exists() and not marker.is_file()):
+            die(f"REFUSED: scratch volume marker {mount}/.forge-volume is not a regular file", 3)
+        if marker.exists():
+            try:
+                content = marker.read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                die(f"REFUSED: scratch volume marker unreadable: {exc}", 3)
+            if content == LEGACY_SCRATCH_MARK:
+                self.volume_marker_plan = {"action": "replace"}
+                print(f"VERIFY: scratch volume {mount} mounted; legacy marker will be replaced with a random mark")
+            elif len(content) >= 16 and all(ch in "0123456789abcdefABCDEF" for ch in content):
+                self.volume_id = content
+                self.volume_marker_plan = {"action": "keep"}
+                print(f"VERIFY: scratch volume {mount} mounted with an existing random mark")
+            else:
+                die(f"REFUSED: scratch volume marker {mount}/.forge-volume has unexpected content", 3)
+        else:
+            self.volume_marker_plan = {"action": "create"}
+            print(f"VERIFY: scratch volume {mount} mounted; a random mark will be written to the drive and settings")
+
+    def render_template(self, text: str) -> bytes:
+        forge_domain = urlparse(self.forge_origin).hostname or "YOUR_FORGE_HOST"
+        woodpecker_domain = urlparse(self.woodpecker_origin).hostname or "YOUR_WOODPECKER_HOST"
+        replacements = {
+            "@FORGE_HOST@": self.host,
+            "@ROLE@": self.role,
+            "@OPERATOR@": self.operator,
+            "@OPERATOR_HOME@": str(self.operator_home),
+            "@BACKUP_REPO@": self.backup_repo,
+            "@VOLUME_ID@": self.volume_id or "YOUR_VOLUME_ID",
+            "@FORGE_ORIGIN@": self.forge_origin,
+            "@FORGE_DOMAIN@": forge_domain,
+            "@WOODPECKER_ORIGIN@": self.woodpecker_origin,
+            "@WOODPECKER_DOMAIN@": woodpecker_domain,
+            "@GRPC_HOST@": self.grpc_host,
+            "@FORGE_ADMIN@": self.forge_admin,
+        }
+        for slot, (key, _default) in PORT_KEYS.items():
+            replacements[f"@{key}@"] = str(self.ports[slot])
+        for role, (key, _default) in MEMORY_KEYS.items():
+            replacements[f"@{key}@"] = str(self.memory[role])
+        for key, val in replacements.items():
+            text = text.replace(key, val)
+        return text.encode("utf-8")
+
+    def install_templates(self) -> None:
+        template_dir = Path(__file__).resolve().parent.parent / "share/dotcortex/forge/templates"
+        mapping = {
+            "forge.env": ("/etc/forge/forge.env", 0o644, "root", "root", ("server", "agent")),
+            "volume.env": ("/etc/forge/volume.env", 0o644, "root", "root", ("server",)),
+            "forgejo.app.ini": ("/etc/forgejo/app.ini", 0o640, "root", "forgejo", ("server",)),
+            "woodpecker-server.env": ("/etc/woodpecker/server.env", 0o640, "root", "woodpecker", ("server",)),
+            "woodpecker-agent.env": ("/etc/woodpecker/agent.env", 0o640, "root", "woodpecker-agent", ("agent",)),
+            "agent-allowlist.txt": ("/etc/forge/agent-allowlist.txt", 0o644, "root", "root", ("agent",)),
+        }
+        for name, (dest, mode, owner, group, roles) in mapping.items():
+            if self.role not in roles:
+                continue
+            source = template_dir / name
+            if not source.is_file():
+                die(f"missing template {source}")
+            content = self._rendered_templates.get(dest)
+            if content is None:
+                content = self.render_template(source.read_text(encoding="utf-8"))
+            self.ensure_file(dest, content, mode, owner, group)
+
+    def install_manifest(self) -> None:
+        source = Path(__file__).resolve().parent.parent / "share/dotcortex/forge/manifest.ssv"
+        if not source.is_file():
+            die(f"missing manifest {source}")
+        self.ensure_file("/usr/local/lib/forge-setup/manifest.ssv", source.read_bytes(), 0o644, "root", "root")
+
+    def planned_user_ids(self, name: str) -> tuple[int, int]:
+        uid, gid = self.user_ids(name)
+        if uid:
+            return uid, gid
+        if self.real_root:
+            return 0, 0
+        passwd, group = self.fixture_passwd()
+        glines = group.read_text(encoding="utf-8").splitlines()
+        plines = passwd.read_text(encoding="utf-8").splitlines()
+        used_gids = {int(line.split(":")[2]) for line in glines if len(line.split(":")) > 2 and line.split(":")[2].isdigit()}
+        used_uids = {int(line.split(":")[2]) for line in plines if len(line.split(":")) > 2 and line.split(":")[2].isdigit()}
+        gid = next(n for n in range(390, 1000) if n not in used_gids and n not in used_uids)
+        uid = next(n for n in range(max(gid, 390), 1000) if n not in used_uids and n not in used_gids)
+        return uid, gid
+
+    def ensure_agent_net(self) -> None:
+        if self.role != "agent":
+            return
+        if self._egress_rules is None:
+            self.keep("agent egress nft rules (forge-agent-net runs against resolved hostnames in real apply)")
+            return
+        allow = self.path("/etc/forge/agent-allowlist.txt")
+        helper = Path(__file__).resolve().parent / "forge-agent-net"
+        if not helper.exists():
+            helper = self.path(INSTALL_DIR + "/forge-agent-net")
+        uid = self.user_ids("woodpecker-agent")[0]
+        if self._egress_need_uid or uid:
+            cmd = [sys.executable, str(helper), "--allowlist", str(allow), "--uid", str(uid)]
+            result = subprocess.run(cmd, text=True, capture_output=True, check=False)
+            if result.returncode != 0:
+                die(f"forge-agent-net failed: {result.stderr.strip()}", 1)
+            self._egress_rules = result.stdout
+        self.ensure_file("/etc/forge/agent-egress.nft", self._egress_rules.encode("utf-8"), 0o644, "root", "root")
+        if self.real_root and self.apply:
+            self.state["agent_net"] = "pending"
+            self.save_state()
+            result = subprocess.run(
+                [sys.executable, str(helper), "--apply", "--allowlist", str(allow), "--uid", str(uid)],
+                text=True, capture_output=True, check=False,
+            )
+            if result.returncode != 0:
+                die(f"REFUSED: could not load agent egress rules: {result.stderr.strip()}", 1)
+            self.state["agent_net"] = "loaded"
+            self.save_state()
+
+    def check_ports_free(self, ports: dict[str, int]) -> None:
+        if self.role != "server":
+            return
+        bound_slots = ("forgejo", "woodpecker", "grpc", "forgejo_tailnet", "woodpecker_tailnet", "grpc_tailnet")
+        proc_net = self.path("/proc/net")
+        if not proc_net.is_dir():
+            proc_net = Path("/proc/net")
+        listeners: dict[int, set[int | None]] = {}
+        for table in ("tcp", "tcp6"):
+            path = proc_net / table
+            if not path.is_file():
+                continue
+            try:
+                lines = path.read_text(encoding="utf-8").splitlines()[1:]
+            except OSError:
+                continue
+            for line in lines:
+                fields = line.split()
+                if len(fields) < 8 or fields[3] != "0A":
+                    continue
+                try:
+                    port = int(fields[1].split(":")[1], 16)
+                except (IndexError, ValueError):
+                    continue
+                uid = int(fields[7]) if fields[7].isdigit() else None
+                listeners.setdefault(port, set()).add(uid)
+        previous_ports = self.state.get("ports") if isinstance(self.state.get("ports"), dict) else {}
+        verified_running = {
+            role for role in ("forgejo", "woodpecker")
+            if self.service_running(role)
+        }
+        role_slots = {
+            "forgejo": ("forgejo",),
+            "woodpecker": ("woodpecker", "grpc"),
+        }
+        conflicts = []
+        for slot in bound_slots:
+            port = ports[slot]
+            key = PORT_KEYS[slot][0]
+            owned = False
+            for role in verified_running:
+                if slot in role_slots.get(role, ()) and previous_ports.get(slot) == port and self.ports[slot] == port:
+                    owned = True
+                    break
+            if owned:
+                continue
+            if port in listeners:
+                names = []
+                for uid in sorted(listeners[port], key=lambda value: -1 if value is None else value):
+                    if uid is None:
+                        names.append("unknown uid")
+                        continue
+                    try:
+                        user = pwd.getpwuid(uid).pw_name
+                    except KeyError:
+                        user = None
+                    names.append(f"uid {uid} ({user})" if user else f"uid {uid}")
+                conflicts.append(
+                    f"{key}={port} is already in use by another process ({', '.join(names)})"
+                )
+                continue
+            reason = self.socket_port_busy(port)
+            if reason is not None:
+                conflicts.append(f"{key}={port} is already in use ({reason})")
+        if conflicts:
+            die("REFUSED: " + "; ".join(conflicts), 3)
+
+    def socket_port_busy(self, port: int) -> str | None:
+        for family, address in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+            socktype = socket.SOCK_STREAM
+            try:
+                sock = socket.socket(family, socktype)
+            except OSError:
+                continue
+            try:
+                if family == socket.AF_INET6:
+                    try:
+                        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                    except OSError:
+                        pass
+                sock.bind((address, port))
+            except OSError as exc:
+                if exc.errno == errno.EADDRINUSE:
+                    return f"tcp {address}:{port}"
+            finally:
+                sock.close()
+        return None
+
+    def check_operator_home(self) -> None:
+        home = self.operator_home
+        if not home.exists() or not home.is_dir():
+            die(f"REFUSED: operator home {home} is not an existing directory; refusing because its mode cannot be checked", 3)
+        mode = home.stat().st_mode & 0o7777
+        if mode & 0o007:
+            die(
+                f"REFUSED: operator home {home} mode {oct(mode)} would let service users in; "
+                f"run this yourself: chmod o-rwx -- {shlex.quote(str(home))}",
+                3,
+            )
+        self.keep(f"operator home {home} has no other-access bits (mode {oct(mode)})")
+
+    def write_cgroup_limit(self, path: Path, value: str) -> None:
+        try:
+            current = path.read_text(encoding="utf-8").strip() if path.is_file() else None
+        except OSError:
+            current = None
+        if current == value:
+            return
+        try:
+            path.write_text(value + "\n", encoding="utf-8")
+        except OSError as exc:
+            die(f"could not write cgroup memory limit {path}: {exc}", 1)
+
+    def ensure_cgroup(self) -> None:
+        try:
+            configured = memory_limits(self.config)
+        except ValueError as exc:
+            die(f"REFUSED: {exc}", 3)
+        limits = {role: str(value) for role, value in configured.items()}
+        if not self.real_root:
+            self.keep(
+                f"cgroup v2 memory limits: forgejo={limits['forgejo']} "
+                f"woodpecker={limits['woodpecker']} agent={limits['agent']}"
+            )
+            return
+        base = Path("/sys/fs/cgroup")
+        if not (base / "cgroup.controllers").exists():
+            self.log("skip cgroup v2", "not mounted")
+            return
+        forge = base / "forge"
+        if not forge.exists():
+            self.log("create cgroup", f"{forge} (memory controller)")
+            if self.apply:
+                try:
+                    forge.mkdir(exist_ok=True)
+                except OSError as exc:
+                    die(f"could not create cgroup {forge}: {exc}", 1)
+                try:
+                    current = (base / "cgroup.subtree_control").read_text(encoding="utf-8")
+                    if "memory" not in current.split():
+                        with (base / "cgroup.subtree_control").open("a", encoding="utf-8") as handle:
+                            handle.write("+memory\n")
+                except OSError as exc:
+                    print(f"{TAG}: warning: could not enable memory controller: {exc}", file=sys.stderr)
+        roles = ["forgejo", "woodpecker"] if self.role == "server" else ["agent"]
+        for role in roles:
+            cg = forge / role
+            if not cg.exists():
+                self.log("create cgroup", f"{cg} memory.max={limits[role]}")
+                if self.apply:
+                    try:
+                        cg.mkdir(exist_ok=True)
+                    except OSError as exc:
+                        die(f"could not create cgroup {cg}: {exc}", 1)
+            if self.apply and cg.exists():
+                self.write_cgroup_limit(cg / "memory.max", limits[role])
+                self.write_cgroup_limit(cg / "memory.swap.max", "0")
+            self.keep(f"cgroup memory limit {role} {limits[role]}")
+
+    def managed_dirs(self) -> list[tuple[str, int, str, str]]:
+        if self.role == "server":
+            return [
+                ("/run/forge", 0o755, "root", "root"),
+                ("/srv/scratch/forge", 0o750, "root", "root"),
+                ("/srv/scratch/forge/forgejo", 0o750, "forgejo", "forgejo"),
+                ("/srv/scratch/forge/forgejo/data", 0o700, "forgejo", "forgejo"),
+                ("/srv/scratch/forge/forgejo/repos", 0o700, "forgejo", "forgejo"),
+                ("/srv/scratch/forge/forgejo/lfs", 0o700, "forgejo", "forgejo"),
+                ("/srv/scratch/forge/forgejo/attachments", 0o700, "forgejo", "forgejo"),
+                ("/srv/scratch/forge/forgejo/custom", 0o700, "forgejo", "forgejo"),
+                ("/srv/scratch/forge/woodpecker", 0o700, "woodpecker", "woodpecker"),
+                ("/srv/scratch/forge/woodpecker/logs", 0o700, "woodpecker", "woodpecker"),
+                ("/etc/forge", 0o755, "root", "root"),
+                ("/etc/forge/backup", 0o700, "root", "root"),
+                ("/etc/forgejo", 0o750, "root", "forgejo"),
+                ("/etc/forgejo/secrets", 0o700, "forgejo", "forgejo"),
+                ("/etc/woodpecker", 0o750, "root", "woodpecker"),
+                ("/etc/woodpecker/secrets", 0o700, "woodpecker", "woodpecker"),
+                ("/var/lib/forge-setup", 0o755, "root", "root"),
+                ("/var/lib/forgejo", 0o700, "forgejo", "forgejo"),
+                ("/var/lib/woodpecker", 0o700, "woodpecker", "woodpecker"),
+                ("/var/log/forge", 0o750, "root", "root"),
+            ]
+        return [
+            ("/run/forge", 0o755, "root", "root"),
+            ("/etc/forge", 0o755, "root", "root"),
+            ("/etc/woodpecker", 0o750, "root", "woodpecker-agent"),
+            ("/etc/woodpecker/secrets", 0o700, "woodpecker-agent", "woodpecker-agent"),
+            ("/var/lib/forge-setup", 0o755, "root", "root"),
+            ("/var/lib/woodpecker-agent", 0o700, "woodpecker-agent", "woodpecker-agent"),
+            ("/var/lib/forge-agent", 0o700, "woodpecker-agent", "woodpecker-agent"),
+            ("/var/lib/forge-agent/workspace", 0o700, "woodpecker-agent", "woodpecker-agent"),
+            ("/var/log/forge", 0o750, "root", "root"),
+        ]
+
+    def backup_pub_text(self) -> str | None:
+        pub = self.path(BACKUP_PUB)
+        if pub.is_file():
+            return pub.read_text(encoding="utf-8").strip()
+        return None
+
+    def backup_client_address_value(self) -> str:
+        candidate = self.backup_client_address or os.environ.get("FORGE_BACKUP_CLIENT_ADDRESS", "")
+        if not candidate:
+            tailscale = os.environ.get("FORGE_TAILSCALE_BIN", "tailscale")
+            if shutil.which(tailscale) or Path(tailscale).is_file():
+                result = subprocess.run([tailscale, "ip", "-4"], text=True, capture_output=True, check=False)
+                comments = []
+                for line in result.stdout.splitlines():
+                    item = line.strip()
+                    if item and not item.startswith("#"):
+                        comments.append(item)
+                if comments:
+                    candidate = comments[0]
+        if candidate:
+            try:
+                ipaddress.ip_address(candidate)
+            except ValueError:
+                die(f"REFUSED: backup client address {candidate!r} is not an IP address", 3)
+            return candidate
+        return "YOUR_KIKIN_TAILNET_ADDRESS"
+
+    def backup_authorized_line(self, pub_text: str) -> str:
+        parts = pub_text.split()
+        if len(parts) < 2:
+            die("REFUSED: backup public key file is malformed", 3)
+        key_type, key_data = parts[0], parts[1]
+        address = self.backup_client_address_value()
+        return (
+            f'from="{address}",restrict,command="borg serve --restrict-to-path {BACKUP_TARGET_PATH} --append-only" '
+            f"{key_type} {key_data} kikin-forge-backup"
+        )
+
+    def ensure_backup_key(self) -> str | None:
+        if self.role != "server":
+            return None
+        key = self.path(BACKUP_KEY)
+        pub = self.path(BACKUP_PUB)
+        if key.is_file() and pub.is_file():
+            if self.apply:
+                changed_meta = False
+                for abs_path, path, mode in ((BACKUP_KEY, key, 0o600), (BACKUP_PUB, pub, 0o644)):
+                    meta = self.state["files"].get(abs_path)
+                    if isinstance(meta, dict):
+                        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                        if meta.get("installed_sha256") != digest or meta.get("mode") != mode:
+                            meta["installed_sha256"] = digest
+                            meta["mode"] = mode
+                            changed_meta = True
+                if changed_meta:
+                    self.save_state()
+            if self.backup_client_address:
+                self.keep(f"backup key {BACKUP_KEY}")
+            return pub.read_text(encoding="utf-8").strip()
+        self.log("generate backup key", f"{BACKUP_KEY} (root-only ed25519, used only for borg serve on x230)")
+        if not self.apply:
+            return None
+        if not shutil.which("ssh-keygen"):
+            die("REFUSED: ssh-keygen is required to create the restricted backup key", 3)
+        for abs_path in (BACKUP_KEY, BACKUP_PUB):
+            if abs_path not in self.state["files"]:
+                self.state["files"][abs_path] = {"existed": False}
+        self.save_state()
+        key.parent.mkdir(parents=True, exist_ok=True)
+        import secrets
+        for stale in list(key.parent.glob(".forge-backup-key-*")):
+            if stale.is_file() and not stale.is_symlink():
+                try:
+                    stale.unlink()
+                except OSError:
+                    pass
+        tmp_key = key.parent / (".forge-backup-key-" + secrets.token_hex(4))
+        tmp_pub = Path(str(tmp_key) + ".pub")
+        try:
+            result = subprocess.run(
+                ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "kikin-forge-backup", "-f", str(tmp_key)],
+                text=True, capture_output=True, check=False,
+            )
+            if result.returncode != 0:
+                die(f"ssh-keygen failed: {result.stderr.strip()}", 1)
+            os.chmod(tmp_key, 0o600)
+            os.chmod(tmp_pub, 0o644)
+            os.replace(tmp_key, key)
+            os.replace(tmp_pub, pub)
+        finally:
+            for leftover in (tmp_key, tmp_pub):
+                if leftover.exists() or leftover.is_symlink():
+                    try:
+                        leftover.unlink()
+                    except OSError:
+                        pass
+        for abs_path, path in ((BACKUP_KEY, key), (BACKUP_PUB, pub)):
+            self.state["files"][abs_path]["installed_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+            self.state["files"][abs_path]["mode"] = 0o600 if abs_path == BACKUP_KEY else 0o644
+        self.save_state()
+        self.changed = True
+        return pub.read_text(encoding="utf-8").strip()
+
+    def print_backup_target_line(self) -> None:
+        if self.role != "server":
+            return
+        pub = self.backup_pub_text()
+        if pub is None:
+            return
+        print("BACKUP TARGET LINE (x230 authorized_keys for user borgforge; this setup did not touch x230):")
+        print(self.backup_authorized_line(pub))
+
+    def managed_file_paths(self) -> list[str]:
+        source_dir = Path(__file__).resolve().parent
+        paths = [f"{INSTALL_DIR}/{p.name}" for p in forge_source_files(source_dir)]
+        paths.append("/usr/local/lib/forge-setup/manifest.ssv")
+        template_map = {
+            "forge.env": ("/etc/forge/forge.env", ("server", "agent")),
+            "volume.env": ("/etc/forge/volume.env", ("server",)),
+            "forgejo.app.ini": ("/etc/forgejo/app.ini", ("server",)),
+            "woodpecker-server.env": ("/etc/woodpecker/server.env", ("server",)),
+            "woodpecker-agent.env": ("/etc/woodpecker/agent.env", ("agent",)),
+            "agent-allowlist.txt": ("/etc/forge/agent-allowlist.txt", ("agent",)),
+        }
+        for _name, (dest, roles) in template_map.items():
+            if self.role in roles:
+                paths.append(dest)
+        paths.append(CRON_PATH)
+        if self.role == "agent" and self._egress_rules is not None:
+            paths.append("/etc/forge/agent-egress.nft")
+        return paths
+
+    def desired_static_files(self) -> dict[str, tuple[bytes, int]]:
+        source_dir = Path(__file__).resolve().parent
+        files: dict[str, tuple[bytes, int]] = {}
+        for src in forge_source_files(source_dir):
+            mode = 0o644 if src.name == "forge_common.py" else 0o755
+            files[f"{INSTALL_DIR}/{src.name}"] = (src.read_bytes(), mode)
+        manifest = Path(__file__).resolve().parent.parent / "share/dotcortex/forge/manifest.ssv"
+        if manifest.is_file():
+            files["/usr/local/lib/forge-setup/manifest.ssv"] = (manifest.read_bytes(), 0o644)
+        mapping = {
+            "forge.env": ("/etc/forge/forge.env", 0o644, ("server", "agent")),
+            "volume.env": ("/etc/forge/volume.env", 0o644, ("server",)),
+            "forgejo.app.ini": ("/etc/forgejo/app.ini", 0o640, ("server",)),
+            "woodpecker-server.env": ("/etc/woodpecker/server.env", 0o640, ("server",)),
+            "woodpecker-agent.env": ("/etc/woodpecker/agent.env", 0o640, ("agent",)),
+            "agent-allowlist.txt": ("/etc/forge/agent-allowlist.txt", 0o644, ("agent",)),
+        }
+        for _name, (dest, mode, roles) in mapping.items():
+            if self.role in roles:
+                content = self._rendered_templates.get(dest)
+                if content is not None:
+                    files[dest] = (content, mode)
+        files[CRON_PATH] = (self.cron_content().encode("utf-8"), 0o644)
+        if self.role == "agent" and self._egress_rules is not None:
+            files["/etc/forge/agent-egress.nft"] = (self._egress_rules.encode("utf-8"), 0o644)
+        return files
+
+    def file_change_label(self, abs_path: str, content: bytes, mode: int) -> str | None:
+        import hashlib
+        path = self.path(abs_path)
+        digest = hashlib.sha256(content).hexdigest()
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            return "refuse"
+        if not path.exists():
+            return "install"
+        recorded = self.state.get("files", {})
+        if abs_path not in recorded:
+            if self.kept_path_matches(abs_path):
+                return "adopt"
+            return "refuse"
+        meta = recorded[abs_path]
+        disk = path.read_bytes()
+        disk_digest = hashlib.sha256(disk).hexdigest()
+        installed = meta.get("installed_sha256")
+        disk_mode = path.stat().st_mode & 0o7777
+        if disk == content and disk_mode == mode:
+            if meta.get("kept_file"):
+                return None
+            if installed == digest and meta.get("mode") == mode:
+                return None
+            if meta.get("matched_wanted_sha256") == digest:
+                return None
+            return "update"
+        if installed is not None and disk_digest == installed:
+            return "update"
+        sidecar = Path(str(path) + ".new")
+        if sidecar.is_file() and not sidecar.is_symlink():
+            side_data = sidecar.read_bytes()
+            side_digest = hashlib.sha256(side_data).hexdigest()
+            side_meta = self.state.get("sidecars", {}).get(abs_path + ".new")
+            if side_data == content:
+                if side_meta is None or side_meta.get("installed_sha256") != digest or side_meta.get("target") != abs_path:
+                    return "sidecar-adopt"
+                if (sidecar.stat().st_mode & 0o7777) == mode:
+                    return None
+                return "sidecar"
+            if side_meta is None:
+                return "refuse"
+            if side_digest != side_meta.get("installed_sha256"):
+                return "refuse"
+            return "sidecar"
+        if sidecar.exists():
+            return "refuse"
+        return "sidecar"
+
+    def build_plan(self) -> None:
+        lines: list[str] = []
+        previous_ports = self.state.get("ports") if isinstance(self.state.get("ports"), dict) else None
+        for slot, (key, _default) in PORT_KEYS.items():
+            if previous_ports is None:
+                lines.append(f"set port {key}={self.ports[slot]}")
+            else:
+                old = previous_ports.get(slot)
+                if old != self.ports[slot]:
+                    lines.append(f"change port {key}: {old} -> {self.ports[slot]}")
+        previous_memory = self.state.get("memory_limits") if isinstance(self.state.get("memory_limits"), dict) else None
+        for role, (key, _default) in MEMORY_KEYS.items():
+            if previous_memory is None:
+                lines.append(f"set memory limit {key}={self.memory[role]}")
+            else:
+                old = previous_memory.get(role)
+                if old != self.memory[role]:
+                    lines.append(f"change memory limit {key}: {old} -> {self.memory[role]}")
+        desired_files = self.desired_static_files()
+        self._file_labels = {}
+        for abs_path in sorted(desired_files):
+            content, mode = desired_files[abs_path]
+            label = self.file_change_label(abs_path, content, mode)
+            self._file_labels[abs_path] = label
+            if label == "install":
+                lines.append(f"install file {abs_path}")
+            elif label == "update":
+                lines.append(f"update file {abs_path}")
+            elif label == "adopt":
+                lines.append(f"adopt kept file {abs_path}")
+            elif label == "sidecar":
+                lines.append(f"keep changed file {abs_path}; write new version at {abs_path}.new")
+            elif label == "sidecar-adopt":
+                lines.append(f"record own side-by-side file {abs_path}.new")
+        self._desired_files = desired_files
+        self._running_affected = []
+        for role in self.affected_services():
+            if self.service_running(role):
+                lines.append(f"refuse: running service {role} would be affected; stop it first")
+                self._running_affected.append(role)
+            else:
+                lines.append(f"leave service {role} stopped (stopped by hand or not running)")
+        if not lines:
+            lines.append("no changes; wanted state matches the recorded last run")
+        self.plan_lines = lines
+
+    def print_plan(self) -> None:
+        for line in self.plan_lines:
+            print(f"PLAN: {line}")
+
+    def preflight_collisions(self) -> None:
+        import hashlib
+        users = SERVER_USERS if self.role == "server" else AGENT_USERS
+        for name in users:
+            if self.user_exists(name) and name not in self.state["created_users"]:
+                die(f"REFUSED: user {name} already exists and was not created by this setup", 3)
+            if self.group_exists(name) and name not in self.state["created_groups"]:
+                die(f"REFUSED: group {name} already exists and was not created by this setup", 3)
+        for abs_path, _mode, _owner, _group in self.managed_dirs():
+            path = self.path(abs_path)
+            if path.is_symlink():
+                die(f"REFUSED: {abs_path} is a symlink, not a directory", 3)
+            if path.exists():
+                if not path.is_dir():
+                    die(f"REFUSED: {abs_path} exists and is not a directory", 3)
+                if abs_path not in self.state["created_dirs"] and not self.accepted_existing_dir(abs_path):
+                    die(f"REFUSED: directory {abs_path} already exists and was not created by this setup and does not match the kept-path record (path, inode and owner)", 3)
+        for secret in self.kept_secret_paths():
+            path = self.path(secret)
+            if path.is_symlink():
+                die(f"REFUSED: kept secret path {secret} is a symlink", 3)
+            if path.exists():
+                if not path.is_file():
+                    die(f"REFUSED: kept secret path {secret} exists and is not a regular file", 3)
+                parent_abs = str(Path(secret).parent)
+                if parent_abs not in self.state["created_dirs"] and not self.kept_path_matches(secret):
+                    die(f"REFUSED: secret file {secret} already exists and does not match the kept-path record (path, inode and owner)", 3)
+        desired_files = self.desired_static_files()
+        for abs_path in self.managed_file_paths():
+            path = self.path(abs_path)
+            if path.is_symlink():
+                die(f"REFUSED: {abs_path} is a symlink, not a regular file", 3)
+            if path.exists():
+                if not path.is_file():
+                    die(f"REFUSED: {abs_path} exists and is not a regular file", 3)
+                desired_content = desired_files.get(abs_path, (b"", 0))[0]
+                sidecar = Path(str(path) + ".new")
+                side_abs = abs_path + ".new"
+                if sidecar.exists() or sidecar.is_symlink():
+                    if sidecar.is_symlink() or not sidecar.is_file():
+                        die(f"REFUSED: side-by-side file {side_abs} is not a regular file", 3)
+                    if sidecar.read_bytes() != desired_content:
+                        side_meta = self.state.get("sidecars", {}).get(side_abs)
+                        if side_meta is None:
+                            die(f"REFUSED: side-by-side file {side_abs} already exists and was not created by this setup", 3)
+                        side_digest = hashlib.sha256(sidecar.read_bytes()).hexdigest()
+                        if side_digest != side_meta.get("installed_sha256"):
+                            die(f"REFUSED: side-by-side file {side_abs} was changed after installation", 3)
+                if abs_path not in self.state["files"]:
+                    if not self.kept_path_matches(abs_path):
+                        die(f"REFUSED: file {abs_path} already exists and was not created by this setup", 3)
+                    continue
+                meta = self.state["files"][abs_path]
+                disk_bytes = path.read_bytes()
+                disk_digest = hashlib.sha256(disk_bytes).hexdigest()
+                installed = meta.get("installed_sha256")
+                if installed is not None and disk_digest == installed:
+                    continue
+                if disk_bytes == desired_content:
+                    continue
+        if self.role == "server":
+            for abs_path in (BACKUP_KEY, BACKUP_PUB):
+                path = self.path(abs_path)
+                if path.is_symlink() or (path.exists() and not path.is_file()):
+                    die(f"REFUSED: {abs_path} exists and is not a regular file", 3)
+                if path.exists() and abs_path not in self.state["files"]:
+                    die(f"REFUSED: file {abs_path} already exists and was not created by this setup", 3)
+            key = self.path(BACKUP_KEY)
+            pub = self.path(BACKUP_PUB)
+            if self.apply and (not key.is_file() or not pub.is_file()) and not shutil.which("ssh-keygen"):
+                die("REFUSED: ssh-keygen is required to create the restricted backup key", 3)
+
+    def preflight(self) -> None:
+        # Every refusal happens before the first mutation; the drive check comes first.
+        if self.role == "server":
+            self.assert_volume_mounted()
+        else:
+            if not self.volume_id:
+                self.volume_id = "not-used-by-agent"
+            slirp = os.environ.get("FORGE_SLIRP4NETNS_BIN", "slirp4netns")
+            if not shutil.which(slirp):
+                die(
+                    "REFUSED: slirp4netns is not installed (package slirp4netns); "
+                    "jobs cannot be given their own network namespace",
+                    3,
+                )
+        self.check_operator_home()
+        source_dir = Path(__file__).resolve().parent
+        scripts = forge_source_files(source_dir)
+        if not scripts:
+            die(f"no forge scripts found beside {source_dir}")
+        manifest_source = Path(__file__).resolve().parent.parent / "share/dotcortex/forge/manifest.ssv"
+        if not manifest_source.is_file():
+            die(f"missing manifest {manifest_source}")
+        template_dir = Path(__file__).resolve().parent.parent / "share/dotcortex/forge/templates"
+        mapping = {
+            "forge.env": ("/etc/forge/forge.env", ("server", "agent")),
+            "volume.env": ("/etc/forge/volume.env", ("server",)),
+            "forgejo.app.ini": ("/etc/forgejo/app.ini", ("server",)),
+            "woodpecker-server.env": ("/etc/woodpecker/server.env", ("server",)),
+            "woodpecker-agent.env": ("/etc/woodpecker/agent.env", ("agent",)),
+            "agent-allowlist.txt": ("/etc/forge/agent-allowlist.txt", ("agent",)),
+        }
+        self._rendered_templates = {}
+        template_path = template_dir / "forge.env"
+        if not template_path.is_file():
+            die(f"missing template {template_path}")
+        defaults = parse_env_text(self.render_template(template_path.read_text(encoding="utf-8")).decode("utf-8"))
+        config_path = self.path("/etc/forge/forge.env")
+        if config_path.is_file() and not config_path.is_symlink():
+            defaults.update(load_env(config_path))
+        self.config = defaults
+        try:
+            self.ports = port_settings(self.config)
+            self.memory = memory_limits(self.config)
+        except ValueError as exc:
+            die(f"REFUSED: {exc}", 3)
+        self.check_ports_free(self.ports)
+        for name, (dest, roles) in mapping.items():
+            if self.role not in roles:
+                continue
+            source = template_dir / name
+            if not source.is_file():
+                die(f"missing template {source}")
+            content = self.render_template(source.read_text(encoding="utf-8"))
+            if self.apply and b"YOUR_" in content:
+                die(f"REFUSED: unresolved YOUR_ placeholder remains in {dest}; pass the machine-local origin/host options or edit /etc/forge after review")
+            self._rendered_templates[dest] = content
+        self._egress_rules = None
+        if self.role == "agent":
+            if self.real_root and self.apply:
+                nft_bin = os.environ.get("FORGE_NFT_BIN", "nft")
+                if not (Path(nft_bin).is_file() if os.path.sep in nft_bin else shutil.which(nft_bin)):
+                    die("REFUSED: nft is required to load the agent egress allowlist before the agent starts", 3)
+            resolve = os.environ.get("FORGE_AGENT_NET_RESOLVE_FILE")
+            if self.real_root or resolve:
+                helper = source_dir / "forge-agent-net"
+                if not helper.exists():
+                    helper = self.path(INSTALL_DIR + "/forge-agent-net")
+                allow_content = self._rendered_templates.get("/etc/forge/agent-allowlist.txt", b"")
+                with tempfile.NamedTemporaryFile(prefix="forge-allow-", delete=False) as handle:
+                    handle.write(allow_content)
+                    allow_tmp = handle.name
+                try:
+                    uid, _gid = self.planned_user_ids("woodpecker-agent")
+                    if not uid:
+                        uid = 0
+                        self._egress_need_uid = True
+                    cmd = [sys.executable, str(helper), "--allowlist", allow_tmp, "--uid", str(uid)]
+                    result = subprocess.run(cmd, text=True, capture_output=True, check=False)
+                    if result.returncode != 0:
+                        die(f"forge-agent-net failed: {result.stderr.strip()}", 1)
+                    self._egress_rules = result.stdout
+                finally:
+                    try:
+                        os.unlink(allow_tmp)
+                    except OSError:
+                        pass
+        self.preflight_collisions()
+        self.build_plan()
+
+    def service_roles(self) -> list[str]:
+        return ["forgejo", "woodpecker"] if self.role == "server" else ["agent"]
+
+    def affected_services(self) -> list[str]:
+        previous_ports = self.state.get("ports") if isinstance(self.state.get("ports"), dict) else {}
+        previous_memory = self.state.get("memory_limits") if isinstance(self.state.get("memory_limits"), dict) else {}
+        affected: list[str] = []
+        if self.role == "server":
+            if (
+                previous_ports.get("forgejo") != self.ports["forgejo"]
+                or previous_memory.get("forgejo") != self.memory["forgejo"]
+            ):
+                affected.append("forgejo")
+            if (
+                previous_ports.get("woodpecker") != self.ports["woodpecker"]
+                or previous_ports.get("grpc") != self.ports["grpc"]
+                or previous_memory.get("woodpecker") != self.memory["woodpecker"]
+            ):
+                affected.append("woodpecker")
+        else:
+            if (
+                previous_ports.get("grpc_tailnet") != self.ports["grpc_tailnet"]
+                or previous_memory.get("agent") != self.memory["agent"]
+            ):
+                affected.append("agent")
+        file_map = {
+            "/etc/forgejo/app.ini": ("forgejo",),
+            "/etc/woodpecker/server.env": ("woodpecker",),
+            "/etc/woodpecker/agent.env": ("agent",),
+            "/etc/forge/agent-allowlist.txt": ("agent",),
+            "/etc/forge/agent-egress.nft": ("agent",),
+        }
+        for abs_path, label in self._file_labels.items():
+            if label not in ("install", "update", "adopt"):
+                continue
+            for role in file_map.get(abs_path, ()):
+                if role not in affected:
+                    affected.append(role)
+        return [role for role in self.service_roles() if role in affected]
+
+    def service_running(self, role: str) -> bool:
+        state_dir = self.path("/run/forge")
+        if verified_pid(state_dir / f"{role}.pid", role=role, kind="service") is not None:
+            return True
+        if verified_pid(state_dir / f"{role}.supervisor.pid", role=role, kind="supervisor") is not None:
+            return True
+        return False
+
+    def running_services(self) -> list[str]:
+        return [role for role in self.service_roles() if self.service_running(role)]
+
+    def forge_ctl_path(self) -> Path:
+        override = os.environ.get("FORGE_CTL_BIN")
+        if override:
+            return Path(override)
+        return self.path(INSTALL_DIR + "/forge-ctl")
+
+    def apply_command(self) -> str:
+        argv = list(self.invocation)
+        filtered = [arg for arg in argv if arg not in ("--apply", "--dry-run", "--undo")]
+        filtered.append("--apply")
+        return " ".join(shlex.quote(part) for part in filtered)
+
+    def print_step_commands(self, roles: list[str]) -> None:
+        ctl = shlex.quote(str(self.forge_ctl_path()))
+        for role in reversed(roles):
+            print(f"COMMAND: {ctl} stop --role {role}", file=sys.stderr)
+        print(f"COMMAND: {self.apply_command()}", file=sys.stderr)
+        for role in roles:
+            print(f"COMMAND: {ctl} start --role {role}", file=sys.stderr)
+
+    def refuse_running_services(self, roles: list[str]) -> None:
+        for role in roles:
+            print(
+                f"{TAG}: REFUSED: wanted changes touch running service {role}; "
+                "the setup never stops, starts or restarts a service",
+                file=sys.stderr,
+            )
+        print("COMMAND ORDER: run these three steps in order (stop, apply, start):", file=sys.stderr)
+        self.print_step_commands(roles)
+        raise SystemExit(3)
+
+    def cleanup_stale_temp_files(self) -> None:
+        stale = list(self.state.get("temp_files", []))
+        if not stale:
+            return
+        for temp_abs in stale:
+            path = self.path(temp_abs)
+            if (path.is_file() or path.is_symlink()) and not path.is_symlink():
+                self.log("remove leftover temporary file", temp_abs)
+                if self.apply:
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
+        if self.apply:
+            self.state["temp_files"] = []
+            self.save_state()
+
+    def apply_all(self) -> int:
+        if self.real_root and self.apply and os.geteuid() != 0:
+            die("--apply must run as root (or use --root for test staging)", 1)
+        self.preflight()
+        self.print_plan()
+        if self._running_affected:
+            self.refuse_running_services(self._running_affected)
+        self.cleanup_stale_temp_files()
+        users = SERVER_USERS if self.role == "server" else AGENT_USERS
+        for name in users:
+            self.ensure_user(name, SERVICE_USERS[name]["home"])
+
+        dirs = self.managed_dirs()
+        for abs_path, mode, owner, group in dirs:
+            self.ensure_dir(abs_path, mode, owner, group)
+        self.ensure_volume_marker()
+        self.install_scripts()
+        self.install_manifest()
+        self.install_templates()
+        if self.role == "server":
+            self.ensure_backup_key()
+        self.ensure_agent_net()
+        self.ensure_start_gate()
+        self.ensure_cron()
+        self.ensure_cgroup()
+        self.print_backup_target_line()
+        if self.apply:
+            desired_ports = {slot: int(self.ports[slot]) for slot in PORT_KEYS}
+            desired_memory = {role: int(self.memory[role]) for role in MEMORY_KEYS}
+            assignment = {
+                "ports": desired_ports,
+                "memory_limits": desired_memory,
+            }
+            if self.volume_id and "volume_id" not in self.state:
+                assignment["volume_id"] = self.volume_id
+            record_changed = any(self.state.get(key) != value for key, value in assignment.items())
+            self.state.update(assignment)
+            if self.changed or record_changed:
+                self.save_state()
+                print(f"{TAG}: applied state for {self.host} role {self.role}")
+            else:
+                print(f"{TAG}: nothing changed for {self.host} role {self.role}")
+        return 0
+
+    def undo(self) -> int:
+        if self.real_root and self.apply and os.geteuid() != 0:
+            die("--undo --apply must run as root", 1)
+        state_tmp = self.state_file.with_suffix(".tmp")
+        if self.state_file.exists() or self.state_file.is_symlink():
+            try:
+                self.state = self.read_state_file(self.state_file)
+            except (OSError, ValueError) as exc:
+                print(f"{TAG}: REFUSED: state file {self.state_file} is unreadable ({exc}); keeping it and refusing to undo", file=sys.stderr)
+                return 3
+            if state_tmp.exists():
+                try:
+                    self.state = self.read_state_file(state_tmp)
+                except (OSError, ValueError):
+                    pass
+        elif state_tmp.exists():
+            try:
+                self.state = self.read_state_file(state_tmp)
+            except (OSError, ValueError) as exc:
+                print(f"{TAG}: REFUSED: state temp file {state_tmp} is unreadable ({exc}); keeping it and refusing to undo", file=sys.stderr)
+                return 3
+        else:
+            print(f"{TAG}: no state at {self.state_file}; nothing to undo")
+            return 0
+        running = self.running_services()
+        if self.apply and running:
+            ctl = shlex.quote(str(self.forge_ctl_path()))
+            for role in reversed(running):
+                print(f"COMMAND: {ctl} stop --role {role}", file=sys.stderr)
+            print(f"COMMAND: {self.apply_command()[:-len('--apply')]}--undo --apply", file=sys.stderr)
+            die(
+                f"REFUSED: service(s) {', '.join(running)} are still running; "
+                "the setup never stops services; stop them with forge-ctl first",
+                3,
+            )
+        if self.apply and self.real_root:
+            subprocess.run(["nft", "delete", "table", "inet", "forge_agent"], check=False, capture_output=True)
+        for temp_abs in self.state.get("temp_files", []):
+            temp_path = self.path(temp_abs)
+            if temp_path.is_file() and not temp_path.is_symlink():
+                self.log("remove temporary file", temp_abs)
+                if self.apply:
+                    try:
+                        temp_path.unlink()
+                    except OSError:
+                        pass
+        for gate_abs in self.state.get("stop_flags", []):
+            gate_path = self.path(gate_abs)
+            if gate_path.is_file() and not gate_path.is_symlink():
+                self.log("remove start gate", gate_abs)
+                if self.apply:
+                    try:
+                        gate_path.unlink()
+                    except OSError:
+                        pass
+        existing_record = self.kept_record.get("entries", {})
+        new_record = {key: val for key, val in existing_record.items() if isinstance(val, dict) and val.get("role") != self.role}
+        def record_kept(abs_path: str) -> None:
+            entry = self.kept_entry(abs_path)
+            if entry is not None:
+                new_record[abs_path] = entry
+        kept_volume_paths: list[str] = []
+        # Remove our side-by-side copies, then restore or remove managed files.
+        for side_abs, side_meta in sorted(self.state.get("sidecars", {}).items(), key=lambda kv: -len(kv[0])):
+            path = self.path(side_abs)
+            if not (path.exists() or path.is_symlink()):
+                continue
+            import hashlib
+            if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == side_meta.get("installed_sha256"):
+                self.log("remove side-by-side file", side_abs)
+                if self.apply:
+                    path.unlink()
+            else:
+                print(f"KEEP: side-by-side file {side_abs} was changed; left in place")
+        for abs_path, meta in sorted(self.state.get("files", {}).items(), key=lambda kv: -len(kv[0])):
+            import hashlib
+            path = self.path(abs_path)
+            if not (path.exists() or path.is_symlink()):
+                continue
+            installed = meta.get("installed_sha256")
+            on_disk = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+            changed_after_install = installed is not None and on_disk is not None and on_disk != installed
+            if meta.get("kept_file"):
+                print(f"KEEP: file {abs_path} was kept by the operator; left in place and recorded as kept")
+                record_kept(abs_path)
+                kept_volume_paths.append(abs_path)
+                continue
+            if meta.get("existed") and meta.get("old_b64") is not None:
+                if changed_after_install:
+                    print(f"KEEP: file {abs_path} was changed after installation; left in place and recorded as kept")
+                    record_kept(abs_path)
+                    kept_volume_paths.append(abs_path)
+                    continue
+                content = base64.b64decode(meta.get("old_b64", ""))
+                self.log("restore file", abs_path)
+                if self.apply and path.exists():
+                    path.write_bytes(content)
+                    os.chmod(path, meta.get("old_mode", 0o644))
+            else:
+                if changed_after_install:
+                    print(f"KEEP: file {abs_path} was changed after installation; left in place and recorded as kept")
+                    record_kept(abs_path)
+                    kept_volume_paths.append(abs_path)
+                    continue
+                self.log("remove file", abs_path)
+                if self.apply:
+                    path.unlink()
+        marker_meta = self.state.get("volume_marker")
+        if marker_meta:
+            import hashlib
+            marker = self.path(marker_meta["path"])
+            if marker.is_file():
+                marker_content = marker.read_text(encoding="utf-8").strip()
+                kept_with: list[str] = []
+                for abs_path in kept_volume_paths:
+                    kept_path = self.path(abs_path)
+                    if not kept_path.is_file():
+                        continue
+                    for line in kept_path.read_text(encoding="utf-8").splitlines():
+                        item = line.strip()
+                        if item.startswith("FORGE_VOLUME_ID="):
+                            value = item.split("=", 1)[1].strip()
+                            if value and not value.startswith("@") and value == marker_content:
+                                kept_with.append(abs_path)
+                if kept_with:
+                    print(
+                        f"KEEP: scratch volume marker {marker_meta['path']} kept together with "
+                        f"FORGE_VOLUME_ID in {', '.join(sorted(set(kept_with)))}"
+                    )
+                else:
+                    on_disk = hashlib.sha256(marker.read_bytes()).hexdigest()
+                    if on_disk == marker_meta.get("installed_sha256"):
+                        if marker_meta.get("existed"):
+                            old = base64.b64decode(marker_meta.get("old_b64", ""))
+                            self.log("restore scratch volume marker", marker_meta["path"])
+                            if self.apply:
+                                marker.write_bytes(old)
+                                os.chmod(marker, marker_meta.get("old_mode", 0o644))
+                        else:
+                            self.log("remove scratch volume marker", marker_meta["path"])
+                            if self.apply:
+                                marker.unlink()
+                    else:
+                        print(f"KEEP: scratch volume marker {marker_meta['path']} was changed; left in place")
+        kept_secret_abs = [s for s in self.kept_secret_paths() if self.kept_secret_exists(s)]
+        for secret in kept_secret_abs:
+            print(f"KEEP-SECRET: {secret} (kept; remove it yourself when you no longer need it)")
+            record_kept(secret)
+        for abs_path in reversed(self.state.get("created_dirs", [])):
+            if abs_path == STATE_DIR:
+                continue
+            path = self.path(abs_path)
+            if not path.exists():
+                continue
+            if path.is_symlink():
+                print(f"KEEP-LINK: {abs_path} (changed to a symlink; left in place)")
+                record_kept(abs_path)
+                continue
+            if self.is_data_path(abs_path):
+                if self.purge_data:
+                    self.log("remove data directory tree", abs_path)
+                    if self.apply:
+                        if path.is_dir():
+                            shutil.rmtree(path)
+                        else:
+                            path.unlink()
+                    continue
+                print(f"KEEP-DATA: {abs_path} (use --purge-data to remove)")
+                record_kept(abs_path)
+                continue
+            if any(secret == abs_path or secret.startswith(abs_path.rstrip("/") + "/") for secret in kept_secret_abs):
+                print(f"KEEP-DIR: {abs_path} holds a kept secret")
+                record_kept(abs_path)
+                continue
+            if self.has_kept_data_under(abs_path):
+                print(f"KEEP-DIR: {abs_path} holds kept data")
+                record_kept(abs_path)
+                continue
+            if path.is_dir():
+                if any(path.iterdir()):
+                    print(f"KEEP-NONEMPTY: {abs_path}")
+                    record_kept(abs_path)
+                    continue
+                self.log("remove directory", abs_path)
+                if self.apply:
+                    path.rmdir()
+        for name in self.state.get("created_users", []):
+            if self.real_root:
+                self.log("remove user", name)
+                if self.apply:
+                    subprocess.run(["userdel", name], check=False)
+                    subprocess.run(["groupdel", name], check=False)
+            else:
+                if self.fixture_user_exists(name):
+                    self.log("remove user", name)
+                    if self.apply:
+                        self.fixture_remove_user(name)
+        if self.real_root and self.apply:
+            for role in ("forgejo", "woodpecker", "agent"):
+                cg = Path("/sys/fs/cgroup/forge") / role
+                if cg.exists() and not any(cg.iterdir()):
+                    cg.rmdir()
+            forge = Path("/sys/fs/cgroup/forge")
+            if forge.exists() and not any(forge.iterdir()):
+                forge.rmdir()
+        receipt_path = self.path(BACKUP_RECEIPT_PATH)
+        if receipt_path.is_symlink() or (receipt_path.exists() and not receipt_path.is_file()):
+            print(f"KEEP: backup receipt {BACKUP_RECEIPT_PATH} is not a regular file; left in place")
+        elif receipt_path.is_file():
+            self.log("remove backup receipt", BACKUP_RECEIPT_PATH)
+            if self.apply:
+                try:
+                    receipt_path.unlink()
+                except OSError as exc:
+                    print(f"KEEP: backup receipt {BACKUP_RECEIPT_PATH} could not be removed ({exc})")
+        receipt_tmp = receipt_path.with_suffix(".tmp")
+        if receipt_tmp.is_file() and not receipt_tmp.is_symlink():
+            self.log("remove backup receipt temp file", BACKUP_RECEIPT_PATH + ".tmp")
+            if self.apply:
+                try:
+                    receipt_tmp.unlink()
+                except OSError:
+                    pass
+        for state_role in (["forgejo", "woodpecker"] if self.role == "server" else ["agent"]):
+            sup_abs = f"/var/lib/forge-setup/supervise-{state_role}.json"
+            sup_path = self.path(sup_abs)
+            if sup_path.is_symlink() or (sup_path.exists() and not sup_path.is_file()):
+                print(f"KEEP: supervisor state {sup_abs} is not a regular file; left in place")
+            elif sup_path.is_file():
+                self.log("remove supervisor state", sup_abs)
+                if self.apply:
+                    try:
+                        sup_path.unlink()
+                    except OSError as exc:
+                        print(f"KEEP: supervisor state {sup_abs} could not be removed ({exc})")
+        if self.apply:
+            self.write_kept_record(new_record)
+            for state_candidate in (self.state_file, self.state_file.with_suffix(".tmp")):
+                try:
+                    state_candidate.unlink()
+                except OSError:
+                    pass
+            state_dir = self.path(STATE_DIR)
+            if state_dir.is_dir():
+                if any(state_dir.iterdir()):
+                    print(f"KEEP-NONEMPTY: {STATE_DIR}")
+                else:
+                    self.log("remove directory", STATE_DIR)
+                    state_dir.rmdir()
+        print(f"{TAG}: undo {'complete' if self.apply else 'dry-run complete'}")
+        return 0
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Dry-run-first idempotent root setup for Forgejo and Woodpecker.")
+    parser.add_argument("--apply", action="store_true", help="perform changes (default is dry-run)")
+    parser.add_argument("--dry-run", action="store_true", help="print every planned step (default)")
+    parser.add_argument("--undo", action="store_true", help="undo what state records")
+    parser.add_argument("--purge-data", action="store_true", help="with --undo, remove /srv/scratch/forge data dirs too")
+    parser.add_argument("--root", default="/", help="prefix for test staging; real apply requires /")
+    parser.add_argument("--host", default=os.environ.get("FORGE_HOSTNAME") or os.uname().nodename.split(".")[0])
+    parser.add_argument("--role", choices=("auto", "server", "agent"), default="auto")
+    parser.add_argument("--operator", default=os.environ.get("SUDO_USER") or os.environ.get("FORGE_OPERATOR") or "")
+    parser.add_argument("--forge-origin", default=None)
+    parser.add_argument("--woodpecker-origin", default=None)
+    parser.add_argument("--grpc-host", default=None)
+    parser.add_argument("--backup-repo", default=None)
+    parser.add_argument("--backup-client-address", default=None)
+    parser.add_argument("--forge-admin", default=None)
+    args = parser.parse_args(argv[1:])
+
+    host = args.host.split(".")[0]
+    role = args.role
+    if role == "auto":
+        if host in ("kikin-kushi", "t1700"):
+            role = "server"
+        elif host in ("t480s", "ThinkPad-T480s"):
+            role = "agent"
+        else:
+            die(f"unsupported host {host}; expected kikin-kushi (server) or t480s (agent)")
+    if not args.operator:
+        die("--operator (or SUDO_USER) is required so the alert spool points at the operator's notifications directory")
+    apply = bool(args.apply) and not args.dry_run
+    root = Path(args.root)
+    setup = Setup(root, role, host, apply, args.operator, args.purge_data, args.forge_origin, args.woodpecker_origin, args.grpc_host, args.backup_repo, args.forge_admin, args.backup_client_address)
+    setup.invocation = list(argv)
+    if args.undo:
+        return setup.undo()
+    return setup.apply_all()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))
