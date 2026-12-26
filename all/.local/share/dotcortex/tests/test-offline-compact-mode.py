@@ -4764,5 +4764,209 @@ class NoCountdownTests(AlarmLeakGuard):
         )
 
 
+class _ReplayStop(Exception):
+    pass
+
+
+class _ReplaySelector:
+    def __init__(self, advance):
+        self.advance = advance
+
+    def register(self, fileobj, events, data=None):
+        return types.SimpleNamespace(data=data)
+
+    def unregister(self, fileobj):
+        return None
+
+    def close(self):
+        return None
+
+    def select(self, timeout=None):
+        self.advance(timeout)
+        return []
+
+
+class SizeRuleReplayTests(AlarmLeakGuard):
+    """The 26 December night: 82% seat, failed unsubmitted wake, turns ending
+    with pauses of 120, 180, 360 and 570 seconds -- never 55 quiet minutes."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "claude_warm_size_replay")
+
+    def setUp(self):
+        super().setUp()
+        self.directory = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.directory.name)
+        self.harnesses = []
+
+    def tearDown(self):
+        for harness in self.harnesses:
+            harness.close()
+        self.directory.cleanup()
+
+    def test_a_seat_at_82_percent_compacts_in_the_first_pause_after_a_failed_wake(self):
+        warm = self.warm
+        clock = [1_700_000_000.0]
+
+        def now():
+            return clock[0]
+
+        harness = Harness(warm, self.tmp, mode="deterministic", tokens=820_000)
+        self.harnesses.append(harness)
+        obj = harness.obj
+        obj.snapshot_path = self.tmp / "status.json"
+        obj.snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+        obj.status = "idle"
+        obj.turn_open = False
+        obj.activity_only_active = False
+        obj.dirty = True
+        obj.completed_turn_epoch = 0
+        obj.last_normal_stop = None
+        obj.last_local_input = None
+        obj.last_lifecycle_activity = None
+        obj.transcript_quiescence_deadline = None
+        obj.timer_deadline = None
+        obj.timer_kind = None
+        obj.timer_generation = 0
+        obj.offline_compact_stage = None
+        obj.offline_refusal_recheck_count = 0
+        obj.offline_refusal_reasons = []
+        obj.offline_stall_due_at = None
+        obj.offline_retry_timer = False
+        obj.offline_retry_armed_at = None
+        obj.offline_retry_armed_epoch = None
+        obj.offline_compact_retry_count = 0
+        obj.lifecycle_health = "wired"
+        obj.lifecycle_deadline = 0.0
+        obj.pid = os.getpid()
+        obj.hold_timer = None
+        obj.dialog_timer = None
+        obj.status_snapshot_epoch = None
+        obj.status_snapshot_error_epoch = None
+        obj.cache_profile = "long"
+        obj.cache_profile_requested = "long"
+        obj.cache_idle_seconds = 3300
+        obj.cache_ttl_seconds = 3600
+        obj.cache_policy = {"mode": "test"}
+        obj.current_model = "claude-test"
+        obj.current_context_window_tokens = None
+        obj.screen_state = "idle"
+        obj.watched_servers = ()
+        obj.channel_specs = ()
+        obj.recovery_pending = False
+        obj.recovery_awaiting = False
+        obj.recovery_command_inflight = False
+        obj.recovery_expected_stop = False
+        obj.recovery_ignore_next_stop = False
+        obj.development_channel_accept_deadline = None
+        obj.shutdown_requested = False
+        obj.preservation_state = None
+        obj.main_idle_checkpoint = None
+        obj.decider_compact_hold_until = None
+        # a wake that failed before anything was sent, before the first pause
+        obj.mailcortex_input_dirty = True
+        obj.mailcortex_delivery = {
+            "request_id": "req-failed", "status": "unknown", "epoch": 0,
+            "stage": "render", "reason": "draft-not-observed",
+            "submit_attempted": False, "text": "mail wake that never submitted",
+        }
+        obj._read_snapshot = warm.Supervisor._read_snapshot.__get__(obj)
+        obj._refresh_cache_policy_for_action = (
+            warm.Supervisor._refresh_cache_policy_for_action.__get__(obj))
+        obj._idle_window_open = warm.Supervisor._idle_window_open.__get__(obj)
+        attempts = []
+
+        def offline_attempt(manual=False):
+            attempts.append(clock[0])
+            return ("landed", None)
+
+        obj._offline_compact_attempt = offline_attempt
+        obj._check_channel_attach = lambda: None
+        obj._expire_development_channel_acceptance = lambda: None
+        obj._check_lifecycle_hooks = lambda: None
+        obj._check_starting_stall = lambda: None
+        obj._flush_input_classifier = lambda: None
+        obj._record_transcript_activity = lambda: None
+        obj._ensure_control_socket = lambda: None
+        obj._cleanup_terminal_modes = lambda: None
+        obj._restore_terminal = lambda: None
+        obj.cleanup = lambda: None
+        obj.launch = lambda: None
+        obj._child_has_exited = lambda: False
+        obj.herdr = types.SimpleNamespace(
+            heartbeat=lambda *a, **k: None, release=lambda *a, **k: None)
+        obj.preservation_federation = types.SimpleNamespace(
+            poll=lambda: None, next_poll=None, bridge_thread=None)
+        obj.next_hold_gate_poll = float("inf")
+        obj.next_busy_backstop_check = float("inf")
+        obj.next_debug_bound = float("inf")
+        obj.next_transcript_poll = float("inf")
+
+        def write_status():
+            path = obj.snapshot_path
+            temporary = path.with_name(".status-replay.tmp")
+            temporary.write_text(json.dumps({
+                "channel": obj.channel, "session_id": obj.session_id,
+                "model": "claude-test",
+                "current_input_context_tokens": 820_000,
+                "context_window_tokens": 1_000_000,
+                "update_timestamp": clock[0],
+            }), encoding="utf-8")
+            temporary.replace(path)
+
+        events = []
+        starts = [clock[0]]
+        for duration in (120, 180, 360, 570):
+            starts.append(starts[-1] + duration)
+        for when in starts:
+            def stop_at(_when=when):
+                obj.status = "active"
+                obj.turn_open = True
+                obj.activity_only_active = False
+                write_status()
+                reply = obj._handle_event({
+                    "kind": "event", "channel": obj.channel, "event": "stop",
+                    "session_id": SESSION, "stop_hook_active": False,
+                })
+                obj.turn_open = False
+            events.append((when, stop_at))
+        events.sort(key=lambda item: item[0])
+        end = starts[-1] + 60.0
+
+        def advance(timeout):
+            if clock[0] >= end:
+                raise _ReplayStop()
+            step = 0.05
+            if timeout is not None and timeout > 0:
+                step = min(1.0, max(0.05, timeout))
+            target = clock[0] + step
+            if events:
+                target = min(target, events[0][0])
+            clock[0] = max(clock[0] + 0.0001, target)
+            while events and events[0][0] <= clock[0]:
+                _when, fire = events.pop(0)
+                fire()
+
+        obj.selector = _ReplaySelector(advance)
+        with mock.patch.object(warm, "now", now), \
+                mock.patch.object(warm, "monotonic", now), \
+                mock.patch.object(time, "time", now), \
+                mock.patch.object(warm, "CACHE_WINDOW_COMPACT_SECONDS", 3300), \
+                mock.patch.object(warm, "measured_cache_window",
+                                  return_value=(3300, 3600, {"mode": "test"})), \
+                mock.patch.object(warm, "TRANSCRIPT_QUIESCENCE_SECONDS", 0.1), \
+                mock.patch.object(warm, "NATIVE_COMPACTION_FALLBACK", True):
+            try:
+                obj.run()
+            except _ReplayStop:
+                pass
+        self.assertTrue(
+            attempts,
+            "no offline pass started during the four pauses: %r" % (obj.guard.events,))
+        self.assertGreaterEqual(attempts[0], starts[0])
+        self.assertLess(attempts[0], starts[1])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
