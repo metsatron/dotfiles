@@ -4591,7 +4591,7 @@ def close_quiet(fd: int | None) -> None:
         pass
 
 
-def run_slirp(slirp_bin: str, command: list[str], workspace: str, env: dict[str, str], input_data: bytes | None = None) -> int:
+def run_slirp(slirp_bin: str, command: list[str], workspace: str, env: dict[str, str]) -> int:
     info_r = info_w = ready_r = ready_w = exit_r = exit_w = None
     ready_path = None
     proc = None
@@ -4603,7 +4603,7 @@ def run_slirp(slirp_bin: str, command: list[str], workspace: str, env: dict[str,
         handle.close()
         os.chmod(ready_path, 0o644)
         bwrap_cmd = build_nested(command, workspace, info_fd=info_w, ready_file=ready_path)
-        proc = subprocess.Popen(bwrap_cmd, env=env, pass_fds=(info_w,), stdin=subprocess.PIPE if input_data is not None else None)
+        proc = subprocess.Popen(bwrap_cmd, env=env, pass_fds=(info_w,))
         close_quiet(info_w); info_w = None
         data = b""
         deadline = time.monotonic() + 10.0
@@ -4655,9 +4655,6 @@ def run_slirp(slirp_bin: str, command: list[str], workspace: str, env: dict[str,
             raise NetworkStartError(f"could not start the job network via slirp4netns: {detail}")
         with open(ready_path, "w", encoding="utf-8") as marker:
             marker.write("ready\n")
-        if input_data is not None and proc.stdin is not None:
-            proc.stdin.write(input_data)
-            proc.stdin.close()
         return proc.wait()
     except OSError as exc:
         print(f"forge-job-shell: cannot execute nested sandbox: {exc}", file=sys.stderr)
@@ -4692,17 +4689,11 @@ def main(argv: list[str]) -> int:
     invoked = Path(argv[0]).name
     if args and args[0].startswith("__forge_job_invoked="):
         invoked = args.pop(0).split("=", 1)[1]
-    input_data = None
     if invoked in ("sh", "dash", "ash", "bash"):
         real = CONFIG["real_bash"] if invoked == "bash" else CONFIG["real_sh"]
         if not real:
             print("forge-job-shell: real shell path is not configured", file=sys.stderr)
             return 127
-        if "-c" in args:
-            index = args.index("-c")
-            if index + 1 < len(args):
-                input_data = args[index + 1].encode("utf-8")
-                args = args[:index] + ["-s"] + args[index + 2:]
         command = [real] + args
     else:
         if args and args[0] == "--":
@@ -4741,7 +4732,7 @@ def main(argv: list[str]) -> int:
     try:
         for attempt in range(3):
             try:
-                return run_slirp(slirp_bin, command, workspace, env, input_data)
+                return run_slirp(slirp_bin, command, workspace, env)
             except NetworkStartError as exc:
                 if attempt == 2:
                     print(f"forge-job-shell: REFUSED: {exc}", file=sys.stderr)
@@ -4760,6 +4751,75 @@ if __name__ == "__main__":
     raise SystemExit(main(sys.argv))
 #+END_SRC
 
+The job entry is a tiny static x86_64 ELF placed over the job shells inside the sandbox. Its source is tangled to its own file; it stays embedded in =forge-agent-sandbox= so the agent machine needs no compiler, and the test suite rebuilds it from this source with the exact command below and compares every byte. Build command (GCC 14.2.0-19, sha256 =ec8bab18d006786595aabf61d12f75d44b3cdc3136c15f33f6920e292f4a56c6=), run from the repository root:
+#+BEGIN_SRC bash
+gcc -Os -ffreestanding -fno-stack-protector -fno-asynchronous-unwind-tables -fno-pie -no-pie -static -nostdlib -s -Wl,--build-id=none -Wl,-z,noseparate-code -Wl,-z,noexecstack -o /tmp/forge-job-entry all/.local/share/dotcortex/forge/forge-job-entry.c
+#+END_SRC
+
+#+BEGIN_SRC c :tangle all/.local/share/dotcortex/forge/forge-job-entry.c :tangle-mode (identity #o644)
+/* forge-job-entry: static exec bridge for the sandbox shells.
+   Replaces a job shell with "python3 -I /run/forge-job/helper.py" and strips
+   loader-hijack variables and the internal invocation argument; it must be
+   static and freestanding so it needs no libc or dynamic loader in the job. */
+static int starts(const char *s, const char *p) {
+    while (*p) if (*s++ != *p++) return 0;
+    return 1;
+}
+
+static int hostile(const char *s) {
+    return (s[0] == 'L' && s[1] == 'D' && s[2] == '_') ||
+        starts(s, "GLIBC_TUNABLES=") || starts(s, "GCONV_PATH=") ||
+        starts(s, "BASH_ENV=") || starts(s, "ENV=") ||
+        starts(s, "__forge_job_invoked=");
+}
+
+static long syscall3(long n, long a, long b, long c) {
+    long r;
+    __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c) : "rcx", "r11", "memory");
+    return r;
+}
+
+static char tag[420];
+static char *nargv[4096];
+static char *nenvp[4096];
+
+void entry(long argc, char **argv, char **envp) {
+    char *ap = (argc > 0 && argv[0]) ? argv[0] : "";
+    char *base = ap;
+    for (char *p = ap; *p; p++) if (*p == '/') base = p + 1;
+    char *d = tag;
+    const char *p = "__forge_job_invoked=";
+    while (*p) *d++ = *p++;
+    while (*base && d < tag + sizeof(tag) - 1) *d++ = *base++;
+    *d = 0;
+    nargv[0] = "/usr/bin/python3";
+    nargv[1] = "-I";
+    nargv[2] = "/run/forge-job/helper.py";
+    nargv[3] = tag;
+    long na = 4;
+    for (long i = 1; i < argc && na < 4095; i++) nargv[na++] = argv[i];
+    nargv[na] = 0;
+    long ne = 0;
+    for (long i = 0; envp && envp[i] && ne < 4095; i++)
+        if (!hostile(envp[i])) nenvp[ne++] = envp[i];
+    nenvp[ne] = 0;
+    if (syscall3(59, (long)"/usr/bin/python3", (long)nargv, (long)nenvp) < 0) {
+        static const char msg[] = "forge-job-entry: exec failed\n";
+        syscall3(1, 2, (long)msg, sizeof(msg) - 1);
+        syscall3(60, 127, 0, 0);
+    }
+}
+
+__asm__(
+".global _start\n"
+"_start:\n"
+"mov (%rsp),%rdi\n"
+"lea 8(%rsp),%rsi\n"
+"lea 16(%rsp,%rdi,8),%rdx\n"
+"call entry\n"
+"ud2\n");
+#+END_SRC
+
 #+BEGIN_SRC python :tangle all/.local/bin/forge-agent-sandbox :shebang "#!/usr/bin/python3 -I" :tangle-mode (identity #o755)
 #!/usr/bin/python3 -I
 """Run the Woodpecker agent in a throwaway bubblewrap sandbox with disk/time/battery bounds."""
@@ -4767,19 +4827,41 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import os
 from pathlib import Path
+import platform
 import shlex
 import subprocess
 import sys
 
 TAG = "forge-agent-sandbox"
-ENTRY_B64 = "f0VMRgIBAQAAAAAAAAAAAAIAPgABAAAAjgJAAAAAAABAAAAAAAAAAIgDAAAAAAAAAAAAAEAAOAACAEAABgAFAAEAAAAHAAAAsAAAAAAAAACwAEAAAAAAALAAQAAAAAAAjgIAAAAAAACQBAEAAAAAACAAAAAAAAAAUeV0ZAYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAxwIoUBoTSdA2KDAdI/8A40XTvMcDDuAEAAADDU0iNBQECAABIhf9+D0iLBkiFwHUHSI0F7QEAAEiJwUSKAEWEwHQNSP/AQYD4L0gPRMjr6zHATI0NpwEAAEyNBTACAABFihQBRYTSdAlFiBQASP/A6+5ImEyNmJABAABIKcFEihQBRYTSdBZFiBQATI1QAU052nUE/8DrBUyJ0OvhSJhMiQUChAAATI0V44MAAEHGBAAASI0FXAEAAEiJBdCDAABIjQVfAQAASIkFyoMAAEiNBVQBAABIiQXEgwAAuAQAAABIjUj9SDnPfhZIPf4PAAB0DkiLTMboSYkMwkj/wOvhSJgxyUmJ00UxwEmJDMJIjR0tAQAASYs7SIX/dHyAP0x1DIB/AUR1BoB/Al90YkiJ3ujK/v//hcB1VkiNNREBAADouv7//4XAdUZIjTUNAQAA6Kr+//+FwHU2SI01AgEAAOia/v//hcB1JkyJzuiO/v//hcB1GkGB+P0PAAB/Gklj0EiNBQcDAABB/8BIiTzQSYPDCOl8////McBIjRXuAgAATWPATInWSokEwkiNPWIAAAC4OwAAAA8FuAEAAAC/AgAAALodAAAASI01oAAAAA8FuDwAAAC/fwAAAA8FSIs8JEiNdCQISI1U/BDoK/7//w8LAAAAAAAAAAAAAAAAAF9fZm9yZ2Vfam9iX2ludm9rZWQ9AC91c3IvYmluL3B5dGhvbjMALUkAL3J1bi9mb3JnZS1qb2IvaGVscGVyLnB5AEdMSUJDX1RVTkFCTEVTPQBHQ09OVl9QQVRIPQBCQVNIX0VOVj0AAAAAAAAAAABmb3JnZS1qb2ItZW50cnk6IGV4ZWMgZmFpbGVkCgBHQ0M6IChEZWJpYW4gMTQuMi4wLTE5KSAxNC4yLjAAAC5zaHN0cnRhYgAudGV4dAAucm9kYXRhAC5ic3MALmNvbW1lbnQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAALAAAAAQAAAAcAAAAAAAAAsABAAAAAAACwAAAAAAAAAPMBAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAEQAAAAEAAAACAAAAAAAAALACQAAAAAAAsAIAAAAAAACOAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABkAAAAIAAAAAwAAAAAAAABAA0AAAAAAAD4DAAAAAAAAAAIBAAAAAAAAAAAAAAAAACAAAAAAAAAAAAAAAAAAAAAeAAAAAQAAADAAAAAAAAAAAAAAAAAAAAA+AwAAAAAAAB8AAAAAAAAAAAAAAAAAAAABAAAAAAAAAAEAAAAAAAAAAQAAAAMAAAAAAAAAAAAAAAAAAAAAAAAAXQMAAAAAAAAnAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAA=="
+ENTRY_B64 = "f0VMRgIBAQAAAAAAAAAAAAIAPgABAAAA6ABAAAAAAABAAAAAAAAAAJgDAAAAAAAAAAAAAEAAOAADAEAABgAFAAEAAAAFAAAAAAAAAAAAAAAAAEAAAAAAAAAAQAAAAAAATgMAAAAAAABOAwAAAAAAAAAQAAAAAAAAAQAAAAYAAABgAwAAAAAAAGATQAAAAAAAYBNAAAAAAAAAAAAAAAAAAKgBAQAAAAAAABAAAAAAAABR5XRkBgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAEiLPCRIjXQkCEiNVPwQ6B4AAAAPCzHAihQGhNJ0DYoMB0j/wDjRdO8xwMO4AQAAAMNIiflJidC45QJAAEiF/34NSIsGSIXAdQW45QJAAEiJwkCKOECE/3QNSP/AQID/L0gPRNDr67/AAkAAuGATQQBEig9FhMl0HUj/wEj/x0SISP/r7Eg9AxVBAHMRQIg4SP/ASP/CQIo6QIT/dedIxwXQkQAA1QJAAEjHBc2RAADmAkAASMcFypEAAOkCQABIxwXHkQAAYBNBAMYAALgEAAAASI1Q/Ug5yn0aSD3/DwAAdBJI/8BIi1TG4EiJFMVYk0AA690x0kUxyUiJFMVgk0AATYXAdHlJizhIhf90cUmB+f8PAAB0aIA/THUMgH8BRHUGgH8CX3RRvgIDQADo4/7//4XAdUO+EgNAAOjV/v//hcB1Nb4eA0AA6Mf+//+FwHUnviMDQADouf7//4XAdRm+wAJAAOir/v//hcB1C0qJPM1gE0AASf/BSYPACOuHMcC6YBNAAL/VAkAAvmCTQABKiQTNYBNAALg7AAAADwVIhcB5J7gBAAAAvwIAAAC+MANAALodAAAADwUx9rg8AAAAv38AAABIifIPBcMAAAAAAAAAAAAAAABfX2ZvcmdlX2pvYl9pbnZva2VkPQAvdXNyL2Jpbi9weXRob24zAC1JAC9ydW4vZm9yZ2Utam9iL2hlbHBlci5weQBHTElCQ19UVU5BQkxFUz0AR0NPTlZfUEFUSD0AQkFTSF9FTlY9AAAAAAAAAAAAZm9yZ2Utam9iLWVudHJ5OiBleGVjIGZhaWxlZAoAR0NDOiAoRGViaWFuIDE0LjIuMC0xOSkgMTQuMi4wAAAuc2hzdHJ0YWIALnRleHQALnJvZGF0YQAuYnNzAC5jb21tZW50AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACwAAAAEAAAAGAAAAAAAAAOgAQAAAAAAA6AAAAAAAAADMAQAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAABEAAAABAAAAAgAAAAAAAADAAkAAAAAAAMACAAAAAAAAjgAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAZAAAACAAAAAMAAAAAAAAAYBNAAAAAAABgAwAAAAAAAKgBAQAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAHgAAAAEAAAAwAAAAAAAAAAAAAAAAAAAATgMAAAAAAAAfAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAABAAAAAAAAAAEAAAADAAAAAAAAAAAAAAAAAAAAAAAAAG0DAAAAAAAAJwAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAA="
+ENTRY_SHA256 = "ec8bab18d006786595aabf61d12f75d44b3cdc3136c15f33f6920e292f4a56c6"
 SIBLING = Path(__file__).resolve().parent
 if str(SIBLING) not in sys.path:
     sys.path.insert(0, str(SIBLING))
 from forge_common import load_env
 SECRET_MARKERS = ("SECRET", "TOKEN", "PASSWORD", "PASSWD", "PRIVATE_KEY", "BORG_PASSCOMMAND")
+
+
+class EntryError(RuntimeError):
+    pass
+
+
+def load_entry() -> bytes:
+    machine = platform.machine()
+    if machine != "x86_64":
+        raise EntryError(f"{TAG}: the job entry is x86_64 only and this machine is {machine}.")
+    if not ENTRY_B64:
+        raise EntryError(f"{TAG}: the job entry is missing.")
+    try:
+        data = base64.b64decode(ENTRY_B64, validate=True)
+    except Exception:
+        raise EntryError(f"{TAG}: the job entry is missing.") from None
+    if hashlib.sha256(data).hexdigest() != ENTRY_SHA256:
+        raise EntryError(f"{TAG}: the job entry is not the expected one.")
+    return data
 
 
 def outer_environment(agent_mode: bool, workspace: str, timeout: str, disk_limit: str) -> dict[str, str]:
@@ -4820,6 +4902,11 @@ def outer_environment(agent_mode: bool, workspace: str, timeout: str, disk_limit
 
 
 def main(argv: list[str]) -> int:
+    try:
+        entry_bytes = load_entry()
+    except EntryError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     parser = argparse.ArgumentParser(description="Run a command inside the throwaway agent sandbox.")
     parser.add_argument("--print", dest="print_only", action="store_true", help="print the bwrap command and exit")
     parser.add_argument("--agent", dest="agent_mode", action="store_true", help="the command is the Woodpecker agent itself")
@@ -4901,7 +4988,6 @@ def main(argv: list[str]) -> int:
         helper_fds.append(fd)
         cmd.extend(["--perms", mode, "--ro-bind-data", str(fd), dest])
 
-    entry_bytes = base64.b64decode(ENTRY_B64)
     bind_data(config_bytes, "/run/forge-job/config", "0444")
     bind_data(helper_bytes, "/run/forge-job/helper.py", "0444")
     bind_data(entry_bytes, "/run/forge-job/helper")

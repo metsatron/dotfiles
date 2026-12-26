@@ -20,11 +20,13 @@ import signal
 import socket
 import sqlite3
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -4424,6 +4426,349 @@ print("REAL_NET_TEST_OK")
             self.assertTrue((root / "usr/local/lib/forge-setup/bin/forge-agent-sandbox").is_file())
             self.assertTrue((root / "usr/local/lib/forge-setup/bin/forge-battery-check").is_file())
             self.assertTrue((root / "usr/local/lib/forge-setup/bin/forge-agent-net").is_file())
+
+
+class JobEntryTests(unittest.TestCase):
+    HELPER_BODY = (
+        "import hashlib, json, os, sys\n"
+        "from pathlib import Path\n"
+        "raw = [x for x in Path('/proc/self/environ').read_bytes().split(b'\\0') if x]\n"
+        "def digest(items):\n"
+        "    h = hashlib.sha256()\n"
+        "    for b in items:\n"
+        "        h.update(len(b).to_bytes(8, 'little')); h.update(b)\n"
+        "    return h.hexdigest()\n"
+        "argv = [x.encode('utf-8', 'surrogateescape') for x in sys.argv[1:]]\n"
+        "print(json.dumps({'argv': [x.decode('utf-8', 'surrogateescape') for x in argv] if len(argv) < 200 else None, "
+        "'argc': len(argv), 'argv_sha': digest(argv), 'arg_max': max(map(len, argv), default=0), "
+        "'env': [x.decode('utf-8', 'surrogateescape') for x in raw] if len(raw) < 200 else None, "
+        "'env_count': len(raw), 'env_sha': digest(raw)}))\n"
+    )
+    LAUNCHER_BODY = (
+        "import base64, ctypes, json, sys\n"
+        "p = json.load(open(sys.argv[1]))\n"
+        "argv = [base64.b64decode(x) for x in p['argv']]\n"
+        "envp = [base64.b64decode(x) for x in p['envp']]\n"
+        "A = ctypes.c_char_p * (len(argv) + 1)\n"
+        "E = ctypes.c_char_p * (len(envp) + 1)\n"
+        "a = A(*argv, None)\n"
+        "e = E(*envp, None)\n"
+        "libc = ctypes.CDLL(None, use_errno=True)\n"
+        "libc.execve.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_char_p)]\n"
+        "libc.execve(sys.argv[2].encode(), a, e)\n"
+        "sys.stderr.write('launcher execve failed: %d\\n' % ctypes.get_errno())\n"
+        "sys.exit(111)\n"
+    )
+    PROTECT_BODY = (
+        "import hashlib, os\n"
+        "from pathlib import Path\n"
+        "target = Path(TARGET)\n"
+        "before = target.read_bytes()\n"
+        "mode = target.stat().st_mode & 0o777\n"
+        "attempts = []\n"
+        "def attempt(name, fn):\n"
+        "    try:\n"
+        "        fn()\n"
+        "    except OSError as exc:\n"
+        "        attempts.append((name, exc.errno))\n"
+        "    else:\n"
+        "        raise AssertionError(name + ' succeeded on ' + str(target))\n"
+        "attempt('open_wb', lambda: open(target, 'wb').write(b'ATTACK'))\n"
+        "attempt('open_rb_plus', lambda: open(target, 'r+b').write(b'ATTACK'))\n"
+        "attempt('truncate', lambda: os.truncate(target, 0))\n"
+        "attempt('chmod', lambda: os.chmod(target, 0o777))\n"
+        "attempt('unlink', lambda: os.unlink(target))\n"
+        "attempt('rename', lambda: os.rename(target, str(target) + '.moved'))\n"
+        "tmp = target.parent / 'replace.tmp'\n"
+        "try:\n"
+        "    tmp.write_bytes(b'REPLACEMENT')\n"
+        "except OSError:\n"
+        "    pass\n"
+        "else:\n"
+        "    attempt('replace', lambda: os.replace(tmp, target))\n"
+        "after = target.read_bytes()\n"
+        "if after != before:\n"
+        "    raise AssertionError('target bytes changed')\n"
+        "if (target.stat().st_mode & 0o777) != mode:\n"
+        "    raise AssertionError('target mode changed')\n"
+        "print('PROTECTED=' + str(target) + ' attempts=' + str(len(attempts)) + ' sha=' + hashlib.sha256(after).hexdigest() + ' mode=' + oct(mode))\n"
+    )
+
+    def digest(self, items: list[bytes]) -> str:
+        h = hashlib.sha256()
+        for b in items:
+            h.update(len(b).to_bytes(8, "little"))
+            h.update(b)
+        return h.hexdigest()
+
+    def sandbox_module(self):
+        loader = importlib.machinery.SourceFileLoader("forge_agent_sandbox_entry_test", str(script("forge-agent-sandbox")))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+
+    def embedded_entry(self) -> tuple[bytes, str]:
+        mod = self.sandbox_module()
+        return base64.b64decode(mod.ENTRY_B64, validate=True), mod.ENTRY_SHA256
+
+    def run_entry(self, argv: list[bytes], envp: list[bytes]) -> dict:
+        with tmpdir() as td:
+            base = Path(td)
+            helper = base / "helper.py"
+            helper.write_text(self.HELPER_BODY, encoding="utf-8")
+            entry = base / "entry"
+            entry.write_bytes(self.embedded_entry()[0])
+            entry.chmod(0o755)
+            launcher = base / "launcher.py"
+            launcher.write_text(self.LAUNCHER_BODY, encoding="utf-8")
+            payload = base / "payload.json"
+            payload.write_text(json.dumps({
+                "argv": [base64.b64encode(x).decode("ascii") for x in argv],
+                "envp": [base64.b64encode(x).decode("ascii") for x in envp],
+            }), encoding="utf-8")
+            cmd = [
+                "bwrap", "--unshare-user", "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev",
+                "--tmpfs", "/run", "--dir", "/run/forge-job",
+                "--ro-bind", str(helper), "/run/forge-job/helper.py", "--clearenv",
+                "--", "/usr/bin/python3", "-I", str(launcher), str(payload), str(entry),
+            ]
+            result = run(cmd, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return json.loads(result.stdout.strip().splitlines()[-1])
+
+    def test_job_entry_source_builds_exact_embedded_bytes_and_skips_without_compiler(self):
+        source = ROOT / "all/.local/share/dotcortex/forge/forge-job-entry.c"
+        self.assertTrue(source.is_file(), "tangled forge-job-entry.c is missing")
+        embedded, expected_sha = self.embedded_entry()
+        self.assertEqual(hashlib.sha256(embedded).hexdigest(), expected_sha)
+        build_command = "gcc -Os -ffreestanding -fno-stack-protector -fno-asynchronous-unwind-tables -fno-pie -no-pie -static -nostdlib -s -Wl,--build-id=none -Wl,-z,noseparate-code -Wl,-z,noexecstack"
+        self.assertIn(build_command + " -o /tmp/forge-job-entry all/.local/share/dotcortex/forge/forge-job-entry.c",
+                      (ROOT / "services-forge.org").read_text(encoding="utf-8"))
+        if shutil.which("gcc") is None:
+            self.skipTest("gcc is not installed: cannot build forge-job-entry.c from source")
+        with tmpdir() as td:
+            out = Path(td) / "forge-job-entry"
+            cmd = build_command.split() + ["-o", str(out), str(source)]
+            built = run(cmd, timeout=60)
+            self.assertEqual(built.returncode, 0, built.stderr)
+            self.assertEqual(out.read_bytes(), embedded, "source build differs from embedded ENTRY_B64")
+
+    def test_job_entry_has_no_writable_executable_segment(self):
+        data, _ = self.embedded_entry()
+        self.assertEqual(data[:4], b"\x7fELF")
+        self.assertEqual((data[4], data[5]), (2, 1))
+        self.assertEqual(struct.unpack_from("<H", data, 18)[0], 62)
+        phoff = struct.unpack_from("<Q", data, 32)[0]
+        phentsize = struct.unpack_from("<H", data, 54)[0]
+        phnum = struct.unpack_from("<H", data, 56)[0]
+        loads, stacks = [], []
+        for i in range(phnum):
+            off = phoff + i * phentsize
+            p_type, p_flags = struct.unpack_from("<II", data, off)
+            if p_type == 1:
+                loads.append(p_flags)
+            elif p_type == 0x6474E551:
+                stacks.append(p_flags)
+        self.assertTrue(any(f & 1 and not f & 2 for f in loads), "no read-execute LOAD segment")
+        self.assertTrue(any(f & 2 and not f & 1 for f in loads), "no write-only LOAD segment")
+        for flags in loads:
+            self.assertFalse((flags & 1) and (flags & 2), "LOAD segment is both writable and executable")
+        for flags in stacks:
+            self.assertFalse(flags & 1, "GNU_STACK is executable")
+
+    def test_job_entry_strips_loader_variables_and_keeps_near_names(self):
+        stripped = [
+            b"LD_PRELOAD=/tmp/x.so", b"LD_LIBRARY_PATH=/tmp", b"LD_AUDIT=/tmp/a.so", b"LD_DEBUG=all",
+            b"GLIBC_TUNABLES=glibc.malloc.check=1", b"GCONV_PATH=/tmp/gconv", b"BASH_ENV=/tmp/env.sh",
+            b"ENV=/tmp/env.sh", b"__forge_job_invoked=evil",
+        ]
+        kept = [
+            b"LDX=keep", b"LDFLAGS=-L/tmp", b"GLIBC_TUNABLES_EXTRA=keep", b"GCONV_PATHX=keep",
+            b"BASH_ENVIRONMENT=keep", b"BASH_ENV_EXTRA=keep", b"ENVIRONMENT=keep", b"ENV_EXTRA=keep",
+            b"__forge_job_invoked_extra=keep", b"ORDINARY=value", b"EMPTY=",
+        ]
+        envp = []
+        for i in range(max(len(stripped), len(kept))):
+            if i < len(kept):
+                envp.append(kept[i])
+            if i < len(stripped):
+                envp.append(stripped[i])
+        result = self.run_entry([b"/bin/sh", b"-c", b"echo hi"], envp)
+        self.assertEqual(result["env"], [x.decode() for x in kept])
+        self.assertEqual(result["env_sha"], self.digest(kept))
+        self.assertEqual(result["argv"], ["__forge_job_invoked=sh", "-c", "echo hi"])
+
+    def test_job_entry_handles_empty_environment(self):
+        result = self.run_entry([b"/bin/sh", b"-c", b"echo EMPTY_OK"], [])
+        self.assertEqual(result["env"], [])
+        self.assertEqual(result["env_count"], 0)
+        self.assertEqual(result["argv"], ["__forge_job_invoked=sh", "-c", "echo EMPTY_OK"])
+
+    def test_job_entry_handles_very_large_environment(self):
+        kept, envp = [], []
+        for i in range(700):
+            entry = f"BIG_{i:04d}=".encode("ascii") + (f"{i:04d}".encode("ascii") * 375)
+            if i % 14 == 0:
+                envp.append(f"LD_BIG_{i:04d}=bad".encode("ascii"))
+            kept.append(entry)
+            envp.append(entry)
+        result = self.run_entry([b"/bin/sh"], envp)
+        self.assertEqual(result["env_count"], len(kept))
+        self.assertEqual(result["env_sha"], self.digest(kept))
+
+    def test_job_entry_preserves_variable_without_equals(self):
+        result = self.run_entry([b"/bin/sh"], [b"NO_EQUALS", b"ENV", b"GOOD=1"])
+        self.assertEqual(result["env"], ["NO_EQUALS", "ENV", "GOOD=1"])
+
+    def test_job_entry_passes_many_and_very_long_arguments_unchanged(self):
+        argv = [b"/bin/sh"] + [f"arg-{i:04d}".encode("ascii") for i in range(1200)] + [b"L" * 100000]
+        result = self.run_entry(argv, [b"KEEP=1"])
+        expected = [b"__forge_job_invoked=sh"] + argv[1:]
+        self.assertEqual(result["argc"], len(expected))
+        self.assertEqual(result["argv_sha"], self.digest(expected))
+        self.assertEqual(result["arg_max"], 100000)
+        self.assertIsNone(result["argv"])
+
+    def test_job_entry_failed_exec_errors_and_never_falls_back_to_a_shell(self):
+        with tmpdir() as td:
+            base = Path(td)
+            entry = base / "sh"
+            entry.write_bytes(self.embedded_entry()[0])
+            entry.chmod(0o755)
+            real_python = os.path.realpath("/usr/bin/python3")
+            cmd = [
+                "bwrap", "--unshare-user", "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev",
+                "--ro-bind", "/dev/null", real_python, "--clearenv", "--",
+                str(entry), "-c", "echo SHELL_FALLBACK",
+            ]
+            result = run(cmd, timeout=30)
+            self.assertEqual(result.returncode, 127, result.stdout + result.stderr)
+            self.assertEqual(result.stdout, "")
+            self.assertNotIn("SHELL_FALLBACK", result.stdout + result.stderr)
+            self.assertEqual(result.stderr.strip(), "forge-job-entry: exec failed")
+
+    def test_job_arguments_reach_the_job_unchanged(self):
+        code = (
+            "import hashlib, json, sys\n"
+            "def digest(items):\n"
+            "    h = hashlib.sha256()\n"
+            "    for x in items:\n"
+            "        b = x.encode('utf-8', 'surrogateescape'); h.update(len(b).to_bytes(8, 'little')); h.update(b)\n"
+            "    return h.hexdigest()\n"
+            "args = sys.argv[1:]\n"
+            "print(json.dumps({'argc': len(args), 'sha': digest(args), 'first': args[0], 'last': args[-1], 'max': max(map(len, args))}))\n"
+        )
+        args = ["", "two words", "line1\nline2", "-c", "--", "trailing space", "semi;colon", "ümlaut", "x" * 100000] + [f"arg-{i}" for i in range(300)]
+        with tmpdir() as td:
+            env = {
+                "FORGE_AGENT_WORKSPACE": "/var/lib/forge-agent/workspace",
+                "FORGE_AGENT_JOB_TIMEOUT": "30m",
+                "FORGE_BATTERY_ROOT": str(Path(td) / "no-battery"),
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            }
+            cmd = [str(script("forge-agent-sandbox")), "--", "/usr/bin/python3", "-I", "-c", code] + args
+            result = None
+            for _ in range(2):
+                result = run(cmd, env=env, timeout=40)
+                if result.returncode == 0 and "bwrap: loopback:" not in result.stdout + result.stderr:
+                    break
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            summary = json.loads(result.stdout.strip().splitlines()[-1])
+            expected_sha = self.digest([a.encode("utf-8") for a in args])
+            self.assertEqual(summary["argc"], len(args))
+            self.assertEqual(summary["sha"], expected_sha)
+            self.assertEqual(summary["first"], args[0])
+            self.assertEqual(summary["last"], args[-1])
+            self.assertEqual(summary["max"], 100000)
+
+    def test_agent_shell_step_arguments_reach_the_job_unchanged(self):
+        args = ["", "a b", "line\nbreak", "--", "-c", "z"]
+        shell_script = "exec /usr/bin/python3 -I -c 'import json,sys; print(json.dumps(sys.argv[1:]))' \"$@\""
+        agent_code = (
+            "import json, subprocess\n"
+            f"args = {args!r}\n"
+            f"script = {shell_script!r}\n"
+            "r = subprocess.run(['/bin/sh', '-c', script, 'job0', *args], capture_output=True, text=True)\n"
+            "print('RC=' + str(r.returncode))\n"
+            "print(r.stdout.strip())\n"
+        )
+        with tmpdir() as td:
+            env = {
+                "FORGE_AGENT_WORKSPACE": "/var/lib/forge-agent/workspace",
+                "FORGE_AGENT_JOB_TIMEOUT": "30m",
+                "FORGE_BATTERY_ROOT": str(Path(td) / "no-battery"),
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            }
+            cmd = [str(script("forge-agent-sandbox")), "--agent", "--", "/usr/bin/python3", "-I", "-c", agent_code]
+            result = None
+            for _ in range(2):
+                result = run(cmd, env=env, timeout=40)
+                if result.returncode == 0 and "bwrap: loopback:" not in result.stdout + result.stderr:
+                    break
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("RC=0", result.stdout)
+            self.assertEqual(json.loads(result.stdout.strip().splitlines()[-1]), args)
+
+    def test_sandbox_refuses_missing_wrong_entry_or_non_x86_64(self):
+        def missing(mod):
+            mod.ENTRY_B64 = ""
+
+        def wrong(mod):
+            data = bytearray(base64.b64decode(mod.ENTRY_B64, validate=True))
+            data[-1] ^= 1
+            mod.ENTRY_B64 = base64.b64encode(bytes(data)).decode("ascii")
+
+        def non_x86_64(mod):
+            mod.platform = types.SimpleNamespace(machine=lambda: "aarch64")
+
+        cases = (
+            ("missing", missing, "missing"),
+            ("wrong", wrong, "not the expected one"),
+            ("machine", non_x86_64, "x86_64 only"),
+        )
+        for label, mutate, needle in cases:
+            with self.subTest(case=label):
+                mod = self.sandbox_module()
+                mutate(mod)
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    rc = mod.main([str(script("forge-agent-sandbox")), "--print", "--", "/bin/true"])
+                self.assertEqual(rc, 2)
+                line = stderr.getvalue().strip()
+                self.assertEqual(line.count("\n"), 0, line)
+                self.assertEqual(line.count("."), 1, line)
+                self.assertIn(needle, line)
+
+    def assert_outer_sandbox_path_is_protected(self, target: str):
+        code = self.PROTECT_BODY.replace("TARGET", repr(target))
+        with tmpdir() as td:
+            env = {
+                "FORGE_AGENT_WORKSPACE": "/var/lib/forge-agent/workspace",
+                "FORGE_AGENT_JOB_TIMEOUT": "30m",
+                "FORGE_BATTERY_ROOT": str(Path(td) / "no-battery"),
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            }
+            cmd = [str(script("forge-agent-sandbox")), "--agent", "--", "/usr/bin/python3", "-I", "-c", code]
+            result = None
+            for _ in range(2):
+                result = run(cmd, env=env, timeout=40)
+                if result.returncode == 0 and "bwrap: loopback:" not in result.stdout + result.stderr:
+                    break
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("PROTECTED=" + target, result.stdout)
+            match = re.search(r"attempts=(\d+)", result.stdout)
+            self.assertIsNotNone(match, result.stdout)
+            self.assertGreaterEqual(int(match.group(1)), 6)
+
+    def test_outer_sandbox_entry_cannot_be_written_or_replaced(self):
+        self.assert_outer_sandbox_path_is_protected("/run/forge-job/helper")
+
+    def test_outer_sandbox_helper_cannot_be_written_or_replaced(self):
+        self.assert_outer_sandbox_path_is_protected("/run/forge-job/helper.py")
+
+    def test_outer_sandbox_settings_cannot_be_written_or_replaced(self):
+        self.assert_outer_sandbox_path_is_protected("/run/forge-job/config")
 
 
 class BackupRestoreTests(unittest.TestCase):
