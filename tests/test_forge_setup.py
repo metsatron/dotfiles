@@ -2013,6 +2013,18 @@ class DocsTests(unittest.TestCase):
         self.assertNotIn("root ssh", doc.lower())
         self.assertNotIn("through the local tailnet URL", doc)
 
+    def test_admin_create_command_never_puts_password_on_command_line(self):
+        doc = (ROOT / "docs/forge-setup.md").read_text(encoding="utf-8")
+        self.assertNotIn("YOUR_ADMIN_PASSWORD", doc)
+        self.assertNotIn("--password", doc)
+        admin_lines = [line for line in doc.splitlines() if "admin user create" in line]
+        self.assertTrue(admin_lines)
+        for line in admin_lines:
+            self.assertIn("--random-password", line)
+            self.assertIn("--must-change-password", line)
+        self.assertIn("could not be checked against a binary", doc)
+        self.assertIn("/proc/<pid>/cmdline", doc)
+
     def test_backup_account_shell_runs_forced_command_and_ssh_dir_modes_are_given(self):
         doc = (ROOT / "docs/forge-setup.md").read_text(encoding="utf-8")
         match = re.search(r"useradd[^`]*--shell\s+(\S+)\s+borgforge", doc)
