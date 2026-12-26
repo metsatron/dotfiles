@@ -3614,6 +3614,32 @@ class AgentSandboxTests(unittest.TestCase):
             self.assertNotIn("ENV_ATTACK_RAN", out)
             self.assertNotIn(secret, out)
 
+    def test_job_receives_its_own_ordinary_variables_only_inside_the_inner_sandbox(self):
+        with tmpdir() as td:
+            base = Path(td)
+            job_command = (
+                "printf 'PWD=%s\\n' \"$PWD\"; "
+                "printf 'ORDINARY=%s\\n' \"$REPO_ORDINARY\"; "
+                "printf 'LOWER=%s\\n' \"$repo_lower\"; "
+                "printf 'SECRET=%s\\n' \"$WOODPECKER_AGENT_SECRET\"; "
+                "printf 'INVOKED=%s\\n' \"$FORGE_JOB_INVOKED\""
+            )
+            child_env = {
+                "REPO_ORDINARY": "inner-value",
+                "repo_lower": "mixed-case-value",
+                "FORGE_JOB_BWRAP": "/nonexistent/decoy",
+            }
+            result, secret = self.run_agent_shell_job(base, "", job_command, child_env)
+            out = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, out)
+            self.assertIn("JOB_RC=0", result.stdout, out)
+            self.assertIn("PWD=/var/lib/forge-agent/workspace", result.stdout, out)
+            self.assertIn("ORDINARY=inner-value", result.stdout, out)
+            self.assertIn("LOWER=mixed-case-value", result.stdout, out)
+            self.assertIn("SECRET=\n", result.stdout.replace("\r", ""), out)
+            self.assertIn("INVOKED=\n", result.stdout.replace("\r", ""), out)
+            self.assertNotIn(secret, out)
+
     def test_real_job_in_sandbox_cannot_read_the_agent_secret(self):
         with tmpdir() as td:
             base = Path(td)
