@@ -146,7 +146,7 @@ class Setup:
         if not self.apply:
             return
         import json
-        state_dir_abs = "/" + STATE_PATH.lstrip("/").rsplit("/", 1)[0]
+        state_dir_abs = STATE_DIR
         if not self.state_file.parent.exists():
             if state_dir_abs not in self.state.setdefault("created_dirs", []):
                 self.state["created_dirs"].append(state_dir_abs)
@@ -159,6 +159,18 @@ class Setup:
             os.fsync(handle.fileno())
         os.chmod(tmp, 0o600)
         os.replace(tmp, self.state_file)
+
+    def abs_state_path(self, path: Path) -> str:
+        if self.real_root:
+            return str(path)
+        return "/" + path.relative_to(self.root).as_posix()
+
+    def read_state_file(self, path: Path) -> dict:
+        import json
+        value = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(value, dict):
+            raise ValueError("state is not a JSON object")
+        return value
 
     def log(self, action: str, detail: str) -> None:
         prefix = "ACTION" if self.apply else "DRY-RUN"
@@ -354,21 +366,41 @@ class Setup:
         self.changed = True
 
     def write_managed_file(self, path: Path, content: bytes, mode: int, owner: str, group: str) -> None:
-        with tempfile.NamedTemporaryFile(dir=str(path.parent), prefix=".forge-", delete=False) as handle:
-            handle.write(content)
-            tmp = Path(handle.name)
-        os.chmod(tmp, mode)
-        if self.real_root:
-            uid, gid = 0, 0
-            try:
-                if owner != "root":
-                    uid = self.user_ids(owner)[0]
-                if group != "root":
-                    gid = self.user_ids(group)[1]
-            except Exception:
+        import secrets
+        while True:
+            tmp = path.parent / (".forge-" + secrets.token_hex(4))
+            if not tmp.exists():
+                break
+        tmp_abs = self.abs_state_path(tmp)
+        if self.apply:
+            self.state.setdefault("temp_files", []).append(tmp_abs)
+            self.save_state()
+        try:
+            with open(tmp, "wb") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp, mode)
+            if self.real_root:
                 uid, gid = 0, 0
-            os.chown(tmp, uid, gid)
-        os.replace(tmp, path)
+                try:
+                    if owner != "root":
+                        uid = self.user_ids(owner)[0]
+                    if group != "root":
+                        gid = self.user_ids(group)[1]
+                except Exception:
+                    uid, gid = 0, 0
+                os.chown(tmp, uid, gid)
+            os.replace(tmp, path)
+        finally:
+            if tmp.exists() or tmp.is_symlink():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+        if self.apply:
+            self.state["temp_files"] = [item for item in self.state.get("temp_files", []) if item != tmp_abs]
+            self.save_state()
 
     def ensure_file(self, abs_path: str, content: bytes, mode: int, owner: str = "root", group: str = "root") -> None:
         import hashlib
@@ -517,13 +549,29 @@ class Setup:
             }
         self.state["volume_marker"] = meta
         self.state["volume_id"] = self.volume_id
-        self.save_state()
         marker.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=str(marker.parent), prefix=".forge-mark-", delete=False) as handle:
-            handle.write(content)
-            tmp = Path(handle.name)
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, marker)
+        import secrets
+        while True:
+            tmp = marker.parent / (".forge-mark-" + secrets.token_hex(4))
+            if not tmp.exists():
+                break
+        tmp_abs = self.abs_state_path(tmp)
+        self.state.setdefault("temp_files", []).append(tmp_abs)
+        self.save_state()
+        try:
+            with open(tmp, "wb") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, marker)
+        finally:
+            if tmp.exists() or tmp.is_symlink():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+        self.state["temp_files"] = [item for item in self.state.get("temp_files", []) if item != tmp_abs]
         self.save_state()
         self.changed = True
 
@@ -1028,7 +1076,25 @@ class Setup:
     def undo(self) -> int:
         if self.real_root and self.apply and os.geteuid() != 0:
             die("--undo --apply must run as root", 1)
-        if not self.state_file.exists():
+        state_tmp = self.state_file.with_suffix(".tmp")
+        if self.state_file.exists() or self.state_file.is_symlink():
+            try:
+                self.state = self.read_state_file(self.state_file)
+            except (OSError, ValueError) as exc:
+                print(f"{TAG}: REFUSED: state file {self.state_file} is unreadable ({exc}); keeping it and refusing to undo", file=sys.stderr)
+                return 3
+            if state_tmp.exists():
+                try:
+                    self.state = self.read_state_file(state_tmp)
+                except (OSError, ValueError):
+                    pass
+        elif state_tmp.exists():
+            try:
+                self.state = self.read_state_file(state_tmp)
+            except (OSError, ValueError) as exc:
+                print(f"{TAG}: REFUSED: state temp file {state_tmp} is unreadable ({exc}); keeping it and refusing to undo", file=sys.stderr)
+                return 3
+        else:
             print(f"{TAG}: no state at {self.state_file}; nothing to undo")
             return 0
         # Stop services first in real mode.
@@ -1037,6 +1103,15 @@ class Setup:
             subprocess.run(["nft", "delete", "table", "inet", "forge_agent"], check=False, capture_output=True)
             for port in ("8220", "8221", "8222"):
                 subprocess.run(["tailscale", "serve", "--https=" + port, "off"], check=False, capture_output=True)
+        for temp_abs in self.state.get("temp_files", []):
+            temp_path = self.path(temp_abs)
+            if temp_path.is_file() and not temp_path.is_symlink():
+                self.log("remove temporary file", temp_abs)
+                if self.apply:
+                    try:
+                        temp_path.unlink()
+                    except OSError:
+                        pass
         marker_meta = self.state.get("volume_marker")
         if marker_meta:
             import hashlib

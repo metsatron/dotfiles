@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import importlib.machinery
+import io
 import importlib.util
 import json
 import lzma
@@ -342,6 +344,191 @@ class RootSetupTests(unittest.TestCase):
             self.assertEqual(res2.returncode, 3, res2.stdout + res2.stderr)
             self.assertIn("REFUSED: group woodpecker-agent", res2.stderr)
             self.assertEqual(tree_snapshot(root2), before2)
+
+    def load_root_setup_module(self):
+        loader = importlib.machinery.SourceFileLoader("forge_root_setup_test_mod", str(script("forge-root-setup")))
+        spec = importlib.util.spec_from_loader("forge_root_setup_test_mod", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+
+    def test_crash_before_rename_or_state_write_leaves_no_debris_and_corrupt_state_stops_undo(self):
+        with tmpdir() as td:
+            base = Path(td)
+            mod = self.load_root_setup_module()
+            # G2: stop between temp-file creation and rename, leaving a tracked .forge-* temp file.
+            root, home = self.make_root(base / "g2")
+            baseline = tree_snapshot(root)
+            env = os.environ.copy()
+            env["FORGE_MOUNTINFO_FILE"] = str(root / "proc/self/mountinfo")
+            child_code = (
+                "import importlib.machinery, importlib.util, os, sys\n"
+                "from pathlib import Path\n"
+                "loader = importlib.machinery.SourceFileLoader('m', sys.argv[1])\n"
+                "spec = importlib.util.spec_from_loader('m', loader)\n"
+                "mod = importlib.util.module_from_spec(spec); loader.exec_module(mod)\n"
+                "real_replace = mod.os.replace\n"
+                "def crashing_replace(src, dst):\n"
+                "    if '.forge-' in str(src) or '.forge-mark-' in str(src):\n"
+                "        os._exit(17)\n"
+                "    return real_replace(src, dst)\n"
+                "mod.os.replace = crashing_replace\n"
+                "s = mod.Setup(Path(sys.argv[2]), 'server', 'kikin-kushi', True, 'operator', True, "
+                "'https://forge.test', 'https://ci.test', 'forge.test', None, 'admin-test', '203.0.113.5')\n"
+                "s.apply_all()\n"
+            )
+            child = subprocess.run([sys.executable, "-c", child_code, str(script("forge-root-setup")), str(root)], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(child.returncode, 17, child.stdout + child.stderr)
+            def leftovers():
+                return [p for p in root.rglob("*") if p.name.startswith((".forge-", ".forge-mark-")) and p.name != ".forge-volume"]
+            self.assertTrue(leftovers(), "expected a crashed temp file before undo")
+            undo = run(self.base_args(root, home, "kikin-kushi") + ["--undo", "--purge-data", "--apply"], env={"FORGE_MOUNTINFO_FILE": env["FORGE_MOUNTINFO_FILE"]})
+            self.assertEqual(undo.returncode, 0, undo.stdout + undo.stderr)
+            self.assertFalse(leftovers())
+            self.assertEqual(tree_diff(baseline, tree_snapshot(root)), [])
+
+            # G3: crash while replacing state.json leaves a valid state.tmp and no state.json.
+            root2, home2 = self.make_root(base / "g3")
+            baseline2 = tree_snapshot(root2)
+            old_mountinfo = os.environ.get("FORGE_MOUNTINFO_FILE")
+            os.environ["FORGE_MOUNTINFO_FILE"] = str(root2 / "proc/self/mountinfo")
+            real_replace = mod.os.replace
+            def crash_state(src, dst):
+                if str(src).endswith("state.tmp"):
+                    raise OSError("simulated crash during state save")
+                return real_replace(src, dst)
+            mod.os.replace = crash_state
+            try:
+                with self.assertRaises(OSError):
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        mod.Setup(root2, "server", "kikin-kushi", True, "operator", True, "https://forge.test", "https://ci.test", "forge.test", None, "admin-test", "203.0.113.5").apply_all()
+            finally:
+                mod.os.replace = real_replace
+                if old_mountinfo is None:
+                    os.environ.pop("FORGE_MOUNTINFO_FILE", None)
+                else:
+                    os.environ["FORGE_MOUNTINFO_FILE"] = old_mountinfo
+            self.assertFalse((root2 / "var/lib/forge-setup/state.json").exists())
+            self.assertTrue((root2 / "var/lib/forge-setup/state.tmp").exists())
+            undo2 = run(self.base_args(root2, home2, "kikin-kushi") + ["--undo", "--purge-data", "--apply"], env={"FORGE_MOUNTINFO_FILE": str(root2 / "proc/self/mountinfo")})
+            self.assertEqual(undo2.returncode, 0, undo2.stdout + undo2.stderr)
+            self.assertEqual(tree_diff(baseline2, tree_snapshot(root2)), [])
+            self.assertFalse((root2 / "var/lib/forge-setup").exists())
+
+            # G4: an unreadable state file stops undo and is kept with everything it installed.
+            root3, home3 = self.make_root(base / "g4")
+            args3 = self.base_args(root3, home3, "kikin-kushi")
+            self.assertEqual(run(args3 + ["--apply"]).returncode, 0)
+            state_path = root3 / "var/lib/forge-setup/state.json"
+            state_path.write_text("{truncated", encoding="utf-8")
+            helper = root3 / "usr/local/lib/forge-setup/bin/forge-backup"
+            undo3 = run(args3 + ["--undo", "--purge-data", "--apply"])
+            self.assertNotEqual(undo3.returncode, 0)
+            self.assertIn("unreadable", undo3.stderr)
+            self.assertEqual(state_path.read_text(encoding="utf-8"), "{truncated")
+            self.assertTrue(helper.is_file())
+            self.assertIn("forgejo:", (root3 / "etc/passwd").read_text(encoding="utf-8"))
+
+    def test_stop_at_any_step_then_undo_and_reapply_works_for_server_and_agent(self):
+        mod = self.load_root_setup_module()
+        wrap_methods = (
+            "ensure_user", "ensure_dir", "ensure_volume_marker", "ensure_file",
+            "ensure_backup_key", "ensure_agent_net", "publish_tailnet",
+            "ensure_cgroup", "print_backup_target_line",
+        )
+        originals = {name: getattr(mod.Setup, name) for name in wrap_methods}
+        real_fsync = mod.os.fsync
+        mod.os.fsync = lambda fd: None
+
+        class StopApply(Exception):
+            pass
+
+        def make_setup(root, role):
+            host = "kikin-kushi" if role == "server" else "t480s"
+            return mod.Setup(root, role, host, True, "operator", True,
+                             "https://forge.test", "https://ci.test", "forge.test",
+                             None, "admin-test", "203.0.113.5")
+
+        try:
+          for role in ("server", "agent"):
+            with tmpdir() as td:
+                base = Path(td)
+                template = base / "template-root"
+                root_seed, _home_seed = self.make_root(base / "seed")
+                shutil.copytree(root_seed, template)
+                old_env = os.environ.get("FORGE_MOUNTINFO_FILE")
+                events = []
+                def recording(name, orig):
+                    def wrapper(self, *args, **kwargs):
+                        label = name + "(" + ",".join(str(a)[:30] for a in args[:2]) + ")"
+                        events.append(("before", label))
+                        result = orig(self, *args, **kwargs)
+                        events.append(("after", label))
+                        return result
+                    return wrapper
+                for name in wrap_methods:
+                    setattr(mod.Setup, name, recording(name, originals[name]))
+                try:
+                    probe_root = base / "probe"
+                    shutil.copytree(template, probe_root)
+                    os.environ["FORGE_MOUNTINFO_FILE"] = str(probe_root / "proc/self/mountinfo")
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        make_setup(probe_root, role).apply_all()
+                finally:
+                    for name in wrap_methods:
+                        setattr(mod.Setup, name, originals[name])
+                self.assertGreater(len(events), 20)
+
+                for target in range(len(events)):
+                    iter_root = base / f"stop-{target}"
+                    shutil.copytree(template, iter_root)
+                    os.environ["FORGE_MOUNTINFO_FILE"] = str(iter_root / "proc/self/mountinfo")
+                    counter = {"i": 0}
+                    def killing(name, orig):
+                        def wrapper(self, *args, **kwargs):
+                            if counter["i"] == target:
+                                counter["i"] += 1
+                                raise StopApply()
+                            counter["i"] += 1
+                            result = orig(self, *args, **kwargs)
+                            if counter["i"] == target:
+                                counter["i"] += 1
+                                raise StopApply()
+                            counter["i"] += 1
+                            return result
+                        return wrapper
+                    for name in wrap_methods:
+                        setattr(mod.Setup, name, killing(name, originals[name]))
+                    stopped = False
+                    try:
+                        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                            try:
+                                make_setup(iter_root, role).apply_all()
+                            except StopApply:
+                                stopped = True
+                    finally:
+                        for name in wrap_methods:
+                            setattr(mod.Setup, name, originals[name])
+                    self.assertTrue(stopped, f"{role} stop point {target} was not reached")
+                    with contextlib.redirect_stdout(io.StringIO()) as undo_out, contextlib.redirect_stderr(io.StringIO()) as undo_err:
+                        try:
+                            undo_rc = make_setup(iter_root, role).undo()
+                        except SystemExit as exc:
+                            undo_rc = exc.code
+                    self.assertEqual(undo_rc, 0, f"{role} stop {target} undo failed: {undo_out.getvalue()} {undo_err.getvalue()}")
+                    with contextlib.redirect_stdout(io.StringIO()) as re_out, contextlib.redirect_stderr(io.StringIO()) as re_err:
+                        try:
+                            rc = make_setup(iter_root, role).apply_all()
+                        except SystemExit as exc:
+                            rc = exc.code
+                    self.assertEqual(rc, 0, f"{role} stop {target} re-apply failed: {re_out.getvalue()} {re_err.getvalue()}")
+                    shutil.rmtree(iter_root)
+                if old_env is None:
+                    os.environ.pop("FORGE_MOUNTINFO_FILE", None)
+                else:
+                    os.environ["FORGE_MOUNTINFO_FILE"] = old_env
+        finally:
+            mod.os.fsync = real_fsync
 
     def test_operator_edit_after_install_is_kept_and_new_version_is_written_beside_it(self):
         with tmpdir() as td:
