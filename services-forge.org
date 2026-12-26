@@ -1367,6 +1367,11 @@ class Setup:
                 lines.append(f"adopt kept file {abs_path}")
             elif label == "sidecar":
                 lines.append(f"keep changed file {abs_path}; write new version at {abs_path}.new")
+        for role in self.affected_services():
+            if self.service_running(role):
+                lines.append(f"restart service {role} through forge-ctl (stop, write config, start)")
+            else:
+                lines.append(f"leave service {role} stopped (stopped by hand or not running)")
         self._desired_files = desired_files
         if not lines:
             lines.append("no changes; wanted state matches the recorded last run")
@@ -1526,11 +1531,219 @@ class Setup:
         self.preflight_collisions()
         self.build_plan()
 
+    def service_roles(self) -> list[str]:
+        return ["forgejo", "woodpecker"] if self.role == "server" else ["agent"]
+
+    def affected_services(self) -> list[str]:
+        previous_ports = self.state.get("ports") if isinstance(self.state.get("ports"), dict) else {}
+        previous_memory = self.state.get("memory_limits") if isinstance(self.state.get("memory_limits"), dict) else {}
+        affected: list[str] = []
+        if self.role == "server":
+            if (
+                previous_ports.get("forgejo") != self.ports["forgejo"]
+                or previous_memory.get("forgejo") != self.memory["forgejo"]
+            ):
+                affected.append("forgejo")
+            if (
+                previous_ports.get("woodpecker") != self.ports["woodpecker"]
+                or previous_ports.get("grpc") != self.ports["grpc"]
+                or previous_memory.get("woodpecker") != self.memory["woodpecker"]
+            ):
+                affected.append("woodpecker")
+        else:
+            if (
+                previous_ports.get("grpc_tailnet") != self.ports["grpc_tailnet"]
+                or previous_memory.get("agent") != self.memory["agent"]
+            ):
+                affected.append("agent")
+        return affected
+
+    def service_pid_alive(self, role: str) -> bool:
+        for name in (f"{role}.pid", f"{role}.supervisor.pid"):
+            path = self.path(f"/run/forge/{name}")
+            try:
+                pid = int(path.read_text(encoding="utf-8").strip())
+            except (OSError, ValueError):
+                continue
+            if pid:
+                try:
+                    os.kill(pid, 0)
+                    return True
+                except OSError:
+                    pass
+        return False
+
+    def service_port_answers(self, port: int) -> bool:
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(0.2)
+            try:
+                return sock.connect_ex(("127.0.0.1", port)) == 0
+            finally:
+                sock.close()
+        except OSError:
+            return False
+
+    def service_running(self, role: str) -> bool:
+        if self.path(f"/run/forge/{role}.stop").exists() or self.path(f"/var/lib/forge-setup/hold-{role}").exists():
+            return False
+        if self.service_pid_alive(role):
+            return True
+        previous_ports = self.state.get("ports") if isinstance(self.state.get("ports"), dict) else {}
+        slots = {"forgejo": ("forgejo",), "woodpecker": ("woodpecker", "grpc"), "agent": ()}[role]
+        for slot in slots:
+            port = previous_ports.get(slot)
+            if isinstance(port, int) and self.service_port_answers(port):
+                return True
+        return False
+
+    def fixture_env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        if not self.real_root:
+            env["FORGE_SETUP_ROOT"] = str(self.root)
+            env["FORGE_ENV_FILE"] = str(self.path("/etc/forge/forge.env"))
+            env["FORGE_STATE_DIR"] = str(self.path("/run/forge"))
+            env["FORGE_START_GATE_DIR"] = str(self.path("/var/lib/forge-setup"))
+            env["FORGE_PERSISTENT_STATE_DIR"] = str(self.path("/var/lib/forge-setup"))
+            env["FORGE_LOG_DIR"] = str(self.path("/var/log/forge"))
+            env.setdefault("FORGE_SUPERVISE_BIN", str(self.path(INSTALL_DIR + "/forge-supervise")))
+        return env
+
+    def forge_ctl_path(self) -> Path:
+        override = os.environ.get("FORGE_CTL_BIN")
+        if override:
+            return Path(override)
+        return self.path(INSTALL_DIR + "/forge-ctl")
+
+    def call_forge_ctl(self, action: str, role: str) -> subprocess.CompletedProcess:
+        cmd = [str(self.forge_ctl_path()), action, "--role", role]
+        result = subprocess.run(cmd, env=self.fixture_env(), text=True, capture_output=True, check=False)
+        if result.stdout:
+            print(result.stdout, end="")
+        if result.stderr:
+            print(result.stderr, end="", file=sys.stderr)
+        return result
+
+    def stop_services(self, roles: list[str]) -> bool:
+        for role in reversed(self.service_roles()):
+            if role not in roles:
+                continue
+            self.log("stop service", f"{role} through forge-ctl stop --role {role}")
+            result = self.call_forge_ctl("stop", role)
+            if result.returncode != 0:
+                print(f"{TAG}: forge-ctl stop --role {role} failed with exit {result.returncode}", file=sys.stderr)
+                return False
+        return True
+
+    def start_services(self, roles: list[str]) -> bool:
+        for role in self.service_roles():
+            if role not in roles:
+                continue
+            self.log("start service", f"{role} through forge-ctl start --role {role}")
+            result = self.call_forge_ctl("start", role)
+            if result.returncode != 0:
+                print(f"{TAG}: forge-ctl start --role {role} failed with exit {result.returncode}", file=sys.stderr)
+                return False
+        return True
+
+    def snapshot_for_rollback(self) -> dict:
+        import copy
+        paths: set[str] = set()
+        for abs_path in self.desired_static_files():
+            paths.add(abs_path)
+            paths.add(abs_path + ".new")
+        for abs_path in self.state.get("files", {}):
+            paths.add(abs_path)
+        for abs_path in self.state.get("sidecars", {}):
+            paths.add(abs_path)
+        paths.add("/srv/scratch/.forge-volume")
+        files: dict[str, tuple] = {}
+        for abs_path in sorted(paths):
+            path = self.path(abs_path)
+            if path.is_symlink():
+                continue
+            if path.is_file():
+                files[abs_path] = ("file", path.read_bytes(), path.stat().st_mode & 0o7777)
+            elif not path.exists():
+                files[abs_path] = ("absent",)
+        cgroup: dict[str, dict[str, str]] = {}
+        if self.real_root:
+            base = Path("/sys/fs/cgroup/forge")
+            for role in self.service_roles():
+                for attr in ("memory.max", "memory.swap.max"):
+                    target = base / role / attr
+                    try:
+                        cgroup[f"{role}/{attr}"] = target.read_text(encoding="utf-8")
+                    except OSError:
+                        pass
+        return {"state": copy.deepcopy(self.state), "files": files, "cgroup": cgroup}
+
+    def restore_rollback(self, snapshot: dict) -> None:
+        self.state = snapshot["state"]
+        self.save_state()
+        for abs_path, entry in snapshot["files"].items():
+            path = self.path(abs_path)
+            if entry[0] == "absent":
+                if path.is_file() or path.is_symlink():
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
+                continue
+            if path.is_dir() and not path.is_symlink():
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(entry[1])
+            os.chmod(path, entry[2])
+        if self.real_root:
+            for key, value in snapshot.get("cgroup", {}).items():
+                role, attr = key.split("/", 1)
+                target = Path("/sys/fs/cgroup/forge") / role / attr
+                if target.parent.is_dir():
+                    try:
+                        target.write_text(value, encoding="utf-8")
+                    except OSError:
+                        pass
+
+    def tailnet_gate_needed(self) -> bool:
+        if self.role != "server":
+            return False
+        previous_raw = self.state.get("tailnet_mapping")
+        if not isinstance(previous_raw, list) or not previous_raw:
+            return False
+        previous = []
+        for item in previous_raw:
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                return False
+            try:
+                previous.append([int(item[0]), int(item[1])])
+            except (TypeError, ValueError):
+                return False
+        return previous != self.desired_tailnet_mapping()
+
+    def wait_for_front_ports(self) -> list[int]:
+        desired = self.desired_tailnet_mapping()
+        try:
+            timeout = float(os.environ.get("FORGE_PORT_WAIT_SECONDS", "10"))
+        except ValueError:
+            timeout = 10.0
+        deadline = time.monotonic() + timeout
+        pending = {target for _public, target in desired}
+        while pending and time.monotonic() < deadline:
+            still = {port for port in pending if not self.service_port_answers(port)}
+            pending = still
+            if pending:
+                time.sleep(0.1)
+        return sorted(port for port in pending if not self.service_port_answers(port))
+
     def apply_all(self) -> int:
         if self.real_root and self.apply and os.geteuid() != 0:
             die("--apply must run as root (or use --root for test staging)", 1)
         self.preflight()
         self.print_plan()
+        affected = self.affected_services()
+        running_affected = [role for role in self.service_roles() if role in affected and self.service_running(role)]
+        snapshot = self.snapshot_for_rollback() if self.apply else None
         users = SERVER_USERS if self.role == "server" else AGENT_USERS
         for name in users:
             self.ensure_user(name, SERVICE_USERS[name]["home"])
@@ -1541,14 +1754,35 @@ class Setup:
         self.ensure_volume_marker()
         self.install_scripts()
         self.install_manifest()
+        self.ensure_start_gate()
+        self.ensure_cron()
+        if self.apply and running_affected:
+            if not self.stop_services(running_affected):
+                die("could not stop affected services through forge-ctl; nothing was reconfigured", 1)
         self.install_templates()
         if self.role == "server":
             self.ensure_backup_key()
         self.ensure_agent_net()
-        self.ensure_start_gate()
-        self.ensure_cron()
-        self.publish_tailnet()
         self.ensure_cgroup()
+        if self.apply and running_affected:
+            if not self.start_services(running_affected):
+                self.stop_services(running_affected)
+                self.restore_rollback(snapshot)
+                self.start_services(running_affected)
+                print("ROLLBACK: a changed service failed to start; restored the previous state")
+                die("a changed service failed to start; old state restored", 1)
+        if self.apply and self.tailnet_gate_needed():
+            missing = self.wait_for_front_ports()
+            if missing:
+                label = ", ".join(str(port) for port in missing)
+                if running_affected:
+                    self.stop_services(running_affected)
+                self.restore_rollback(snapshot)
+                if running_affected:
+                    self.start_services(running_affected)
+                print(f"ROLLBACK: new port(s) {label} did not answer; restored the previous state")
+                die(f"new port(s) {label} did not answer; old state restored", 1)
+        self.publish_tailnet()
         self.print_backup_target_line()
         self.state["ports"] = {slot: int(self.ports[slot]) for slot in PORT_KEYS}
         self.state["memory_limits"] = {role: int(self.memory[role]) for role in MEMORY_KEYS}
@@ -1587,10 +1821,14 @@ class Setup:
         else:
             print(f"{TAG}: no state at {self.state_file}; nothing to undo")
             return 0
-        # Stop services first in real mode.
+        # Stop services first in real mode (and any fixture services that are really running).
         if self.apply and self.real_root:
-            subprocess.run([str(Path(INSTALL_DIR) / "forge-ctl"), "stop", "--all"], check=False)
+            subprocess.run([str(Path(INSTALL_DIR) / "forge-ctl"), "stop", "--role", "all"], check=False)
             subprocess.run(["nft", "delete", "table", "inet", "forge_agent"], check=False, capture_output=True)
+        elif self.apply and any(self.service_running(role) for role in self.service_roles()):
+            for role in reversed(self.service_roles()):
+                if self.service_running(role):
+                    self.call_forge_ctl("stop", role)
         tailnet_ports = self.state.get("tailnet_ports")
         if not isinstance(tailnet_ports, list) and self.state.get("tailnet_published"):
             tailnet_ports = ["8220", "8221", "8222"]
@@ -3470,7 +3708,8 @@ def main(argv: list[str]) -> int:
             return 0
         result = subprocess.run([sys.executable, str(status_bin)])
         return result.returncode
-    if os.geteuid() != 0 and not args.dry_run:
+    fixture_root = os.environ.get("FORGE_SETUP_ROOT")
+    if os.geteuid() != 0 and not args.dry_run and not fixture_root:
         print(f"{TAG}: {args.action} must run as root (use --dry-run to inspect)", file=sys.stderr)
         return 1
     role = args.role
@@ -3503,8 +3742,9 @@ def main(argv: list[str]) -> int:
                 flag.unlink()
             except OSError:
                 pass
-        if pid_alive(read_pid(sup_pid_file) or 0):
-            print(f"{TAG}: {item} supervisor already running pid {read_pid(sup_pid_file)}")
+        existing_sup = read_pid(sup_pid_file)
+        if existing_sup and pid_alive(existing_sup):
+            print(f"{TAG}: {item} supervisor already running pid {existing_sup}")
             return
         log_dir = Path(os.environ.get("FORGE_LOG_DIR", "/var/log/forge"))
         log_dir.mkdir(parents=True, exist_ok=True)
@@ -3512,7 +3752,9 @@ def main(argv: list[str]) -> int:
         proc = subprocess.Popen(cmd, start_new_session=True, stdout=log, stderr=subprocess.STDOUT)
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
-            if pid_alive(read_pid(sup_pid_file) or 0) or pid_alive(read_pid(state_dir / f"{item}.pid") or 0):
+            sup_pid = read_pid(sup_pid_file)
+            child_pid = read_pid(state_dir / f"{item}.pid")
+            if (sup_pid and pid_alive(sup_pid)) or (child_pid and pid_alive(child_pid)):
                 break
             time.sleep(0.05)
         print(f"{TAG}: started {item} (supervisor pid {proc.pid})")

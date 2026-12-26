@@ -94,6 +94,69 @@ def org_tangle_paths():
     return rows
 
 
+def make_fake_supervisor(base: Path) -> Path:
+    path = base / "fake-supervise"
+    path.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, socket, sys, time\n"
+        "from pathlib import Path\n"
+        "role = sys.argv[sys.argv.index('--role') + 1]\n"
+        "env_file = Path(os.environ['FORGE_ENV_FILE'])\n"
+        "root = env_file.resolve().parents[2]\n"
+        "ports = []\n"
+        "if role == 'forgejo':\n"
+        "    for line in (root / 'etc/forgejo/app.ini').read_text().splitlines():\n"
+        "        if line.strip().startswith('HTTP_PORT'):\n"
+        "            ports.append(int(line.split('=', 1)[1].strip()))\n"
+        "elif role == 'woodpecker':\n"
+        "    for line in (root / 'etc/woodpecker/server.env').read_text().splitlines():\n"
+        "        if line.startswith('WOODPECKER_SERVER_ADDR=') or line.startswith('WOODPECKER_GRPC_ADDR='):\n"
+        "            ports.append(int(line.strip().rsplit(':', 1)[1]))\n"
+        "fail_port = os.environ.get('FAKE_FAIL_PORT', '')\n"
+        "if fail_port and int(fail_port) in ports:\n"
+        "    sys.exit(9)\n"
+        "sockets = []\n"
+        "for port in ports:\n"
+        "    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+        "    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+        "    sock.bind(('127.0.0.1', port))\n"
+        "    sock.listen(5)\n"
+        "    sockets.append(sock)\n"
+        "state_dir = Path(os.environ['FORGE_STATE_DIR'])\n"
+        "state_dir.mkdir(parents=True, exist_ok=True)\n"
+        "(state_dir / (role + '.pid')).write_text(str(os.getpid()) + '\\n')\n"
+        "(state_dir / (role + '.supervisor.pid')).write_text(str(os.getpid()) + '\\n')\n"
+        "time.sleep(120)\n"
+    )
+    path.chmod(0o755)
+    return path
+
+
+def fixture_ctl_env(root: Path, fake_supervisor: Path, extra: dict | None = None) -> dict:
+    env = os.environ.copy()
+    env.update({
+        "FORGE_SETUP_ROOT": str(root),
+        "FORGE_ENV_FILE": str(root / "etc/forge/forge.env"),
+        "FORGE_STATE_DIR": str(root / "run/forge"),
+        "FORGE_START_GATE_DIR": str(root / "var/lib/forge-setup"),
+        "FORGE_PERSISTENT_STATE_DIR": str(root / "var/lib/forge-setup"),
+        "FORGE_LOG_DIR": str(root / "var/log/forge"),
+        "FORGE_SUPERVISE_BIN": str(fake_supervisor),
+    })
+    if extra:
+        env.update(extra)
+    return env
+
+
+def tcp_port_answers(port: int) -> bool:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(0.3)
+    try:
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+    finally:
+        sock.close()
+
+
 class ParityTests(unittest.TestCase):
     def test_org_and_generated_files_agree(self):
         rows = org_tangle_paths()
@@ -1572,6 +1635,127 @@ class SettingsTests(unittest.TestCase):
             settled = run(args + ["--dry-run"])
             self.assertEqual(settled.returncode, 0, settled.stdout + settled.stderr)
             self.assertIn("PLAN: no changes; wanted state matches the recorded last run", settled.stdout)
+
+    def test_changed_port_or_limit_restarts_only_running_affected_service_through_ctl(self):
+        with tmpdir() as td:
+            base = Path(td)
+            root, home = RootSetupTests.make_root(RootSetupTests(), base)
+            args = RootSetupTests.base_args(RootSetupTests(), root, home, "kikin-kushi")
+            fake_sup = make_fake_supervisor(base)
+            env = fixture_ctl_env(root, fake_sup)
+            env["FORGE_SUPERVISE_BIN"] = str(fake_sup)
+            env["FORGE_PORT_WAIT_SECONDS"] = "0.5"
+            ctl = str(script("forge-ctl"))
+            applied = run(args + ["--apply"], env=env)
+            self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
+            try:
+                for role in ("forgejo", "woodpecker"):
+                    started = run([ctl, "start", "--role", role], env=fixture_ctl_env(root, fake_sup))
+                    self.assertEqual(started.returncode, 0, started.stdout + started.stderr)
+                for port in (8010, 8011, 8012):
+                    self.assertTrue(tcp_port_answers(port), port)
+                env_file = root / "etc/forge/forge.env"
+                self.replace_env_values(env_file, {"FORGE_FORGEJO_PORT": "19110"})
+                moved = run(args + ["--apply"], env=env)
+                self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+                self.assertIn("ACTION: stop service: forgejo through forge-ctl stop --role forgejo", moved.stdout)
+                self.assertIn("ACTION: start service: forgejo through forge-ctl start --role forgejo", moved.stdout)
+                self.assertNotIn("ACTION: stop service: woodpecker", moved.stdout)
+                self.assertNotIn("ACTION: start service: woodpecker", moved.stdout)
+                self.assertFalse(tcp_port_answers(8010))
+                self.assertTrue(tcp_port_answers(19110))
+                self.assertTrue(tcp_port_answers(8011) and tcp_port_answers(8012))
+                self.replace_env_values(env_file, {"FORGE_MEMORY_WOODPECKER_BYTES": "222222222"})
+                limited = run(args + ["--apply"], env=env)
+                self.assertEqual(limited.returncode, 0, limited.stdout + limited.stderr)
+                self.assertIn("ACTION: stop service: woodpecker through forge-ctl stop --role woodpecker", limited.stdout)
+                self.assertIn("ACTION: start service: woodpecker through forge-ctl start --role woodpecker", limited.stdout)
+                self.assertNotIn("ACTION: stop service: forgejo", limited.stdout)
+                self.assertNotIn("ACTION: start service: forgejo", limited.stdout)
+                for old, new in (
+                    ("FORGE_FORGEJO_PORT=19110", "FORGE_FORGEJO_PORT=19210"),
+                    ("FORGE_WOODPECKER_PORT=8011", "FORGE_WOODPECKER_PORT=19211"),
+                    ("FORGE_GRPC_PORT=8012", "FORGE_GRPC_PORT=19212"),
+                    ("FORGE_FORGEJO_TAILNET_PORT=8220", "FORGE_FORGEJO_TAILNET_PORT=19320"),
+                    ("FORGE_WOODPECKER_TAILNET_PORT=8221", "FORGE_WOODPECKER_TAILNET_PORT=19321"),
+                    ("FORGE_GRPC_TAILNET_PORT=8222", "FORGE_GRPC_TAILNET_PORT=19322"),
+                ):
+                    text = env_file.read_text(encoding="utf-8")
+                    self.assertIn(old, text)
+                    env_file.write_text(text.replace(old, new), encoding="utf-8")
+                all_six = run(args + ["--apply"], env=env)
+                self.assertEqual(all_six.returncode, 0, all_six.stdout + all_six.stderr)
+                stop_wood = all_six.stdout.index("ACTION: stop service: woodpecker")
+                stop_forge = all_six.stdout.index("ACTION: stop service: forgejo")
+                start_forge = all_six.stdout.index("ACTION: start service: forgejo")
+                start_wood = all_six.stdout.index("ACTION: start service: woodpecker")
+                self.assertLess(stop_wood, stop_forge)
+                self.assertLess(stop_forge, start_forge)
+                self.assertLess(start_forge, start_wood)
+                self.assertIn("19320->19210, 19321->19211, 19322->19212", all_six.stdout)
+                for port in (19210, 19211, 19212):
+                    self.assertTrue(tcp_port_answers(port), port)
+                # Stopped by hand: a limit change is applied but the service stays stopped.
+                stopped = run([ctl, "stop", "--role", "forgejo"], env=fixture_ctl_env(root, fake_sup))
+                self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+                self.assertFalse(tcp_port_answers(19210))
+                self.replace_env_values(env_file, {"FORGE_MEMORY_FORGEJO_BYTES": "444444444"})
+                stopped_limit = run(args + ["--apply"], env=env)
+                self.assertEqual(stopped_limit.returncode, 0, stopped_limit.stdout + stopped_limit.stderr)
+                self.assertIn("PLAN: leave service forgejo stopped", stopped_limit.stdout)
+                self.assertNotIn("ACTION: start service: forgejo", stopped_limit.stdout)
+                self.assertFalse(tcp_port_answers(19210))
+                self.assertTrue((root / "run/forge/forgejo.stop").is_file())
+                # A port change while stopped cannot publish a front to a silent port: old state restored.
+                self.replace_env_values(env_file, {"FORGE_FORGEJO_PORT": "19410"})
+                silent = run(args + ["--apply"], env=env)
+                self.assertNotEqual(silent.returncode, 0)
+                self.assertIn("ROLLBACK:", silent.stdout)
+                self.assertIn("did not answer", silent.stdout + silent.stderr)
+                self.assertIn("HTTP_PORT = 19210", (root / "etc/forgejo/app.ini").read_text(encoding="utf-8"))
+                state = json.loads((root / "var/lib/forge-setup/state.json").read_text(encoding="utf-8"))
+                self.assertEqual(state["ports"]["forgejo"], 19210)
+                self.assertEqual(state["tailnet_mapping"][0], [19320, 19210])
+                self.assertFalse(tcp_port_answers(19410))
+                self.assertTrue((root / "run/forge/forgejo.stop").is_file())
+            finally:
+                for role in ("forgejo", "woodpecker"):
+                    run([ctl, "stop", "--role", role], env=fixture_ctl_env(root, fake_sup))
+            self.assertFalse(tcp_port_answers(19211))
+            self.assertFalse(tcp_port_answers(19212))
+
+    def test_new_front_not_published_when_new_port_does_not_answer_and_old_state_restored(self):
+        with tmpdir() as td:
+            base = Path(td)
+            root, home = RootSetupTests.make_root(RootSetupTests(), base)
+            args = RootSetupTests.base_args(RootSetupTests(), root, home, "kikin-kushi")
+            fake_sup = make_fake_supervisor(base)
+            env = fixture_ctl_env(root, fake_sup)
+            env["FORGE_SUPERVISE_BIN"] = str(fake_sup)
+            env["FORGE_PORT_WAIT_SECONDS"] = "0.3"
+            ctl = str(script("forge-ctl"))
+            self.assertEqual(run(args + ["--apply"], env=env).returncode, 0)
+            try:
+                for role in ("forgejo", "woodpecker"):
+                    self.assertEqual(run([ctl, "start", "--role", role], env=fixture_ctl_env(root, fake_sup)).returncode, 0)
+                self.replace_env_values(root / "etc/forge/forge.env", {"FORGE_FORGEJO_PORT": "19110"})
+                failing_env = dict(env, FAKE_FAIL_PORT="19110")
+                failed = run(args + ["--apply"], env=failing_env)
+                self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
+                self.assertIn("ROLLBACK:", failed.stdout)
+                self.assertIn("19110", failed.stdout + failed.stderr)
+                self.assertIn("did not answer", failed.stdout + failed.stderr)
+                self.assertNotIn("publish tailnet HTTPS front: tailscale serve https 8220->19110", failed.stdout)
+                self.assertIn("HTTP_PORT = 8010", (root / "etc/forgejo/app.ini").read_text(encoding="utf-8"))
+                state = json.loads((root / "var/lib/forge-setup/state.json").read_text(encoding="utf-8"))
+                self.assertEqual(state["ports"]["forgejo"], 8010)
+                self.assertEqual(state["tailnet_mapping"][0], [8220, 8010])
+                self.assertTrue(tcp_port_answers(8010))
+                self.assertFalse(tcp_port_answers(19110))
+                self.assertTrue(tcp_port_answers(8011) and tcp_port_answers(8012))
+            finally:
+                for role in ("forgejo", "woodpecker"):
+                    run([ctl, "stop", "--role", role], env=fixture_ctl_env(root, fake_sup))
 
     def test_undo_withdraws_tailnet_front_recorded_at_apply_not_current_file(self):
         with tmpdir() as td:
