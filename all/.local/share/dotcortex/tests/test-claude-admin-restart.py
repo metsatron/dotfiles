@@ -58,7 +58,13 @@ def fake_cli():
  def box(text=''):os.write(1,('\x1b[2J\x1b[H❯ '+text+'\r\n────────\x1b[1A\r\x1b[2C').encode())
  box();time.sleep(.1);event('session-start')
  if mode!='resume':event('stop')
- if mode=='open-tool':
+ if mode=='record-types':
+  with source.open('a',encoding='utf-8') as stream:
+   for row in (
+    {'type':'call-started','sessionId':SID,'name':'Bash','input':{'command':'true'},'toolUseId':'toolu_1','lastRowUuid':'a1','promptUuid':'u1','timestamp':'1970-01-01T00:15:55Z'},
+    {'type':'declined-call','sessionId':SID,'call':{'name':'Bash','input':{'command':'true'},'message':{'role':'assistant','content':'declined'}}},
+   ):stream.write(json.dumps(row)+'\n')
+ elif mode=='open-tool':
   with source.open('a',encoding='utf-8') as stream:
    stream.write(json.dumps({'type':'assistant','uuid':'a-long','parentUuid':'a1','sessionId':SID,'timestamp':'1970-01-01T00:15:55Z','message':{'role':'assistant','id':'msg-long','content':[{'type':'tool_use','id':'toolu_long','name':'Bash','input':{}}]}})+'\n')
    stream.write(json.dumps({'type':'call-started','sessionId':SID,'name':'Bash','input':{},'toolUseId':'toolu_long','lastRowUuid':'a-long','promptUuid':'u1','timestamp':'1970-01-01T00:15:56Z'})+'\n')
@@ -165,6 +171,9 @@ class AdministrativeRestart(unittest.TestCase):
    prepared=owner.prepare();self.assertTrue(prepared['ok']);source=owner.root/'projects/sample'/(SID+'.jsonl')
    with source.open('a') as f:f.write(json.dumps({'type':'system','subtype':'turn_duration'})+'\n')
    self.assertFalse(owner.exit(prepared['token'])['ok']);self.assertIsNone(owner.process.poll());self.assertFalse((owner.root/'native-input.bin').exists())
+ def test_285_bookkeeping_sequence_admits_restart_prepare(self):
+  with FakeOwner(mode='record-types') as owner:
+   prepared=owner.prepare();self.assertTrue(prepared['ok'],prepared);self.assertFalse(owner.state['transcript_gate_blocked'])
  def test_open_tool_call_is_not_restarted(self):
   with FakeOwner(mode='open-tool') as owner:
    reply=owner.prepare();self.assertFalse(reply['ok'],reply);self.assertEqual(reply.get('error'),'source-not-quiet')

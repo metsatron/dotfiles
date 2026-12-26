@@ -2393,6 +2393,74 @@ class OfflineCompactModeTests(AlarmLeakGuard):
         )
         self.assertEqual(obj.current_tokens, report["total_reload_tokens"])
 
+    def test_285_record_sequence_does_not_veto_compaction_at_the_trigger(self):
+        harness = self.harness(mode="deterministic", usage_limit_until=None)
+        obj = harness.obj
+        start = harness.transcript.stat().st_size
+        sequence = [
+            {"type": "user", "uuid": "u-358", "parentUuid": None,
+             "sessionId": SESSION, "timestamp": "2026-12-26T11:18:00.000Z",
+             "message": {"role": "user", "content": "run the tool"}},
+            {"type": "assistant", "uuid": "a-358-think", "parentUuid": "u-358",
+             "sessionId": SESSION, "timestamp": "2026-12-26T11:18:01.000Z",
+             "message": {"role": "assistant", "content": [
+                 {"type": "thinking", "thinking": "work"}]}},
+            {"type": "assistant", "uuid": "a-358-tool", "parentUuid": "a-358-think",
+             "sessionId": SESSION, "timestamp": "2026-12-26T11:18:02.000Z",
+             "message": {"role": "assistant", "id": "msg-358",
+                         "content": [{"type": "tool_use", "id": "toolu_358",
+                                      "name": "Bash", "input": {}}]}},
+            {"type": "call-started", "sessionId": SESSION, "name": "Bash",
+             "input": {"command": "true"}, "toolUseId": "toolu_358",
+             "lastRowUuid": "a-358-tool", "promptUuid": "u-358",
+             "timestamp": "2026-12-26T11:18:03.000Z"},
+            {"type": "declined-call", "sessionId": SESSION,
+             "call": {"name": "Bash", "input": {"command": "false"},
+                      "message": {"role": "assistant", "content": "declined"}}},
+            {"type": "call-started", "sessionId": SESSION, "name": "Bash",
+             "input": {"command": "true"}, "toolUseId": "toolu_358",
+             "lastRowUuid": "a-358-tool", "promptUuid": "u-358",
+             "timestamp": "2026-12-26T11:18:04.000Z"},
+            {"type": "user", "uuid": "r-358", "parentUuid": "a-358-tool",
+             "sessionId": SESSION, "timestamp": "2026-12-26T11:18:05.000Z",
+             "message": {"role": "user", "content": [
+                 {"type": "tool_result", "tool_use_id": "toolu_358",
+                  "content": "done"}]}},
+            {"type": "assistant", "uuid": "a-358-final", "parentUuid": "r-358",
+             "sessionId": SESSION, "timestamp": "2026-12-26T11:18:06.000Z",
+             "message": {"role": "assistant", "content": [
+                 {"type": "text", "text": "finished"}]}},
+        ]
+        with harness.transcript.open("a", encoding="utf-8") as stream:
+            for row in sequence:
+                stream.write(json.dumps(row) + "\n")
+        for name, factory in (
+            ("transcript_gate_pending_types", set),
+            ("transcript_gate_tolerated_types", set),
+            ("transcript_unknown_types_alerted", set),
+            ("transcript_gate_pending_first_at", dict),
+        ):
+            if not hasattr(obj, name):
+                setattr(obj, name, factory())
+        obj.transcript_offset = start
+        obj.transcript_inode = harness.transcript.stat().st_ino
+        obj._tail_transcript()
+        self.assertFalse(obj.transcript_gate_blocked)
+        self.assertFalse(obj.transcript_gate_active())
+        # The turn ended and the seat is now past the cold-boundary wait.
+        obj.last_normal_stop = time.time() - 4000
+        obj.transcript_activity_at = None
+        obj.last_local_input = None
+        self.assertEqual(
+            self.warm.Supervisor._offline_compact_trigger(obj), (True, "cache-cold")
+        )
+        with mock.patch.object(
+            self.warm, "_offline_compact_module", return_value=None
+        ):
+            outcome, reason = obj._offline_compact_pass(manual=False)
+        self.assertEqual((outcome, reason), ("failed", "module-unavailable"))
+
+
 class FailureRetryIdleGateTests(AlarmLeakGuard):
     """Round 9 (R-0069, Telegram 11257): a failure retry never runs while the
     seat has been busy.

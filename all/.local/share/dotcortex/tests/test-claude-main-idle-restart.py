@@ -121,6 +121,16 @@ class RestartIdle(unittest.TestCase):
   self.assertIn('future-turn-record',o.transcript_gate_tolerated_types)
   self.clock+=10;o._record_transcript_observation('unknown',gate_blocked=True,record_type='future-turn-record')
   self.assertFalse(o.transcript_gate_active())
+ def test_285_bookkeeping_sequence_after_checkpoint_keeps_idle_restart_and_wake(self):
+  with self.source.open('a',encoding='utf-8') as stream:
+   for row in (
+    {'type':'call-started','sessionId':SID,'name':'Bash','input':{'command':'true'},'toolUseId':'toolu_1','lastRowUuid':'a1','promptUuid':'u1','timestamp':'1970-01-01T00:15:55Z'},
+    {'type':'declined-call','sessionId':SID,'call':{'name':'Bash','input':{'command':'true'},'message':{'role':'assistant','content':'declined'}}},
+   ):stream.write(json.dumps(row)+'\n')
+  self.assertEqual(self.prepare(),'warm')
+  o=self.bind_and_ready();self.assertTrue(o.dirty)
+  self.assertFalse(o.transcript_gate_blocked)
+  self.assertIsNone(self.mail.admission_refusal_reason(o))
  def test_open_tool_call_mid_turn_keeps_wake_and_compaction_busy(self):
   o=self.bind_and_ready();start=self.source.stat().st_size
   o._handle_event({'kind':'event','channel':o.channel,'event':'user-prompt-submit','session_id':SID})
