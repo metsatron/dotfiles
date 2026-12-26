@@ -44,6 +44,34 @@ def script(name: str) -> Path:
     return path
 
 
+def tree_snapshot(root: Path) -> dict:
+    out = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        filenames.sort()
+        for name in dirnames + filenames:
+            path = Path(dirpath) / name
+            rel = path.relative_to(root).as_posix()
+            st = path.lstat()
+            if stat.S_ISLNK(st.st_mode):
+                out[rel] = ("link", os.readlink(path))
+            elif stat.S_ISDIR(st.st_mode):
+                out[rel] = ("dir", stat.S_IMODE(st.st_mode))
+            elif stat.S_ISREG(st.st_mode):
+                out[rel] = ("file", stat.S_IMODE(st.st_mode), hashlib.sha256(path.read_bytes()).hexdigest())
+            else:
+                out[rel] = ("other", st.st_mode)
+    return out
+
+
+def tree_diff(before: dict, after: dict) -> list:
+    changes = []
+    for key in sorted(set(before) | set(after)):
+        if before.get(key) != after.get(key):
+            changes.append((key, before.get(key), after.get(key)))
+    return changes
+
+
 def org_tangle_paths():
     rows = []
     for org_file in sorted(ROOT.glob("services-forge*.org")):
@@ -216,6 +244,8 @@ class RootSetupTests(unittest.TestCase):
         home = root / "home/operator"
         home.mkdir(parents=True)
         os.chmod(home, home_mode)
+        for existing in ("var/lib", "var/log", "usr/local/lib"):
+            (root / existing).mkdir(parents=True, exist_ok=True)
         (root / "proc/self").mkdir(parents=True)
         if mounted:
             (root / "proc/self/mountinfo").write_text("1 0 8:1 / /srv/scratch rw - ext4 /dev/loop0 rw\n", encoding="utf-8")
@@ -435,6 +465,72 @@ class RootSetupTests(unittest.TestCase):
             self.assertFalse((root / "etc/forgejo").exists())
             self.assertEqual(home.stat().st_mode & 0o777, 0o750)
             self.assertFalse((root / "var/lib/forge-setup/state.json").exists())
+
+    def test_undo_is_byte_for_byte_and_reapply_accepts_kept_secrets_and_data(self):
+        with tmpdir() as td:
+            base = Path(td)
+            # Clean server apply/undo with purge returns exactly to the starting tree.
+            root, home = self.make_root(base / "clean")
+            before = tree_snapshot(root)
+            args = self.base_args(root, home, "kikin-kushi")
+            applied = run(args + ["--apply"])
+            self.assertEqual(applied.returncode, 0, applied.stderr + applied.stdout)
+            undone = run(args + ["--undo", "--purge-data", "--apply"])
+            self.assertEqual(undone.returncode, 0, undone.stderr + undone.stdout)
+            self.assertEqual(tree_diff(before, tree_snapshot(root)), [])
+            self.assertFalse((root / "var/lib/forge-setup").exists())
+
+            # First-start secrets and data are kept, named, and accepted by a later apply.
+            root2, home2 = self.make_root(base / "secrets")
+            args2 = self.base_args(root2, home2, "kikin-kushi")
+            self.assertEqual(run(args2 + ["--apply"]).returncode, 0)
+            secret_paths = (
+                root2 / "etc/forgejo/secrets/forgejo.env",
+                root2 / "etc/woodpecker/secrets/woodpecker.env",
+                root2 / "etc/forge/backup/borg.pass",
+            )
+            for path in secret_paths:
+                path.write_text("SECRET=keep-me\n", encoding="utf-8")
+                os.chmod(path, 0o600)
+            undone2 = run(args2 + ["--undo", "--apply"])
+            self.assertEqual(undone2.returncode, 0, undone2.stderr + undone2.stdout)
+            for path in secret_paths:
+                self.assertTrue(path.is_file(), f"undo deleted secret silently: {path}")
+                rel = "/" + path.relative_to(root2).as_posix()
+                self.assertIn("KEEP-SECRET: " + rel, undone2.stdout)
+            self.assertIn("KEEP-DATA: /srv/scratch/forge", undone2.stdout)
+            self.assertFalse((root2 / "var/lib/forge-setup").exists())
+            self.assertFalse((root2 / "etc/forge/forge.env").exists())
+            self.assertTrue((root2 / "srv/scratch/forge/forgejo/data").is_dir())
+            reapplied = run(args2 + ["--apply"])
+            self.assertEqual(reapplied.returncode, 0, reapplied.stderr + reapplied.stdout)
+            for path in secret_paths:
+                self.assertEqual(path.read_text(encoding="utf-8"), "SECRET=keep-me\n")
+            self.assertTrue((root2 / "etc/forge/forge.env").is_file())
+
+            # Data-only undo names the data and a later apply accepts it too.
+            root3, home3 = self.make_root(base / "data")
+            args3 = self.base_args(root3, home3, "kikin-kushi")
+            self.assertEqual(run(args3 + ["--apply"]).returncode, 0)
+            undone3 = run(args3 + ["--undo", "--apply"])
+            self.assertEqual(undone3.returncode, 0, undone3.stderr + undone3.stdout)
+            self.assertIn("KEEP-DATA: /srv/scratch/forge", undone3.stdout)
+            self.assertFalse((root3 / "var/lib/forge-setup").exists())
+            self.assertEqual(run(args3 + ["--apply"]).returncode, 0)
+
+            # Agent role keeps its first-start secret, removes the state dir, and re-applies.
+            root4, home4 = self.make_root(base / "agent")
+            args4 = self.base_args(root4, home4, "t480s")
+            self.assertEqual(run(args4 + ["--apply"]).returncode, 0)
+            agent_secret = root4 / "etc/woodpecker/secrets/agent.env"
+            agent_secret.write_text("WOODPECKER_AGENT_SECRET=keep-me\n", encoding="utf-8")
+            os.chmod(agent_secret, 0o600)
+            undone4 = run(args4 + ["--undo", "--apply"])
+            self.assertEqual(undone4.returncode, 0, undone4.stderr + undone4.stdout)
+            self.assertTrue(agent_secret.is_file())
+            self.assertIn("KEEP-SECRET: /etc/woodpecker/secrets/agent.env", undone4.stdout)
+            self.assertFalse((root4 / "var/lib/forge-setup").exists())
+            self.assertEqual(run(args4 + ["--apply"]).returncode, 0)
 
     def test_agent_role_creates_only_agent_user(self):
         with tmpdir() as td:

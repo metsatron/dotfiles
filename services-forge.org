@@ -45,8 +45,21 @@ BACKUP_USER = "borgforge"
 BACKUP_TARGET_PATH = "/mnt/ironwolf02/backups/forgejo-woodpecker"
 LEGACY_SCRATCH_MARK = "forge-scratch-v1"
 STATE_PATH = "/var/lib/forge-setup/state.json"
+STATE_DIR = "/var/lib/forge-setup"
 INSTALL_DIR = "/usr/local/lib/forge-setup/bin"
 CRON_PATH = "/etc/cron.d/helmcortex-forge"
+SECRET_FILES = {
+    "server": (
+        "/etc/forgejo/secrets/forgejo.env",
+        "/etc/woodpecker/secrets/woodpecker.env",
+        "/etc/forge/backup/borg.pass",
+    ),
+    "agent": ("/etc/woodpecker/secrets/agent.env",),
+}
+DATA_ROOTS = {
+    "server": ("/srv/scratch/forge",),
+    "agent": ("/var/lib/forge-agent/workspace",),
+}
 SERVICE_USERS = {
     "forgejo": {"home": "/var/lib/forgejo"},
     "woodpecker": {"home": "/var/lib/woodpecker"},
@@ -259,6 +272,40 @@ class Setup:
             self.save_state()
         self.changed = True
 
+    def kept_secret_paths(self) -> tuple[str, ...]:
+        return SECRET_FILES.get(self.role, ())
+
+    def kept_secret_exists(self, abs_path: str) -> bool:
+        path = self.path(abs_path)
+        return path.is_file() and not path.is_symlink()
+
+    def has_kept_secret_under(self, abs_dir: str) -> bool:
+        prefix = abs_dir.rstrip("/") + "/"
+        return any(
+            secret.startswith(prefix) and self.kept_secret_exists(secret)
+            for secret in self.kept_secret_paths()
+        )
+
+    def is_data_path(self, abs_path: str) -> bool:
+        for root in DATA_ROOTS.get(self.role, ()):
+            if abs_path == root or abs_path.startswith(root.rstrip("/") + "/"):
+                return True
+        return False
+
+    def has_kept_data_under(self, abs_dir: str) -> bool:
+        prefix = abs_dir.rstrip("/") + "/"
+        return any(
+            root.startswith(prefix) and self.path(root).is_dir()
+            for root in DATA_ROOTS.get(self.role, ())
+        )
+
+    def accepted_existing_dir(self, abs_path: str) -> bool:
+        return (
+            self.is_data_path(abs_path)
+            or self.has_kept_data_under(abs_path)
+            or self.has_kept_secret_under(abs_path)
+        )
+
     def ensure_dir(self, abs_path: str, mode: int, owner: str | None = None, group: str | None = None) -> None:
         path = self.path(abs_path)
         desired_owner = self.user_ids(owner)[0] if owner else None
@@ -267,7 +314,13 @@ class Setup:
             if path.is_symlink() or not path.is_dir():
                 die(f"REFUSED: {abs_path} exists and is not a directory", 3)
             if abs_path not in self.state["created_dirs"]:
-                die(f"REFUSED: directory {abs_path} already exists and was not created by this setup", 3)
+                if not self.accepted_existing_dir(abs_path):
+                    die(f"REFUSED: directory {abs_path} already exists and was not created by this setup", 3)
+                self.state["created_dirs"].append(abs_path)
+                if self.apply:
+                    self.save_state()
+                self.log("adopt kept directory", abs_path)
+                self.changed = True
             st = path.stat()
             if oct(st.st_mode & 0o7777) != oct(mode):
                 self.log("set mode", f"{abs_path} {oct(st.st_mode & 0o7777)} -> {oct(mode)}")
@@ -830,7 +883,7 @@ class Setup:
             if path.exists():
                 if not path.is_dir():
                     die(f"REFUSED: {abs_path} exists and is not a directory", 3)
-                if abs_path not in self.state["created_dirs"]:
+                if abs_path not in self.state["created_dirs"] and not self.accepted_existing_dir(abs_path):
                     die(f"REFUSED: directory {abs_path} already exists and was not created by this setup", 3)
         for abs_path in self.managed_file_paths():
             path = self.path(abs_path)
@@ -1027,12 +1080,31 @@ class Setup:
                 self.log("remove file", abs_path)
                 if self.apply:
                     path.unlink()
+        kept_secret_abs = [s for s in self.kept_secret_paths() if self.kept_secret_exists(s)]
+        for secret in kept_secret_abs:
+            print(f"KEEP-SECRET: {secret} (kept; remove it yourself when you no longer need it)")
         for abs_path in reversed(self.state.get("created_dirs", [])):
+            if abs_path == STATE_DIR:
+                continue
             path = self.path(abs_path)
             if not path.exists():
                 continue
-            if abs_path.startswith("/srv/scratch/forge") and not self.purge_data:
+            if self.is_data_path(abs_path):
+                if self.purge_data:
+                    self.log("remove data directory tree", abs_path)
+                    if self.apply:
+                        if path.is_dir() and not path.is_symlink():
+                            shutil.rmtree(path)
+                        else:
+                            path.unlink()
+                    continue
                 print(f"KEEP-DATA: {abs_path} (use --purge-data to remove)")
+                continue
+            if any(secret == abs_path or secret.startswith(abs_path.rstrip("/") + "/") for secret in kept_secret_abs):
+                print(f"KEEP-DIR: {abs_path} holds a kept secret")
+                continue
+            if self.has_kept_data_under(abs_path):
+                print(f"KEEP-DIR: {abs_path} holds kept data")
                 continue
             if path.is_dir():
                 if any(path.iterdir()):
@@ -1060,8 +1132,19 @@ class Setup:
             forge = Path("/sys/fs/cgroup/forge")
             if forge.exists() and not any(forge.iterdir()):
                 forge.rmdir()
-        if self.apply and self.state_file.exists():
-            self.state_file.unlink()
+        if self.apply:
+            for state_candidate in (self.state_file, self.state_file.with_suffix(".tmp")):
+                try:
+                    state_candidate.unlink()
+                except OSError:
+                    pass
+            state_dir = self.path(STATE_DIR)
+            if state_dir.is_dir():
+                if any(state_dir.iterdir()):
+                    print(f"KEEP-NONEMPTY: {STATE_DIR}")
+                else:
+                    self.log("remove directory", STATE_DIR)
+                    state_dir.rmdir()
         print(f"{TAG}: undo {'complete' if self.apply else 'dry-run complete'}")
         return 0
 
