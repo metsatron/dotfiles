@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
-"""Run one build job in its own PID/user namespace with a secret-free environment."""
+#!/usr/bin/env python3
+"""Run one build job in its own PID/user/network namespace with a secret-free environment."""
 from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
+import select
+import shutil
 import subprocess
 import sys
+import tempfile
+import time
 
 SECRET_MARKERS = ("SECRET", "TOKEN", "PASSWORD", "PASSWD", "PRIVATE_KEY", "BORG_PASSCOMMAND")
 
@@ -24,7 +30,52 @@ def safe_env(workspace: str) -> dict[str, str]:
     return env
 
 
-def build_nested(command: list[str], workspace: str) -> list[str]:
+def find_program(configured: str) -> str | None:
+    if os.path.sep in configured:
+        path = Path(configured)
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path)
+        return None
+    return shutil.which(configured)
+
+
+def choose_network_backend() -> tuple[str, str] | None:
+    slirp = os.environ.get("FORGE_SLIRP4NETNS_BIN", "slirp4netns")
+    pasta = os.environ.get("FORGE_PASTA_BIN", "pasta")
+    forced = os.environ.get("FORGE_JOB_NET_BACKEND", "")
+    if forced:
+        if forced == "slirp4netns":
+            found = find_program(slirp)
+            package = "slirp4netns"
+        elif forced == "pasta":
+            found = find_program(pasta)
+            package = "passt"
+        else:
+            print(f"forge-job-shell: unknown FORGE_JOB_NET_BACKEND {forced!r}", file=sys.stderr)
+            return None
+        if not found:
+            print(
+                f"forge-job-shell: REFUSED: {forced} is not installed (package {package}); "
+                "refusing to run a job without its own network namespace",
+                file=sys.stderr,
+            )
+            return None
+        return forced, found
+    found = find_program(slirp)
+    if found:
+        return "slirp4netns", found
+    found = find_program(pasta)
+    if found:
+        return "pasta", found
+    print(
+        "forge-job-shell: REFUSED: neither slirp4netns (package slirp4netns) nor pasta "
+        "(package passt) is installed; refusing to run a job without its own network namespace",
+        file=sys.stderr,
+    )
+    return None
+
+
+def build_nested(command: list[str], workspace: str, backend: str, info_fd: int | None = None, ready_file: str | None = None) -> list[str]:
     bwrap = os.environ.get("FORGE_JOB_BWRAP", "bwrap")
     real_sh = os.environ.get("FORGE_JOB_REAL_SH", "/run/forge-job/real-sh")
     real_bash = os.environ.get("FORGE_JOB_REAL_BASH", "/run/forge-job/real-bash")
@@ -34,8 +85,14 @@ def build_nested(command: list[str], workspace: str) -> list[str]:
         "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try",
         "--new-session", "--die-with-parent", "--cap-drop", "ALL",
     ]
+    # slirp4netns attaches to a network namespace that bwrap creates; pasta creates
+    # the namespace itself and wraps this bwrap command from the outside.
+    if backend == "slirp4netns":
+        cmd.append("--unshare-net")
     cmd.extend(["--size", root_bytes, "--tmpfs", "/"])
     cmd.extend(["--dir", "/run", "--dir", "/run/forge-job"])
+    if ready_file:
+        cmd.extend(["--ro-bind", ready_file, "/run/forge-job/net-ready"])
     for source, target in ((real_sh, real_sh), (real_bash, real_bash)):
         if source and os.path.exists(source):
             cmd.extend(["--ro-bind", source, target])
@@ -83,9 +140,136 @@ def build_nested(command: list[str], workspace: str) -> list[str]:
         if key.startswith("FORGE_JOB_"):
             continue
         cmd.extend(["--setenv", key, value])
+    if info_fd is not None:
+        cmd.extend(["--info-fd", str(info_fd)])
+    if ready_file:
+        wait = 'while [ "$(cat /run/forge-job/net-ready 2>/dev/null)" != ready ]; do sleep 0.02; done; exec "$@"'
+        nested_command = ["/bin/sh", "-c", wait, "forge-job-net-wait"] + command
+    else:
+        nested_command = command
     cmd.append("--")
-    cmd.extend(command)
+    cmd.extend(nested_command)
     return cmd
+
+
+def close_quiet(fd: int | None) -> None:
+    if fd is None:
+        return
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def run_slirp(slirp_bin: str, command: list[str], workspace: str, env: dict[str, str], input_data: bytes | None = None) -> int:
+    info_r = info_w = ready_r = ready_w = exit_r = exit_w = None
+    ready_path = None
+    proc = None
+    slirp = None
+    try:
+        info_r, info_w = os.pipe()
+        handle = tempfile.NamedTemporaryFile(prefix="forge-net-ready-", delete=False)
+        ready_path = handle.name
+        handle.close()
+        os.chmod(ready_path, 0o644)
+        bwrap_cmd = build_nested(command, workspace, "slirp4netns", info_fd=info_w, ready_file=ready_path)
+        proc = subprocess.Popen(bwrap_cmd, env=env, pass_fds=(info_w,), stdin=subprocess.PIPE if input_data is not None else None)
+        close_quiet(info_w); info_w = None
+        data = b""
+        deadline = time.monotonic() + 10.0
+        while b"child-pid" not in data or b"}" not in data:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            ready, _, _ = select.select([info_r], [], [], min(0.2, remaining))
+            if ready:
+                chunk = os.read(info_r, 4096)
+                if not chunk:
+                    break
+                data += chunk
+            elif proc.poll() is not None:
+                break
+        close_quiet(info_r); info_r = None
+        match = re.search(rb'"child-pid":\s*(\d+)', data)
+        if not match:
+            print("forge-job-shell: REFUSED: nested job network namespace did not start", file=sys.stderr)
+            return 3
+        child_pid = int(match.group(1))
+        ready_r, ready_w = os.pipe()
+        exit_r, exit_w = os.pipe()
+        slirp_cmd = [
+            slirp_bin, "--configure", "--disable-host-loopback", "--disable-dns", "--enable-ipv6",
+            "--ready-fd", str(ready_w), "--exit-fd", str(exit_r), str(child_pid), "tap0",
+        ]
+        slirp = subprocess.Popen(slirp_cmd, env=env, pass_fds=(ready_w, exit_r), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        close_quiet(ready_w); ready_w = None
+        close_quiet(exit_r); exit_r = None
+        ready_data = b""
+        deadline = time.monotonic() + 10.0
+        while b"1" not in ready_data:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            ready, _, _ = select.select([ready_r], [], [], min(0.2, remaining))
+            if ready:
+                chunk = os.read(ready_r, 64)
+                if not chunk:
+                    break
+                ready_data += chunk
+            elif slirp.poll() is not None:
+                break
+        close_quiet(ready_r); ready_r = None
+        if slirp.poll() is not None or b"1" not in ready_data:
+            detail = ""
+            if slirp.poll() is not None and slirp.stderr is not None:
+                detail = slirp.stderr.read().decode("utf-8", "replace").strip()
+            print(f"forge-job-shell: REFUSED: could not start the job network via slirp4netns: {detail}", file=sys.stderr)
+            return 3
+        with open(ready_path, "w", encoding="utf-8") as marker:
+            marker.write("ready\n")
+        if input_data is not None and proc.stdin is not None:
+            proc.stdin.write(input_data)
+            proc.stdin.close()
+        return proc.wait()
+    except OSError as exc:
+        print(f"forge-job-shell: cannot execute nested sandbox: {exc}", file=sys.stderr)
+        return 127
+    finally:
+        close_quiet(info_r); close_quiet(info_w); close_quiet(ready_r); close_quiet(ready_w); close_quiet(exit_r)
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill(); proc.wait()
+        close_quiet(exit_w)
+        if slirp is not None:
+            try:
+                slirp.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                slirp.terminate()
+                try:
+                    slirp.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    slirp.kill(); slirp.wait()
+        if ready_path:
+            try:
+                os.unlink(ready_path)
+            except OSError:
+                pass
+
+
+def run_pasta(pasta_bin: str, command: list[str], workspace: str, env: dict[str, str], input_data: bytes | None = None) -> int:
+    bwrap_cmd = build_nested(command, workspace, "pasta")
+    pasta_cmd = [
+        pasta_bin, "-q", "--config-net", "--no-map-gw",
+        "-t", "none", "-u", "none", "-T", "none", "-U", "none", "--",
+    ] + bwrap_cmd
+    try:
+        return subprocess.run(pasta_cmd, env=env, input=input_data).returncode
+    except OSError as exc:
+        print(f"forge-job-shell: cannot execute pasta: {exc}", file=sys.stderr)
+        return 127
 
 
 def main(argv: list[str]) -> int:
@@ -115,18 +299,15 @@ def main(argv: list[str]) -> int:
     if not root_bytes.isdigit():
         print("forge-job-shell: FORGE_JOB_ROOT_BYTES must be an integer", file=sys.stderr)
         return 2
+    backend = choose_network_backend()
+    if backend is None:
+        return 3
+    name, binary = backend
     workspace = os.environ.get("FORGE_AGENT_WORKSPACE", "/var/lib/forge-agent/workspace")
-    cmd = build_nested(command, workspace)
     env = safe_env(workspace)
-    try:
-        if input_data is not None:
-            result = subprocess.run(cmd, env=env, input=input_data)
-        else:
-            result = subprocess.run(cmd, env=env)
-    except OSError as exc:
-        print(f"forge-job-shell: cannot execute nested sandbox: {exc}", file=sys.stderr)
-        return 127
-    return result.returncode
+    if name == "slirp4netns":
+        return run_slirp(binary, command, workspace, env, input_data)
+    return run_pasta(binary, command, workspace, env, input_data)
 
 
 if __name__ == "__main__":

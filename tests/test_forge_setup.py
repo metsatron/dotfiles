@@ -13,14 +13,17 @@ import lzma
 import os
 from pathlib import Path
 import re
+import select
 import shlex
 import shutil
 import signal
+import socket
 import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -1843,8 +1846,11 @@ class AgentSandboxTests(unittest.TestCase):
             self.assertIn("203.0.113.20", rules)
             self.assertIn("2001:db8::20", rules)
             self.assertIn("meta skuid 390 ip daddr @allowed_v4_8222 tcp dport 8222 accept", rules)
+            self.assertIn("meta skuid 390 ip daddr @allowed_v4_8222 udp dport 8222 accept", rules)
             self.assertIn("meta skuid 390 ip daddr @allowed_v4_443 tcp dport 443 accept", rules)
+            self.assertIn("meta skuid 390 ip daddr @allowed_v4_443 udp dport 443 accept", rules)
             self.assertIn("meta skuid 390 ip6 daddr @allowed_v6_443 tcp dport 443 accept", rules)
+            self.assertIn("meta skuid 390 ip6 daddr @allowed_v6_443 udp dport 443 accept", rules)
             self.assertIn("set dns_v4", rules)
             self.assertIn("203.0.113.53", rules)
             self.assertIn("meta skuid 390 ip daddr @dns_v4 udp dport 53 accept", rules)
@@ -1853,17 +1859,15 @@ class AgentSandboxTests(unittest.TestCase):
             self.assertNotIn("meta skuid 390 udp dport 53 accept", rules)
             self.assertIn("meta skuid 390 drop", rules)
             self.assertIn("meta skuid != 390 accept", rules)
-            # Inbound direction: named hosts can answer the job's own outbound connections,
-            # but a new connection from outside to a listener owned by the agent uid is dropped.
-            self.assertIn("chain input {", rules)
-            self.assertIn("type filter hook input priority 0; policy accept;", rules)
-            self.assertEqual(rules.count("meta skuid 390 drop"), 2)
-            self.assertEqual(rules.count("meta skuid 390 ct state established,related accept"), 2)
-            self.assertEqual(rules.count("meta skuid != 390 accept"), 2)
-            input_block = rules.split("chain input {", 1)[1]
-            self.assertLess(input_block.index("meta skuid 390 ct state established,related accept"), input_block.index("meta skuid 390 drop"))
-            output_block = rules.split("chain output {", 1)[1].split("chain input {", 1)[0]
+            # Inbound isolation is the job's own network namespace, never a uid input rule
+            # (a new incoming packet has no local socket uid to match at the input hook).
+            self.assertNotIn("chain input {", rules)
+            self.assertNotIn("hook input", rules)
+            self.assertEqual(rules.count("meta skuid 390 drop"), 1)
+            self.assertEqual(rules.count("meta skuid != 390 accept"), 1)
+            output_block = rules.split("chain output {", 1)[1]
             self.assertIn("meta skuid 390 ip daddr @allowed_v4_8222 tcp dport 8222 accept", output_block)
+            self.assertIn("meta skuid 390 ip daddr @allowed_v4_8222 udp dport 8222 accept", output_block)
             self.assertIn("meta skuid 390 drop", output_block)
             # unknown host fails closed instead of emitting a weak allowlist
             allow.write_text("unknown.invalid\n", encoding="utf-8")
@@ -1876,6 +1880,345 @@ class AgentSandboxTests(unittest.TestCase):
             no_dns = run([str(script("forge-agent-net")), "--allowlist", str(allow), "--uid", "390"], env=env)
             self.assertEqual(no_dns.returncode, 3)
             self.assertIn("DNS resolver", no_dns.stderr)
+
+    def test_setup_and_job_refuse_without_network_proxy_and_name_the_package(self):
+        with tmpdir() as td:
+            base = Path(td)
+            empty_bin = base / "empty-bin"
+            empty_bin.mkdir()
+            root, home = RootSetupTests.make_root(RootSetupTests(), base)
+            (base / "resolve").write_text("forge.test 203.0.113.10\n", encoding="utf-8")
+            args = [sys.executable, str(script("forge-root-setup")), "--root", str(root), "--host", "t480s",
+                    "--operator", "operator", "--forge-origin", "https://forge.test",
+                    "--woodpecker-origin", "https://ci.test", "--grpc-host", "forge.test",
+                    "--forge-admin", "admin-test", "--apply"]
+            before = tree_snapshot(root)
+            refused = run(args, env={"PATH": str(empty_bin), "FORGE_AGENT_NET_RESOLVE_FILE": str(base / "resolve")})
+            self.assertEqual(refused.returncode, 3, refused.stdout + refused.stderr)
+            self.assertIn("slirp4netns", refused.stderr)
+            self.assertIn("passt", refused.stderr)
+            self.assertEqual(tree_snapshot(root), before)
+            # The runtime job shell also refuses instead of running a job in the host network.
+            workspace = base / "workspace"
+            workspace.mkdir()
+            job_env = {
+                "PATH": str(empty_bin),
+                "FORGE_AGENT_WORKSPACE": str(workspace),
+                "FORGE_JOB_REAL_SH": "/bin/sh",
+                "FORGE_JOB_REAL_BASH": "/bin/bash",
+                "FORGE_BATTERY_ROOT": str(base / "no-battery"),
+            }
+            refused_job = run([sys.executable, str(script("forge-job-shell")), "--", "/bin/true"], env=job_env)
+            self.assertEqual(refused_job.returncode, 3, refused_job.stdout + refused_job.stderr)
+            self.assertIn("slirp4netns", refused_job.stderr)
+            self.assertIn("passt", refused_job.stderr)
+
+    def _host_ipv4(self) -> str:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect(("203.0.113.1", 9))
+            return sock.getsockname()[0]
+        finally:
+            sock.close()
+
+    def test_job_network_namespace_real_packets_isolates_inbound_and_reaches_named_host(self):
+        with tmpdir() as td:
+            base = Path(td)
+            host_ip = self._host_ipv4()
+            probe4 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            probe4.bind((host_ip, 0)); p4 = probe4.getsockname()[1]; probe4.close()
+            probe6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+            probe6.bind(("::1", 0)); p6 = probe6.getsockname()[1]; probe6.close()
+            probeu = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            probeu.bind((host_ip, 0)); pu = probeu.getsockname()[1]; probeu.close()
+            env = {
+                "FORGE_AGENT_WORKSPACE": "/var/lib/forge-agent/workspace",
+                "FORGE_BATTERY_ROOT": str(base / "no-battery"),
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            }
+            listener = (
+                "import socket, sys, time\n"
+                "p4,p6,pu = map(int, sys.argv[1:4])\n"
+                "s4 = socket.socket(); s4.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s4.bind(('0.0.0.0', p4)); s4.listen(5); s4.settimeout(0.1)\n"
+                "s6 = socket.socket(socket.AF_INET6); s6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1); s6.bind(('::', p6)); s6.listen(5); s6.settimeout(0.1)\n"
+                "u4 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u4.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); u4.bind(('0.0.0.0', pu)); u4.settimeout(0.1)\n"
+                "print('READY', flush=True)\n"
+                "sys.stdin.readline()\n"
+                "s4.close(); s6.close(); u4.close()\n"
+                "print('DONE', flush=True)\n"
+            )
+            job_a = subprocess.Popen(
+                [str(script("forge-agent-sandbox")), "--", "/usr/bin/python3", "-c", listener, str(p4), str(p6), str(pu)],
+                env=dict(os.environ, **env), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                ready, _, _ = select.select([job_a.stdout], [], [], 20)
+                self.assertTrue(ready, "job A did not become ready")
+                line = job_a.stdout.readline().strip()
+                self.assertEqual(line, "READY", job_a.stderr.read() if line != "READY" else line)
+                # Host side real packets: no new inbound path reaches a job listener on IPv4, IPv6 or UDP.
+                for family, addr, port in ((socket.AF_INET, "127.0.0.1", p4), (socket.AF_INET, host_ip, p4), (socket.AF_INET6, "::1", p6)):
+                    sock = socket.socket(family, socket.SOCK_STREAM)
+                    sock.settimeout(0.6)
+                    try:
+                        sock.connect((addr, port))
+                    except OSError:
+                        pass
+                    else:
+                        self.fail(f"host reached job listener {addr}:{port}")
+                    finally:
+                        sock.close()
+                for addr in ("127.0.0.1", host_ip):
+                    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    sock.settimeout(0.4)
+                    try:
+                        sock.sendto(b"PING", (addr, pu))
+                        data, _ = sock.recvfrom(100)
+                        self.fail(f"host reached job UDP listener {addr}:{pu}: {data!r}")
+                    except OSError:
+                        pass
+                    finally:
+                        sock.close()
+                # A second job in its own namespace cannot reach the first job's listeners either.
+                second = (
+                    "import socket, sys\n"
+                    "p4,p6,pu = map(int, sys.argv[1:4]); host = sys.argv[4]\n"
+                    "failed = 0\n"
+                    "for fam, addr, port in ((socket.AF_INET, '127.0.0.1', p4), (socket.AF_INET, host, p4), (socket.AF_INET6, '::1', p6)):\n"
+                    "    s = socket.socket(fam, socket.SOCK_STREAM); s.settimeout(0.5)\n"
+                    "    try: s.connect((addr, port)); print('SECOND_CONNECTED', addr, port, flush=True)\n"
+                    "    except OSError: failed += 1\n"
+                    "    finally: s.close()\n"
+                    "for addr in ('127.0.0.1', host):\n"
+                    "    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(0.3)\n"
+                    "    try: s.sendto(b'PING', (addr, pu)); d,_ = s.recvfrom(100); print('SECOND_UDP_GOT', addr, d, flush=True)\n"
+                    "    except OSError: failed += 1\n"
+                    "    finally: s.close()\n"
+                    "print('SECOND_FAILED', failed, flush=True)\n"
+                )
+                job_b = run(
+                    [str(script("forge-agent-sandbox")), "--", "/usr/bin/python3", "-c", second, str(p4), str(p6), str(pu), host_ip],
+                    env=env, timeout=30,
+                )
+                out_b = job_b.stdout + job_b.stderr
+                self.assertEqual(job_b.returncode, 0, out_b)
+                self.assertIn("SECOND_FAILED 5", out_b)
+                self.assertNotIn("SECOND_CONNECTED", out_b)
+                self.assertNotIn("SECOND_UDP_GOT", out_b)
+                # A named host (a listener on the host's LAN/tailnet address) is reachable outwards.
+                host_server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                host_server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                host_server.bind((host_ip, 0))
+                host_server.listen(2)
+                host_port = host_server.getsockname()[1]
+                received = []
+                def serve_once():
+                    host_server.settimeout(8)
+                    try:
+                        conn, _ = host_server.accept()
+                        conn.sendall(b"NAMED_OK")
+                        conn.close()
+                    except OSError:
+                        pass
+                thread = threading.Thread(target=serve_once, daemon=True)
+                thread.start()
+                client = (
+                    "import socket, sys\n"
+                    "s = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=3)\n"
+                    "print('NAMED_REPLY=' + s.recv(20).decode(), flush=True); s.close()\n"
+                )
+                job_c = run(
+                    [str(script("forge-agent-sandbox")), "--", "/usr/bin/python3", "-c", client, host_ip, str(host_port)],
+                    env=env, timeout=30,
+                )
+                self.assertEqual(job_c.returncode, 0, job_c.stdout + job_c.stderr)
+                self.assertIn("NAMED_REPLY=NAMED_OK", job_c.stdout)
+                thread.join(timeout=3)
+                host_server.close()
+            finally:
+                if job_a.poll() is None:
+                    try:
+                        job_a.stdin.write("\n"); job_a.stdin.flush()
+                    except OSError:
+                        pass
+                try:
+                    out_a, err_a = job_a.communicate(timeout=10)
+                except subprocess.TimeoutExpired:
+                    job_a.kill()
+                    out_a, err_a = job_a.communicate()
+                self.assertEqual(job_a.returncode, 0, (out_a or "") + (err_a or ""))
+
+    def test_agent_egress_real_nft_allows_only_named_udp_tcp_and_configured_dns(self):
+        with tmpdir() as td:
+            base = Path(td)
+            script_text = r'''
+import os, sys, subprocess, socket, threading, time, json, select, atexit
+repo, work = sys.argv[1], sys.argv[2]
+os.makedirs(work, exist_ok=True)
+children = []
+def cleanup():
+    for item in reversed(children):
+        try:
+            if item.poll() is None:
+                if item.stdin is not None:
+                    try:
+                        item.stdin.write("\n"); item.stdin.flush()
+                    except Exception:
+                        pass
+                item.terminate()
+                try: item.wait(timeout=3)
+                except Exception:
+                    item.kill(); item.wait()
+        except Exception:
+            pass
+atexit.register(cleanup)
+def sh(cmd, **kw):
+    return subprocess.run(cmd, text=True, capture_output=True, timeout=10, **kw)
+# Two network namespaces: A (server, no nft rules) behind a veth from B (proxy/job side).
+subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
+subprocess.run(["ip", "link", "add", "v0", "type", "veth", "peer", "name", "v1"], check=True)
+a_proc = subprocess.Popen(["unshare", "-n", "sleep", "60"])
+children.append(a_proc)
+time.sleep(0.2)
+subprocess.run(["ip", "link", "set", "v1", "netns", str(a_proc.pid)], check=True)
+subprocess.run(["ip", "addr", "add", "203.0.113.2/24", "dev", "v0"], check=True)
+subprocess.run(["ip", "link", "set", "v0", "up"], check=True)
+for cmd in (
+    ["ip", "link", "set", "lo", "up"],
+    ["ip", "addr", "add", "203.0.113.1/24", "dev", "v1"],
+    ["ip", "addr", "add", "203.0.113.3/24", "dev", "v1"],
+    ["ip", "link", "set", "v1", "up"],
+):
+    r = sh(["nsenter", "-t", str(a_proc.pid), "-n"] + cmd)
+    if r.returncode != 0:
+        raise SystemExit("nsenter setup failed: " + r.stderr)
+server_src = r"""
+import socket, threading, sys, time, os
+stop = threading.Event()
+sockets = []
+def tcp_listener(host, port, label):
+    s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind((host, port)); s.listen(5); s.settimeout(0.2); sockets.append(s)
+    def loop():
+        while not stop.is_set():
+            try: c,_ = s.accept(); c.sendall(label); c.close()
+            except socket.timeout: pass
+            except OSError: break
+    t = threading.Thread(target=loop, daemon=True); t.start()
+def udp_listener(host, port, label):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind((host, port)); s.settimeout(0.2); sockets.append(s)
+    def loop():
+        while not stop.is_set():
+            try:
+                d,a = s.recvfrom(1024); s.sendto(label, a)
+            except socket.timeout: pass
+            except OSError: break
+    t = threading.Thread(target=loop, daemon=True); t.start()
+tcp_listener("203.0.113.1", 18080, b"TCP_ALLOWED_OK")
+udp_listener("203.0.113.1", 18080, b"UDP_ALLOWED_OK")
+tcp_listener("203.0.113.1", 18081, b"TCP_DENIED_LEAK")
+udp_listener("203.0.113.1", 18081, b"UDP_DENIED_LEAK")
+udp_listener("203.0.113.3", 53, b"DNS_CONFIGURED_OK")
+udp_listener("203.0.113.1", 53, b"DNS_OTHER_LEAK")
+open(sys.argv[1], "w").write("ready\n")
+sys.stdin.readline()
+stop.set(); time.sleep(0.3)
+for s in sockets: s.close()
+print("SERVER_DONE", flush=True)
+"""
+server_path = os.path.join(work, "server.py")
+open(server_path, "w").write(server_src)
+ready = os.path.join(work, "server.ready")
+server = subprocess.Popen(["nsenter", "-t", str(a_proc.pid), "-n", sys.executable, server_path, ready],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+children.append(server)
+deadline = time.time() + 5
+while time.time() < deadline and not os.path.exists(ready):
+    if server.poll() is not None:
+        raise SystemExit("server failed: " + server.stderr.read())
+    time.sleep(0.05)
+if not os.path.exists(ready):
+    raise SystemExit("server did not become ready")
+allow = os.path.join(work, "allow.txt")
+resolve = os.path.join(work, "resolve.txt")
+open(allow, "w").write("allowed.test 18080\n")
+open(resolve, "w").write("allowed.test 203.0.113.1\n")
+rules_path = os.path.join(work, "rules.nft")
+env = dict(os.environ, FORGE_AGENT_NET_RESOLVE_FILE=resolve)
+r = subprocess.run([sys.executable, os.path.join(repo, "all/.local/bin/forge-agent-net"),
+                    "--allowlist", allow, "--uid", str(os.getuid()), "--dns", "203.0.113.3",
+                    "--output", rules_path], env=env, text=True, capture_output=True, timeout=10)
+if r.returncode != 0:
+    raise SystemExit("render failed: " + r.stderr)
+rules_text = open(rules_path).read()
+if "chain input" in rules_text or "hook input" in rules_text:
+    raise SystemExit("input chain must not be present")
+r = sh(["/sbin/nft", "-f", rules_path])
+if r.returncode != 0:
+    raise SystemExit("nft load failed: " + r.stderr)
+client_src = r"""
+import socket, sys
+host, dns_ok, dns_bad = sys.argv[1], sys.argv[2], sys.argv[3]
+def tcp(port, label):
+    s = socket.socket(); s.settimeout(1.5)
+    try:
+        s.connect((host, port)); s.sendall(b"x"); d = s.recv(64); s.close()
+        print(label, "CONNECTED", d.decode(), flush=True)
+    except OSError as e:
+        print(label, "BLOCKED", flush=True)
+def udp(port, label, addr=None):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(1.0)
+    try:
+        s.sendto(b"x", (addr or host, port)); d,_ = s.recvfrom(128)
+        print(label, "GOT", d.decode(), flush=True)
+    except OSError:
+        print(label, "BLOCKED", flush=True)
+tcp(18080, "TCP_ALLOWED")
+udp(18080, "UDP_ALLOWED")
+tcp(18081, "TCP_DENIED")
+udp(18081, "UDP_DENIED")
+udp(53, "DNS_CONFIGURED", dns_ok)
+udp(53, "DNS_OTHER", dns_bad)
+"""
+ws = os.path.join(work, "ws"); os.makedirs(ws, exist_ok=True)
+client_path = os.path.join(ws, "client.py")
+open(client_path, "w").write(client_src)
+job_env = dict(os.environ)
+job_env.update({
+    "FORGE_AGENT_WORKSPACE": ws,
+    "FORGE_JOB_ROOT_BYTES": "67108864",
+    "FORGE_JOB_REAL_SH": "/bin/sh",
+    "FORGE_JOB_REAL_BASH": "/bin/bash",
+    "PATH": "/usr/local/lib/forge-setup/bin:/usr/local/bin:/usr/bin:/bin",
+})
+job = subprocess.run([sys.executable, os.path.join(repo, "all/.local/bin/forge-job-shell"),
+                      "--", sys.executable, client_path, "203.0.113.1", "203.0.113.3", "203.0.113.1"],
+                     env=job_env, text=True, capture_output=True, timeout=30)
+print(job.stdout)
+if job.stderr.strip():
+    print("JOB_ERR:", job.stderr, file=sys.stderr)
+for expected in ("TCP_ALLOWED CONNECTED TCP_ALLOWED_OK", "UDP_ALLOWED GOT UDP_ALLOWED_OK",
+                 "TCP_DENIED BLOCKED", "UDP_DENIED BLOCKED",
+                 "DNS_CONFIGURED GOT DNS_CONFIGURED_OK", "DNS_OTHER BLOCKED"):
+    if expected not in job.stdout:
+        print("MISSING:", expected, file=sys.stderr)
+        server.stdin.write("\n"); server.stdin.flush(); server.wait(timeout=5); a_proc.terminate()
+        raise SystemExit(1)
+server.stdin.write("\n"); server.stdin.flush()
+server.wait(timeout=8)
+a_proc.terminate(); a_proc.wait(timeout=5)
+print("REAL_NET_TEST_OK")
+'''
+            helper = base / "real_net.py"
+            helper.write_text(script_text, encoding="utf-8")
+            result = run(["unshare", "-Urn", sys.executable, str(helper), str(ROOT), str(base / "work")], timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("REAL_NET_TEST_OK", result.stdout)
+            self.assertIn("TCP_ALLOWED CONNECTED TCP_ALLOWED_OK", result.stdout)
+            self.assertIn("UDP_ALLOWED GOT UDP_ALLOWED_OK", result.stdout)
+            self.assertIn("TCP_DENIED BLOCKED", result.stdout)
+            self.assertIn("UDP_DENIED BLOCKED", result.stdout)
+            self.assertIn("DNS_CONFIGURED GOT DNS_CONFIGURED_OK", result.stdout)
+            self.assertIn("DNS_OTHER BLOCKED", result.stdout)
 
     def test_root_setup_installs_agent_allowlist_and_egress_rules(self):
         with tmpdir() as td:
