@@ -161,13 +161,6 @@ def make_fake_supervisor(base: Path) -> Path:
         "fail_port = os.environ.get('FAKE_FAIL_PORT', '')\n"
         "if fail_port and int(fail_port) in ports:\n"
         "    sys.exit(9)\n"
-        "sockets = []\n"
-        "for port in ports:\n"
-        "    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
-        "    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
-        "    sock.bind(('127.0.0.1', port))\n"
-        "    sock.listen(5)\n"
-        "    sockets.append(sock)\n"
         "state_dir = Path(os.environ['FORGE_STATE_DIR'])\n"
         "state_dir.mkdir(parents=True, exist_ok=True)\n"
         "sys.path.insert(0, str(root / 'usr/local/lib/forge-setup/bin'))\n"
@@ -177,6 +170,13 @@ def make_fake_supervisor(base: Path) -> Path:
         "persist = Path(os.environ.get('FORGE_PERSISTENT_STATE_DIR', '/var/lib/forge-setup'))\n"
         "persist.mkdir(parents=True, exist_ok=True)\n"
         "(persist / ('supervise-' + role + '.json')).write_text('{\"started_before\": true}\\n')\n"
+        "sockets = []\n"
+        "for port in ports:\n"
+        "    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+        "    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+        "    sock.bind(('127.0.0.1', port))\n"
+        "    sock.listen(5)\n"
+        "    sockets.append(sock)\n"
         "time.sleep(120)\n"
     )
     path.chmod(0o755)
@@ -3094,6 +3094,7 @@ class SupervisionTests(unittest.TestCase):
             fake_sup = make_fake_supervisor(base / "root")
             ctl_env = fixture_ctl_env(root, fake_sup)
             ctl_env["FORGE_START_WAIT_SECONDS"] = "0.6"
+            ctl_env["FORGE_BACKUP_CLIENT_ADDRESS"] = "203.0.113.5"
             ctl = str(script("forge-ctl"))
             self.assertEqual(run(args + ["--apply"], env=ctl_env).returncode, 0)
             log_path = root / "var/log/forge/forgejo.log"
