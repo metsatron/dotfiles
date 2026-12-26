@@ -3414,6 +3414,9 @@ class AgentSandboxTests(unittest.TestCase):
                 "FORGE_JOB_ROOT_BYTES": "999",
                 "FORGE_AGENT_WORKSPACE": str(hostile),
                 "FORGE_BUILD_LOCK": str(hostile / "lock"),
+                "TMPDIR": str(hostile),
+                "TEMP": str(hostile),
+                "TMP": str(hostile),
                 "REPO_ORDINARY": "kept",
             }
             probe = (
@@ -3428,6 +3431,7 @@ class AgentSandboxTests(unittest.TestCase):
             self.assertIn("size=1024k", result.stdout)
             self.assertIn("ORDINARY=kept", result.stdout)
             self.assertFalse((hostile / "lock").exists())
+            self.assertEqual(list(hostile.glob("forge-net-ready-*")), [])
             self.assertNotIn("exit 99", result.stdout)
 
     def run_agent_shell_job(self, base: Path, setup_code: str, job_command: str, child_env: dict, timeout: int = 40, sandbox_env: dict | None = None):
