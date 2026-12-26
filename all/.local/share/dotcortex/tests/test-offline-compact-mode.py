@@ -3218,6 +3218,40 @@ class CapacityTriggerTests(AlarmLeakGuard):
         owner=self.owner();owner.offline_size_attempt_epoch=("other-session",owner.completed_turn_epoch+1)
         self.assertTrue(self.mod.schedule_size_compaction(owner))
 
+    def test_failed_unsubmitted_wake_releases_arming_only_after_a_later_turn(self):
+        delivery = {"request_id": "req", "status": "unknown", "epoch": 1,
+                    "stage": "render", "reason": "draft-not-observed",
+                    "submit_attempted": False, "text": "wake text"}
+        # The same failed wake before any later turn ended still blocks arming.
+        owner = self.owner()
+        owner.completed_turn_epoch = 1
+        owner.mailcortex_input_dirty = True
+        owner.mailcortex_delivery = dict(delivery)
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        # Once a later completed turn exists it no longer blocks arming, and
+        # the unknown receipt is never altered (no resend, no consumption).
+        owner.completed_turn_epoch = 2
+        owner.last_normal_stop = time.time() - 10
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+        self.assertTrue(owner.mailcortex_input_dirty)
+        self.assertEqual(owner.mailcortex_delivery["status"], "unknown")
+        self.assertEqual(owner.mailcortex_delivery["submit_attempted"], False)
+        self.assertEqual(owner.mailcortex_delivery["text"], "wake text")
+        # A sent wake, a missing submit_attempted or a truly unknown state
+        # keeps blocking arming exactly as today.
+        for patch in ({"submit_attempted": True}, {"submit_attempted": "missing"},
+                      {"status": "unknown", "submit_attempted": None}):
+            blocked = self.owner()
+            blocked.completed_turn_epoch = 2
+            blocked.last_normal_stop = time.time() - 10
+            blocked.mailcortex_input_dirty = True
+            blocked.mailcortex_delivery = dict(delivery)
+            if patch.get("submit_attempted") == "missing":
+                blocked.mailcortex_delivery.pop("submit_attempted")
+            else:
+                blocked.mailcortex_delivery.update(patch)
+            self.assertFalse(self.mod.schedule_size_compaction(blocked), patch)
+
     def test_owner_input_quiet_logs_which_condition_vetoed(self):
         """Round 5 (item 3 watch): a veto names the condition that fired --
         queued input, PTY readable via select, or status not idle -- in the

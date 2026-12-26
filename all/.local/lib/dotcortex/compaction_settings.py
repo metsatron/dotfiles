@@ -258,6 +258,40 @@ def size_due(owner) -> bool:
                 and tokens >= threshold)
 
 
+def _mailcortex_latch_settled_after_turn(owner, delivery) -> bool:
+    """The existing later-completed-turn settlement of an unknown wake."""
+    if not isinstance(delivery, dict):
+        return False
+    epoch = delivery.get("epoch")
+    completed = getattr(owner, "completed_turn_epoch", None)
+    last_input = getattr(owner, "last_local_input", None)
+    stop = getattr(owner, "last_normal_stop", None)
+    pty_still_owned = getattr(owner, "_pty_still_owned", None)
+    return (type(epoch) is int and type(completed) is int and completed > epoch
+            and stop is not None and (last_input is None or last_input <= stop)
+            and not getattr(owner, "turn_open", False)
+            and getattr(owner, "transcript_quiescence_deadline", None) is None
+            and callable(pty_still_owned) and bool(pty_still_owned()))
+
+
+def mailcortex_latch_vetoes_compaction(owner) -> bool:
+    """True while the MailCortex input latch still vetoes compaction.
+
+    A wake that failed with submit_attempted exactly False never sent anything
+    to the child, so once a later turn has ended it no longer blocks arming.
+    A wake that was sent (submit_attempted True/missing), or a delivery state
+    that is not the failed unknown shape, keeps blocking as before.
+    """
+    if not getattr(owner, "mailcortex_input_dirty", False):
+        return False
+    delivery = getattr(owner, "mailcortex_delivery", None) or {}
+    if (isinstance(delivery, dict) and delivery.get("status") == "unknown"
+            and delivery.get("submit_attempted") is False
+            and _mailcortex_latch_settled_after_turn(owner, delivery)):
+        return False
+    return True
+
+
 def schedule_size_compaction(owner):
     """Shorten the existing timer at a genuine idle Stop; retain retry bounds.
 
@@ -273,7 +307,8 @@ def schedule_size_compaction(owner):
             and not getattr(owner, "compacting", False)
             and not getattr(owner, "recovery_pending", False)
             and not getattr(owner, "transcript_quiescence_deadline", None)
-            and not getattr(owner, "mailcortex_input_dirty", False)
+            and not getattr(owner, "turn_open", False)
+            and not mailcortex_latch_vetoes_compaction(owner)
             and not getattr(owner, "offline_compact_retry_count", 0)):
         return False
     # "idle is idle" (2026-12-11): the screen reader never gates arming.  A
@@ -474,16 +509,8 @@ def owner_input_quiet(owner):
             # "idle is idle": the prompt-box read is no longer part of this
             # reconciliation -- a draft does not keep the latch closed.
             delivery = getattr(owner, "mailcortex_delivery", None) or {}
-            epoch = delivery.get("epoch")
-            completed = getattr(owner, "completed_turn_epoch", None)
-            last_input = getattr(owner, "last_local_input", None)
-            stop = getattr(owner, "last_normal_stop", None)
-            settled = (delivery.get("status") == "unknown" and type(epoch) is int
-                       and type(completed) is int and completed > epoch
-                       and stop is not None and (last_input is None or last_input <= stop)
-                       and not getattr(owner, "turn_open", False)
-                       and getattr(owner, "transcript_quiescence_deadline", None) is None
-                       and owner._pty_still_owned())
+            settled = (delivery.get("status") == "unknown"
+                       and _mailcortex_latch_settled_after_turn(owner, delivery))
             if settled:
                 owner.mailcortex_input_dirty = False
                 owner._guard_log("input-latch-reconciled", reason="later-completed-empty-main-turn")

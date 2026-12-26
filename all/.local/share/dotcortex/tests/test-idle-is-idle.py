@@ -139,6 +139,30 @@ class IdleIsIdleTests(unittest.TestCase):
         self.assertEqual(os.read(read_fd, 4096), b"fix the parser")
         self.assertIsNone(restorer.pending_draft_restore)
 
+    def test_capture_never_types_back_our_own_failed_wake_text(self):
+        classifier = self.warm.ClaudeScreenClassifier()
+        feed_screen(classifier, "❯ our own wake\r\n╰──────────╯\r\n")
+        owner = types.SimpleNamespace(
+            screen_classifier=classifier, offline_draft="sentinel",
+            mailcortex_delivery={"status": "unknown", "submit_attempted": False,
+                                 "text": "our own wake"},
+            _guard_log=mock.Mock())
+        self.warm.Supervisor._capture_offline_draft.__get__(owner)()
+        self.assertIsNone(owner.offline_draft)
+        events = [call.args[0] for call in owner._guard_log.call_args_list]
+        self.assertIn("offline-compact:draft-own-wake-kept", events)
+        self.assertNotIn("offline-compact:draft-captured", events)
+        # A person's own draft is still captured and restored unsubmitted.
+        classifier2 = self.warm.ClaudeScreenClassifier()
+        feed_screen(classifier2, "❯ person's own text\r\n╰──────────╯\r\n")
+        owner2 = types.SimpleNamespace(
+            screen_classifier=classifier2, offline_draft=None,
+            mailcortex_delivery={"status": "unknown", "submit_attempted": False,
+                                 "text": "our own wake"},
+            _guard_log=mock.Mock())
+        self.warm.Supervisor._capture_offline_draft.__get__(owner2)()
+        self.assertEqual(owner2.offline_draft, "person's own text")
+
     def test_unreadable_draft_logs_visible_rows_and_compacts_anyway(self):
         classifier = self.warm.ClaudeScreenClassifier()
         classifier.feed(stuck_screen())
