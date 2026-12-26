@@ -23,6 +23,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -270,6 +271,30 @@ class ManifestAndPinTests(unittest.TestCase):
                 rows.append(line.split("|"))
         return rows
 
+    def write_tar_gz(self, path: Path, entries: list[tuple[str, bytes | None, str]]) -> None:
+        with tarfile.open(path, "w:gz") as archive:
+            for name, payload, kind in entries:
+                info = tarfile.TarInfo(name)
+                if kind == "file":
+                    data = payload or b""
+                    info.size = len(data)
+                    info.mode = 0o755
+                    archive.addfile(info, io.BytesIO(data))
+                elif kind == "symlink":
+                    info.type = tarfile.SYMTYPE
+                    info.linkname = (payload or b"").decode("utf-8")
+                    archive.addfile(info)
+                elif kind == "hardlink":
+                    info.type = tarfile.LNKTYPE
+                    info.linkname = (payload or b"").decode("utf-8")
+                    archive.addfile(info)
+                elif kind == "dir":
+                    info.type = tarfile.DIRTYPE
+                    info.mode = 0o755
+                    archive.addfile(info)
+                else:
+                    raise AssertionError(kind)
+
     def test_one_manifest_pins_three_binaries(self):
         manifest = ROOT / "all/.local/share/dotcortex/forge/manifest.ssv"
         rows = self.manifest_rows(manifest.read_text(encoding="utf-8"))
@@ -279,81 +304,126 @@ class ManifestAndPinTests(unittest.TestCase):
         self.assertEqual(by_name["forgejo"][1], "server")
         self.assertEqual(by_name["woodpecker-server"][1], "server")
         self.assertEqual(by_name["woodpecker-agent"][1], "agent")
-        self.assertEqual(by_name["forgejo"][2], "15.0.12")
-        self.assertTrue(by_name["woodpecker-server"][2].startswith("3.21"))
-        self.assertTrue(by_name["woodpecker-agent"][2].startswith("3.21"))
+        forgejo = by_name["forgejo"]
+        self.assertEqual(forgejo[2], "15.0.15")
+        self.assertIn("v15.0.15/forgejo-15.0.15-linux-amd64.xz", forgejo[3])
+        self.assertEqual(forgejo[4], "413dd9f21c0c528c7904f892c8b996def58f17ae538396a3717fbbc2899d6c80")
+        self.assertTrue(forgejo[5].endswith("forgejo-15.0.15-linux-amd64.xz.asc"))
+        self.assertEqual(forgejo[6], "EB114F5E6C0DC2BCDD183550A4B61A2DC5923710")
+        self.assertEqual(forgejo[8], "forgejo-15.0.15-linux-amd64")
+        for name, member, digest in (
+            ("woodpecker-server", "woodpecker-server", "ccb5575e4933b50c5a536ab87d781f5288f027c59bc7940cc7663c5fec27a530"),
+            ("woodpecker-agent", "woodpecker-agent", "eae3f45dde45926919017c45e873a82009d32f056df3ad4bbaf3c12946be39f7"),
+        ):
+            row = by_name[name]
+            self.assertEqual(row[2], "3.21.0")
+            self.assertTrue(row[3].endswith(f"v3.21.0/{name}_linux_amd64.tar.gz"))
+            self.assertEqual(row[4], digest)
+            self.assertEqual(row[5], "NONE_PUBLISHED")
+            self.assertEqual(row[6], "NONE_PUBLISHED")
+            self.assertEqual(row[7], f"/usr/local/lib/forge-setup/bin/{name}")
+            self.assertEqual(row[8], member)
         for row in rows:
             self.assertTrue(row[3].startswith("https://"))
-            self.assertTrue(row[5].startswith("https://"))
-            self.assertEqual(row[4], "TO_BE_VERIFIED")
-            self.assertEqual(row[6], "TO_BE_VERIFIED")
+            self.assertTrue(row[5] == "NONE_PUBLISHED" or row[5].startswith("https://"))
+            self.assertNotIn("TO_BE_VERIFIED", row)
             self.assertTrue(row[7].startswith("/usr/local/lib/forge-setup/bin/"))
 
     def test_show_fetch_names_artifact_and_signature(self):
         result = run([str(script("forge-install-pins")), "--manifest", str(ROOT / "all/.local/share/dotcortex/forge/manifest.ssv"), "--show-fetch"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("forgejo-15.0.12-linux-amd64.xz", result.stdout)
-        self.assertIn("forgejo-15.0.12-linux-amd64.xz.asc", result.stdout)
-        self.assertIn("woodpecker-server_linux_amd64", result.stdout)
-        self.assertIn("woodpecker-agent_linux_amd64", result.stdout)
+        self.assertIn("forgejo-15.0.15-linux-amd64.xz", result.stdout)
+        self.assertIn("forgejo-15.0.15-linux-amd64.xz.asc", result.stdout)
+        self.assertIn("woodpecker-server_linux_amd64.tar.gz", result.stdout)
+        self.assertIn("woodpecker-agent_linux_amd64.tar.gz", result.stdout)
+        self.assertIn("NONE_PUBLISHED", result.stdout)
+        self.assertEqual(result.stdout.count("checksum only, not signed"), 2)
 
     def test_install_refuses_while_checksum_placeholder_remains(self):
         with tmpdir() as td:
             base = Path(td)
             manifest = base / "manifest.ssv"
-            shutil.copyfile(ROOT / "all/.local/share/dotcortex/forge/manifest.ssv", manifest)
+            text = (ROOT / "all/.local/share/dotcortex/forge/manifest.ssv").read_text(encoding="utf-8")
+            text = text.replace("413dd9f21c0c528c7904f892c8b996def58f17ae538396a3717fbbc2899d6c80", "TO_BE_VERIFIED")
+            manifest.write_text(text, encoding="utf-8")
             dest = base / "root"
             result = run([str(script("forge-install-pins")), "--manifest", str(manifest), "--cache", str(base / "cache"), "--dest-root", str(dest), "--role", "server"])
             self.assertEqual(result.returncode, 3)
             self.assertIn("TO_BE_VERIFIED", result.stderr)
             self.assertFalse(dest.exists())
 
+    def make_pin_fixture(self, base: Path):
+        cache = base / "cache"
+        cache.mkdir()
+        primary = "EB114F5E6C0DC2BCDD183550A4B61A2DC5923710"
+        subkey = "c" * 40
+        forgejo_payload = b"#!/bin/sh\necho forgejo\n"
+        forgejo_archive = cache / "forgejo-15.0.15-linux-amd64.xz"
+        forgejo_archive.write_bytes(lzma.compress(forgejo_payload))
+        (cache / "forgejo-15.0.15-linux-amd64.xz.asc").write_text("sig")
+        server_payload = b"#!/bin/sh\necho woodpecker-server\n"
+        server_archive = cache / "woodpecker-server_linux_amd64.tar.gz"
+        self.write_tar_gz(server_archive, [("woodpecker-server", server_payload, "file")])
+        agent_payload = b"#!/bin/sh\necho woodpecker-agent\n"
+        agent_archive = cache / "woodpecker-agent_linux_amd64.tar.gz"
+        self.write_tar_gz(agent_archive, [("woodpecker-agent", agent_payload, "file")])
+        keyring = base / "keys.gpg"
+        keyring.write_bytes(b"keyring")
+        gpg = base / "gpg"
+        gpg.write_text(
+            "#!/bin/sh\n"
+            "printf '%s\\n' \"$@\" >> '" + str(base / "gpg-calls") + "'\n"
+            "printf '[GNUPG:] VALIDSIG %s 2026-12-23 1798000000 0 4 0 1 8 00 %s\\n' '" + subkey + "' '" + primary + "'\n"
+        )
+        gpg.chmod(0o755)
+        digests = {
+            "forgejo": hashlib.sha256(forgejo_archive.read_bytes()).hexdigest(),
+            "woodpecker-server": hashlib.sha256(server_archive.read_bytes()).hexdigest(),
+            "woodpecker-agent": hashlib.sha256(agent_archive.read_bytes()).hexdigest(),
+        }
+        return cache, keyring, gpg, digests, primary, subkey, forgejo_payload, server_payload, agent_payload
+
+    def write_pin_manifest(self, base: Path, cache: Path, digests: dict[str, str], name: str = "manifest.ssv", edit=None) -> Path:
+        rows = self.manifest_rows((ROOT / "all/.local/share/dotcortex/forge/manifest.ssv").read_text(encoding="utf-8"))
+        out_lines = ["# name|role|version|artifact_url|sha256|signature_url|signer_key|install_path|archive_member"]
+        for row in rows:
+            row = list(row)
+            row[4] = digests[row[0]]
+            if edit is not None:
+                edit(row)
+            out_lines.append("|".join(row))
+        manifest = base / name
+        manifest.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+        return manifest
+
     def test_verified_install_and_refusals(self):
         with tmpdir() as td:
             base = Path(td)
-            cache = base / "cache"
-            cache.mkdir()
-            key = "a" * 40
-            # Forgejo artifact is xz-compressed single binary; Woodpecker artifacts are raw binaries.
-            forgejo_payload = b"#!/bin/sh\necho forgejo\n"
-            forgejo_archive = cache / "forgejo-15.0.12-linux-amd64.xz"
-            forgejo_archive.write_bytes(lzma.compress(forgejo_payload))
-            (cache / "forgejo-15.0.12-linux-amd64.xz.asc").write_text("sig")
-            server_payload = b"#!/bin/sh\necho woodpecker-server\n"
-            (cache / "woodpecker-server_linux_amd64").write_bytes(server_payload)
-            (cache / "woodpecker-server_linux_amd64.asc").write_text("sig")
-            agent_payload = b"#!/bin/sh\necho woodpecker-agent\n"
-            (cache / "woodpecker-agent_linux_amd64").write_bytes(agent_payload)
-            (cache / "woodpecker-agent_linux_amd64.asc").write_text("sig")
-            keyring = base / "keys.gpg"
-            keyring.write_bytes(b"keyring")
-            gpg = base / "gpg"
-            gpg.write_text("#!/bin/sh\nprintf '[GNUPG:] VALIDSIG %s 2026-01-01\\n' '" + key + "'\n")
-            gpg.chmod(0o755)
-            manifest = base / "manifest.ssv"
-            rows = self.manifest_rows((ROOT / "all/.local/share/dotcortex/forge/manifest.ssv").read_text(encoding="utf-8"))
-            out_lines = ["# name|role|version|artifact_url|sha256|signature_url|signer_key|install_path|archive_member"]
-            digests = {
-                "forgejo": hashlib.sha256(forgejo_archive.read_bytes()).hexdigest(),
-                "woodpecker-server": hashlib.sha256((cache / "woodpecker-server_linux_amd64").read_bytes()).hexdigest(),
-                "woodpecker-agent": hashlib.sha256((cache / "woodpecker-agent_linux_amd64").read_bytes()).hexdigest(),
-            }
-            for row in rows:
-                row = list(row)
-                row[4] = digests[row[0]]
-                row[6] = key
-                out_lines.append("|".join(row))
-            manifest.write_text("\n".join(out_lines) + "\n")
+            cache, keyring, gpg, digests, _primary, _subkey, forgejo_payload, server_payload, agent_payload = self.make_pin_fixture(base)
+            manifest = self.write_pin_manifest(base, cache, digests)
             dest = base / "root"
             env = {"FORGE_GPG_BIN": str(gpg)}
             result = run([str(script("forge-install-pins")), "--manifest", str(manifest), "--cache", str(cache), "--keyring", str(keyring), "--dest-root", str(dest), "--role", "server"], env=env)
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("checksum only, not signed", result.stdout)
+            self.assertIn("checksum only, not signed", result.stderr + result.stdout)
             installed_forgejo = dest / "usr/local/lib/forge-setup/bin/forgejo"
             installed_server = dest / "usr/local/lib/forge-setup/bin/woodpecker-server"
             self.assertEqual(installed_forgejo.read_bytes(), forgejo_payload)
             self.assertEqual(installed_server.read_bytes(), server_payload)
             self.assertTrue(os.access(installed_forgejo, os.X_OK))
             self.assertFalse((dest / "usr/local/lib/forge-setup/bin/woodpecker-agent").exists())
+
+            # The unsigned agent row installs without running gpg or needing a keyring.
+            gpg_calls = base / "gpg-calls"
+            gpg_calls.unlink(missing_ok=True)
+            agent_dest = base / "agentroot"
+            agent_env = {"FORGE_GPG_BIN": str(base / "missing-gpg")}
+            agent_result = run([str(script("forge-install-pins")), "--manifest", str(manifest), "--cache", str(cache), "--keyring", str(base / "missing-keyring"), "--dest-root", str(agent_dest), "--role", "agent"], env=agent_env)
+            self.assertEqual(agent_result.returncode, 0, agent_result.stderr)
+            self.assertIn("checksum only, not signed", agent_result.stdout)
+            self.assertEqual((agent_dest / "usr/local/lib/forge-setup/bin/woodpecker-agent").read_bytes(), agent_payload)
+            self.assertFalse(gpg_calls.exists())
 
             # Wrong digest fails before installing.
             bad_manifest = base / "bad.ssv"
@@ -365,19 +435,97 @@ class ManifestAndPinTests(unittest.TestCase):
             self.assertIn("sha256 mismatch", result.stderr)
             self.assertFalse(bad_dest.exists())
 
-            # A signature that does not name the pinned fingerprint is refused.
+            # A signature under a subkey of the pinned primary key is accepted above;
+            # one whose primary key is not the pinned one is refused.
             bad_gpg = base / "bad-gpg"
-            bad_gpg.write_text("#!/bin/sh\nprintf '[GNUPG:] VALIDSIG %s 2026-01-01\\n' '" + ("b" * 40) + "'\n")
+            bad_gpg.write_text("#!/bin/sh\nprintf '[GNUPG:] VALIDSIG %s 2026-12-23 1798000000 0 4 0 1 8 00 %s\\n' '" + ("d" * 40) + "' '" + ("b" * 40) + "'\n")
             bad_gpg.chmod(0o755)
-            result = run([str(script("forge-install-pins")), "--manifest", str(manifest), "--cache", str(cache), "--keyring", str(keyring), "--dest-root", str(base / "sigroot"), "--role", "agent"], env={"FORGE_GPG_BIN": str(bad_gpg)})
+            result = run([str(script("forge-install-pins")), "--manifest", str(manifest), "--cache", str(cache), "--keyring", str(keyring), "--dest-root", str(base / "sigroot"), "--role", "server"], env={"FORGE_GPG_BIN": str(bad_gpg)})
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("signature verification failed", result.stderr)
+            self.assertFalse((base / "sigroot").exists())
+
+            # A missing signature is never read as a good one: empty and unknown values are refused.
+            for name, sig_value, key_value in (
+                ("empty-sig.ssv", "", "NONE_PUBLISHED"),
+                ("unknown-sig.ssv", "NONE", "NONE"),
+                ("unknown-key.ssv", "NONE_PUBLISHED", "not-a-fingerprint"),
+                ("half-none.ssv", "NONE_PUBLISHED", "a" * 40),
+            ):
+                def edit(row, sig_value=sig_value, key_value=key_value):
+                    if row[0] == "woodpecker-agent":
+                        row[5] = sig_value
+                        row[6] = key_value
+                policy_manifest = self.write_pin_manifest(base, cache, digests, name=name, edit=edit)
+                refused = run([str(script("forge-install-pins")), "--manifest", str(policy_manifest), "--cache", str(cache), "--keyring", str(keyring), "--dest-root", str(base / ("refused-" + name)), "--role", "agent"], env=env)
+                self.assertNotEqual(refused.returncode, 0, name + refused.stdout + refused.stderr)
+                self.assertFalse((base / ("refused-" + name)).exists())
 
             # No downloader is hidden in the installer.
             text = script("forge-install-pins").read_text(encoding="utf-8")
             self.assertNotIn("urllib.request", text)
             self.assertNotIn("curl ", text)
             self.assertNotIn("wget ", text)
+
+    def test_woodpecker_tar_gz_requires_exactly_one_plain_regular_member(self):
+        with tmpdir() as td:
+            base = Path(td)
+            cache, keyring, gpg, _digests, _primary, _subkey, _f, _s, _a = self.make_pin_fixture(base)
+            payload = b"#!/bin/sh\necho agent\n"
+            bad_archives = {
+                "symlink": [("woodpecker-agent", b"target", "symlink")],
+                "hardlink": [("woodpecker-agent", b"target", "hardlink")],
+                "path": [("bin/woodpecker-agent", payload, "file")],
+                "path-plus-plain": [("bin/woodpecker-agent", payload, "file"), ("woodpecker-agent", payload, "file")],
+                "duplicate": [("woodpecker-agent", payload, "file"), ("woodpecker-agent", payload, "file")],
+                "missing": [("other-name", payload, "file")],
+                "directory": [("woodpecker-agent", None, "dir")],
+            }
+            env = {"FORGE_GPG_BIN": str(gpg)}
+            for label, entries in bad_archives.items():
+                case = base / label
+                case_cache = case / "cache"
+                case_cache.mkdir(parents=True)
+                archive = case_cache / "woodpecker-agent_linux_amd64.tar.gz"
+                self.write_tar_gz(archive, entries)
+                digests = {"woodpecker-agent": hashlib.sha256(archive.read_bytes()).hexdigest()}
+                manifest = self.write_pin_manifest(case, cache, {"forgejo": "0" * 64, "woodpecker-server": "0" * 64, "woodpecker-agent": digests["woodpecker-agent"]}, name="manifest.ssv")
+                # Only the agent row is used.
+                lines = [line for line in manifest.read_text(encoding="utf-8").splitlines() if line.startswith("#") or line.startswith("woodpecker-agent|")]
+                manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                dest = case / "root"
+                result = run([str(script("forge-install-pins")), "--manifest", str(manifest), "--cache", str(case_cache), "--keyring", str(keyring), "--dest-root", str(dest), "--role", "agent"], env=env)
+                self.assertNotEqual(result.returncode, 0, label + result.stdout + result.stderr)
+                self.assertFalse(dest.exists(), label)
+                self.assertNotIn("Traceback", result.stderr, label)
+
+            # The good single regular member installs, and its checksum is compared before unpacking.
+            good_cache = base / "good-cache"
+            good_cache.mkdir()
+            good_archive = good_cache / "woodpecker-agent_linux_amd64.tar.gz"
+            self.write_tar_gz(good_archive, [("woodpecker-agent", payload, "file")])
+            good_digest = hashlib.sha256(good_archive.read_bytes()).hexdigest()
+            manifest = base / "good-manifest.ssv"
+            rows = self.manifest_rows((ROOT / "all/.local/share/dotcortex/forge/manifest.ssv").read_text(encoding="utf-8"))
+            out = ["# header"]
+            for row in rows:
+                if row[0] != "woodpecker-agent":
+                    continue
+                row = list(row)
+                row[4] = good_digest
+                out.append("|".join(row))
+            manifest.write_text("\n".join(out) + "\n", encoding="utf-8")
+            dest = base / "good-root"
+            result = run([str(script("forge-install-pins")), "--manifest", str(manifest), "--cache", str(good_cache), "--keyring", str(keyring), "--dest-root", str(dest), "--role", "agent"], env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((dest / "usr/local/lib/forge-setup/bin/woodpecker-agent").read_bytes(), payload)
+            # A checksum mismatch refuses before any unpacking and leaves no destination.
+            manifest.write_text(manifest.read_text(encoding="utf-8").replace(good_digest, "f" * 64), encoding="utf-8")
+            bad_dest = base / "bad-tar-root"
+            mismatch = run([str(script("forge-install-pins")), "--manifest", str(manifest), "--cache", str(good_cache), "--keyring", str(keyring), "--dest-root", str(bad_dest), "--role", "agent"], env=env)
+            self.assertNotEqual(mismatch.returncode, 0)
+            self.assertIn("sha256 mismatch", mismatch.stderr)
+            self.assertFalse(bad_dest.exists())
 
 
 class RootSetupTests(unittest.TestCase):
