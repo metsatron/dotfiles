@@ -240,7 +240,7 @@ def env_conflicts(argv: list[str], *, home=None, cwd=None, managed=None) -> list
     return conflicts
 
 
-# R-0449 (26 Dec 2026) replaces Telegram 10690 / R-0299 / R-0419's 80%
+# R-0449 (26 Dec 2026) supersedes Telegram 10690 / R-0299 / R-0419's earlier
 # figure with 85 of 100 for the offline size trigger.  This is the single
 # named figure: the whole-number token threshold, the state-file fraction
 # and the guard-log message fraction all derive from it.
