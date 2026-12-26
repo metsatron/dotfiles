@@ -258,13 +258,69 @@ def size_due(owner) -> bool:
                 and tokens >= threshold)
 
 
+def _mailcortex_latch_settled_after_turn(owner, delivery) -> bool:
+    """The existing later-completed-turn settlement of an unknown wake."""
+    if not isinstance(delivery, dict):
+        return False
+    epoch = delivery.get("epoch")
+    completed = getattr(owner, "completed_turn_epoch", None)
+    last_input = getattr(owner, "last_local_input", None)
+    stop = getattr(owner, "last_normal_stop", None)
+    pty_still_owned = getattr(owner, "_pty_still_owned", None)
+    return (type(epoch) is int and type(completed) is int and completed > epoch
+            and stop is not None and (last_input is None or last_input <= stop)
+            and not getattr(owner, "turn_open", False)
+            and getattr(owner, "transcript_quiescence_deadline", None) is None
+            and callable(pty_still_owned) and bool(pty_still_owned()))
+
+
+def mailcortex_latch_vetoes_compaction(owner) -> bool:
+    """True while the MailCortex input latch still vetoes compaction.
+
+    A wake that failed with submit_attempted exactly False never sent anything
+    to the child, so once a later turn has ended it no longer blocks arming.
+    A wake that was sent (submit_attempted True/missing), or a delivery state
+    that is not the failed unknown shape, keeps blocking as before.
+    """
+    if not getattr(owner, "mailcortex_input_dirty", False):
+        return False
+    delivery = getattr(owner, "mailcortex_delivery", None) or {}
+    if (isinstance(delivery, dict) and delivery.get("status") == "unknown"
+            and delivery.get("submit_attempted") is False
+            and _mailcortex_latch_settled_after_turn(owner, delivery)):
+        return False
+    return True
+
+
 def schedule_size_compaction(owner):
     """Shorten the existing timer at a genuine idle Stop; retain retry bounds.
 
     Round 7: the seat must be idle for compaction (Stop boundary + safety
     checks), not merely ``status == "idle"`` -- background activity alone does
-    not block the size trigger either."""
-    if not (getattr(owner, "enabled", False) and getattr(owner, "dirty", False)
+    not block the size trigger either.  R-0299/R-0419: the 80% trigger and a
+    Prompt-too-long record are checked at every safe end of turn; neither
+    waits for the 55-minute cache window."""
+    pending_full = getattr(owner, "_context_full_pending", None)
+    if callable(pending_full):
+        try:
+            context_full = bool(pending_full())
+        except Exception:
+            context_full = False
+    else:
+        context_full = bool(getattr(owner, "context_full_pending", False))
+    if context_full:
+        ready = (getattr(owner, "enabled", False)
+                 and seat_idle_for_compaction(owner)
+                 and getattr(owner, "timer_kind", None) in (None, "compact")
+                 and not getattr(owner, "compacting", False)
+                 and not getattr(owner, "recovery_pending", False)
+                 and not getattr(owner, "transcript_quiescence_deadline", None)
+                 and not getattr(owner, "turn_open", False)
+                 and not mailcortex_latch_vetoes_compaction(owner)
+                 and not getattr(owner, "offline_compact_retry_count", 0))
+    else:
+        ready = bool(
+            getattr(owner, "enabled", False) and getattr(owner, "dirty", False)
             and seat_idle_for_compaction(owner)
             and getattr(owner, "last_normal_stop", None)
             and getattr(owner, "completed_turn_epoch", 0) > 0
@@ -273,8 +329,24 @@ def schedule_size_compaction(owner):
             and not getattr(owner, "compacting", False)
             and not getattr(owner, "recovery_pending", False)
             and not getattr(owner, "transcript_quiescence_deadline", None)
-            and not getattr(owner, "mailcortex_input_dirty", False)
-            and not getattr(owner, "offline_compact_retry_count", 0)):
+            and not getattr(owner, "turn_open", False)
+            and not mailcortex_latch_vetoes_compaction(owner)
+            and not getattr(owner, "offline_compact_retry_count", 0))
+    if not ready:
+        return False
+    blocker = getattr(owner, "_size_trigger_blocked", None)
+    if callable(blocker):
+        try:
+            if blocker():
+                return False
+        except Exception:
+            return False
+    last_input = getattr(owner, "last_local_input", None)
+    last_stop = getattr(owner, "last_normal_stop", None)
+    typing_window = 5.0 if context_full else 60.0
+    if (isinstance(last_input, (int, float)) and not isinstance(last_input, bool)
+            and (last_stop is None or last_input > last_stop)
+            and time.time() - float(last_input) < typing_window):
         return False
     # "idle is idle" (2026-12-11): the screen reader never gates arming.  A
     # draft, a Tip line, a banner or an unrecognised screen is not a refusal;
@@ -288,26 +360,31 @@ def schedule_size_compaction(owner):
     # a seat below 80% never arms.  A read that FAILED in this epoch is cached
     # as failed too (status_snapshot_error_epoch), so a failed read never
     # counts as a valid one.
-    epoch = getattr(owner, "completed_turn_epoch", 0)
-    if getattr(owner, "status_snapshot_error_epoch", None) == epoch:
-        return False
-    if getattr(owner, "status_snapshot_epoch", None) != epoch:
-        _, error = owner._read_snapshot()
-        if error:
-            owner.status_snapshot_error_epoch = epoch
+    if not context_full:
+        epoch = getattr(owner, "completed_turn_epoch", 0)
+        if getattr(owner, "status_snapshot_error_epoch", None) == epoch:
             return False
-        owner.status_snapshot_error_epoch = None
-    if not size_due(owner):
-        return False
+        if getattr(owner, "status_snapshot_epoch", None) != epoch:
+            _, error = owner._read_snapshot()
+            if error:
+                if error != "status-snapshot-before-stop":
+                    owner.status_snapshot_error_epoch = epoch
+                return False
+            owner.status_snapshot_error_epoch = None
+        if not size_due(owner):
+            return False
     deadline = time.time() + 0.25
     if owner.timer_deadline is not None and owner.timer_deadline <= deadline:
         return False
     owner.timer_generation += 1
     owner.timer_deadline = deadline
     owner.timer_kind = "compact"
-    owner._guard_log("offline-compact:size-armed", fraction=0.8,
-        window_tokens=owner.current_context_window_tokens,
-        trigger_tokens=size_trigger_tokens(owner.current_context_window_tokens))
+    if context_full:
+        owner._guard_log("offline-compact:context-full-armed", deadline=deadline)
+    else:
+        owner._guard_log("offline-compact:size-armed", fraction=0.8,
+            window_tokens=owner.current_context_window_tokens,
+            trigger_tokens=size_trigger_tokens(owner.current_context_window_tokens))
     owner._write_state()
     return True
 
@@ -333,8 +410,9 @@ def offline_compact_due(
     ``manual`` (a person asked for the pass now) skips only the WAIT: the cache
     window and the size trigger are waits, not safety checks, so a manual pass
     runs on a warm cache.  The seat-active check above still refuses, and the
-    supervisor's busy read -- an open turn, an unanswered tool, a writing
-    subagent -- runs before this function is reached.
+    supervisor's busy read -- an open turn or an unanswered tool in the main
+    transcript -- runs before this function is reached (R-0070: never a
+    background agent or shell).
     """
     if status == "active":
         return False, "seat-active"
@@ -474,16 +552,8 @@ def owner_input_quiet(owner):
             # "idle is idle": the prompt-box read is no longer part of this
             # reconciliation -- a draft does not keep the latch closed.
             delivery = getattr(owner, "mailcortex_delivery", None) or {}
-            epoch = delivery.get("epoch")
-            completed = getattr(owner, "completed_turn_epoch", None)
-            last_input = getattr(owner, "last_local_input", None)
-            stop = getattr(owner, "last_normal_stop", None)
-            settled = (delivery.get("status") == "unknown" and type(epoch) is int
-                       and type(completed) is int and completed > epoch
-                       and stop is not None and (last_input is None or last_input <= stop)
-                       and not getattr(owner, "turn_open", False)
-                       and getattr(owner, "transcript_quiescence_deadline", None) is None
-                       and owner._pty_still_owned())
+            settled = (delivery.get("status") == "unknown"
+                       and _mailcortex_latch_settled_after_turn(owner, delivery))
             if settled:
                 owner.mailcortex_input_dirty = False
                 owner._guard_log("input-latch-reconciled", reason="later-completed-empty-main-turn")
@@ -730,7 +800,8 @@ def schedule_offline_retry(owner, delays) -> bool:
     pid = getattr(owner, "pid", None)
     if not (
         getattr(owner, "enabled", False)
-        and getattr(owner, "dirty", False)
+        and (getattr(owner, "dirty", False)
+             or getattr(owner, "context_full_pending", False))
         and getattr(owner, "status", "") in {"idle", "active"}
         and not getattr(owner, "compacting", False)
         and pid
@@ -830,6 +901,10 @@ def offline_retry_continuous_idle(owner) -> tuple[bool, str]:
         return False, "window-unmeasured"
     anchor = _retry_activity_anchor(owner)
     if anchor is None or time.time() - anchor < float(window):
+        # R-0299/R-0419: a size-triggered or full-context retry already waited
+        # its own failure delay; the 55-minute idle window is not its gate.
+        if size_due(owner) or getattr(owner, "context_full_pending", False):
+            return True, "continuous-idle"
         return False, "idle-window-open"
     return True, "continuous-idle"
 

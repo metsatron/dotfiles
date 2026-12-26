@@ -221,6 +221,129 @@ def usage_limit_entry_text(entry: object) -> str | None:
     return None
 
 
+PROMPT_TOO_LONG_RE = re.compile(r"\bprompt is too long\b", re.IGNORECASE)
+# Nobody is typing when no local input arrived this recently (and the input
+# classifier is not mid-sequence); a submitted prompt from a minute ago is not
+# someone typing now.  The 80% trigger keeps its older 60 s guard below.
+CONTEXT_FULL_TYPING_QUIET_SECONDS = 5.0
+
+
+def _prompt_too_long_texts(entry: object) -> list[str]:
+    if not isinstance(entry, dict) or entry.get("type") != "assistant":
+        return []
+    message = entry.get("message")
+    if not isinstance(message, dict):
+        return []
+    content = message.get("content")
+    if isinstance(content, str):
+        return [content]
+    if not isinstance(content, list):
+        return []
+    return [part.get("text") for part in content
+            if isinstance(part, dict) and isinstance(part.get("text"), str)]
+
+
+def is_prompt_too_long_entry(entry: object) -> bool:
+    """Claude's synthetic "Prompt is too long" API error record (R-0419)."""
+    if not isinstance(entry, dict) or not entry.get("isApiErrorMessage"):
+        return False
+    message = entry.get("message")
+    if not isinstance(message, dict):
+        return False
+    model = message.get("model")
+    if isinstance(model, str) and model != "<synthetic>":
+        return False
+    return any(PROMPT_TOO_LONG_RE.search(text) for text in _prompt_too_long_texts(entry))
+
+
+def context_full_key(record: object) -> str | None:
+    if not isinstance(record, dict):
+        return None
+    value = record.get("uuid")
+    if isinstance(value, str) and value:
+        return value
+    fields = [record.get("timestamp"), record.get("parentUuid"), record.get("message")]
+    return "digest:" + hashlib.sha256(
+        json.dumps(fields, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def transcript_newest_main_record(path: pathlib.Path, tail_bytes: int = 2_000_000):
+    """Newest main-chain conversation record from a bounded transcript tail."""
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - tail_bytes))
+            data = handle.read()
+    except OSError:
+        return None
+    lines = data.split(b"\n")
+    if size > tail_bytes and lines:
+        lines = lines[1:]
+    for raw in reversed(lines):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            record = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        if (record.get("isSidechain") is True or record.get("isMeta") is True
+                or record.get("queueTranscriptOnly") is True):
+            continue
+        if transcript_entry_classification(record).startswith("internal-"):
+            continue
+        return record
+    return None
+
+
+def transcript_has_unanswered_tool_use(path: pathlib.Path, tail_bytes: int = 2_000_000) -> bool:
+    """True when any main-chain tool_use in the tail has no result.
+
+    The Prompt-is-too-long record itself is an assistant text record after the
+    failed tool group; transcript_has_open_tool_use stops at the newest group,
+    so this scans every tool_use and tool_result before it instead.
+    """
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - tail_bytes))
+            data = handle.read()
+    except OSError:
+        return False
+    lines = data.split(b"\n")
+    if size > tail_bytes and lines:
+        lines = lines[1:]
+    uses: set[str] = set()
+    results: set[str] = set()
+    for raw in lines:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            record = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(record, dict) or record.get("isSidechain") is True:
+            continue
+        message = record.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            continue
+        if record.get("type") == "user":
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    results.add(str(block.get("tool_use_id")))
+        elif record.get("type") == "assistant":
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    uses.add(str(block.get("id")))
+    return bool(uses - results)
+
+
 def parse_usage_limit_reset(text: object, *, at: float | None = None) -> float | None:
     """The reset instant named by a usage-limit refusal, or None if unreadable.
 
@@ -707,8 +830,11 @@ def compact_deadline(anchor: float, cache_idle_seconds: float) -> float:
 def compaction_busy(owner: object, at: float | None = None) -> str | None:
     """Why a requested pass must wait, or None to run now.
 
-    Busy means an open turn, a tool_use with no result, or a recent subagent
-    write.  Background shells and notifications are not busy.
+    Busy means an open turn or a tool_use with no result in the main
+    transcript.  R-0070: compaction never waits for background agents or
+    shells, so a recently written subagent sidechain is not itself a busy
+    reason; a foreground subagent is covered by its still-unanswered main
+    tool call.  Background shells and notifications are not busy either.
     """
     if getattr(owner, "compacting", False):
         return "already-compacting"
@@ -824,6 +950,11 @@ DORMANT_GATE_REASONS = frozenset(
 )
 SNAPSHOT_STOP_SKEW_SECONDS = env_float(
     "CLAUDE_IDLE_COMPACT_STATUS_STOP_SKEW_SECONDS", 2.0, 0.0
+)
+# A status line written a few seconds before the turn's Stop is still the
+# reading for that turn; 2 s rejected it and poisoned the whole epoch.
+SNAPSHOT_BEFORE_STOP_GRACE_SECONDS = env_float(
+    "CLAUDE_IDLE_COMPACT_STATUS_BEFORE_STOP_GRACE_SECONDS", 30.0, 0.0
 )
 TRANSCRIPT_QUIESCENCE_SECONDS = env_float(
     "CLAUDE_IDLE_COMPACT_TRANSCRIPT_QUIESCENCE_SECONDS", 0.75, 0.05
@@ -3284,6 +3415,16 @@ def newest_sidechain_write(path: pathlib.Path) -> float | None:
         return None
     return newest
 
+def _normalized_wake_text(value: object) -> str:
+    return re.sub(r"\s+", "", str(value or ""))
+
+
+def _wake_text_matches(draft: object, wake: object) -> bool:
+    left = _normalized_wake_text(draft)
+    right = _normalized_wake_text(wake)
+    return bool(left and right and left == right)
+
+
 class Supervisor:
     """Own one Claude PTY, lifecycle socket, state file, and idle timer."""
 
@@ -3476,6 +3617,13 @@ class Supervisor:
         self.offline_compact_chars_per_token = OFFLINE_COMPACT_CHARS_PER_TOKEN
         self.session_override: str | None = None
         self.offline_compact_stage: str | None = None
+        self.context_full_pending = False
+        self.context_full_uuid: str | None = None
+        self._context_full_consumed: set[str] = set()
+        self._context_full_logged = False
+        self._context_full_sig = None
+        self._context_full_turn_key: str | None = None
+        self._context_full_record: dict | None = None
         # Round 13 (R-0070, Telegram 11456): the run dir of the pass in flight;
         # a run that installs nothing deletes it (no 2 MB copy left behind).
         self._run_dir = None
@@ -4042,7 +4190,17 @@ class Supervisor:
             "policy_session_count": self.cache_policy.get("session_count"),
         }
         size_settings = _compaction_settings_module()
-        if snapshot_error is None and size_settings is not None and size_settings.size_due(self):
+        pending_full = getattr(self, "_context_full_pending", None)
+        context_full = False
+        if callable(pending_full):
+            try:
+                context_full = bool(pending_full())
+            except Exception:
+                context_full = False
+        else:
+            context_full = bool(getattr(self, "context_full_pending", False))
+        if snapshot_error is None and size_settings is not None and (
+                size_settings.size_due(self) or context_full):
             return True
         if refreshed_deadline is not None and refreshed_deadline > now():
             self.timer_generation += 1
@@ -4943,6 +5101,11 @@ class Supervisor:
                 record_type=entry.get("type"),
                 record_subtype=entry.get("subtype"),
             )
+            if is_prompt_too_long_entry(entry):
+                try:
+                    self._context_full_pending()
+                except Exception:
+                    pass
             usage_limit_answered(self, entry)
             if classification in ("user-turn", "assistant-output"):
                 # Round 12 (R-0070): a turn record proves a turn is running
@@ -5409,7 +5572,7 @@ class Supervisor:
             return None, "status-model-invalid"
         if (
             self.last_normal_stop
-            and float(timestamp) + SNAPSHOT_STOP_SKEW_SECONDS < self.last_normal_stop
+            and float(timestamp) + SNAPSHOT_BEFORE_STOP_GRACE_SECONDS < self.last_normal_stop
         ):
             return None, "status-snapshot-before-stop"
         self.current_tokens = tokens
@@ -5634,6 +5797,169 @@ class Supervisor:
 
     # ---- deterministic offline compaction ---------------------------------
 
+    def _context_full_marker(self, key: str) -> pathlib.Path:
+        digest = hashlib.sha256(str(key).encode("utf-8")).hexdigest()[:32]
+        return pathlib.Path(self.state_root) / "context-full" / f"{digest}.json"
+
+    def _context_full_folded(self, key: str | None) -> bool:
+        if not key:
+            return False
+        consumed = getattr(self, "_context_full_consumed", None) or set()
+        if key in consumed:
+            return True
+        try:
+            marker = json.loads(self._context_full_marker(key).read_text(encoding="utf-8"))
+        except (OSError, ValueError, AttributeError, TypeError):
+            return False
+        if not isinstance(marker, dict):
+            return False
+        path = getattr(self, "transcript_path", None)
+        done = bool(marker.get("done")) or (
+            path is not None and marker.get("into") == pathlib.Path(path).stem)
+        if done:
+            self._context_full_consumed = set(consumed) | {key}
+        return done
+
+    def _remember_context_full_done(self) -> None:
+        key = getattr(self, "context_full_uuid", None)
+        if not isinstance(key, str) or not key:
+            return
+        self._context_full_consumed = set(
+            getattr(self, "_context_full_consumed", None) or set()) | {key}
+        try:
+            marker = self._context_full_marker(key)
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            os.chmod(marker.parent, 0o700)
+            atomic_json(marker, {"schema": "claude.context-full.v1", "done": True,
+                                 "into": (pathlib.Path(self.transcript_path).stem
+                                          if getattr(self, "transcript_path", None) else None),
+                                 "at": now()})
+            os.chmod(marker, 0o600)
+        except (OSError, AttributeError, TypeError) as error:
+            self._debug(f"context-full-marker-failed error={type(error).__name__}")
+
+    def _finish_context_full(self) -> None:
+        if (getattr(self, "context_full_pending", False)
+                or getattr(self, "context_full_uuid", None)):
+            self._remember_context_full_done()
+        self.context_full_pending = False
+        self.context_full_uuid = None
+        self._context_full_sig = None
+        self._context_full_record = None
+
+    def _typing_now(self) -> bool:
+        """True when local input is in flight or arrived moments ago."""
+        classifier = getattr(self, "input_classifier", None)
+        if classifier is not None and (
+                getattr(classifier, "buffer", None)
+                or getattr(classifier, "in_bracketed_paste", False)):
+            return True
+        last_input = getattr(self, "last_local_input", None)
+        return (isinstance(last_input, (int, float)) and not isinstance(last_input, bool)
+                and now() - float(last_input) < CONTEXT_FULL_TYPING_QUIET_SECONDS)
+
+    def _context_full_record_ends_turn(self, record: object) -> bool:
+        """May this Prompt-too-long record itself count as the turn's end?
+
+        Only while it is the newest main record, no earlier tool call lacks a
+        result, and nobody is typing.  The record is the newest main record at
+        decision time, never an older one.  R-0070: a recent subagent sidechain
+        write never blocks this; a foreground subagent still has an unanswered
+        tool call in the main transcript, and background agents never wait.
+        """
+        path = getattr(self, "transcript_path", None)
+        if not path or not is_prompt_too_long_entry(record):
+            return False
+        path = pathlib.Path(path)
+        newest = transcript_newest_main_record(path)
+        if newest is None or context_full_key(newest) != context_full_key(record):
+            return False
+        if transcript_has_unanswered_tool_use(path):
+            return False
+        if self._typing_now():
+            return False
+        return True
+
+    def _end_turn_for_context_full_record(self, record: object) -> bool:
+        """End the failed turn on its newest Prompt-too-long record, once."""
+        key = context_full_key(record)
+        if not key or getattr(self, "_context_full_turn_key", None) == key:
+            return False
+        if not (getattr(self, "turn_open", False) or getattr(self, "status", None) == "active"):
+            # No turn is open for this record; remember it so a later
+            # prompt-submit cannot have the old record end its new turn.
+            self._context_full_turn_key = key
+            return False
+        if not self._context_full_record_ends_turn(record):
+            return False
+        self._context_full_turn_key = key
+        self.dirty = True
+        self._mark_turn_ended("prompt-too-long-record")
+        return True
+
+    def _context_full_pending(self) -> bool:
+        """True while the newest main record is an unfolded Prompt-too-long error."""
+        path = getattr(self, "transcript_path", None)
+        if not path:
+            return bool(getattr(self, "context_full_pending", False))
+        path = pathlib.Path(path)
+        try:
+            stat = path.stat()
+            sig = (str(path), stat.st_ino, stat.st_size, stat.st_mtime_ns)
+        except OSError:
+            return bool(getattr(self, "context_full_pending", False))
+        if getattr(self, "_context_full_sig", None) == sig:
+            if getattr(self, "context_full_pending", False):
+                record = getattr(self, "_context_full_record", None)
+                if (record is not None
+                        and context_full_key(record) == getattr(self, "context_full_uuid", None)):
+                    try:
+                        self._end_turn_for_context_full_record(record)
+                    except Exception:
+                        pass
+            return bool(getattr(self, "context_full_pending", False))
+        self._context_full_sig = sig
+        record = transcript_newest_main_record(path)
+        if record is None:
+            return bool(getattr(self, "context_full_pending", False))
+        if not is_prompt_too_long_entry(record):
+            pending_key = getattr(self, "context_full_uuid", None)
+            # A prompt that arrives after the record and before the fold keeps
+            # the pending fold: it reached the full session and got no answer,
+            # and the folded transcript carries it without resending it.  An
+            # ordinary answer ends the pending state.
+            if (transcript_entry_classification(record) == "user-turn"
+                    and pending_key and not self._context_full_folded(pending_key)):
+                return True
+            if pending_key is not None:
+                self.context_full_pending = False
+                self.context_full_uuid = None
+                self._context_full_record = None
+            return False
+        key = context_full_key(record)
+        if self._context_full_folded(key):
+            if getattr(self, "context_full_uuid", None) == key:
+                self.context_full_pending = False
+                self.context_full_uuid = None
+                self._context_full_record = None
+            return False
+        if (getattr(self, "context_full_uuid", None) != key
+                or not getattr(self, "context_full_pending", False)):
+            self.context_full_pending = True
+            self.context_full_uuid = key
+            self._context_full_record = record
+            if not getattr(self, "_context_full_logged", False):
+                self._context_full_logged = True
+                try:
+                    self._guard_log("offline-compact:context-full", reason="prompt-too-long")
+                except Exception:
+                    pass
+        try:
+            self._end_turn_for_context_full_record(record)
+        except Exception:
+            pass
+        return True
+
     def _offline_transcript_path(self) -> pathlib.Path | None:
         """Return the live transcript bound to this seat, if there is one.
 
@@ -5686,6 +6012,13 @@ class Supervisor:
 
     def _offline_compact_trigger(self, manual: bool = False) -> tuple[bool, str]:
         """Ask the cold-boundary rule whether this pass is due, and say why."""
+        pending_full = getattr(self, "_context_full_pending", None)
+        if callable(pending_full):
+            try:
+                if pending_full():
+                    return True, "context-full"
+            except Exception:
+                pass
         cache_idle = getattr(self, "cache_idle_seconds", None)
         if cache_idle is None:
             try:
@@ -5701,14 +6034,12 @@ class Supervisor:
             self.usage_limit_turn_pending = False
         if not manual:
             # A warm cache postpones ordinary maintenance, not a measured
-            # context-capacity limit. The caller still requires a genuine Stop
-            # and checks running tools/turns before reaching this decision.
+            # context-capacity limit. R-0419: a usage or quota limit never
+            # holds back, delays or re-times the offline pass.
             idle_age = self._offline_idle_age()
             if idle_age is None:
                 return False, "cache-unmeasured"
             if idle_age < CACHE_WINDOW_COMPACT_SECONDS:
-                if usage_limited and getattr(self, "usage_limit_turn_pending", False):
-                    return False, "usage-limit-turn-wait"
                 settings = _compaction_settings_module()
                 if settings is None or not settings.size_due(self):
                     return False, "cache-warm"
@@ -5721,7 +6052,7 @@ class Supervisor:
             status=status,
             idle_age=self._offline_idle_age(),
             cache_idle_seconds=CACHE_WINDOW_COMPACT_SECONDS,
-            usage_limited=usage_limited,
+            usage_limited=False,
             current_tokens=self.current_tokens,
             context_window_tokens=getattr(self, "current_context_window_tokens", None),
             manual=manual,
@@ -5884,10 +6215,12 @@ class Supervisor:
             decline()
         # The busy read guards BOTH funnels (review of dd3c6dcc8): a person
         # asking now (manual) skips the WAIT, but the automatic idle pass must
-        # never run over an open turn, an unanswered tool_use or a writing
-        # subagent either -- a racing "idle" status alone is not proof.
-        # session-active/already-compacting stay with the checks below, which
-        # report them with the same reasons in the same order.
+        # never run over an open turn or an unanswered tool_use either -- a
+        # racing "idle" status alone is not proof.  R-0070: background agents
+        # and shells never defer the pass, and a foreground subagent is covered
+        # by its open main-transcript tool call.  session-active/already-
+        # compacting stay with the checks below, which report them with the
+        # same reasons in the same order.
         if self.status != "active" or getattr(self, "activity_only_active", False):
             busy = compaction_busy(self)
             if busy is not None:
@@ -5902,7 +6235,10 @@ class Supervisor:
             return "refused", "session-not-running"
         if self.compacting:
             return "refused", "already-compacting"
-        if not self.dirty:
+        pending_full = getattr(self, "_context_full_pending", None)
+        context_full = bool(pending_full()) if callable(pending_full) else bool(
+            getattr(self, "context_full_pending", False))
+        if not self.dirty and not context_full:
             return "refused", "clean"
         if not self.pid or not child_alive(self.pid):
             return "refused", "session-not-running"
@@ -5912,7 +6248,9 @@ class Supervisor:
             return "refused", "transcript-uncertain"
         # MIN_TOKENS is a FLOOR -- "do not bother on a tiny session" -- and not
         # the trigger.  R-0032 makes the cold cache boundary the trigger, below.
-        if self.current_tokens is not None and self.current_tokens < min(MIN_TOKENS, self.offline_compact_ceiling):
+        # R-0419: a full context is never below the floor.
+        if (not context_full and self.current_tokens is not None
+                and self.current_tokens < min(MIN_TOKENS, self.offline_compact_ceiling)):
             # A fresh measured full input already below both bounds is a
             # successful small-context check, never a permanent admission veto.
             _, snapshot_error = self._read_snapshot()
@@ -6661,6 +6999,9 @@ class Supervisor:
                 self.offline_size_attempt_epoch = (self.session_id, getattr(self, "completed_turn_epoch", None))
             outcome, offline_reason = self._offline_compact_attempt(manual=manual)
             if outcome == "landed":
+                finish_full = getattr(self, "_finish_context_full", None)
+                if callable(finish_full):
+                    finish_full()
                 return True
             if outcome == "not-due":
                 self.offline_compact_stage = None
@@ -6683,6 +7024,9 @@ class Supervisor:
                 # no 60 s refusal recheck, no stall alarm, no operator alert.
                 # The next Stop re-arms the normal R-0070 cache timer, so the
                 # next check is about 55 min after that turn ends.
+                finish_full = getattr(self, "_finish_context_full", None)
+                if callable(finish_full):
+                    finish_full()
                 self.offline_compact_stage = None
                 self.last_gate_rejection_reason = None
                 self.last_state_transition = "offline-compact:not-needed"
@@ -7922,16 +8266,27 @@ class Supervisor:
         self.offline_draft = None
         try:
             classifier = self.screen_classifier
+            delivery = getattr(self, "mailcortex_delivery", None) or {}
+            wake_text = (delivery.get("text")
+                         if isinstance(delivery, dict) and delivery.get("status") == "unknown"
+                         else None)
             state = classifier.prompt_input_state()
             if state == "typed":
                 draft = classifier.prompt_draft_text()
-                if draft is not None and "\n" not in draft and "\r" not in draft:
+                if draft is not None and _wake_text_matches(draft, wake_text):
+                    # Our own failed unsubmitted wake is never typed back as a
+                    # person's draft; the mail stays unhandled for a later wake.
+                    self.offline_draft = None
+                    self._guard_log("offline-compact:draft-own-wake-kept", chars=len(draft))
+                elif draft is not None and "\n" not in draft and "\r" not in draft:
                     self.offline_draft = draft
                     self._guard_log("offline-compact:draft-captured", chars=len(draft))
                 else:
                     self._guard_log("offline-compact:draft-not-restorable")
             elif state == "unknown":
                 visible = classifier._visible_text()
+                if wake_text:
+                    visible = visible.replace(str(wake_text), "")
                 rows = [line.strip() for line in visible.splitlines() if line.strip()][-8:]
                 self._guard_log("offline-compact:draft-unreadable", rows=rows)
         except Exception as error:
@@ -8080,6 +8435,32 @@ class Supervisor:
             elif self.transcript_path and name == self.transcript_path.name:
                 self._record_transcript_activity()
 
+    def _size_trigger_blocked(self) -> bool:
+        """Safety checks kept in front of the 80% arming: never during an open
+        turn, an unanswered tool call, or while keys are still being typed."""
+        if compaction_busy(self) is not None:
+            return True
+        if getattr(self, "turn_open", False):
+            return True
+        last_input = getattr(self, "last_local_input", None)
+        stop = getattr(self, "last_normal_stop", None)
+        if getattr(self, "context_full_pending", False):
+            if self._typing_now():
+                return True
+            return False
+        if (isinstance(last_input, (int, float)) and not isinstance(last_input, bool)
+                and (stop is None or last_input > stop)
+                and now() - float(last_input) < 60.0):
+            return True
+        return False
+
+    def _arm_by_size(self) -> None:
+        """R-0299/R-0419: the 80% capacity trigger is checked at every safe
+        end of turn, never gated behind the 55-minute idle deadline."""
+        size_settings = _compaction_settings_module()
+        if size_settings is not None:
+            size_settings.schedule_size_compaction(self)
+
     def run(self) -> int:
         """Run the PTY proxy until Claude exits, then restore and clean up."""
         settings = _compaction_settings_module()
@@ -8182,9 +8563,7 @@ class Supervisor:
                     self.rearm("compaction-timeout")
                     self._write_state()
                 self._rearm_main_idle_wait()
-                size_settings = _compaction_settings_module()
-                if size_settings is not None and self._idle_compaction_pending():
-                    size_settings.schedule_size_compaction(self)
+                self._arm_by_size()
                 if self.timer_deadline is not None and now() >= self.timer_deadline:
                     generation = self.timer_generation
                     kind = self.timer_kind

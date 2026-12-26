@@ -2525,6 +2525,26 @@ class FailureRetryIdleGateTests(AlarmLeakGuard):
         self.assertFalse(self.fire(obj, gen))
         self.assertEqual(obj.last_gate_rejection_reason, "retry-idle-window-open")
 
+    def test_size_triggered_retry_does_not_wait_fifty_five_minutes(self):
+        harness = self.failing_harness(tokens=820_000)
+        obj = harness.obj
+        obj.current_context_window_tokens = 1_000_000
+        obj.cache_idle_seconds = 3300
+        obj.last_normal_stop = time.time() - 10
+        self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+        self.assertEqual(obj.offline_compact_retry_count, 1)
+        self.assertTrue(obj.offline_retry_timer)
+        # Keep the stop anchor inside the 55-minute cache window: the size
+        # trigger is due regardless, and the retry may not refuse it.
+        obj.last_normal_stop = obj.offline_retry_armed_at - 5.0
+        obj.timer_deadline = None
+        obj.timer_kind = None
+        generation = obj.timer_generation
+        self.assertFalse(self.fire(obj, generation))
+        self.assertNotEqual(obj.last_gate_rejection_reason, "retry-idle-window-open")
+        self.assertEqual(obj.offline_compact_retry_count, 2)
+        self.assertTrue(obj.offline_retry_timer)
+
     def test_retry_after_an_uninterrupted_idle_stretch_fires(self):
         harness, obj, gen = self.armed_retry()
         # continuous idle since arming, and the full window elapsed at fire time
@@ -3097,7 +3117,6 @@ class Round11QueuedItemsTests(AlarmLeakGuard):
         self.assertFalse(obj.transcript_gate_blocked)
         self.assertEqual(obj.post_compact_baseline_tokens, 4321)
 
-
 class CapacityTriggerTests(AlarmLeakGuard):
     @classmethod
     def setUpClass(cls):
@@ -3217,6 +3236,133 @@ class CapacityTriggerTests(AlarmLeakGuard):
         self.assertTrue(self.mod.schedule_size_compaction(owner))
         owner=self.owner();owner.offline_size_attempt_epoch=("other-session",owner.completed_turn_epoch+1)
         self.assertTrue(self.mod.schedule_size_compaction(owner))
+
+    def test_below_eighty_and_unknown_window_leave_the_fifty_five_minute_wait_alone(self):
+        for tokens, window in ((159_999, 200_000), (999_999, None)):
+            owner = self.owner()
+            owner.current_tokens = tokens
+            owner.current_context_window_tokens = window
+            deadline = owner.timer_deadline
+            self.assertFalse(self.mod.schedule_size_compaction(owner), (tokens, window))
+            self.assertEqual(owner.timer_deadline, deadline, (tokens, window))
+            self.assertEqual(owner.timer_kind, "compact")
+            owner.timer_deadline = None
+            owner.timer_kind = None
+            self.assertEqual(
+                self.mod.offline_compact_due(
+                    status="idle", idle_age=10, cache_idle_seconds=3300,
+                    usage_limited=False, current_tokens=tokens,
+                    context_window_tokens=window),
+                (False, "cache-warm"), (tokens, window))
+
+    def test_status_written_a_few_seconds_before_stop_still_arms_same_turn(self):
+        warm = self.warm
+        with tempfile.TemporaryDirectory() as tmp:
+            owner = self.owner()
+            owner.channel = "claude-test"
+            owner.session_id = SESSION
+            owner.snapshot_path = Path(tmp) / "status.json"
+            owner.last_normal_stop = 1000.0
+            owner.completed_turn_epoch = 4
+            owner.status_snapshot_epoch = None
+            owner.status_snapshot_error_epoch = None
+            owner.timer_deadline = None
+            owner.timer_kind = None
+            owner._read_snapshot = warm.Supervisor._read_snapshot.__get__(owner)
+
+            def write(timestamp):
+                owner.snapshot_path.write_text(json.dumps({
+                    "channel": owner.channel, "session_id": owner.session_id,
+                    "model": "claude-test",
+                    "current_input_context_tokens": 820_000,
+                    "context_window_tokens": 1_000_000,
+                    "update_timestamp": timestamp,
+                }), encoding="utf-8")
+
+            # The status line was written 5 seconds before the Stop: it still
+            # reads the 82% pressure and arms in the same turn.
+            write(995.0)
+            with mock.patch.object(warm, "now", return_value=1010.0), \
+                    mock.patch.object(time, "time", return_value=1010.0):
+                self.assertTrue(self.mod.schedule_size_compaction(owner))
+                self.assertIsNone(owner.status_snapshot_error_epoch)
+                self.assertEqual(owner.timer_kind, "compact")
+            # A genuinely stale snapshot (120 s before the Stop) is refused,
+            # but the error is not cached for the whole turn: a fresh reading
+            # recovers the same epoch.
+            owner.status_snapshot_epoch = None
+            owner.timer_deadline = None
+            owner.timer_kind = None
+            write(880.0)
+            with mock.patch.object(warm, "now", return_value=4600.0), \
+                    mock.patch.object(time, "time", return_value=4600.0):
+                self.assertFalse(self.mod.schedule_size_compaction(owner))
+                self.assertIsNone(owner.status_snapshot_error_epoch)
+            write(4600.0)
+            with mock.patch.object(warm, "now", return_value=4600.0), \
+                    mock.patch.object(time, "time", return_value=4600.0):
+                self.assertTrue(self.mod.schedule_size_compaction(owner))
+
+    def test_pressure_safety_keeps_open_turn_unanswered_tool_and_typing_out(self):
+        owner = self.owner()
+        owner.turn_open = True
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        owner = self.owner()
+        owner.last_local_input = time.time() - 5.0
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "t.jsonl"
+            path.write_text(json.dumps({
+                "type": "assistant",
+                "message": {"id": "m", "content": [
+                    {"type": "tool_use", "id": "t", "name": "Bash", "input": {}}]},
+            }) + "\n", encoding="utf-8")
+            owner = self.owner()
+            owner.transcript_path = path
+            owner._size_trigger_blocked = (
+                self.warm.Supervisor._size_trigger_blocked.__get__(owner))
+            self.assertFalse(self.mod.schedule_size_compaction(owner))
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps({
+                    "type": "user",
+                    "message": {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "t", "content": "ok"}]},
+                }) + "\n")
+            self.assertTrue(self.mod.schedule_size_compaction(owner))
+
+    def test_failed_unsubmitted_wake_releases_arming_only_after_a_later_turn(self):
+        delivery = {"request_id": "req", "status": "unknown", "epoch": 1,
+                    "stage": "render", "reason": "draft-not-observed",
+                    "submit_attempted": False, "text": "wake text"}
+        # The same failed wake before any later turn ended still blocks arming.
+        owner = self.owner()
+        owner.completed_turn_epoch = 1
+        owner.mailcortex_input_dirty = True
+        owner.mailcortex_delivery = dict(delivery)
+        self.assertFalse(self.mod.schedule_size_compaction(owner))
+        # Once a later completed turn exists it no longer blocks arming, and
+        # the unknown receipt is never altered (no resend, no consumption).
+        owner.completed_turn_epoch = 2
+        owner.last_normal_stop = time.time() - 10
+        self.assertTrue(self.mod.schedule_size_compaction(owner))
+        self.assertTrue(owner.mailcortex_input_dirty)
+        self.assertEqual(owner.mailcortex_delivery["status"], "unknown")
+        self.assertEqual(owner.mailcortex_delivery["submit_attempted"], False)
+        self.assertEqual(owner.mailcortex_delivery["text"], "wake text")
+        # A sent wake, a missing submit_attempted or a truly unknown state
+        # keeps blocking arming exactly as today.
+        for patch in ({"submit_attempted": True}, {"submit_attempted": "missing"},
+                      {"status": "unknown", "submit_attempted": None}):
+            blocked = self.owner()
+            blocked.completed_turn_epoch = 2
+            blocked.last_normal_stop = time.time() - 10
+            blocked.mailcortex_input_dirty = True
+            blocked.mailcortex_delivery = dict(delivery)
+            if patch.get("submit_attempted") == "missing":
+                blocked.mailcortex_delivery.pop("submit_attempted")
+            else:
+                blocked.mailcortex_delivery.update(patch)
+            self.assertFalse(self.mod.schedule_size_compaction(blocked), patch)
 
     def test_owner_input_quiet_logs_which_condition_vetoed(self):
         """Round 5 (item 3 watch): a veto names the condition that fired --
@@ -3375,6 +3521,595 @@ class CapacityTriggerTests(AlarmLeakGuard):
         owner=self.owner()
         owner.screen_classifier=types.SimpleNamespace(prompt_input_state=lambda:"dirty")
         self.assertTrue(self.mod.owner_input_quiet(owner))
+
+
+class ContextFullCompactionTests(AlarmLeakGuard):
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "claude_warm_context_full")
+        cls.mod = cls.warm._compaction_settings_module()
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.directory.name)
+        self.harnesses = []
+
+    def tearDown(self):
+        for harness in self.harnesses:
+            harness.close()
+        self.directory.cleanup()
+
+    def append_prompt_too_long(self, obj, key):
+        user = {"type": "user", "uuid": "u-" + key, "parentUuid": None,
+                "sessionId": SESSION,
+                "message": {"role": "user", "content": "a message that could not be sent"}}
+        error = {"type": "assistant", "uuid": key, "parentUuid": "u-" + key,
+                 "sessionId": SESSION, "isApiErrorMessage": True,
+                 "error": "invalid_request",
+                 "timestamp": "2026-12-26T05:25:00.000Z",
+                 "message": {"model": "<synthetic>", "role": "assistant",
+                             "content": [{"type": "text", "text": "Prompt is too long"}]}}
+        with obj.transcript_path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(user) + "\n" + json.dumps(error) + "\n")
+
+    def test_prompt_too_long_folds_at_next_quiet_moment_once_per_record(self):
+        harness = Harness(self.warm, self.tmp / "h0", mode="deterministic", tokens=100)
+        self.harnesses.append(harness)
+        obj = harness.obj
+        obj.current_context_window_tokens = None
+        obj.cache_idle_seconds = 3300
+        obj.last_normal_stop = None
+        obj.completed_turn_epoch = 0
+        obj.dirty = False
+        obj.turn_open = False
+        obj.status = "idle"
+        self.append_prompt_too_long(obj, "cf-1")
+        self.assertTrue(obj._context_full_pending())
+        self.assertEqual(self.warm.Supervisor._offline_compact_trigger(obj),
+                         (True, "context-full"))
+        # Never during an open turn, even at full context.
+        obj.turn_open = True
+        self.assertFalse(self.mod.schedule_size_compaction(obj))
+        obj.turn_open = False
+        self.assertTrue(self.mod.schedule_size_compaction(obj))
+        self.assertIsNotNone(obj.timer_deadline)
+        attempts = []
+        obj._offline_compact_attempt = lambda manual=False: (
+            attempts.append(1), ("landed", None))[1]
+        generation = obj.timer_generation
+        obj.timer_deadline = None
+        obj.timer_kind = None
+        self.assertTrue(obj.attempt(expected_generation=generation,
+                                    command="/compact", purpose="compact"))
+        self.assertEqual(len(attempts), 1)
+        self.assertFalse(obj._context_full_pending())
+        obj.timer_deadline = None
+        obj.timer_kind = None
+        self.assertFalse(self.mod.schedule_size_compaction(obj))
+        self.assertTrue((Path(obj.state_root) / "context-full").is_dir())
+        self.assertTrue(list((Path(obj.state_root) / "context-full").glob("*.json")))
+        # A new Prompt-too-long record gets its own single fold.
+        self.append_prompt_too_long(obj, "cf-2")
+        self.assertTrue(obj._context_full_pending())
+        self.assertTrue(self.mod.schedule_size_compaction(obj))
+
+
+class _ContextFullReplayStop(Exception):
+    pass
+
+
+class ContextFullRecordEndsTurnTests(AlarmLeakGuard):
+    """R-0419/R-0433: the newest Prompt-is-too-long record ends its own turn.
+
+    The real Supervisor runs on a made-up clock: a normal Stop ends the first
+    turn, a prompt opens the next, its tool calls complete, the synthetic
+    record arrives and no Stop follows.  The fold must start within seconds of
+    quiet, never at the 30-minute busy backstop; further prompts that get the
+    same answer each get their own single fold.  The record only ends a turn
+    while newest, tool-closed and nobody typing; R-0070 keeps background
+    agents from delaying it.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "claude_warm_context_full_turn_end")
+        cls.module = cls.warm._offline_compact_module()
+        cls.mod = cls.warm._compaction_settings_module()
+
+    def setUp(self):
+        super().setUp()
+        self.directory = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.directory.name)
+        self.harnesses = []
+
+    def tearDown(self):
+        for harness in self.harnesses:
+            harness.close()
+        self.directory.cleanup()
+
+    def make_harness(self, **kwargs):
+        harness = Harness(self.warm, self.tmp / f"h{len(self.harnesses)}",
+                          mode="deterministic", tokens=kwargs.pop("tokens", 100_000), **kwargs)
+        self.harnesses.append(harness)
+        obj = harness.obj
+        obj.current_context_window_tokens = None
+        obj.current_model = "claude-test"
+        obj.status = "idle"
+        obj.turn_open = False
+        obj.activity_only_active = False
+        obj.dirty = True
+        obj.completed_turn_epoch = 15
+        obj.last_normal_stop = None
+        obj.last_local_input = None
+        obj.last_lifecycle_activity = None
+        obj.transcript_quiescence_deadline = None
+        obj.transcript_quiescence_at = None
+        obj.timer_deadline = None
+        obj.timer_kind = None
+        obj.timer_generation = 0
+        obj.offline_compact_stage = None
+        obj.offline_refusal_recheck_count = 0
+        obj.offline_refusal_reasons = []
+        obj.offline_stall_due_at = None
+        obj.offline_retry_timer = False
+        obj.offline_retry_armed_at = None
+        obj.offline_retry_armed_epoch = None
+        obj.offline_compact_retry_count = 0
+        obj.lifecycle_health = "wired"
+        obj.lifecycle_deadline = 0.0
+        obj.pid = os.getpid()
+        obj.hold_timer = None
+        obj.dialog_timer = None
+        obj.status_snapshot_epoch = None
+        obj.status_snapshot_error_epoch = None
+        obj.cache_profile = "long"
+        obj.cache_profile_requested = "long"
+        obj.cache_idle_seconds = 3300
+        obj.cache_ttl_seconds = 3600
+        obj.cache_policy = {"mode": "test"}
+        obj.screen_state = "idle"
+        obj.screen_classifier = type("EmptyPrompt", (), {
+            "prompt_input_state": lambda _: "empty",
+            "prompt_draft_text": lambda _: None,
+            "_visible_text": lambda _: "",
+        })()
+        obj.watched_servers = ()
+        obj.channel_specs = ()
+        obj.recovery_pending = False
+        obj.recovery_awaiting = False
+        obj.recovery_command_inflight = False
+        obj.recovery_expected_stop = False
+        obj.recovery_ignore_next_stop = False
+        obj.development_channel_accept_deadline = None
+        obj.shutdown_requested = False
+        obj.preservation_state = None
+        obj.main_idle_checkpoint = None
+        obj.decider_compact_hold_until = None
+        obj._read_snapshot = lambda: ({}, None)
+        obj._refresh_cache_policy_for_action = (
+            self.warm.Supervisor._refresh_cache_policy_for_action.__get__(obj))
+        obj._idle_window_open = self.warm.Supervisor._idle_window_open.__get__(obj)
+        obj.next_busy_backstop_check = float("inf")
+        obj.next_hold_gate_poll = float("inf")
+        obj.next_debug_bound = float("inf")
+        obj.next_transcript_poll = float("inf")
+        clock = [1_700_000_000.0]
+        attempts = []
+        obj.offline_compact_attempts = attempts
+        obj._warm_clock = clock
+
+        def offline_attempt(manual=False):
+            attempts.append(clock[0])
+            return ("landed", None)
+
+        obj._offline_compact_attempt = offline_attempt
+        obj._stop_child_for_relaunch = lambda: True
+        obj._check_channel_attach = lambda: None
+        obj._expire_development_channel_acceptance = lambda: None
+        obj._check_lifecycle_hooks = lambda: None
+        obj._check_starting_stall = lambda: None
+        obj._flush_input_classifier = lambda: None
+        obj._ensure_control_socket = lambda: None
+        obj._cleanup_terminal_modes = lambda: None
+        obj._restore_terminal = lambda: None
+        obj.cleanup = lambda: None
+        obj.launch = lambda: None
+        obj._child_has_exited = lambda: False
+        obj.herdr = types.SimpleNamespace(
+            heartbeat=lambda *a, **k: None, release=lambda *a, **k: None,
+            state=lambda: {}, agent="")
+        obj.preservation_federation = types.SimpleNamespace(
+            poll=lambda: None, next_poll=None, bridge_thread=None,
+            state=lambda: {})
+        return harness
+
+    def append_records(self, obj, records):
+        with obj.transcript_path.open("a", encoding="utf-8") as stream:
+            for record in records:
+                stream.write(json.dumps(record) + "\n")
+
+    def prompt_too_long(self, key, text="Prompt is too long", **over):
+        record = {
+            "type": "assistant", "uuid": key, "parentUuid": "u-" + key,
+            "sessionId": SESSION, "isApiErrorMessage": True,
+            "error": "invalid_request",
+            "timestamp": "2026-12-26T05:25:00.000Z",
+            "message": {"model": "<synthetic>", "role": "assistant",
+                        "content": [{"type": "text", "text": text}]},
+        }
+        record.update(over)
+        return record
+
+    def user_prompt(self, key, text="a message that could not be sent"):
+        return {"type": "user", "uuid": "u-" + key, "parentUuid": None,
+                "sessionId": SESSION,
+                "message": {"role": "user", "content": text}}
+
+    def tool_use(self, key):
+        return {"type": "assistant", "uuid": "tu-" + key, "parentUuid": "u-" + key,
+                "sessionId": SESSION,
+                "message": {"role": "assistant", "id": "msg-" + key,
+                            "content": [{"type": "tool_use", "id": "toolu-" + key,
+                                         "name": "Bash", "input": {}}]}}
+
+    def tool_result(self, key):
+        return {"type": "user", "uuid": "tr-" + key, "parentUuid": "tu-" + key,
+                "sessionId": SESSION,
+                "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu-" + key,
+                     "content": "ok"}]}}
+
+    def replay_selector(self, clock, events, end):
+        class Selector:
+            def register(self, fileobj, events, data=None):
+                return types.SimpleNamespace(data=data)
+
+            def unregister(self, fileobj):
+                return None
+
+            def close(self):
+                return None
+
+            def select(self, timeout=None):
+                if clock[0] >= end:
+                    raise _ContextFullReplayStop()
+                step = 0.05
+                if timeout is not None and timeout > 0:
+                    step = min(0.5, max(0.05, timeout))
+                target = clock[0] + step
+                if events:
+                    target = min(target, events[0][0])
+                clock[0] = max(clock[0] + 0.0001, target)
+                while events and events[0][0] <= clock[0]:
+                    _at, fire = events.pop(0)
+                    fire()
+                return []
+        return Selector()
+
+    def test_real_supervisor_folds_within_seconds_and_each_prompt_gets_one_fold(self):
+        harness = self.make_harness()
+        obj = harness.obj
+        clock = obj._warm_clock
+        base = clock[0]
+        events = []
+
+        def at(offset, fn):
+            events.append((base + offset, fn))
+
+        def event(name):
+            def fire():
+                message = {"kind": "event", "channel": obj.channel,
+                           "event": name, "session_id": SESSION}
+                if name == "stop":
+                    message["stop_hook_active"] = False
+                reply = obj._handle_event(message)
+                self.assertTrue(reply.get("ok"), reply)
+            return fire
+
+        def append_and_tail(records):
+            self.append_records(obj, records)
+            obj._record_transcript_activity()
+
+        first_record_at = base + 138.0
+        second_record_at = base + 219.0
+        at(0, event("stop"))
+        at(90, event("user-prompt-submit"))
+        at(91, lambda: append_and_tail([self.user_prompt("cf-1"),
+                                        self.tool_use("cf-1")]))
+        at(92, lambda: append_and_tail([self.tool_result("cf-1")]))
+        at(138, lambda: append_and_tail([self.prompt_too_long("cf-1")]))
+        at(218, event("user-prompt-submit"))
+        at(219, lambda: append_and_tail([
+            self.user_prompt("cf-2"), self.prompt_too_long("cf-2")]))
+        events.sort(key=lambda item: item[0])
+
+        def now():
+            return clock[0]
+
+        obj.selector = self.replay_selector(clock, events, base + 260.0)
+        with mock.patch.object(self.warm, "now", now), \
+                mock.patch.object(self.warm, "monotonic", now), \
+                mock.patch.object(time, "time", now), \
+                mock.patch.object(self.warm, "CACHE_WINDOW_COMPACT_SECONDS", 3300), \
+                mock.patch.object(self.warm, "measured_cache_window",
+                                  return_value=(3300, 3600, {"mode": "test"})), \
+                mock.patch.object(self.warm, "TRANSCRIPT_QUIESCENCE_SECONDS", 0.75), \
+                mock.patch.object(self.warm, "NATIVE_COMPACTION_FALLBACK", True):
+            try:
+                obj.run()
+            except _ContextFullReplayStop:
+                pass
+
+        attempts = obj.offline_compact_attempts
+        self.assertEqual(len(attempts), 2, obj.guard.events)
+        for attempt, record_at in zip(attempts, (first_record_at, second_record_at)):
+            self.assertGreaterEqual(attempt, record_at)
+            self.assertLess(attempt - record_at, 5.0)
+        self.assertNotIn("busy-backstop", obj.guard.names())
+        ended = [f.get("reason") for f in obj.guard.find("offline-compact:turn-ended")]
+        self.assertGreaterEqual(ended.count("prompt-too-long-record"), 2)
+        self.assertEqual(obj.completed_turn_epoch, 16)
+
+    def test_record_ends_turn_only_when_newest_clean_not_another_error_or_quoted(self):
+        warm = self.warm
+        cases = []
+        # A record that is not the newest main record never ends the turn.
+        cases.append(("not-newest", [
+            self.user_prompt("n1"), self.prompt_too_long("n1"),
+            {"type": "assistant", "uuid": "answer-n1", "parentUuid": "n1",
+             "sessionId": SESSION,
+             "message": {"model": "claude-test", "role": "assistant",
+                         "content": [{"type": "text", "text": "done"}]}}]))
+        cases.append(("not-newest-user", [
+            self.prompt_too_long("n2"), self.user_prompt("n2b")]))
+        # Another synthetic API error is not a full-context record.
+        cases.append(("other-api-error", [
+            self.user_prompt("e1"),
+            self.prompt_too_long("e1", text="API Error: 500 overloaded")]))
+        # Words in an ordinary answer never count.
+        cases.append(("ordinary-answer", [
+            self.user_prompt("w1"),
+            {"type": "assistant", "uuid": "w1", "parentUuid": "u-w1",
+             "sessionId": SESSION,
+             "message": {"model": "claude-test", "role": "assistant",
+                         "content": [{"type": "text", "text": "Prompt is too long"}]}}]))
+        # A quoted text in a user message never counts either.
+        cases.append(("quoted-text", [
+            self.user_prompt("q1", "They said: 'Prompt is too long'"),
+            {"type": "assistant", "uuid": "q1", "parentUuid": "u-q1",
+             "sessionId": SESSION,
+             "message": {"model": "claude-test", "role": "assistant",
+                         "content": [{"type": "text", "text": "noted"}]}}]))
+        for name, records in cases:
+            with self.subTest(case=name):
+                harness = self.make_harness()
+                obj = harness.obj
+                clock = obj._warm_clock
+                obj.status = "active"
+                obj.turn_open = True
+                obj.last_normal_stop = clock[0] - 500
+                obj.transcript_inode = obj.transcript_path.stat().st_ino
+                obj.transcript_offset = obj.transcript_path.stat().st_size
+                obj.transcript_partial = b""
+                self.append_records(obj, records)
+                with mock.patch.object(warm, "now", lambda: clock[0]), \
+                        mock.patch.object(time, "time", lambda: clock[0]):
+                    obj._tail_transcript()
+                self.assertTrue(obj.turn_open, name)
+                self.assertEqual(obj.status, "active", name)
+                self.assertNotIn("prompt-too-long-record", [
+                    f.get("reason") for f in obj.guard.find("offline-compact:turn-ended")
+                ], name)
+
+    def test_open_tool_and_typing_block_turn_end_but_recent_sidechain_does_not(self):
+        warm = self.warm
+        # An unanswered tool call before the record keeps the turn open.
+        harness = self.make_harness()
+        obj = harness.obj
+        clock = obj._warm_clock
+        obj.status = "active"
+        obj.turn_open = True
+        obj.last_normal_stop = clock[0] - 500
+        obj.transcript_inode = obj.transcript_path.stat().st_ino
+        obj.transcript_offset = obj.transcript_path.stat().st_size
+        obj.transcript_partial = b""
+        self.append_records(obj, [self.user_prompt("o1"), self.tool_use("o1"),
+                                  self.prompt_too_long("o1")])
+        with mock.patch.object(warm, "now", lambda: clock[0]), \
+                mock.patch.object(time, "time", lambda: clock[0]):
+            obj._tail_transcript()
+            self.assertTrue(obj.turn_open)
+            self.assertTrue(obj._context_full_pending())
+
+        # R-0070: a recent subagent sidechain write never blocks the turn end;
+        # only an unanswered main-transcript tool call does.  A background
+        # agent writing therefore cannot delay a full seat.
+        harness = self.make_harness()
+        obj = harness.obj
+        clock = obj._warm_clock
+        obj.status = "active"
+        obj.turn_open = True
+        obj.last_normal_stop = clock[0] - 500
+        obj.transcript_inode = obj.transcript_path.stat().st_ino
+        obj.transcript_offset = obj.transcript_path.stat().st_size
+        obj.transcript_partial = b""
+        side = obj.transcript_path.with_suffix("") / "subagents"
+        side.mkdir(parents=True, exist_ok=True)
+        agent_file = side / "agent-test.jsonl"
+        agent_file.write_text("{}\n", encoding="utf-8")
+        os.utime(agent_file, (clock[0], clock[0]))
+        self.append_records(obj, [self.user_prompt("s1"), self.prompt_too_long("s1")])
+        with mock.patch.object(warm, "now", lambda: clock[0]), \
+                mock.patch.object(time, "time", lambda: clock[0]):
+            obj._tail_transcript()
+            self.assertFalse(obj.turn_open)
+            self.assertEqual(obj.status, "idle")
+            self.assertIn("prompt-too-long-record", [
+                f.get("reason") for f in obj.guard.find("offline-compact:turn-ended")])
+
+        # Someone typing blocks it only while the input is fresh.
+        harness = self.make_harness()
+        obj = harness.obj
+        clock = obj._warm_clock
+        obj.status = "active"
+        obj.turn_open = True
+        obj.last_normal_stop = clock[0] - 500
+        obj.last_local_input = clock[0]
+        obj.transcript_inode = obj.transcript_path.stat().st_ino
+        obj.transcript_offset = obj.transcript_path.stat().st_size
+        obj.transcript_partial = b""
+        self.append_records(obj, [self.user_prompt("t1"), self.prompt_too_long("t1")])
+        with mock.patch.object(warm, "now", lambda: clock[0]), \
+                mock.patch.object(time, "time", lambda: clock[0]):
+            obj._tail_transcript()
+            self.assertTrue(obj.turn_open)
+            self.assertTrue(obj._context_full_pending())
+            clock[0] += warm.CONTEXT_FULL_TYPING_QUIET_SECONDS + 0.5
+            self.assertTrue(obj._context_full_pending())
+            self.assertFalse(obj.turn_open)
+            self.assertEqual(obj.status, "idle")
+
+    def test_failed_fold_retries_are_bounded_and_a_done_fold_never_loops(self):
+        warm = self.warm
+        harness = self.make_harness()
+        obj = harness.obj
+        clock = obj._warm_clock
+        obj.status = "active"
+        obj.turn_open = True
+        obj.last_normal_stop = clock[0] - 100
+        obj.transcript_inode = obj.transcript_path.stat().st_ino
+        obj.transcript_offset = obj.transcript_path.stat().st_size
+        obj.transcript_partial = b""
+        modes = ["failed", "failed", "failed"]
+        calls = []
+
+        def offline_attempt(manual=False):
+            calls.append(clock[0])
+            mode = modes[min(len(calls) - 1, len(modes) - 1)]
+            return (mode, "test" if mode == "failed" else None)
+
+        obj._offline_compact_attempt = offline_attempt
+        self.append_records(obj, [self.user_prompt("f1"), self.prompt_too_long("f1")])
+        with mock.patch.object(warm, "now", lambda: clock[0]), \
+                mock.patch.object(time, "time", lambda: clock[0]), \
+                mock.patch.object(warm, "CACHE_WINDOW_COMPACT_SECONDS", 3300), \
+                mock.patch.object(warm, "measured_cache_window",
+                                  return_value=(3300, 3600, {"mode": "test"})):
+            obj._tail_transcript()
+            self.assertFalse(obj.turn_open)
+            clock[0] += 1.0
+            obj._complete_transcript_quiescence()
+            self.assertTrue(self.mod.schedule_size_compaction(obj))
+            for index, delay in enumerate((60.0, 600.0), start=1):
+                generation = obj.timer_generation
+                due = obj.timer_deadline
+                obj.timer_deadline = None
+                obj.timer_kind = None
+                clock[0] = due
+                self.assertFalse(obj.attempt(generation))
+                self.assertEqual(obj.offline_compact_retry_count, index)
+                self.assertEqual(len(calls), index)
+                self.assertTrue(obj._context_full_pending())
+                self.assertIsNotNone(obj.timer_deadline)
+                self.assertLessEqual(obj.timer_deadline - clock[0], delay + 0.1)
+            generation = obj.timer_generation
+            due = obj.timer_deadline
+            obj.timer_deadline = None
+            obj.timer_kind = None
+            clock[0] = due
+            self.assertFalse(obj.attempt(generation))
+            self.assertEqual(obj.offline_compact_retry_count, 2)
+            self.assertEqual(len(calls), 3)
+            self.assertIsNone(obj.timer_deadline)
+            self.assertFalse(self.mod.schedule_size_compaction(obj))
+
+        # A landed fold consumes its record once; the same newest record on
+        # the folded seat never starts another pass.
+        harness = self.make_harness()
+        obj = harness.obj
+        clock = obj._warm_clock
+        obj.status = "active"
+        obj.turn_open = True
+        obj.last_normal_stop = clock[0] - 100
+        obj.transcript_inode = obj.transcript_path.stat().st_ino
+        obj.transcript_offset = obj.transcript_path.stat().st_size
+        obj.transcript_partial = b""
+        calls = []
+
+        def landed(manual=False):
+            calls.append(clock[0])
+            return ("landed", None)
+
+        obj._offline_compact_attempt = landed
+        self.append_records(obj, [self.user_prompt("d1"), self.prompt_too_long("d1")])
+        with mock.patch.object(warm, "now", lambda: clock[0]), \
+                mock.patch.object(time, "time", lambda: clock[0]), \
+                mock.patch.object(warm, "CACHE_WINDOW_COMPACT_SECONDS", 3300), \
+                mock.patch.object(warm, "measured_cache_window",
+                                  return_value=(3300, 3600, {"mode": "test"})):
+            obj._tail_transcript()
+            self.assertFalse(obj.turn_open)
+            clock[0] += 1.0
+            obj._complete_transcript_quiescence()
+            self.assertTrue(self.mod.schedule_size_compaction(obj))
+            generation = obj.timer_generation
+            obj.timer_deadline = None
+            obj.timer_kind = None
+            self.assertTrue(obj.attempt(generation))
+            self.assertEqual(len(calls), 1)
+            self.assertFalse(obj._context_full_pending())
+            self.assertIsNone(obj.timer_deadline)
+            self.assertFalse(self.mod.schedule_size_compaction(obj))
+            self.assertFalse(self.mod.schedule_size_compaction(obj))
+            self.assertEqual(len(calls), 1)
+
+    def test_prompt_arriving_between_record_and_fold_is_carried_once_not_resent(self):
+        harness = Harness(self.warm, self.tmp / "pf", mode="deterministic", tokens=300_000)
+        self.harnesses.append(harness)
+        obj = harness.obj
+        obj.current_context_window_tokens = None
+        obj.cache_idle_seconds = 3300
+        obj.status = "active"
+        obj.turn_open = True
+        obj.last_normal_stop = time.time() - 100
+        obj.transcript_inode = obj.transcript_path.stat().st_ino
+        obj.transcript_offset = obj.transcript_path.stat().st_size
+        obj.transcript_partial = b""
+        previous = harness.rows[-1]["uuid"]
+        first_user = {"type": "user", "uuid": "u-before", "parentUuid": previous,
+                      "sessionId": SESSION,
+                      "message": {"role": "user", "content": "first prompt"}}
+        error = self.prompt_too_long("cf-turn", text="Prompt is too long")
+        error["parentUuid"] = first_user["uuid"]
+        self.append_records(obj, [first_user, error])
+        self.assertTrue(obj._context_full_pending())
+        self.assertFalse(obj.turn_open)
+        self.assertEqual(obj.status, "idle")
+        # The prompt lands after the record and before the fold runs.
+        arriving = {"type": "user", "uuid": "arriving-prompt", "parentUuid": error["uuid"],
+                    "sessionId": SESSION,
+                    "message": {"role": "user", "content": [
+                        {"type": "text",
+                         "text": "prompt that arrived between the record and the fold"}]}}
+        self.append_records(obj, [arriving])
+        self.assertTrue(obj._context_full_pending())
+        obj.transcript_quiescence_deadline = None
+        self.assertTrue(self.mod.schedule_size_compaction(obj))
+        generation = obj.timer_generation
+        obj.timer_deadline = None
+        obj.timer_kind = None
+        self.assertTrue(obj.attempt(generation))
+        installed = harness.installed_sessions()
+        self.assertEqual(len(installed), 1, installed)
+        records = [json.loads(line) for line in installed[0].read_text(encoding="utf-8").splitlines()
+                   if line.strip()]
+        carried = [record for record in records if record.get("uuid") == "arriving-prompt"]
+        self.assertEqual(len(carried), 1)
+        self.assertEqual(
+            carried[0]["message"]["content"][0]["text"],
+            "prompt that arrived between the record and the fold")
+        self.assertEqual(read_written(harness.read_fd), b"")
+        self.assertNotIn("injection-attempted", obj.guard.names())
 
 
 class Round7IdleNeverSilentlySkippedTests(AlarmLeakGuard):
@@ -4487,6 +5222,230 @@ class CompactionBusyTests(unittest.TestCase):
                 self.assertEqual(warm.compaction_busy(self.owner(transcript_path=str(path), turn_open=True)),
                                  "turn-open")
 
+class SubagentAndLastMomentPassGateTests(AlarmLeakGuard):
+    """R-0070 busy proof and the last-moment pass gate.
+
+    A foreground subagent is still writing only while its main-transcript
+    tool call has no result: that open call blocks arming and the pass (also
+    when several parallel calls share a message and one remains open).  A
+    background agent's recent sidechain write blocks neither.  A prompt or a
+    tool call beginning at the last moment before the armed pass fires still
+    makes the pass give way through the existing gates.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "claude_warm_subagent_busy")
+        cls.module = cls.warm._offline_compact_module()
+        assert cls.module is not None and cls.module.__file__ == str(MODULE)
+
+    def setUp(self):
+        super().setUp()
+        self.directory = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.directory.name)
+        self.harnesses = []
+
+    def tearDown(self):
+        for harness in self.harnesses:
+            harness.close()
+        self.directory.cleanup()
+
+    def seat(self, name):
+        harness = Harness(self.warm, self.tmp / name, mode="deterministic", tokens=820_000)
+        self.harnesses.append(harness)
+        obj = harness.obj
+        obj.current_context_window_tokens = 1_000_000
+        obj.current_tokens = 820_000
+        obj.completed_turn_epoch = 3
+        obj.last_normal_stop = time.time() - 10.0
+        obj.last_local_input = None
+        obj.last_lifecycle_activity = None
+        obj.transcript_activity_at = None
+        obj.status = "idle"
+        obj.turn_open = False
+        obj.activity_only_active = False
+        obj.dirty = True
+        obj.cache_idle_seconds = 3300
+        obj.cache_ttl_seconds = 3600
+        obj.cache_policy = {"mode": "test"}
+        obj.current_model = "claude-test"
+        obj.timer_deadline = None
+        obj.timer_kind = None
+        obj.hold_timer = None
+        obj.dialog_timer = None
+        obj.offline_size_attempt_epoch = None
+        obj.offline_compact_stage = None
+        obj.status_snapshot_epoch = None
+        obj.status_snapshot_error_epoch = None
+        obj.transcript_inode = harness.transcript.stat().st_ino
+        obj.transcript_offset = harness.transcript.stat().st_size
+        obj.transcript_partial = b""
+        return harness
+
+    def append_main_record(self, harness, record):
+        with harness.transcript.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(record) + "\n")
+        harness.obj.transcript_offset = harness.transcript.stat().st_size
+
+    def append_open_tool(self, harness, *, parallel=False):
+        if parallel:
+            blocks = [
+                {"type": "tool_use", "id": "toolu_closed_%d" % index,
+                 "name": "Task", "input": {"prompt": "parallel work"}}
+                for index in range(2)
+            ] + [{"type": "tool_use", "id": "toolu_open",
+                  "name": "Task", "input": {"prompt": "still running"}}]
+        else:
+            blocks = [{"type": "tool_use", "id": "toolu_open",
+                       "name": "Task", "input": {"prompt": "foreground work"}}]
+        self.append_main_record(harness, {
+            "type": "assistant",
+            "uuid": "assistant-open-%s" % ("parallel" if parallel else "single"),
+            "parentUuid": harness.rows[-1]["uuid"],
+            "sessionId": SESSION,
+            "message": {"role": "assistant", "id": "msg-open", "content": blocks},
+        })
+        if parallel:
+            self.append_main_record(harness, {
+                "type": "user",
+                "uuid": "user-results-two",
+                "parentUuid": "assistant-open-parallel",
+                "sessionId": SESSION,
+                "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_closed_%d" % index,
+                     "content": "done"}
+                    for index in range(2)
+                ]},
+            })
+
+    def append_background_agent(self, harness):
+        self.append_main_record(harness, {
+            "type": "assistant",
+            "uuid": "assistant-background",
+            "parentUuid": harness.rows[-1]["uuid"],
+            "sessionId": SESSION,
+            "message": {"role": "assistant", "id": "msg-background", "content": [
+                {"type": "tool_use", "id": "toolu_background", "name": "Task",
+                 "input": {"prompt": "background work", "run_in_background": True}},
+            ]},
+        })
+        self.append_main_record(harness, {
+            "type": "user",
+            "uuid": "user-background-result",
+            "parentUuid": "assistant-background",
+            "sessionId": SESSION,
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_background",
+                 "content": "started in background"},
+            ]},
+        })
+
+    def write_sidechain(self, harness):
+        folder = harness.transcript.with_suffix("") / "subagents"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / "agent-writing.jsonl"
+        path.write_text(json.dumps({
+            "type": "assistant", "isSidechain": True,
+            "message": {"content": [{"type": "text", "text": "still writing"}]},
+        }) + "\n", encoding="utf-8")
+        stamp = time.time()
+        os.utime(path, (stamp, stamp))
+
+    def test_foreground_writing_subagent_blocks_arming_and_pass(self):
+        settings = self.warm._compaction_settings_module()
+        for parallel in (False, True):
+            with self.subTest(parallel=parallel):
+                arm = self.seat("foreground-arm-%s" % parallel)
+                self.append_open_tool(arm, parallel=parallel)
+                self.write_sidechain(arm)
+                self.assertFalse(settings.schedule_size_compaction(arm.obj))
+                self.assertIsNone(arm.obj.timer_deadline)
+                self.assertEqual(
+                    self.warm.compaction_busy(arm.obj, time.time()), "tool-use-open")
+
+                pas = self.seat("foreground-pass-%s" % parallel)
+                self.append_open_tool(pas, parallel=parallel)
+                self.write_sidechain(pas)
+                self.assertEqual(
+                    self.warm.Supervisor._offline_compact_pass(pas.obj),
+                    ("refused", "tool-use-open"))
+                self.assertEqual(pas.stops, 0)
+                self.assertEqual(pas.installed_sessions(), [])
+
+    def test_background_writing_agent_blocks_neither_arming_nor_pass(self):
+        settings = self.warm._compaction_settings_module()
+        arm = self.seat("background-arm")
+        self.append_background_agent(arm)
+        self.write_sidechain(arm)
+        self.assertIsNone(self.warm.compaction_busy(arm.obj, time.time()))
+        self.assertTrue(settings.schedule_size_compaction(arm.obj))
+        self.assertIsNotNone(arm.obj.timer_deadline)
+
+        pas = self.seat("background-pass")
+        self.append_background_agent(pas)
+        self.write_sidechain(pas)
+        self.assertIsNone(self.warm.compaction_busy(pas.obj, time.time()))
+        outcome, reason = self.warm.Supervisor._offline_compact_pass(pas.obj)
+        self.assertEqual(outcome, "landed", reason)
+        self.assertEqual(pas.stops, 1)
+        self.assertEqual(len(pas.installed_sessions()), 1)
+
+    def test_prompt_just_before_the_armed_pass_fires_refuses_it(self):
+        harness = self.seat("last-moment-prompt")
+        obj = harness.obj
+        self.assertTrue(
+            self.warm._compaction_settings_module().schedule_size_compaction(obj))
+        generation = obj.timer_generation
+        reply = obj._handle_event({
+            "kind": "event", "channel": obj.channel,
+            "event": "user-prompt-submit", "session_id": SESSION,
+        })
+        self.assertTrue(reply.get("ok"), reply)
+        self.assertTrue(obj.turn_open)
+        self.assertEqual(obj.status, "active")
+        self.assertEqual(obj.timer_generation, generation + 1)
+        self.assertEqual(self.warm.compaction_busy(obj), "turn-open")
+        self.assertFalse(obj.attempt(generation, command="/compact", purpose="compact"))
+        self.assertEqual(obj.last_gate_rejection_reason, "stale-timer")
+        self.assertEqual(harness.stops, 0)
+        self.assertEqual(harness.installed_sessions(), [])
+
+    def test_tool_call_just_before_the_armed_pass_fires_refuses_it(self):
+        harness = self.seat("last-moment-tool")
+        obj = harness.obj
+        self.assertTrue(
+            self.warm._compaction_settings_module().schedule_size_compaction(obj))
+        generation = obj.timer_generation
+        self.append_open_tool(harness)
+        self.write_sidechain(harness)
+        self.assertEqual(self.warm.compaction_busy(obj), "tool-use-open")
+        self.assertFalse(obj.attempt(generation, command="/compact", purpose="compact"))
+        self.assertEqual(obj.last_gate_rejection_reason, "tool-use-open")
+        self.assertEqual(harness.stops, 0)
+        self.assertEqual(harness.installed_sessions(), [])
+
+    def test_prompt_submit_after_install_still_aborts_before_child_stop(self):
+        harness = self.seat("last-moment-post-install")
+        obj = harness.obj
+        original_install = self.module.install_as_session
+
+        def install_while_prompt_arrives(*args, **kwargs):
+            installed = original_install(*args, **kwargs)
+            obj._handle_event({
+                "kind": "event", "channel": obj.channel,
+                "event": "user-prompt-submit", "session_id": SESSION,
+            })
+            return installed
+
+        with mock.patch.object(self.module, "install_as_session",
+                               install_while_prompt_arrives):
+            outcome, reason = self.warm.Supervisor._offline_compact_pass(obj)
+        self.assertEqual(
+            (outcome, reason), ("failed", "source-or-input-changed-before-stop"))
+        self.assertEqual(harness.stops, 0)
+        self.assertEqual(harness.installed_sessions(), [])
+
+
 class NoCountdownTests(AlarmLeakGuard):
     """R-0093: compaction follows real idle; nothing counts down while in use."""
 
@@ -4762,6 +5721,210 @@ class NoCountdownTests(AlarmLeakGuard):
                 usage_limited=False),
             (False, "cache-warm"),
         )
+
+
+class _ReplayStop(Exception):
+    pass
+
+
+class _ReplaySelector:
+    def __init__(self, advance):
+        self.advance = advance
+
+    def register(self, fileobj, events, data=None):
+        return types.SimpleNamespace(data=data)
+
+    def unregister(self, fileobj):
+        return None
+
+    def close(self):
+        return None
+
+    def select(self, timeout=None):
+        self.advance(timeout)
+        return []
+
+
+class SizeRuleReplayTests(AlarmLeakGuard):
+    """The 26 December night: 82% seat, failed unsubmitted wake, turns ending
+    with pauses of 120, 180, 360 and 570 seconds -- never 55 quiet minutes."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.warm = load_module(WARM, "claude_warm_size_replay")
+
+    def setUp(self):
+        super().setUp()
+        self.directory = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.directory.name)
+        self.harnesses = []
+
+    def tearDown(self):
+        for harness in self.harnesses:
+            harness.close()
+        self.directory.cleanup()
+
+    def test_a_seat_at_82_percent_compacts_in_the_first_pause_after_a_failed_wake(self):
+        warm = self.warm
+        clock = [1_700_000_000.0]
+
+        def now():
+            return clock[0]
+
+        harness = Harness(warm, self.tmp, mode="deterministic", tokens=820_000)
+        self.harnesses.append(harness)
+        obj = harness.obj
+        obj.snapshot_path = self.tmp / "status.json"
+        obj.snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+        obj.status = "idle"
+        obj.turn_open = False
+        obj.activity_only_active = False
+        obj.dirty = True
+        obj.completed_turn_epoch = 0
+        obj.last_normal_stop = None
+        obj.last_local_input = None
+        obj.last_lifecycle_activity = None
+        obj.transcript_quiescence_deadline = None
+        obj.timer_deadline = None
+        obj.timer_kind = None
+        obj.timer_generation = 0
+        obj.offline_compact_stage = None
+        obj.offline_refusal_recheck_count = 0
+        obj.offline_refusal_reasons = []
+        obj.offline_stall_due_at = None
+        obj.offline_retry_timer = False
+        obj.offline_retry_armed_at = None
+        obj.offline_retry_armed_epoch = None
+        obj.offline_compact_retry_count = 0
+        obj.lifecycle_health = "wired"
+        obj.lifecycle_deadline = 0.0
+        obj.pid = os.getpid()
+        obj.hold_timer = None
+        obj.dialog_timer = None
+        obj.status_snapshot_epoch = None
+        obj.status_snapshot_error_epoch = None
+        obj.cache_profile = "long"
+        obj.cache_profile_requested = "long"
+        obj.cache_idle_seconds = 3300
+        obj.cache_ttl_seconds = 3600
+        obj.cache_policy = {"mode": "test"}
+        obj.current_model = "claude-test"
+        obj.current_context_window_tokens = None
+        obj.screen_state = "idle"
+        obj.watched_servers = ()
+        obj.channel_specs = ()
+        obj.recovery_pending = False
+        obj.recovery_awaiting = False
+        obj.recovery_command_inflight = False
+        obj.recovery_expected_stop = False
+        obj.recovery_ignore_next_stop = False
+        obj.development_channel_accept_deadline = None
+        obj.shutdown_requested = False
+        obj.preservation_state = None
+        obj.main_idle_checkpoint = None
+        obj.decider_compact_hold_until = None
+        # a wake that failed before anything was sent, before the first pause
+        obj.mailcortex_input_dirty = True
+        obj.mailcortex_delivery = {
+            "request_id": "req-failed", "status": "unknown", "epoch": 0,
+            "stage": "render", "reason": "draft-not-observed",
+            "submit_attempted": False, "text": "mail wake that never submitted",
+        }
+        obj._read_snapshot = warm.Supervisor._read_snapshot.__get__(obj)
+        obj._refresh_cache_policy_for_action = (
+            warm.Supervisor._refresh_cache_policy_for_action.__get__(obj))
+        obj._idle_window_open = warm.Supervisor._idle_window_open.__get__(obj)
+        attempts = []
+
+        def offline_attempt(manual=False):
+            attempts.append(clock[0])
+            return ("landed", None)
+
+        obj._offline_compact_attempt = offline_attempt
+        obj._check_channel_attach = lambda: None
+        obj._expire_development_channel_acceptance = lambda: None
+        obj._check_lifecycle_hooks = lambda: None
+        obj._check_starting_stall = lambda: None
+        obj._flush_input_classifier = lambda: None
+        obj._record_transcript_activity = lambda: None
+        obj._ensure_control_socket = lambda: None
+        obj._cleanup_terminal_modes = lambda: None
+        obj._restore_terminal = lambda: None
+        obj.cleanup = lambda: None
+        obj.launch = lambda: None
+        obj._child_has_exited = lambda: False
+        obj.herdr = types.SimpleNamespace(
+            heartbeat=lambda *a, **k: None, release=lambda *a, **k: None)
+        obj.preservation_federation = types.SimpleNamespace(
+            poll=lambda: None, next_poll=None, bridge_thread=None)
+        obj.next_hold_gate_poll = float("inf")
+        obj.next_busy_backstop_check = float("inf")
+        obj.next_debug_bound = float("inf")
+        obj.next_transcript_poll = float("inf")
+
+        def write_status():
+            path = obj.snapshot_path
+            temporary = path.with_name(".status-replay.tmp")
+            temporary.write_text(json.dumps({
+                "channel": obj.channel, "session_id": obj.session_id,
+                "model": "claude-test",
+                "current_input_context_tokens": 820_000,
+                "context_window_tokens": 1_000_000,
+                "update_timestamp": clock[0],
+            }), encoding="utf-8")
+            temporary.replace(path)
+
+        events = []
+        starts = [clock[0]]
+        for duration in (120, 180, 360, 570):
+            starts.append(starts[-1] + duration)
+        for when in starts:
+            def stop_at(_when=when):
+                obj.status = "active"
+                obj.turn_open = True
+                obj.activity_only_active = False
+                write_status()
+                reply = obj._handle_event({
+                    "kind": "event", "channel": obj.channel, "event": "stop",
+                    "session_id": SESSION, "stop_hook_active": False,
+                })
+                obj.turn_open = False
+            events.append((when, stop_at))
+        events.sort(key=lambda item: item[0])
+        end = starts[-1] + 60.0
+
+        def advance(timeout):
+            if clock[0] >= end:
+                raise _ReplayStop()
+            step = 0.05
+            if timeout is not None and timeout > 0:
+                step = min(1.0, max(0.05, timeout))
+            target = clock[0] + step
+            if events:
+                target = min(target, events[0][0])
+            clock[0] = max(clock[0] + 0.0001, target)
+            while events and events[0][0] <= clock[0]:
+                _when, fire = events.pop(0)
+                fire()
+
+        obj.selector = _ReplaySelector(advance)
+        with mock.patch.object(warm, "now", now), \
+                mock.patch.object(warm, "monotonic", now), \
+                mock.patch.object(time, "time", now), \
+                mock.patch.object(warm, "CACHE_WINDOW_COMPACT_SECONDS", 3300), \
+                mock.patch.object(warm, "measured_cache_window",
+                                  return_value=(3300, 3600, {"mode": "test"})), \
+                mock.patch.object(warm, "TRANSCRIPT_QUIESCENCE_SECONDS", 0.1), \
+                mock.patch.object(warm, "NATIVE_COMPACTION_FALLBACK", True):
+            try:
+                obj.run()
+            except _ReplayStop:
+                pass
+        self.assertTrue(
+            attempts,
+            "no offline pass started during the four pauses: %r" % (obj.guard.events,))
+        self.assertGreaterEqual(attempts[0], starts[0])
+        self.assertLess(attempts[0], starts[1])
 
 
 if __name__ == "__main__":

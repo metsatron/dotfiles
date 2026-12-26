@@ -96,15 +96,15 @@ class OfflinePassHold(unittest.TestCase):
         due, reason = Seat().trigger()
         self.assertTrue(due, reason)
 
-    def test_a_live_turn_limit_holds_only_while_the_main_cache_is_warm(self):
+    def test_a_live_turn_limit_never_holds_the_offline_pass(self):
         seat = Seat()
         seat.idle_anchor = warm.now() - 50
         seat.hold(LIMIT_RECORD["message"]["content"][0]["text"], turn=True)
         self.assertTrue(seat.usage_limit_turn_pending)
-        self.assertEqual(seat.logged[-1][1]["source"], "turn")
         due, reason = seat.trigger()
+        # R-0419: warm cache wait is cache-warm, never usage-limit-turn-wait.
         self.assertFalse(due)
-        self.assertEqual(reason, "usage-limit-turn-wait")
+        self.assertEqual(reason, "cache-warm")
 
     def test_after_the_reset_the_pass_is_due_again_and_the_mark_clears(self):
         seat = Seat()
@@ -155,12 +155,17 @@ class OfflinePassHold(unittest.TestCase):
         self.assertTrue(seat.trigger()[0])
 
     def test_capacity_and_quota_never_shortcut_a_warm_main_session(self):
+        # R-0299 and R-0419: 82% of the reported window starts the pass at the
+        # safe end of the turn, not after 55 quiet minutes, and a usage limit
+        # never holds it back. The old expectation here demanded the full
+        # cache window for the size rule; that is the bug being repaired.
         seat = Seat()
         seat.idle_anchor = warm.now() - 10
         seat.current_tokens = 900000
         seat.current_context_window_tokens = 1000000
         seat.usage_limit_until = warm.now() + 3600
-        self.assertEqual(seat.trigger(), (False, "cache-warm"))
+        seat.usage_limit_turn_pending = True
+        self.assertEqual(seat.trigger(), (True, "size-trigger"))
 
     def test_a_compact_limit_keeps_its_old_meaning(self):
         seat = Seat()
@@ -200,26 +205,21 @@ class QuotaResetIntegration(unittest.TestCase):
         seat.offline_retry_timer = False
         seat.offline_stall_due_at = 999.0
         seat.session_id = "synthetic-quota-reset"
+        # R-0419: the usage hold no longer re-times the offline trigger; the
+        # ordinary main-idle deadline (950 + 3300) is retained.
         with patch.object(warm, "now", return_value=1000.0), \
                 patch.object(warm, "_compaction_settings_module", return_value=None):
             self.assertFalse(seat.attempt(7))
         self.assertEqual((seat.timer_deadline, seat.timer_kind, seat.timer_generation),
-                         (2001.0, "compact", 8))
+                         (4250.0, "compact", 8))
         self.assertTrue(seat.usage_limit_turn_pending)
         generation = seat.timer_generation
         seat.timer_deadline = None
         seat.timer_kind = None
-        with patch.object(warm, "now", return_value=2001.0), \
-                patch.object(warm, "_compaction_settings_module", return_value=None):
-            self.assertFalse(seat.attempt(generation))
-        self.assertFalse(seat.usage_limit_turn_pending)
-        self.assertEqual(seat.last_state_transition, "offline-compact:not-due:cache-warm")
-        self.assertEqual(seat.timer_deadline, 4250.0)
-        generation = seat.timer_generation
-        seat.timer_deadline = seat.timer_kind = None
         with patch.object(warm, "now", return_value=4250.0), \
                 patch.object(warm, "_compaction_settings_module", return_value=None):
             self.assertFalse(seat.attempt(generation))
+        self.assertFalse(seat.usage_limit_turn_pending)
         self.assertEqual(seat.last_state_transition, "offline-compact:not-needed")
 
 
