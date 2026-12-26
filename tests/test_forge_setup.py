@@ -50,6 +50,15 @@ def script(name: str) -> Path:
     return path
 
 
+def write_service_identity(pid_file: Path, pid: int, role: str, kind: str = "service") -> None:
+    bin_dir = str(ROOT / "all/.local/bin")
+    if bin_dir not in sys.path:
+        sys.path.insert(0, bin_dir)
+    import forge_common
+    if not forge_common.write_process_record(pid_file, pid, role, kind, expected_uid=os.geteuid()):
+        raise AssertionError(f"could not write process identity for {pid_file}")
+
+
 def tree_snapshot(root: Path) -> dict:
     out = {}
     for dirpath, dirnames, filenames in os.walk(root):
@@ -827,8 +836,8 @@ class RootSetupTests(unittest.TestCase):
                 conn.commit()
                 conn.close()
             state_dir = root / "run/forge"
-            (state_dir / "forgejo.pid").write_text(str(os.getpid()) + "\n", encoding="utf-8")
-            (state_dir / "woodpecker.pid").write_text(str(os.getpid()) + "\n", encoding="utf-8")
+            write_service_identity(state_dir / "forgejo.pid", os.getpid(), "forgejo")
+            write_service_identity(state_dir / "woodpecker.pid", os.getpid(), "woodpecker")
             env_text = (root / "etc/forge/forge.env").read_text(encoding="utf-8")
             volume_id = next(line.split("=", 1)[1] for line in env_text.splitlines() if line.startswith("FORGE_VOLUME_ID="))
             receipt = root / "var/lib/forge-setup/backup-last.json"
@@ -1291,6 +1300,75 @@ class RootSetupTests(unittest.TestCase):
             self.assertEqual(tree_snapshot(root), before)
 
 
+class ProcessIdentityTests(unittest.TestCase):
+    def test_pid_file_naming_an_unrelated_live_process_is_never_believed_or_signalled(self):
+        with tmpdir() as td:
+            base = Path(td)
+            root, home = RootSetupTests.make_root(RootSetupTests(), base / "root")
+            args = RootSetupTests.base_args(RootSetupTests(), root, home, "kikin-kushi")
+            applied = run(args + ["--apply"])
+            self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
+            fake_sup = make_fake_supervisor(base / "root")
+            ctl_env = fixture_ctl_env(root, fake_sup)
+            ctl = str(script("forge-ctl"))
+            state_dir = root / "run/forge"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            victim = subprocess.Popen(["sleep", "120"])
+            try:
+                for name in ("forgejo.pid", "forgejo.supervisor.pid"):
+                    (state_dir / name).write_text(f"{victim.pid}\n", encoding="utf-8")
+                    (state_dir / f"{name}.identity.json").unlink(missing_ok=True)
+                # A forged identity record with the wrong start time is not believed either.
+                forged = {
+                    "schema": "forge.process.v1",
+                    "role": "forgejo",
+                    "kind": "service",
+                    "pid": victim.pid,
+                    "start_time": "0",
+                    "uid": os.geteuid(),
+                    "cmdline": ["sleep", "120"],
+                }
+                (state_dir / "forgejo.pid.identity.json").write_text(json.dumps(forged) + "\n", encoding="utf-8")
+                (state_dir / "forgejo.supervisor.pid.identity.json").write_text(json.dumps({**forged, "kind": "supervisor"}) + "\n", encoding="utf-8")
+                # Point 1 question: setup does not believe the unrelated process is the running service.
+                SettingsTests.replace_env_values(SettingsTests(), root / "etc/forge/forge.env", {"FORGE_MEMORY_FORGEJO_BYTES": "444444444"})
+                dry = run(args + ["--dry-run"], env=ctl_env)
+                self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+                self.assertIn("PLAN: leave service forgejo stopped", dry.stdout)
+                self.assertNotIn("refuse: running service", dry.stdout)
+                # Status does not report the unrelated process as the service.
+                status_env = {
+                    "FORGE_ENV_FILE": str(root / "etc/forge/forge.env"),
+                    "FORGE_STATE_DIR": str(state_dir),
+                    "FORGE_BACKUP_RECEIPT": str(root / "var/lib/forge-setup/backup-last.json"),
+                    "FORGE_MOUNTINFO_FILE": str(root / "proc/self/mountinfo"),
+                    "FORGE_SCRATCH_MOUNT": str(root / "srv/scratch"),
+                    "FORGE_SCRATCH_MARKER": str(root / "srv/scratch/.forge-volume"),
+                }
+                status = run([str(script("forge-status"))], env=status_env)
+                self.assertIn("forgejo: RED (stale or unverified pid file", status.stdout)
+                # forge-ctl stop never signals the unrelated process.
+                stopped = run([ctl, "stop", "--role", "forgejo"], env=ctl_env)
+                self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+                self.assertIn("does not match a running forgejo process", stopped.stderr)
+                time.sleep(0.2)
+                self.assertIsNone(victim.poll(), "forge-ctl sent a signal to an unrelated process")
+                self.assertFalse((state_dir / "forgejo.pid").exists())
+                self.assertFalse((state_dir / "forgejo.supervisor.pid").exists())
+                # A real supervisor identity written for this process is believed and can be stopped.
+                started = run([ctl, "start", "--role", "forgejo"], env=ctl_env)
+                self.assertEqual(started.returncode, 0, started.stdout + started.stderr)
+                pid_file = state_dir / "forgejo.pid"
+                self.assertTrue(pid_file.is_file())
+                stopped_real = run([ctl, "stop", "--role", "forgejo"], env=ctl_env)
+                self.assertEqual(stopped_real.returncode, 0, stopped_real.stdout + stopped_real.stderr)
+                self.assertIsNone(victim.poll())
+            finally:
+                if victim.poll() is None:
+                    victim.kill()
+                    victim.wait()
+
+
 class VolumeAndStorageTests(unittest.TestCase):
     def test_volume_check_refuses_unmounted_or_wrong_marker(self):
         with tmpdir() as td:
@@ -1605,8 +1683,8 @@ class StatusTests(unittest.TestCase):
         mountinfo.write_text(f"1 0 8:1 / {scratch} rw - ext4 /dev/loop0 rw\n", encoding="utf-8")
         state = base / "run"
         state.mkdir(exist_ok=True)
-        (state / "forgejo.pid").write_text(str(os.getpid()), encoding="utf-8")
-        (state / "woodpecker.pid").write_text(str(os.getpid()), encoding="utf-8")
+        write_service_identity(state / "forgejo.pid", os.getpid(), "forgejo")
+        write_service_identity(state / "woodpecker.pid", os.getpid(), "woodpecker")
         db_dir = base / "data"
         db_dir.mkdir(exist_ok=True)
         for name in ("forgejo.db", "woodpecker.db"):
@@ -1670,7 +1748,7 @@ class StatusTests(unittest.TestCase):
             base = Path(td)
             state = base / "run"
             state.mkdir()
-            (state / "agent.pid").write_text(str(os.getpid()), encoding="utf-8")
+            write_service_identity(state / "agent.pid", os.getpid(), "agent")
             env_file = base / "forge.env"
             env_file.write_text("FORGE_ROLE=agent\nFORGE_HOST=t480s\n", encoding="utf-8")
             env = {"FORGE_ENV_FILE": str(env_file), "FORGE_STATE_DIR": str(state), "FORGE_BACKUP_RECEIPT": str(base / "none.json")}
@@ -1680,20 +1758,34 @@ class StatusTests(unittest.TestCase):
             self.assertNotIn("backup: RED", result.stdout)
             self.assertIn("overall=GREEN", result.stdout)
 
-    def test_status_without_root_handles_root_owned_pid_and_unreadable_databases(self):
+    def test_status_unverified_pid_is_not_believed_and_handles_permissions(self):
         with tmpdir() as td:
             base = Path(td)
             env = self.fixture(base, {"status": "ok", "finished_at": "2026-12-25T12:00:00Z"})
             state = Path(env["FORGE_STATE_DIR"])
+            # A pid file naming a live process that is not the recorded service is not believed.
             (state / "forgejo.pid").write_text("1\n", encoding="utf-8")
-            (state / "woodpecker.pid").write_text("1\n", encoding="utf-8")
+            (state / "forgejo.pid.identity.json").unlink(missing_ok=True)
             result = run([str(script("forge-status"))], env=env)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertNotIn("stale pid file", result.stdout)
-            self.assertIn("forgejo: GREEN", result.stdout)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("forgejo: RED (stale or unverified pid file", result.stdout)
             self.assertIn("woodpecker: GREEN", result.stdout)
-            self.assertIn("overall=GREEN", result.stdout)
+            self.assertIn("overall=RED", result.stdout)
+            # Restore the valid identity, then make only the pid file unreadable.
+            write_service_identity(state / "forgejo.pid", os.getpid(), "forgejo")
+            ok = run([str(script("forge-status"))], env=env)
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+            self.assertIn("forgejo: GREEN", ok.stdout)
+            self.assertIn("overall=GREEN", ok.stdout)
             if os.geteuid() != 0:
+                os.chmod(state / "forgejo.pid", 0o000)
+                try:
+                    unreadable = run([str(script("forge-status"))], env=env)
+                finally:
+                    os.chmod(state / "forgejo.pid", 0o644)
+                self.assertIn("forgejo: UNCHECKED", unreadable.stdout)
+                self.assertIn("permission denied", unreadable.stdout)
+                self.assertEqual(unreadable.returncode, 0, unreadable.stdout + unreadable.stderr)
                 os.chmod(base / "data/forgejo.db", 0o000)
                 partial = run([str(script("forge-status"))], env=env)
                 self.assertIn("forgejo-db: UNCHECKED", partial.stdout)
@@ -1763,7 +1855,7 @@ class SettingsTests(unittest.TestCase):
             self.replace_env_values(env_file, configured)
             reapplied = run(args + ["--apply"])
             self.assertEqual(reapplied.returncode, 0, reapplied.stdout + reapplied.stderr)
-            self.assertIn("19220->19110, 19221->19111, 19222->19112", reapplied.stdout)
+            self.assertNotIn("publish tailnet", reapplied.stdout)
             app_ini = (root / "etc/forgejo/app.ini").read_text(encoding="utf-8")
             self.assertIn("HTTP_PORT = 19110", app_ini)
             self.assertNotIn("HTTP_PORT = 8010", app_ini)
@@ -2584,6 +2676,8 @@ class SupervisionTests(unittest.TestCase):
                 lost = run([str(script("forge-supervise")), "--role", "forgejo", "--once"], env=env)
                 self.assertEqual(lost.returncode, 3, lost.stderr + lost.stdout)
                 self.assertFalse((run_dir / "forgejo.pid").exists())
+                time.sleep(0.2)
+                self.assertIsNone(sleeper.poll(), "supervisor must not signal a pid it did not record")
                 try:
                     sleeper.wait(timeout=2)
                 except subprocess.TimeoutExpired:
