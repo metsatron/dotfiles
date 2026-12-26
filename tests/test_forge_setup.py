@@ -1175,6 +1175,122 @@ class RootSetupTests(unittest.TestCase):
             self.assertNotIn("woodpecker-agent:", (root / "etc/passwd").read_text(encoding="utf-8"))
 
 
+    def test_killing_apply_after_every_step_then_rerunning_finishes_for_server_and_agent(self):
+        with tmpdir() as td:
+            base = Path(td)
+            child_template = (
+                "import importlib.machinery, importlib.util, os, sys\n"
+                "from pathlib import Path\n"
+                "script, root_s, role, host, target = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])\n"
+                "loader = importlib.machinery.SourceFileLoader('m', script)\n"
+                "spec = importlib.util.spec_from_loader('m', loader)\n"
+                "mod = importlib.util.module_from_spec(spec); loader.exec_module(mod)\n"
+                "names = ['cleanup_stale_temp_files', 'ensure_user', 'ensure_dir', 'ensure_volume_marker', 'ensure_file', 'ensure_backup_key', 'ensure_agent_net', 'ensure_start_gate', 'ensure_cron', 'ensure_cgroup', 'publish_tailnet', 'print_backup_target_line']\n"
+                "originals = {name: getattr(mod.Setup, name) for name in names}\n"
+                "counter = {'n': 0}\n"
+                "def wrap(name, orig):\n"
+                "    def wrapper(self, *args, **kwargs):\n"
+                "        result = orig(self, *args, **kwargs)\n"
+                "        counter['n'] += 1\n"
+                "        if target > 0 and counter['n'] == target:\n"
+                "            os._exit(23)\n"
+                "        return result\n"
+                "    return wrapper\n"
+                "for name in names:\n"
+                "    setattr(mod.Setup, name, wrap(name, originals[name]))\n"
+                "s = mod.Setup(Path(root_s), role, host, True, 'operator', True, 'https://forge.test', 'https://ci.test', 'forge.test', None, 'admin-test', '203.0.113.5')\n"
+                "s.apply_all()\n"
+                "counter['n'] += 1\n"
+                "if target > 0 and counter['n'] == target:\n"
+                "    os._exit(23)\n"
+                "print('STEPS=' + str(counter['n']))\n"
+            )
+            for role, host in (("server", "kikin-kushi"), ("agent", "t480s")):
+                seed, _home = self.make_root(base / f"seed-{role}")
+                template = base / f"template-{role}"
+                shutil.copytree(seed, template)
+                probe_root = base / f"probe-{role}"
+                shutil.copytree(template, probe_root)
+                probe = subprocess.run(
+                    [sys.executable, "-c", child_template, str(script("forge-root-setup")), str(probe_root), role, host, "0"],
+                    capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
+                steps = int(probe.stdout.strip().split("STEPS=")[1])
+                self.assertGreater(steps, 10)
+                args = self.base_args(probe_root, [], host)
+                for target in range(1, steps + 1):
+                    iter_root = base / f"kill-{role}-{target}"
+                    shutil.copytree(template, iter_root)
+                    child = subprocess.run(
+                        [sys.executable, "-c", child_template, str(script("forge-root-setup")), str(iter_root), role, host, str(target)],
+                        capture_output=True, text=True, timeout=60,
+                    )
+                    self.assertEqual(child.returncode, 23, f"{role} step {target} was not killed: {child.stdout}{child.stderr}")
+                    iter_args = self.base_args(iter_root, [], host)
+                    resumed = run(iter_args + ["--apply"])
+                    self.assertEqual(resumed.returncode, 0, f"{role} step {target} resume failed: {resumed.stdout}{resumed.stderr}")
+                    settled = run(iter_args + ["--dry-run"])
+                    self.assertEqual(settled.returncode, 0, f"{role} step {target} dry failed: {settled.stdout}{settled.stderr}")
+                    self.assertIn("PLAN: no changes; wanted state matches the recorded last run", settled.stdout, f"{role} step {target}")
+                    leftovers = [p for p in iter_root.rglob("*") if p.name.startswith((".forge-", ".forge-mark-")) and p.name != ".forge-volume"]
+                    self.assertEqual(leftovers, [], f"{role} step {target} left temp files: {leftovers}")
+                    self.assertEqual(list(iter_root.rglob("*.new")), [], f"{role} step {target} left sidecars")
+                    state = json.loads((iter_root / "var/lib/forge-setup/state.json").read_text(encoding="utf-8"))
+                    self.assertEqual(state["ports"]["forgejo"], 8010)
+                    for abs_path, meta in state["files"].items():
+                        digest = meta.get("installed_sha256")
+                        if digest:
+                            self.assertEqual(hashlib.sha256((iter_root / abs_path.lstrip("/")).read_bytes()).hexdigest(), digest, f"{role} step {target} {abs_path}")
+                    if role == "server":
+                        self.assertIn("HTTP_PORT = 8010", (iter_root / "etc/forgejo/app.ini").read_text(encoding="utf-8"))
+                        self.assertTrue((iter_root / "etc/forge/backup/id_ed25519").is_file())
+                    else:
+                        self.assertIn("WOODPECKER_SERVER=forge.test:8222", (iter_root / "etc/woodpecker/agent.env").read_text(encoding="utf-8"))
+                    shutil.rmtree(iter_root)
+
+    def test_sidecar_exact_content_is_adopted_as_own_after_lost_record_or_kill(self):
+        with tmpdir() as td:
+            base = Path(td)
+            root, home = self.make_root(base)
+            args = self.base_args(root, home, "kikin-kushi")
+            applied = run(args + ["--apply"])
+            self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
+            managed = root / "etc/forge/forge.env"
+            edited = managed.read_text(encoding="utf-8") + "OPERATOR_LOCAL_EDIT=keepme\n"
+            managed.write_text(edited, encoding="utf-8")
+            wrote = run(args + ["--apply"])
+            self.assertEqual(wrote.returncode, 0, wrote.stdout + wrote.stderr)
+            sidecar = root / "etc/forge/forge.env.new"
+            self.assertTrue(sidecar.is_file())
+            side_bytes = sidecar.read_bytes()
+            # Simulate a kill after the sidecar file was written but before its record was saved.
+            state_path = root / "var/lib/forge-setup/state.json"
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            state.get("sidecars", {}).pop("/etc/forge/forge.env.new", None)
+            state_path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            dry = run(args + ["--dry-run"])
+            self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+            self.assertIn("PLAN: record own side-by-side file /etc/forge/forge.env.new", dry.stdout)
+            adopted = run(args + ["--apply"])
+            self.assertEqual(adopted.returncode, 0, adopted.stdout + adopted.stderr)
+            self.assertEqual(sidecar.read_bytes(), side_bytes)
+            state2 = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertIn("/etc/forge/forge.env.new", state2["sidecars"])
+            settled = run(args + ["--dry-run"])
+            self.assertEqual(settled.returncode, 0, settled.stdout + settled.stderr)
+            self.assertIn("PLAN: no changes; wanted state matches the recorded last run", settled.stdout)
+            # A foreign sidecar with different content is still refused before any change.
+            state2["sidecars"].pop("/etc/forge/forge.env.new", None)
+            state_path.write_text(json.dumps(state2, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            sidecar.write_text("not the wanted content\n", encoding="utf-8")
+            before = tree_snapshot(root)
+            refused = run(args + ["--apply"])
+            self.assertEqual(refused.returncode, 3, refused.stdout + refused.stderr)
+            self.assertIn("side-by-side file /etc/forge/forge.env.new already exists and was not created by this setup", refused.stderr)
+            self.assertEqual(tree_snapshot(root), before)
+
+
 class VolumeAndStorageTests(unittest.TestCase):
     def test_volume_check_refuses_unmounted_or_wrong_marker(self):
         with tmpdir() as td:

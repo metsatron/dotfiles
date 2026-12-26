@@ -129,14 +129,22 @@ class Setup:
         return self.root / abs_path.lstrip("/")
 
     def load_state(self) -> dict:
-        if self.state_file.exists():
-            import json
+        import json
+        candidates = [self.state_file]
+        if not self.state_file.exists():
+            candidates.append(self.state_file.with_suffix(".tmp"))
+        for candidate in candidates:
+            if not candidate.exists() and not candidate.is_symlink():
+                continue
+            if candidate.is_symlink() or not candidate.is_file():
+                die(f"REFUSED: setup state record {candidate} is not a regular file", 3)
             try:
-                value = json.loads(self.state_file.read_text(encoding="utf-8"))
-                if isinstance(value, dict):
-                    return value
-            except (OSError, ValueError):
-                pass
+                value = json.loads(candidate.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                die(f"REFUSED: setup state record {candidate} is unreadable ({exc}); keeping it", 3)
+            if not isinstance(value, dict):
+                die(f"REFUSED: setup state record {candidate} is not a JSON object", 3)
+            return value
         return {
             "version": 1,
             "role": self.role,
@@ -513,7 +521,6 @@ class Setup:
                 self.state["files"][abs_path] = {
                     "existed": False,
                     "kept_file": True,
-                    "installed_sha256": digest,
                     "mode": mode,
                 }
                 if self.apply:
@@ -525,42 +532,64 @@ class Setup:
             disk_digest = hashlib.sha256(old).hexdigest()
             installed = meta.get("installed_sha256")
             if meta.get("kept_file") and old == content:
+                if installed != digest or meta.get("mode") != mode:
+                    meta["installed_sha256"] = digest
+                    meta["mode"] = mode
+                    if self.apply:
+                        self.save_state()
                 self.keep(f"file {abs_path} (adopted from kept-path record)")
                 return
-            if installed is None or disk_digest != installed:
+            if old == content:
+                # The wanted content is already on disk (including after an interrupted write).
+                if old_mode == mode:
+                    if installed != digest or meta.get("mode") != mode:
+                        meta["installed_sha256"] = digest
+                        meta["mode"] = mode
+                        if self.apply:
+                            self.save_state()
+                    self.keep(f"file {abs_path}")
+                    return
+                self.log("update file", f"{abs_path} mode {oct(mode)}")
+            elif installed is not None and disk_digest == installed:
+                # Matches the previously installed version: a normal update.
+                self.log("update file", f"{abs_path} mode {oct(mode)}")
+            else:
                 # Somebody changed this file after installation: never overwrite it.
                 sidecar = Path(str(path) + ".new")
                 side_abs = abs_path + ".new"
                 print(f"KEEP-SIDE: {abs_path} was changed after installation; left unchanged; new version at {side_abs}")
-                if sidecar.exists():
-                    if side_abs not in self.state.setdefault("sidecars", {}):
-                        die(f"REFUSED: side-by-side file {side_abs} already exists and was not created by this setup", 3)
-                    side_meta = self.state["sidecars"][side_abs]
+                side_meta = self.state.setdefault("sidecars", {}).get(side_abs)
+                if sidecar.exists() or sidecar.is_symlink():
+                    if sidecar.is_symlink() or not sidecar.is_file():
+                        die(f"REFUSED: side-by-side file {side_abs} is not a regular file", 3)
                     side_disk = sidecar.read_bytes()
-                    side_digest = hashlib.sha256(side_disk).hexdigest()
-                    if side_digest != side_meta.get("installed_sha256") and side_disk != content:
-                        die(f"REFUSED: side-by-side file {side_abs} was changed after installation", 3)
                     if side_disk == content:
+                        # A side-by-side file carrying exactly what setup would write is its own.
+                        if side_meta is None or side_meta.get("installed_sha256") != digest or side_meta.get("target") != abs_path:
+                            self.state["sidecars"][side_abs] = {"installed_sha256": digest, "target": abs_path}
+                            if self.apply:
+                                self.save_state()
+                        if (sidecar.stat().st_mode & 0o7777) != mode and self.apply:
+                            self.write_managed_file(sidecar, content, mode, owner, group)
                         self.keep(f"side-by-side file {side_abs}")
                         return
-                self.state.setdefault("sidecars", {})[side_abs] = {"installed_sha256": digest, "target": abs_path}
+                    if side_meta is None:
+                        die(f"REFUSED: side-by-side file {side_abs} already exists and was not created by this setup", 3)
+                    side_digest = hashlib.sha256(side_disk).hexdigest()
+                    if side_digest != side_meta.get("installed_sha256"):
+                        die(f"REFUSED: side-by-side file {side_abs} was changed after installation", 3)
                 if self.apply:
-                    self.save_state()
                     self.write_managed_file(sidecar, content, mode, owner, group)
+                    self.state["sidecars"][side_abs] = {"installed_sha256": digest, "target": abs_path}
                     self.save_state()
+                else:
+                    self.state["sidecars"][side_abs] = {"installed_sha256": digest, "target": abs_path}
                 self.changed = True
                 return
-            if old == content and old_mode == mode:
-                self.keep(f"file {abs_path}")
-                return
-            self.state["files"][abs_path]["installed_sha256"] = digest
-            self.state["files"][abs_path]["mode"] = mode
-            self.log("update file", f"{abs_path} mode {oct(mode)}")
         else:
             if abs_path not in self.state["files"]:
                 self.state["files"][abs_path] = {"existed": False}
-            self.state["files"][abs_path]["installed_sha256"] = digest
-            self.state["files"][abs_path]["mode"] = mode
+            meta = self.state["files"][abs_path]
             self.log("install file", f"{abs_path} mode {oct(mode)} owner {owner}:{group}")
         if self.apply:
             self.save_state()
@@ -578,6 +607,8 @@ class Setup:
                 self.save_state()
             path.parent.mkdir(parents=True, exist_ok=True)
             self.write_managed_file(path, content, mode, owner, group)
+            self.state["files"][abs_path]["installed_sha256"] = digest
+            self.state["files"][abs_path]["mode"] = mode
             self.save_state()
         self.changed = True
 
@@ -687,10 +718,14 @@ class Setup:
                 "existed": False,
                 "installed_sha256": hashlib.sha256(content).hexdigest(),
             }
-        self.state["volume_marker"] = meta
-        self.state["volume_id"] = self.volume_id
         marker.parent.mkdir(parents=True, exist_ok=True)
         import secrets
+        for stale in marker.parent.glob(".forge-mark-*"):
+            if stale.is_file() and not stale.is_symlink():
+                try:
+                    stale.unlink()
+                except OSError:
+                    pass
         while True:
             tmp = marker.parent / (".forge-mark-" + secrets.token_hex(4))
             if not tmp.exists():
@@ -712,6 +747,8 @@ class Setup:
                 except OSError:
                     pass
         self.state["temp_files"] = [item for item in self.state.get("temp_files", []) if item != tmp_abs]
+        self.state["volume_marker"] = meta
+        self.state["volume_id"] = self.volume_id
         self.save_state()
         self.changed = True
 
@@ -1194,6 +1231,18 @@ class Setup:
         key = self.path(BACKUP_KEY)
         pub = self.path(BACKUP_PUB)
         if key.is_file() and pub.is_file():
+            if self.apply:
+                changed_meta = False
+                for abs_path, path, mode in ((BACKUP_KEY, key, 0o600), (BACKUP_PUB, pub, 0o644)):
+                    meta = self.state["files"].get(abs_path)
+                    if isinstance(meta, dict):
+                        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                        if meta.get("installed_sha256") != digest or meta.get("mode") != mode:
+                            meta["installed_sha256"] = digest
+                            meta["mode"] = mode
+                            changed_meta = True
+                if changed_meta:
+                    self.save_state()
             if self.backup_client_address:
                 self.keep(f"backup key {BACKUP_KEY}")
             return pub.read_text(encoding="utf-8").strip()
@@ -1207,14 +1256,33 @@ class Setup:
                 self.state["files"][abs_path] = {"existed": False}
         self.save_state()
         key.parent.mkdir(parents=True, exist_ok=True)
-        result = subprocess.run(
-            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "kikin-forge-backup", "-f", str(key)],
-            text=True, capture_output=True, check=False,
-        )
-        if result.returncode != 0:
-            die(f"ssh-keygen failed: {result.stderr.strip()}", 1)
-        os.chmod(key, 0o600)
-        os.chmod(pub, 0o644)
+        import secrets
+        for stale in list(key.parent.glob(".forge-backup-key-*")):
+            if stale.is_file() and not stale.is_symlink():
+                try:
+                    stale.unlink()
+                except OSError:
+                    pass
+        tmp_key = key.parent / (".forge-backup-key-" + secrets.token_hex(4))
+        tmp_pub = Path(str(tmp_key) + ".pub")
+        try:
+            result = subprocess.run(
+                ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "kikin-forge-backup", "-f", str(tmp_key)],
+                text=True, capture_output=True, check=False,
+            )
+            if result.returncode != 0:
+                die(f"ssh-keygen failed: {result.stderr.strip()}", 1)
+            os.chmod(tmp_key, 0o600)
+            os.chmod(tmp_pub, 0o644)
+            os.replace(tmp_key, key)
+            os.replace(tmp_pub, pub)
+        finally:
+            for leftover in (tmp_key, tmp_pub):
+                if leftover.exists() or leftover.is_symlink():
+                    try:
+                        leftover.unlink()
+                    except OSError:
+                        pass
         for abs_path, path in ((BACKUP_KEY, key), (BACKUP_PUB, pub)):
             self.state["files"][abs_path]["installed_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
             self.state["files"][abs_path]["mode"] = 0o600 if abs_path == BACKUP_KEY else 0o644
@@ -1304,22 +1372,34 @@ class Setup:
         disk = path.read_bytes()
         disk_digest = hashlib.sha256(disk).hexdigest()
         installed = meta.get("installed_sha256")
-        if installed is None or disk_digest != installed:
-            sidecar = Path(str(path) + ".new")
-            if sidecar.is_file() and not sidecar.is_symlink():
-                side_data = sidecar.read_bytes()
-                side_digest = hashlib.sha256(side_data).hexdigest()
-                side_meta = self.state.get("sidecars", {}).get(abs_path + ".new")
-                if side_meta is None:
-                    return "refuse"
-                if side_digest != side_meta.get("installed_sha256") and side_data != content:
-                    return "refuse"
-                if side_data == content:
+        disk_mode = path.stat().st_mode & 0o7777
+        if disk == content and disk_mode == mode:
+            if meta.get("kept_file"):
+                return None
+            if installed == digest and meta.get("mode") == mode:
+                return None
+            return "update"
+        if installed is not None and disk_digest == installed:
+            return "update"
+        sidecar = Path(str(path) + ".new")
+        if sidecar.is_file() and not sidecar.is_symlink():
+            side_data = sidecar.read_bytes()
+            side_digest = hashlib.sha256(side_data).hexdigest()
+            side_meta = self.state.get("sidecars", {}).get(abs_path + ".new")
+            if side_data == content:
+                if side_meta is None or side_meta.get("installed_sha256") != digest or side_meta.get("target") != abs_path:
+                    return "sidecar-adopt"
+                if (sidecar.stat().st_mode & 0o7777) == mode:
                     return None
+                return "sidecar"
+            if side_meta is None:
+                return "refuse"
+            if side_digest != side_meta.get("installed_sha256"):
+                return "refuse"
             return "sidecar"
-        if disk == content and (path.stat().st_mode & 0o7777) == mode:
-            return None
-        return "update"
+        if sidecar.exists():
+            return "refuse"
+        return "sidecar"
 
     def build_plan(self) -> None:
         lines: list[str] = []
@@ -1382,6 +1462,8 @@ class Setup:
                 lines.append(f"adopt kept file {abs_path}")
             elif label == "sidecar":
                 lines.append(f"keep changed file {abs_path}; write new version at {abs_path}.new")
+            elif label == "sidecar-adopt":
+                lines.append(f"record own side-by-side file {abs_path}.new")
         self._desired_files = desired_files
         self._running_affected = []
         for role in self.affected_services():
@@ -1425,6 +1507,7 @@ class Setup:
                 parent_abs = str(Path(secret).parent)
                 if parent_abs not in self.state["created_dirs"] and not self.kept_path_matches(secret):
                     die(f"REFUSED: secret file {secret} already exists and does not match the kept-path record (path, inode and owner)", 3)
+        desired_files = self.desired_static_files()
         for abs_path in self.managed_file_paths():
             path = self.path(abs_path)
             if path.is_symlink():
@@ -1432,27 +1515,31 @@ class Setup:
             if path.exists():
                 if not path.is_file():
                     die(f"REFUSED: {abs_path} exists and is not a regular file", 3)
-                if abs_path not in self.state["files"]:
-                    if not self.kept_path_matches(abs_path):
-                        die(f"REFUSED: file {abs_path} already exists and was not created by this setup", 3)
-                    sidecar = Path(str(path) + ".new")
-                    side_abs = abs_path + ".new"
-                    if sidecar.exists() and side_abs not in self.state.get("sidecars", {}):
-                        die(f"REFUSED: side-by-side file {side_abs} already exists and was not created by this setup", 3)
-                    continue
-                meta = self.state["files"][abs_path]
-                disk_digest = hashlib.sha256(path.read_bytes()).hexdigest()
-                installed = meta.get("installed_sha256")
-                if installed is None or disk_digest != installed:
-                    sidecar = Path(str(path) + ".new")
-                    side_abs = abs_path + ".new"
-                    if sidecar.exists():
-                        if side_abs not in self.state.get("sidecars", {}):
+                desired_content = desired_files.get(abs_path, (b"", 0))[0]
+                sidecar = Path(str(path) + ".new")
+                side_abs = abs_path + ".new"
+                if sidecar.exists() or sidecar.is_symlink():
+                    if sidecar.is_symlink() or not sidecar.is_file():
+                        die(f"REFUSED: side-by-side file {side_abs} is not a regular file", 3)
+                    if sidecar.read_bytes() != desired_content:
+                        side_meta = self.state.get("sidecars", {}).get(side_abs)
+                        if side_meta is None:
                             die(f"REFUSED: side-by-side file {side_abs} already exists and was not created by this setup", 3)
-                        side_meta = self.state["sidecars"][side_abs]
                         side_digest = hashlib.sha256(sidecar.read_bytes()).hexdigest()
                         if side_digest != side_meta.get("installed_sha256"):
                             die(f"REFUSED: side-by-side file {side_abs} was changed after installation", 3)
+                if abs_path not in self.state["files"]:
+                    if not self.kept_path_matches(abs_path):
+                        die(f"REFUSED: file {abs_path} already exists and was not created by this setup", 3)
+                    continue
+                meta = self.state["files"][abs_path]
+                disk_bytes = path.read_bytes()
+                disk_digest = hashlib.sha256(disk_bytes).hexdigest()
+                installed = meta.get("installed_sha256")
+                if installed is not None and disk_digest == installed:
+                    continue
+                if disk_bytes == desired_content:
+                    continue
         if self.role == "server":
             for abs_path in (BACKUP_KEY, BACKUP_PUB):
                 path = self.path(abs_path)
@@ -1636,6 +1723,23 @@ class Setup:
         self.print_step_commands(roles)
         raise SystemExit(3)
 
+    def cleanup_stale_temp_files(self) -> None:
+        stale = list(self.state.get("temp_files", []))
+        if not stale:
+            return
+        for temp_abs in stale:
+            path = self.path(temp_abs)
+            if (path.is_file() or path.is_symlink()) and not path.is_symlink():
+                self.log("remove leftover temporary file", temp_abs)
+                if self.apply:
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
+        if self.apply:
+            self.state["temp_files"] = []
+            self.save_state()
+
     def apply_all(self) -> int:
         if self.real_root and self.apply and os.geteuid() != 0:
             die("--apply must run as root (or use --root for test staging)", 1)
@@ -1643,6 +1747,7 @@ class Setup:
         self.print_plan()
         if self._running_affected:
             self.refuse_running_services(self._running_affected)
+        self.cleanup_stale_temp_files()
         users = SERVER_USERS if self.role == "server" else AGENT_USERS
         for name in users:
             self.ensure_user(name, SERVICE_USERS[name]["home"])
@@ -1662,17 +1767,26 @@ class Setup:
         self.ensure_cgroup()
         self.publish_tailnet()
         self.print_backup_target_line()
-        self.state["ports"] = {slot: int(self.ports[slot]) for slot in PORT_KEYS}
-        self.state["memory_limits"] = {role: int(self.memory[role]) for role in MEMORY_KEYS}
-        if self.role == "server":
-            mapping = self.desired_tailnet_mapping()
-            self.state["tailnet_mapping"] = mapping
-            self.state["tailnet_ports"] = [public for public, _target in mapping]
-        if self.changed:
-            self.save_state()
-            print(f"{TAG}: applied state for {self.host} role {self.role}")
-        else:
-            print(f"{TAG}: nothing changed for {self.host} role {self.role}")
+        if self.apply:
+            desired_ports = {slot: int(self.ports[slot]) for slot in PORT_KEYS}
+            desired_memory = {role: int(self.memory[role]) for role in MEMORY_KEYS}
+            assignment = {
+                "ports": desired_ports,
+                "memory_limits": desired_memory,
+            }
+            if self.role == "server":
+                mapping = self.desired_tailnet_mapping()
+                assignment["tailnet_mapping"] = mapping
+                assignment["tailnet_ports"] = [public for public, _target in mapping]
+            if self.volume_id and "volume_id" not in self.state:
+                assignment["volume_id"] = self.volume_id
+            record_changed = any(self.state.get(key) != value for key, value in assignment.items())
+            self.state.update(assignment)
+            if self.changed or record_changed:
+                self.save_state()
+                print(f"{TAG}: applied state for {self.host} role {self.role}")
+            else:
+                print(f"{TAG}: nothing changed for {self.host} role {self.role}")
         return 0
 
     def undo(self) -> int:
