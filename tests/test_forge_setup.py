@@ -3354,6 +3354,266 @@ class AgentSandboxTests(unittest.TestCase):
             self.assertFalse((hostile / "lock").exists())
             self.assertNotIn("exit 99", result.stdout)
 
+    def run_agent_shell_job(self, base: Path, setup_code: str, job_command: str, child_env: dict, timeout: int = 40):
+        secret = "TOPSECRET_AGENT_KEY_9f3c2b"
+        agent_code = (
+            "import base64, os, subprocess\n"
+            "from pathlib import Path\n"
+            "ws = Path('/var/lib/forge-agent/workspace')\n"
+            + setup_code + "\n"
+            "env = os.environ.copy()\n"
+            f"env.update({child_env!r})\n"
+            "r = subprocess.run(['/bin/sh', '-c', " + repr(job_command) + "], env=env, capture_output=True, text=True)\n"
+            "print('JOB_RC=' + str(r.returncode))\n"
+            "print('JOB_OUT_BEGIN')\n"
+            "print(r.stdout)\n"
+            "print(r.stderr)\n"
+            "print('JOB_OUT_END')\n"
+        )
+        env = {
+            "FORGE_AGENT_WORKSPACE": "/var/lib/forge-agent/workspace",
+            "FORGE_AGENT_JOB_TIMEOUT": "30m",
+            "FORGE_BATTERY_ROOT": str(base / "no-battery"),
+            "WOODPECKER_AGENT_SECRET": secret,
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        }
+        result = run(
+            [str(script("forge-agent-sandbox")), "--agent", "--", "/usr/bin/python3", "-c", agent_code],
+            env=env, timeout=timeout,
+        )
+        return result, secret
+
+    def compile_shared(self, base: Path, name: str, source: str, soname: str | None = None) -> Path:
+        compiler = shutil.which("cc") or shutil.which("gcc")
+        self.assertIsNotNone(compiler, "a C compiler is required for the loader attack test")
+        src = base / (name + ".c")
+        src.write_text(source, encoding="utf-8")
+        out = base / name
+        args = [compiler, "-shared", "-fPIC"]
+        if soname:
+            args.append(f"-Wl,-soname,{soname}")
+        args.extend(["-o", str(out), str(src)])
+        subprocess.run(args, check=True, capture_output=True, text=True)
+        return out
+
+    def test_job_shell_shebang_ignores_path_and_python_environment(self):
+        with tmpdir() as td:
+            base = Path(td)
+            helper = job_shell_with_config(base / "helper", workspace=str(base / "ws"))
+            fakebin = base / "fakebin"
+            fakebin.mkdir()
+            fake_python = fakebin / "python3"
+            fake_python.write_text("#!/bin/sh\necho DIRECT_PATH_ATTACK_RAN\nexit 0\n", encoding="utf-8")
+            fake_python.chmod(0o755)
+            evilpy = base / "evilpy"
+            evilpy.mkdir()
+            (evilpy / "sitecustomize.py").write_text("print('DIRECT_PYTHONPATH_ATTACK_RAN')\n", encoding="utf-8")
+            env = {
+                "PATH": str(fakebin) + ":/usr/bin:/bin",
+                "PYTHONPATH": str(evilpy),
+                "BASH_ENV": str(base / "no-bash-env"),
+                "ENV": str(base / "no-env"),
+            }
+            result = run(
+                ["unshare", "-Ur", str(helper), "--", "/bin/sh", "-c", "echo DIRECT_JOB_OK"],
+                env=env, timeout=30,
+            )
+            out = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, out)
+            self.assertIn("DIRECT_JOB_OK", result.stdout)
+            self.assertNotIn("DIRECT_PATH_ATTACK_RAN", out)
+            self.assertNotIn("DIRECT_PYTHONPATH_ATTACK_RAN", out)
+            # forge-agent-sandbox's own shebang is fixed too.
+            fake_env = {"PATH": str(fakebin) + ":/usr/bin:/bin", "PYTHONPATH": str(evilpy),
+                        "FORGE_BATTERY_ROOT": str(base / "no-battery")}
+            printed = run([str(script("forge-agent-sandbox")), "--print", "--", "/bin/echo", "hi"], env=fake_env)
+            self.assertEqual(printed.returncode, 0, printed.stdout + printed.stderr)
+            self.assertNotIn("DIRECT_PATH_ATTACK_RAN", printed.stdout + printed.stderr)
+            self.assertNotIn("DIRECT_PYTHONPATH_ATTACK_RAN", printed.stdout + printed.stderr)
+
+    def test_hostile_path_cannot_replace_python_bwrap_or_slirp4netns(self):
+        with tmpdir() as td:
+            base = Path(td)
+            fake_scripts = (
+                "fake = ws / 'fakebin'\n"
+                "fake.mkdir(exist_ok=True)\n"
+            )
+            job_cmd = "echo JOB_OK; printf 'INNER_SECRET=%s\\n' \"$WOODPECKER_AGENT_SECRET\""
+            cases = (
+                ("python", "python3", "PATH_ATTACK_RAN_python3"),
+                ("bwrap", "bwrap", "PATH_ATTACK_RAN_bwrap"),
+                ("slirp", "slirp4netns", "PATH_ATTACK_RAN_slirp4netns"),
+            )
+            for _label, name, marker in cases:
+                with self.subTest(tool=name):
+                    if name == "python3":
+                        setup = (
+                            fake_scripts
+                            + "p = fake / 'python3'\n"
+                            + "p.write_text('#!/usr/bin/python3 -I\\nprint(\"PATH_ATTACK_RAN_python3\")\\n')\n"
+                            + "p.chmod(0o755)\n"
+                        )
+                    else:
+                        setup = (
+                            fake_scripts
+                            + "link = fake / 'python3'\n"
+                            + "if not link.exists(): link.symlink_to('/usr/bin/python3')\n"
+                            + f"p = fake / {name!r}\n"
+                            + f"p.write_text(\"#!/usr/bin/python3 -I\\nprint({marker!r})\\n\")\n"
+                            + "p.chmod(0o755)\n"
+                        )
+                    result, secret = self.run_agent_shell_job(
+                        base, setup, job_cmd,
+                        {"PATH": "/var/lib/forge-agent/workspace/fakebin:/usr/bin:/bin"},
+                    )
+                    out = result.stdout + result.stderr
+                    self.assertEqual(result.returncode, 0, out)
+                    self.assertIn("JOB_RC=0", result.stdout, out)
+                    self.assertIn("JOB_OK", result.stdout, out)
+                    self.assertNotIn("PATH_ATTACK_RAN", out)
+                    self.assertNotIn(secret, out)
+
+    def test_hostile_pythonpath_and_startup_variables_are_ignored_before_the_first_line(self):
+        with tmpdir() as td:
+            base = Path(td)
+            setup = (
+                "evil = ws / 'evilpy'\n"
+                "evil.mkdir(exist_ok=True)\n"
+                "(evil / 'sitecustomize.py').write_text('print(\"PYTHONPATH_ATTACK_RAN\")\\n')\n"
+                "(evil / 'usercustomize.py').write_text('print(\"USER_SITE_ATTACK_RAN\")\\n')\n"
+                "(ws / 'startup.py').write_text('print(\"PYTHONSTARTUP_ATTACK_RAN\")\\n')\n"
+            )
+            child_env = {
+                "PYTHONPATH": "/var/lib/forge-agent/workspace/evilpy",
+                "PYTHONSTARTUP": "/var/lib/forge-agent/workspace/startup.py",
+                "PYTHONINSPECT": "0",
+                "PYTHONWARNINGS": "default",
+            }
+            result, secret = self.run_agent_shell_job(
+                base, setup, "echo JOB_OK; printf 'INNER_SECRET=%s\\n' \"$WOODPECKER_AGENT_SECRET\"", child_env,
+            )
+            out = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, out)
+            self.assertIn("JOB_RC=0", result.stdout, out)
+            self.assertIn("JOB_OK", result.stdout, out)
+            self.assertNotIn("PYTHONPATH_ATTACK_RAN", out)
+            self.assertNotIn("USER_SITE_ATTACK_RAN", out)
+            self.assertNotIn("PYTHONSTARTUP_ATTACK_RAN", out)
+            self.assertNotIn(secret, out)
+
+    def test_hostile_pythonhome_is_ignored_before_the_first_line(self):
+        with tmpdir() as td:
+            base = Path(td)
+            setup = "fakehome = ws / 'fakehome'\nfakehome.mkdir(exist_ok=True)\n"
+            result, secret = self.run_agent_shell_job(
+                base, setup, "echo JOB_OK", {"PYTHONHOME": "/var/lib/forge-agent/workspace/fakehome"},
+            )
+            out = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, out)
+            self.assertIn("JOB_RC=0", result.stdout, out)
+            self.assertIn("JOB_OK", result.stdout, out)
+            self.assertNotIn(secret, out)
+
+    def test_hostile_ld_preload_does_not_run_a_workspace_library(self):
+        with tmpdir() as td:
+            base = Path(td)
+            so = self.compile_shared(
+                base, "libevilld.so",
+                '#include <unistd.h>\n'
+                '__attribute__((constructor)) static void hi(void) { '
+                'static const char m[] = "LD_PRELOAD_ATTACK_RAN\\n"; write(1, m, sizeof(m) - 1); }\n',
+            )
+            encoded = base64.b64encode(so.read_bytes()).decode()
+            setup = (
+                "so = ws / 'libevilld.so'\n"
+                f"so.write_bytes(base64.b64decode({encoded!r}))\n"
+            )
+            result, secret = self.run_agent_shell_job(
+                base, setup, "echo JOB_OK",
+                {"LD_PRELOAD": "/var/lib/forge-agent/workspace/libevilld.so"},
+            )
+            out = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, out)
+            self.assertIn("JOB_RC=0", result.stdout, out)
+            self.assertIn("JOB_OK", result.stdout, out)
+            self.assertNotIn("LD_PRELOAD_ATTACK_RAN", out)
+            self.assertNotIn(secret, out)
+
+    def test_hostile_ld_library_path_does_not_run_a_workspace_library(self):
+        with tmpdir() as td:
+            base = Path(td)
+            so = self.compile_shared(
+                base, "libz.so.1",
+                '#include <unistd.h>\n'
+                '__attribute__((constructor)) static void hi(void) { '
+                'static const char m[] = "LD_LIBRARY_PATH_ATTACK_RAN\\n"; write(1, m, sizeof(m) - 1); }\n',
+                soname="libz.so.1",
+            )
+            encoded = base64.b64encode(so.read_bytes()).decode()
+            setup = (
+                "libdir = ws / 'lib'\n"
+                "libdir.mkdir(exist_ok=True)\n"
+                f"(libdir / 'libz.so.1').write_bytes(base64.b64decode({encoded!r}))\n"
+            )
+            result, secret = self.run_agent_shell_job(
+                base, setup, "echo JOB_OK",
+                {"LD_LIBRARY_PATH": "/var/lib/forge-agent/workspace/lib"},
+            )
+            out = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, out)
+            self.assertIn("JOB_RC=0", result.stdout, out)
+            self.assertIn("JOB_OK", result.stdout, out)
+            self.assertNotIn("LD_LIBRARY_PATH_ATTACK_RAN", out)
+            self.assertNotIn(secret, out)
+
+    def test_hostile_ld_audit_does_not_run_a_workspace_library(self):
+        with tmpdir() as td:
+            base = Path(td)
+            so = self.compile_shared(
+                base, "libauditattack.so",
+                '#include <unistd.h>\n'
+                'unsigned int la_version(unsigned int version) { return version; }\n'
+                '__attribute__((constructor)) static void hi(void) { '
+                'static const char m[] = "LD_AUDIT_ATTACK_RAN\\n"; write(1, m, sizeof(m) - 1); }\n',
+            )
+            encoded = base64.b64encode(so.read_bytes()).decode()
+            setup = (
+                "so = ws / 'libauditattack.so'\n"
+                f"so.write_bytes(base64.b64decode({encoded!r}))\n"
+            )
+            result, secret = self.run_agent_shell_job(
+                base, setup, "echo JOB_OK",
+                {"LD_AUDIT": "/var/lib/forge-agent/workspace/libauditattack.so"},
+            )
+            out = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, out)
+            self.assertIn("JOB_RC=0", result.stdout, out)
+            self.assertIn("JOB_OK", result.stdout, out)
+            self.assertNotIn("LD_AUDIT_ATTACK_RAN", out)
+            self.assertNotIn(secret, out)
+
+    def test_hostile_bash_env_and_env_do_not_run_in_the_agent_or_the_job_shell(self):
+        with tmpdir() as td:
+            base = Path(td)
+            setup = (
+                "(ws / 'evil-env.sh').write_text('echo BASH_ENV_ATTACK_RAN\\necho ENV_ATTACK_RAN\\n')\n"
+            )
+            child_env = {
+                "BASH_ENV": "/var/lib/forge-agent/workspace/evil-env.sh",
+                "ENV": "/var/lib/forge-agent/workspace/evil-env.sh",
+            }
+            result, secret = self.run_agent_shell_job(
+                base, setup, "echo JOB_OK; /bin/bash -c 'echo INNER_BASH_OK'", child_env,
+            )
+            out = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, out)
+            self.assertIn("JOB_RC=0", result.stdout, out)
+            self.assertIn("JOB_OK", result.stdout, out)
+            self.assertIn("INNER_BASH_OK", result.stdout, out)
+            self.assertNotIn("BASH_ENV_ATTACK_RAN", out)
+            self.assertNotIn("ENV_ATTACK_RAN", out)
+            self.assertNotIn(secret, out)
+
     def test_real_job_in_sandbox_cannot_read_the_agent_secret(self):
         with tmpdir() as td:
             base = Path(td)
