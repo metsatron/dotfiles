@@ -1103,6 +1103,11 @@ DORMANT_GATE_REASONS = frozenset(
 SNAPSHOT_STOP_SKEW_SECONDS = env_float(
     "CLAUDE_IDLE_COMPACT_STATUS_STOP_SKEW_SECONDS", 2.0, 0.0
 )
+# A status line written a few seconds before the turn's Stop is still the
+# reading for that turn; 2 s rejected it and poisoned the whole epoch.
+SNAPSHOT_BEFORE_STOP_GRACE_SECONDS = env_float(
+    "CLAUDE_IDLE_COMPACT_STATUS_BEFORE_STOP_GRACE_SECONDS", 30.0, 0.0
+)
 TRANSCRIPT_QUIESCENCE_SECONDS = env_float(
     "CLAUDE_IDLE_COMPACT_TRANSCRIPT_QUIESCENCE_SECONDS", 0.75, 0.05
 )
@@ -5711,7 +5716,7 @@ class Supervisor:
             return None, "status-model-invalid"
         if (
             self.last_normal_stop
-            and float(timestamp) + SNAPSHOT_STOP_SKEW_SECONDS < self.last_normal_stop
+            and float(timestamp) + SNAPSHOT_BEFORE_STOP_GRACE_SECONDS < self.last_normal_stop
         ):
             return None, "status-snapshot-before-stop"
         self.current_tokens = tokens
@@ -19880,6 +19885,26 @@ class FailureRetryIdleGateTests(AlarmLeakGuard):
         self.assertFalse(self.fire(obj, gen))
         self.assertEqual(obj.last_gate_rejection_reason, "retry-idle-window-open")
 
+    def test_size_triggered_retry_does_not_wait_fifty_five_minutes(self):
+        harness = self.failing_harness(tokens=820_000)
+        obj = harness.obj
+        obj.current_context_window_tokens = 1_000_000
+        obj.cache_idle_seconds = 3300
+        obj.last_normal_stop = time.time() - 10
+        self.assertFalse(obj.attempt(command="/compact", purpose="compact"))
+        self.assertEqual(obj.offline_compact_retry_count, 1)
+        self.assertTrue(obj.offline_retry_timer)
+        # Keep the stop anchor inside the 55-minute cache window: the size
+        # trigger is due regardless, and the retry may not refuse it.
+        obj.last_normal_stop = obj.offline_retry_armed_at - 5.0
+        obj.timer_deadline = None
+        obj.timer_kind = None
+        generation = obj.timer_generation
+        self.assertFalse(self.fire(obj, generation))
+        self.assertNotEqual(obj.last_gate_rejection_reason, "retry-idle-window-open")
+        self.assertEqual(obj.offline_compact_retry_count, 2)
+        self.assertTrue(obj.offline_retry_timer)
+
     def test_retry_after_an_uninterrupted_idle_stretch_fires(self):
         harness, obj, gen = self.armed_retry()
         # continuous idle since arming, and the full window elapsed at fire time
@@ -20572,6 +20597,54 @@ class CapacityTriggerTests(AlarmLeakGuard):
         self.assertTrue(self.mod.schedule_size_compaction(owner))
         owner=self.owner();owner.offline_size_attempt_epoch=("other-session",owner.completed_turn_epoch+1)
         self.assertTrue(self.mod.schedule_size_compaction(owner))
+
+    def test_status_written_a_few_seconds_before_stop_still_arms_same_turn(self):
+        warm = self.warm
+        with tempfile.TemporaryDirectory() as tmp:
+            owner = self.owner()
+            owner.channel = "claude-test"
+            owner.session_id = SESSION
+            owner.snapshot_path = Path(tmp) / "status.json"
+            owner.last_normal_stop = 1000.0
+            owner.completed_turn_epoch = 4
+            owner.status_snapshot_epoch = None
+            owner.status_snapshot_error_epoch = None
+            owner.timer_deadline = None
+            owner.timer_kind = None
+            owner._read_snapshot = warm.Supervisor._read_snapshot.__get__(owner)
+
+            def write(timestamp):
+                owner.snapshot_path.write_text(json.dumps({
+                    "channel": owner.channel, "session_id": owner.session_id,
+                    "model": "claude-test",
+                    "current_input_context_tokens": 820_000,
+                    "context_window_tokens": 1_000_000,
+                    "update_timestamp": timestamp,
+                }), encoding="utf-8")
+
+            # The status line was written 5 seconds before the Stop: it still
+            # reads the 82% pressure and arms in the same turn.
+            write(995.0)
+            with mock.patch.object(warm, "now", return_value=1010.0), \
+                    mock.patch.object(time, "time", return_value=1010.0):
+                self.assertTrue(self.mod.schedule_size_compaction(owner))
+                self.assertIsNone(owner.status_snapshot_error_epoch)
+                self.assertEqual(owner.timer_kind, "compact")
+            # A genuinely stale snapshot (120 s before the Stop) is refused,
+            # but the error is not cached for the whole turn: a fresh reading
+            # recovers the same epoch.
+            owner.status_snapshot_epoch = None
+            owner.timer_deadline = None
+            owner.timer_kind = None
+            write(880.0)
+            with mock.patch.object(warm, "now", return_value=4600.0), \
+                    mock.patch.object(time, "time", return_value=4600.0):
+                self.assertFalse(self.mod.schedule_size_compaction(owner))
+                self.assertIsNone(owner.status_snapshot_error_epoch)
+            write(4600.0)
+            with mock.patch.object(warm, "now", return_value=4600.0), \
+                    mock.patch.object(time, "time", return_value=4600.0):
+                self.assertTrue(self.mod.schedule_size_compaction(owner))
 
     def test_pressure_safety_keeps_open_turn_unanswered_tool_and_typing_out(self):
         owner = self.owner()
@@ -23928,7 +24001,8 @@ def schedule_size_compaction(owner):
     if getattr(owner, "status_snapshot_epoch", None) != epoch:
         _, error = owner._read_snapshot()
         if error:
-            owner.status_snapshot_error_epoch = epoch
+            if error != "status-snapshot-before-stop":
+                owner.status_snapshot_error_epoch = epoch
             return False
         owner.status_snapshot_error_epoch = None
     if not size_due(owner):
@@ -24456,6 +24530,10 @@ def offline_retry_continuous_idle(owner) -> tuple[bool, str]:
         return False, "window-unmeasured"
     anchor = _retry_activity_anchor(owner)
     if anchor is None or time.time() - anchor < float(window):
+        # R-0299/R-0419: a size-triggered or full-context retry already waited
+        # its own failure delay; the 55-minute idle window is not its gate.
+        if size_due(owner) or getattr(owner, "context_full_pending", False):
+            return True, "continuous-idle"
         return False, "idle-window-open"
     return True, "continuous-idle"
 

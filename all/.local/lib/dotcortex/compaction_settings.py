@@ -342,7 +342,8 @@ def schedule_size_compaction(owner):
     if getattr(owner, "status_snapshot_epoch", None) != epoch:
         _, error = owner._read_snapshot()
         if error:
-            owner.status_snapshot_error_epoch = epoch
+            if error != "status-snapshot-before-stop":
+                owner.status_snapshot_error_epoch = epoch
             return False
         owner.status_snapshot_error_epoch = None
     if not size_due(owner):
@@ -870,6 +871,10 @@ def offline_retry_continuous_idle(owner) -> tuple[bool, str]:
         return False, "window-unmeasured"
     anchor = _retry_activity_anchor(owner)
     if anchor is None or time.time() - anchor < float(window):
+        # R-0299/R-0419: a size-triggered or full-context retry already waited
+        # its own failure delay; the 55-minute idle window is not its gate.
+        if size_due(owner) or getattr(owner, "context_full_pending", False):
+            return True, "continuous-idle"
         return False, "idle-window-open"
     return True, "continuous-idle"
 
