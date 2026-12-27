@@ -800,6 +800,10 @@ def hold_notice_record(owner, queue_id, warm):
         current = warm.now()
         owner.mailcortex_hold_notice = bool(isinstance(queue_id, str) and HOLD_QUEUE_ID.fullmatch(queue_id))
         owner.mailcortex_hold_late = False
+        # Only a turn that was really cut off is told to go on. An old Desk entry
+        # can run out on a seat that is already idle (four did, ten minutes apart,
+        # on 27 Dec 2026); waking the seat for each would be noise.
+        owner.mailcortex_hold_cut_turn = owner.status != "idle" or bool(getattr(owner, "turn_open", False))
         owner.mailcortex_hold_denied_at = current
         owner.mailcortex_hold_notice_next = current + HOLD_NOTICE_SETTLE_SECONDS
         owner._guard_log("hold-notice-pending", queued=owner.mailcortex_hold_notice)
@@ -860,6 +864,11 @@ def hold_notice_tick(owner, warm):
         if owner.status != "idle" or owner.compacting or owner.recovery_pending or owner.recovery_awaiting:
             return "busy"
         queued = owner.mailcortex_hold_notice
+        if not owner.mailcortex_hold_cut_turn:
+            owner.mailcortex_hold_notice = None
+            owner._guard_log("hold-notice-local", queued=queued)
+            owner._write_state()
+            return "local"
         deliver = getattr(owner, "_hold_resume_deliver", None)
         outcome = deliver(HOLD_RESUME_TEXT) if callable(deliver) else "unavailable"
         if outcome not in {"accepted", "unknown"}:

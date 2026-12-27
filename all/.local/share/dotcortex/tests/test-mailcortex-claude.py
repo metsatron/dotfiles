@@ -542,6 +542,17 @@ class ClaudeWakeTests(unittest.TestCase):
         o._hold_resume_deliver.assert_called_once()
         o._guard_log.assert_any_call("hold-resume-unknown", queued=True)
 
+    def test_old_desk_entry_running_out_on_an_idle_seat_wakes_nobody(self):
+        clock = [100.0]; o, w = self.hold_owner(clock); o.status = "idle"; o.turn_open = False
+        o._hold_resume_deliver = mock.Mock(return_value="accepted")
+        with mock.patch.object(self.c, "pending_terminal", return_value=False):
+            for _ in range(4):
+                self.c.hold_notice_record(o, "8cff4170a00bcf12e8fff170", w)
+                clock[0] += 4
+                self.assertEqual(self.c.hold_notice_tick(o, w), "local")
+                clock[0] += 600
+        o._hold_resume_deliver.assert_not_called()
+
     def test_hold_resume_is_dropped_when_the_seat_already_worked_on(self):
         clock = [100.0]; o, w = self.hold_owner(clock)
         o._hold_resume_deliver = mock.Mock(return_value="accepted")
