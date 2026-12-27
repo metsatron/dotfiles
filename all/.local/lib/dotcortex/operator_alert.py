@@ -71,6 +71,18 @@ MESSAGES = {
         "\u23F3", "started, but not ready for mail",
         "Launched, but no turn since, so it may not take mail. This says nothing about compaction.",
         "Open its terminal: a menu or question may be waiting. If not, send it one message."),
+    "hold-resume-unknown": (
+        "\U0001F7E0", "approval timed out, seat may stand still",
+        "It was told to carry on, but that message was not confirmed.",
+        "Open its terminal and tell it to continue."),
+    "hold-resume-slowed": (
+        "\U0001F7E0", "approvals keep timing out",
+        "Four in a row without a finished turn. The seat carries on, with a ten-minute pause after each.",
+        "Answer or decline what waits on the Desk."),
+    "hold-resume-late": (
+        "\U0001F7E0", "approval timed out, seat not yet woken",
+        "For half an hour something has kept the message to carry on from it. It is still being tried.",
+        "Open its terminal: a menu or question may be waiting."),
     "usage-limit-resume-failed": (
         "\U0001F7E0", "usage limit is over, seat not woken",
         "The interrupted work was not confirmed as continued.",
