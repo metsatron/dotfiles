@@ -483,24 +483,143 @@ class ClaudeWakeTests(unittest.TestCase):
         w = self.fake_warm(); w.now = lambda: clock[0]
         return o, w
 
-    def test_hold_timeout_never_starts_a_model_turn(self):
-        clock = [100.0]
-        o, w = self.hold_owner(clock)
-        with mock.patch.object(self.c, "owner_control") as admit, \
-             mock.patch.object(self.c, "pending_terminal", return_value=False):
-            for queue in ("8cff4170a00bcf12e8fff170", "deadbeef", None, "invalid"):
-                self.c.hold_notice_record(o, queue, w)
-                self.assertIsNone(self.c.hold_notice_tick(o, w))
-                clock[0] += 4
-                self.assertEqual(self.c.hold_notice_tick(o, w), "local")
-                self.assertEqual(o.mailcortex_hold_idle_at, 104.0)
+    def test_hold_timeout_tells_the_seat_once_to_carry_on(self):
+        # R-0462: a timed-out approval once left a seat with open work standing
+        # still for six hours, because the denial was settled silently.
+        for queue in ("8cff4170a00bcf12e8fff170", "deadbeef", None, "invalid"):
+            with self.subTest(queue=queue):
+                clock = [100.0]; o, w = self.hold_owner(clock)
+                o._hold_resume_deliver = mock.Mock(return_value="accepted")
+                with mock.patch.object(self.c, "pending_terminal", return_value=False):
+                    self.c.hold_notice_record(o, queue, w)
+                    self.assertIsNone(self.c.hold_notice_tick(o, w))
+                    o._hold_resume_deliver.assert_not_called()
+                    clock[0] += 4
+                    self.assertEqual(self.c.hold_notice_tick(o, w), "accepted")
+                    clock[0] += 610
+                    self.assertIsNone(self.c.hold_notice_tick(o, w))
+                o._hold_resume_deliver.assert_called_once_with(self.c.HOLD_RESUME_TEXT)
                 self.assertIsNone(o.mailcortex_hold_notice)
-                self.assertIsNone(self.c.hold_notice_tick(o, w))
-                clock[0] += 610
-            admit.assert_not_called()
-            w.write_all.assert_not_called()
-        o._guard_log.assert_any_call("hold-notice-local", queued=True)
-        o._guard_log.assert_any_call("hold-notice-local", queued=False)
+
+    def test_hold_resume_goes_through_the_real_admission_and_is_submitted(self):
+        clock = [100.0]; o, w = self.hold_owner(clock)
+        o._hold_resume_deliver = lambda text: self.c.owner_control(o, dict(self.request(), text=text), w)["status"]
+        with mock.patch.object(self.c, "owner_matches", return_value=True), \
+             mock.patch.object(self.c, "pending_terminal", return_value=False):
+            self.c.hold_notice_record(o, "8cff4170a00bcf12e8fff170", w)
+            clock[0] = 104.0
+            self.assertEqual(self.c.hold_notice_tick(o, w), "accepted")
+        self.assertEqual([c.args[1] for c in w.write_all.call_args_list],
+                         [self.c.HOLD_RESUME_TEXT.encode("ascii"), b"\r"])
+
+    def test_hold_resume_text_fits_the_admission_and_names_a_timeout(self):
+        text = self.c.HOLD_RESUME_TEXT
+        self.assertTrue(1 <= len(text) <= 400 and all(32 <= ord(c) <= 126 for c in text))
+        for words in ("not a refusal", "do not repeat it", "carry on now", "new mail"):
+            self.assertIn(words, text)
+
+    def test_hold_resume_is_tried_again_until_it_lands_even_late(self):
+        clock = [100.0]; o, w = self.hold_owner(clock)
+        o._hold_resume_deliver = mock.Mock(side_effect=["busy", "unavailable", None, "busy", "accepted"])
+        with mock.patch.object(self.c, "pending_terminal", return_value=False):
+            self.c.hold_notice_record(o, "8cff4170a00bcf12e8fff170", w)
+            seen = []
+            for step in (4, 10, 10, self.c.HOLD_NOTICE_WINDOW_SECONDS + 1, 10, 10):
+                clock[0] += step; seen.append(self.c.hold_notice_tick(o, w))
+        self.assertEqual(seen, ["busy", "unavailable", "unavailable", "busy", "accepted", None])
+        late = [c for c in o._guard_log.call_args_list if c.args[0] == "hold-resume-late"]
+        self.assertEqual(len(late), 1)
+
+    def test_hold_resume_that_may_have_landed_is_reported_and_not_repeated(self):
+        clock = [100.0]; o, w = self.hold_owner(clock)
+        o._hold_resume_deliver = mock.Mock(return_value="unknown")
+        with mock.patch.object(self.c, "pending_terminal", return_value=False):
+            self.c.hold_notice_record(o, "8cff4170a00bcf12e8fff170", w)
+            clock[0] = 104.0
+            self.assertEqual(self.c.hold_notice_tick(o, w), "unknown")
+            clock[0] = 204.0
+            self.assertIsNone(self.c.hold_notice_tick(o, w))
+        o._hold_resume_deliver.assert_called_once()
+        o._guard_log.assert_any_call("hold-resume-unknown", queued=True)
+
+    def test_hold_resume_is_dropped_when_the_seat_already_worked_on(self):
+        clock = [100.0]; o, w = self.hold_owner(clock)
+        o._hold_resume_deliver = mock.Mock(return_value="accepted")
+        self.c.hold_notice_record(o, "8cff4170a00bcf12e8fff170", w)
+        o.status = "idle"; o.last_normal_stop = 140.0; o.last_lifecycle_activity = 140.0; clock[0] = 150.0
+        with mock.patch.object(self.c, "pending_terminal", return_value=False):
+            self.assertEqual(self.c.hold_notice_tick(o, w), "seat-moved-on")
+        o._hold_resume_deliver.assert_not_called()
+
+    def quiet_owner(self, clock):
+        # 27 Dec 2026, 08:35: relaunched, idle on screen, no turn ever ended,
+        # and a leftover notice cleared the startup boundary.
+        o = self.fake_owner(); o.completed_turn_epoch = 0; o.last_normal_stop = None
+        o.last_lifecycle_activity = None; o.turn_open = False; o.transcript_path = None
+        o.mailcortex_hold_idle_at = None; o.mailcortex_post_compact_idle_at = None
+        o.mailcortex_startup_idle_at = None; o.last_transcript_turn_at = 90.0; o.transcript_activity_at = 90.0
+        return o, types.SimpleNamespace(now=lambda: clock[0], open_tool_use=mock.Mock(return_value=False))
+
+    def quiet_run(self, o, w, clock, seconds):
+        result = []
+        with mock.patch.object(self.c, "pending_terminal", return_value=False):
+            for _ in range(int(seconds // 5) + 1):
+                result.append(self.c.quiet_idle_tick(o, w)); clock[0] += 5.0
+        return result
+
+    def test_quiet_seat_without_a_boundary_takes_mail_again(self):
+        clock = [100.0]; o, w = self.quiet_owner(clock)
+        self.assertEqual(self.c.admission_refusal_reason(o), "no-idle-boundary")
+        self.assertNotIn("boundary", self.quiet_run(o, w, clock, self.c.QUIET_IDLE_SECONDS - 10))
+        self.assertIn("boundary", self.quiet_run(o, w, clock, 20))
+        self.assertIsNone(self.c.admission_refusal_reason(o))
+
+    def test_quiet_boundary_also_answers_activity_after_the_last_stop(self):
+        clock = [100.0]; o, w = self.quiet_owner(clock)
+        o.completed_turn_epoch = 3; o.last_normal_stop = 50.0; o.last_lifecycle_activity = 60.0
+        self.assertEqual(self.c.admission_refusal_reason(o), "lifecycle-activity")
+        self.assertIn("boundary", self.quiet_run(o, w, clock, self.c.QUIET_IDLE_SECONDS + 10))
+        self.assertIsNone(self.c.admission_refusal_reason(o))
+
+    def test_quiet_seat_does_not_wait_an_hour_for_an_unknown_record_type(self):
+        clock = [10000.0]; o, w = self.quiet_owner(clock); w.gate_max = 3600
+        o.transcript_gate_blocked = True; o.transcript_gate_pending_types = {"never-seen-before"}
+        o.transcript_gate_untyped_at = 9990.0
+        self.assertEqual(self.c.admission_refusal_reason(o), "transcript-gate-blocked")
+        self.assertNotIn("gate-released", self.quiet_run(o, w, clock, self.c.QUIET_IDLE_SECONDS - 10))
+        self.assertIn("gate-released", self.quiet_run(o, w, clock, 20))
+        self.assertLessEqual(o.transcript_gate_pending_first_at["never-seen-before"], clock[0] - 3600)
+        self.assertLessEqual(o.transcript_gate_untyped_at, clock[0] - 3600)
+        self.assertIsNone(o.mailcortex_hold_idle_at)
+
+    def test_quiet_relaunched_seat_is_not_held_at_starting_by_the_gate(self):
+        for case, expected in (("ready", True), ("menu", False), ("draft", False), ("not-bound", False)):
+            with self.subTest(case=case):
+                clock = [10000.0]; o, w = self.quiet_owner(clock); w.gate_max = 3600
+                o.status = "starting"; o.mailcortex_startup_pending = case != "not-bound"
+                o.transcript_gate_blocked = True; o.transcript_gate_pending_types = {"never-seen-before"}
+                if case == "menu": o.screen_state = "blocked"
+                if case == "draft": o.mailcortex_input_dirty = True
+                self.assertEqual("gate-released" in self.quiet_run(o, w, clock, 2 * self.c.QUIET_IDLE_SECONDS), expected)
+
+    def test_quiet_boundary_is_never_set_for_a_seat_that_may_be_working(self):
+        for case in ("active", "turn-open", "screen", "draft", "compacting", "typed", "moving", "open-tool"):
+            with self.subTest(case=case):
+                clock = [100.0]; o, w = self.quiet_owner(clock)
+                if case == "active": o.status = "active"
+                elif case == "turn-open": o.turn_open = True
+                elif case == "screen": o.screen_state = "blocked"
+                elif case == "draft": o.mailcortex_input_dirty = True
+                elif case == "compacting": o.compacting = True
+                elif case == "open-tool": w.open_tool_use.return_value = True; o.transcript_path = "/nowhere/t.jsonl"
+                elif case in {"typed", "moving"}:
+                    base = w.now
+                    def now(case=case, o=o, base=base):
+                        setattr(o, "last_local_input" if case == "typed" else "transcript_activity_at", base())
+                        return base()
+                    w.now = now
+                self.assertNotIn("boundary", self.quiet_run(o, w, clock, 3 * self.c.QUIET_IDLE_SECONDS))
+                self.assertIsNone(o.mailcortex_hold_idle_at)
 
     def test_hold_denied_turn_end_marks_the_turn_ended_on_the_owner(self):
         # Round 7 (Telegram 11235): the hold-denied turn end fires no Stop, so
@@ -514,22 +633,24 @@ class ClaudeWakeTests(unittest.TestCase):
             marked.append(reason)
             o.status = "idle"  # what the supervisor's turn-end path does
         o._mark_turn_ended = _mark
+        o._hold_resume_deliver = lambda text: "accepted"
         self.c.hold_notice_record(o, "8cff4170a00bcf12e8fff170", w)
         clock[0] = 104.0
         with mock.patch.object(self.c, "owner_matches", return_value=True), \
              mock.patch.object(self.c, "pending_terminal", return_value=False):
-            self.assertEqual(self.c.hold_notice_tick(o, w), "local")
+            self.assertEqual(self.c.hold_notice_tick(o, w), "accepted")
         self.assertEqual(marked, ["hold-denied"])
         self.assertEqual(o.mailcortex_hold_idle_at, 104.0)
         o._guard_log.assert_any_call("hold-denied-turn-ended")
         # an owner without the turn-end path still gets the plain idle flip
         clock = [100.0]; o2, w2 = self.hold_owner(clock)
+        o2._hold_resume_deliver = lambda text: "accepted"
         self.c.hold_notice_record(o2, "8cff4170a00bcf12e8fff170", w2)
         clock[0] = 104.0
         with mock.patch.object(self.c, "owner_matches", return_value=True), \
              mock.patch.object(self.c, "pending_terminal", return_value=False), \
              mock.patch.object(self.c, "owner_control", return_value={"status": "busy"}):
-            self.assertEqual(self.c.hold_notice_tick(o2, w2), "local")
+            self.assertEqual(self.c.hold_notice_tick(o2, w2), "accepted")
         self.assertEqual(o2.status, "idle")
         self.assertEqual(o2.mailcortex_hold_idle_at, 104.0)
         o2._guard_log.assert_any_call("hold-denied-turn-ended")
@@ -549,8 +670,7 @@ class ClaudeWakeTests(unittest.TestCase):
     def test_hold_notice_never_ends_a_turn_that_moved_on_or_speaks_over_a_human(self):
         cases = (("lifecycle-after-deny", "busy", "active"), ("permission-screen", None, "active"),
                  ("pending-terminal", None, "active"), ("compacting", "busy", "active"),
-                 ("human-typed", "human-present", "active"), ("input-dirty", "human-present", "active"),
-                 ("expired", "expired", "active"))
+                 ("human-typed", "human-present", "active"), ("input-dirty", "human-present", "active"))
         for case, expected, status in cases:
             with self.subTest(case=case):
                 clock = [100.0]; o, w = self.hold_owner(clock)
@@ -563,14 +683,13 @@ class ClaudeWakeTests(unittest.TestCase):
                 elif case == "compacting": o.compacting = True
                 elif case == "human-typed": o.last_local_input = 101.0
                 elif case == "input-dirty": o.mailcortex_input_dirty = True
-                elif case == "expired": clock[0] = 100.0 + self.c.HOLD_NOTICE_WINDOW_SECONDS + 1
                 with mock.patch.object(self.c, "owner_matches", return_value=True), \
                      mock.patch.object(self.c, "pending_terminal", return_value=pending):
                     self.assertEqual(self.c.hold_notice_tick(o, w), expected)
                 self.assertEqual(o.status, status)
                 self.assertIsNone(o.mailcortex_hold_idle_at)
                 w.write_all.assert_not_called()
-                if expected in {"human-present", "expired"}:
+                if expected == "human-present":
                     self.assertIsNone(o.mailcortex_hold_notice)
                 else:
                     self.assertIsNotNone(o.mailcortex_hold_notice)
@@ -1089,7 +1208,7 @@ class ClaudeWakeTests(unittest.TestCase):
         return path
 
     def start_pty(self, admission_race=False, fresh=False, startup_screen="❯ ", expected_status="idle", paint_before_session=False,
-                  relaunch_signal=False):
+                  relaunch_signal=False, hold_signal=False):
         import pty
         import select
         import time
@@ -1119,12 +1238,12 @@ class ClaudeWakeTests(unittest.TestCase):
                    XDG_STATE_HOME=str(self.short_dir("st")), TMUX_PANE='%1',
                    CLAUDE_IDLE_REAL_EXECUTABLE=str(fake), CLAUDE_IDLE_CACHE_PROFILE='short',
                    CLAUDE_SHORT_CACHE_IDLE_COMPACT_SECONDS='600', CLAUDE_IDLE_WATCHED_SERVERS='',
-                   CLAUDE_IDLE_COMPACT_TRANSCRIPT_QUIESCENCE_SECONDS='1')
+                   CLAUDE_IDLE_COMPACT_TRANSCRIPT_QUIESCENCE_SECONDS='1', CLAUDE_IDLE_QUIET_BOUNDARY_SECONDS='2')
         # Explicit allowlist: no credentials, interactive hooks, or real session endpoints.
         env = {k:v for k,v in env.items() if k in {'MAILCORTEX_CLAUDE_WAKE','PATH','HOME','XDG_RUNTIME_DIR','XDG_STATE_HOME','TMUX_PANE',
                 'CLAUDE_IDLE_REAL_EXECUTABLE','CLAUDE_IDLE_CACHE_PROFILE',
                 'CLAUDE_SHORT_CACHE_IDLE_COMPACT_SECONDS','CLAUDE_IDLE_WATCHED_SERVERS',
-                'CLAUDE_IDLE_COMPACT_TRANSCRIPT_QUIESCENCE_SECONDS'}}
+                'CLAUDE_IDLE_COMPACT_TRANSCRIPT_QUIESCENCE_SECONDS', 'CLAUDE_IDLE_QUIET_BOUNDARY_SECONDS'}}
         launcher = BIN / 'mailcortex-claude-warm'
         if admission_race:
             # Force a real permission screen precisely after the cached idle check,
@@ -1155,6 +1274,19 @@ class ClaudeWakeTests(unittest.TestCase):
                 " assert owner._stop_child_for_relaunch()\n"
                 " owner.launch()\n"
                 "signal.signal(signal.SIGUSR2,swap)\n"
+                "raise SystemExit(c.launch(sys.argv[1:]))\n")
+            launcher.chmod(0o755)
+        if hold_signal:
+            # What the PTY hold calls after its deny keystroke landed.
+            launcher = self.base / 'hold-launcher'
+            launcher.write_text("#!/usr/bin/env python3\n"
+                "import gc,signal,sys\n"
+                "sys.path.insert(0," + repr(str(BIN)) + ")\n"
+                "import mailcortex_claude as c\n"
+                "def denied(*_):\n"
+                " owner=next(o for o in gc.get_objects() if type(o).__name__=='MailOwner')\n"
+                " owner._hold_denied('8cff4170a00bcf12e8fff170')\n"
+                "signal.signal(signal.SIGUSR2,denied)\n"
                 "raise SystemExit(c.launch(sys.argv[1:]))\n")
             launcher.chmod(0o755)
         process = subprocess.Popen([str(launcher)], stdin=slave,
@@ -1494,6 +1626,25 @@ class ClaudeWakeTests(unittest.TestCase):
         drain(1.3)
         self.assertEqual(self.c.socket_request(control, request)['status'], 'busy')
         self.assertNotIn(b'RECEIVED:short wake', output)
+
+    def test_real_pty_timed_out_approval_makes_the_seat_carry_on(self):
+        import signal
+        for unknown in (False, True):
+            with self.subTest(unknown_record=unknown):
+                control, request, event, master, output, drain, path = self.start_pty(hold_signal=True)
+                self.assertTrue(event('user-prompt-submit')['ok'])
+                state = json.loads(path.read_text())
+                if unknown:
+                    # A record type no release of ours has seen latches the gate.
+                    with Path(state['transcript_path']).open('a') as stream:
+                        stream.write('{"type":"never-seen-before"}\n')
+                drain(0.3)
+                os.kill(state['supervisor_pid'], signal.SIGUSR2)
+                for _ in range(200):
+                    drain(0.1)
+                    if b'RECEIVED:APPROVAL TIMEOUT' in output: break
+                drain(1.0)
+                self.assertEqual(bytes(output).count(b'RECEIVED:APPROVAL TIMEOUT, not a refusal'), 1)
 
     def test_real_pty_swapped_child_admits_a_wake_with_no_human_turn(self):
         import signal
