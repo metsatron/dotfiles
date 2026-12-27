@@ -515,7 +515,7 @@ class ClaudeWakeTests(unittest.TestCase):
     def test_hold_resume_text_fits_the_admission_and_names_a_timeout(self):
         text = self.c.HOLD_RESUME_TEXT
         self.assertTrue(1 <= len(text) <= 400 and all(32 <= ord(c) <= 126 for c in text))
-        for words in ("not a refusal", "do not repeat it", "carry on now", "new mail"):
+        for words in ("not a refusal", "do not repeat it", "carry on now"):
             self.assertIn(words, text)
 
     def test_hold_resume_is_tried_again_until_it_lands_even_late(self):
@@ -593,25 +593,85 @@ class ClaudeWakeTests(unittest.TestCase):
         self.assertIsNone(self.c.admission_refusal_reason(o))
 
     def test_quiet_seat_does_not_wait_an_hour_for_an_unknown_record_type(self):
-        clock = [10000.0]; o, w = self.quiet_owner(clock); w.gate_max = 3600
+        clock = [10000.0]; o, w = self.quiet_owner(clock)
         o.transcript_gate_blocked = True; o.transcript_gate_pending_types = {"never-seen-before"}
-        o.transcript_gate_untyped_at = 9990.0
+        o.transcript_gate_untyped_at = 9990.0; o.transcript_gate_blocked_at = 9990.0
+        o.transcript_gate_pending_first_at = {"never-seen-before": 9990.0}
         self.assertEqual(self.c.admission_refusal_reason(o), "transcript-gate-blocked")
-        self.assertNotIn("gate-released", self.quiet_run(o, w, clock, self.c.QUIET_IDLE_SECONDS - 10))
-        self.assertIn("gate-released", self.quiet_run(o, w, clock, 20))
-        self.assertLessEqual(o.transcript_gate_pending_first_at["never-seen-before"], clock[0] - 3600)
-        self.assertLessEqual(o.transcript_gate_untyped_at, clock[0] - 3600)
-        self.assertIsNone(o.mailcortex_hold_idle_at)
+        self.assertNotIn("gate-waived", self.quiet_run(o, w, clock, self.c.QUIET_IDLE_SECONDS - 10))
+        self.assertIn("gate-waived", self.quiet_run(o, w, clock, 20))
+        self.assertFalse(self.c.gate_blocked(o))
+        # The latch and its clock are untouched: compaction still waits.
+        self.assertTrue(o.transcript_gate_blocked)
+        self.assertEqual(o.transcript_gate_pending_first_at, {"never-seen-before": 9990.0})
+        self.assertEqual((o.transcript_gate_untyped_at, o.transcript_gate_blocked_at), (9990.0, 9990.0))
+        # Any further movement, or a further type, ends the waiver.
+        for name, value in (("transcript_activity_at", 99999.0), ("last_transcript_turn_at", 99999.0),
+                            ("transcript_gate_untyped_at", 99999.0),
+                            ("transcript_gate_pending_types", {"never-seen-before", "another"})):
+            before = getattr(o, name); setattr(o, name, value)
+            self.assertTrue(self.c.gate_blocked(o), name)
+            setattr(o, name, before)
+        self.assertFalse(self.c.gate_blocked(o))
+
+    def test_mail_waiver_leaves_the_real_compaction_gate_closed(self):
+        warm = load("waiver_warm", BIN / "claude-warm")
+        clock = [10000.0]; o, w = self.quiet_owner(clock)
+        o.transcript_gate_blocked = True; o.transcript_gate_blocked_at = 9990.0
+        o.transcript_gate_pending_types = {"unknown-open-step"}
+        o.transcript_gate_pending_first_at = {"unknown-open-step": 9990.0}
+        o.transcript_gate_tolerated_types = set(); o.transcript_gate_untyped_at = None
+        o.transcript_gate_active = types.MethodType(warm.Supervisor.transcript_gate_active, o)
+        with mock.patch.object(warm, "now", side_effect=lambda: clock[0]):
+            self.assertIn("gate-waived", self.quiet_run(o, w, clock, 2 * self.c.QUIET_IDLE_SECONDS))
+            self.assertFalse(self.c.gate_blocked(o))
+            self.assertTrue(o.transcript_gate_active())
+            self.assertEqual(o.transcript_gate_tolerated_types, set())
+            clock[0] = 9990.0 + warm.TRANSCRIPT_GATE_MAX_SECONDS + 1
+            self.assertFalse(o.transcript_gate_active())
+
+    def test_timeouts_in_a_row_are_slowed_and_reported_but_never_stop_the_seat(self):
+        clock = [100.0]; o, w = self.hold_owner(clock)
+        o._hold_resume_deliver = mock.Mock(return_value="accepted")
+        waits = []
+        with mock.patch.object(self.c, "pending_terminal", return_value=False):
+            for _ in range(12):
+                o.status = "active"; o.last_lifecycle_activity = clock[0]
+                self.c.hold_notice_record(o, "8cff4170a00bcf12e8fff170", w); start = clock[0]
+                while o.mailcortex_hold_notice is not None and clock[0] - start < 3600:
+                    clock[0] += 5; self.c.hold_notice_tick(o, w)
+                waits.append(clock[0] - start); clock[0] += 600
+            self.assertEqual(o._hold_resume_deliver.call_count, 12)
+            self.assertTrue(all(x <= 10 for x in waits[:3]), waits)
+            self.assertTrue(all(600 <= x <= 610 for x in waits[3:]), waits)
+            slowed = [c for c in o._guard_log.call_args_list if c.args[0] == "hold-resume-slowed"]
+            self.assertEqual(len(slowed), 1)
+            # A completed turn starts the count again.
+            o.last_normal_stop = clock[0]; clock[0] += 60
+            o.status = "active"; o.last_lifecycle_activity = clock[0]
+            self.c.hold_notice_record(o, "8cff4170a00bcf12e8fff170", w); clock[0] += 5
+            self.assertEqual(self.c.hold_notice_tick(o, w), "accepted")
+
+    def test_waiting_resume_survives_a_compaction_relaunch(self):
+        clock = [100.0]; o, w = self.hold_owner(clock)
+        self.c.hold_notice_record(o, "8cff4170a00bcf12e8fff170", w)
+        o.screen_classifier = mock.Mock(); o._reset_transcript_cursor = mock.Mock()
+        self.c.forget_previous_child(o)
+        self.assertTrue(o.mailcortex_hold_notice)
+        o.status = "idle"
+        self.c.hold_notice_record(o, "8cff4170a00bcf12e8fff170", w)
+        self.c.forget_previous_child(o)
+        self.assertIsNone(o.mailcortex_hold_notice)
 
     def test_quiet_relaunched_seat_is_not_held_at_starting_by_the_gate(self):
         for case, expected in (("ready", True), ("menu", False), ("draft", False), ("not-bound", False)):
             with self.subTest(case=case):
-                clock = [10000.0]; o, w = self.quiet_owner(clock); w.gate_max = 3600
+                clock = [10000.0]; o, w = self.quiet_owner(clock)
                 o.status = "starting"; o.mailcortex_startup_pending = case != "not-bound"
                 o.transcript_gate_blocked = True; o.transcript_gate_pending_types = {"never-seen-before"}
                 if case == "menu": o.screen_state = "blocked"
                 if case == "draft": o.mailcortex_input_dirty = True
-                self.assertEqual("gate-released" in self.quiet_run(o, w, clock, 2 * self.c.QUIET_IDLE_SECONDS), expected)
+                self.assertEqual("gate-waived" in self.quiet_run(o, w, clock, 2 * self.c.QUIET_IDLE_SECONDS), expected)
 
     def test_quiet_boundary_is_never_set_for_a_seat_that_may_be_working(self):
         for case in ("active", "turn-open", "screen", "draft", "compacting", "typed", "moving", "open-tool"):
@@ -681,7 +741,7 @@ class ClaudeWakeTests(unittest.TestCase):
     def test_hold_notice_never_ends_a_turn_that_moved_on_or_speaks_over_a_human(self):
         cases = (("lifecycle-after-deny", "busy", "active"), ("permission-screen", None, "active"),
                  ("pending-terminal", None, "active"), ("compacting", "busy", "active"),
-                 ("human-typed", "human-present", "active"), ("input-dirty", "human-present", "active"))
+                 ("human-typed", "human-present", "active"), ("input-dirty", "draft", "active"))
         for case, expected, status in cases:
             with self.subTest(case=case):
                 clock = [100.0]; o, w = self.hold_owner(clock)
@@ -1656,6 +1716,16 @@ class ClaudeWakeTests(unittest.TestCase):
                     if b'RECEIVED:APPROVAL TIMEOUT' in output: break
                 drain(1.0)
                 self.assertEqual(bytes(output).count(b'RECEIVED:APPROVAL TIMEOUT, not a refusal'), 1)
+
+    def test_real_pty_timed_out_approval_never_types_over_a_draft(self):
+        import signal
+        control, request, event, master, output, drain, path = self.start_pty(hold_signal=True)
+        self.assertTrue(event('user-prompt-submit')['ok'])
+        os.write(master, b'half typed'); drain(0.5)
+        os.kill(json.loads(path.read_text())['supervisor_pid'], signal.SIGUSR2)
+        drain(9.0)
+        self.assertNotIn(b'APPROVAL', output); self.assertNotIn(b'RECEIVED:', output)
+        self.assertTrue(json.loads(path.read_text())['mailcortex_hold_notice_pending'])
 
     def test_real_pty_swapped_child_admits_a_wake_with_no_human_turn(self):
         import signal

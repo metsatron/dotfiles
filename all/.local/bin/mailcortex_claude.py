@@ -430,7 +430,19 @@ def gate_blocked(owner):
     idle-decider branch ever expired it).  Owners without the method keep the raw flag.
     """
     active = getattr(owner, "transcript_gate_active", None)
-    return bool(active()) if callable(active) else bool(owner.transcript_gate_blocked)
+    blocked = bool(active()) if callable(active) else bool(owner.transcript_gate_blocked)
+    # The waiver is for mail only and only for what quiet_idle_tick looked at:
+    # one more record of any kind ends it. Compaction asks the supervisor's own
+    # transcript_gate_active() and stays vetoed for the full time.
+    return blocked and getattr(owner, "mailcortex_gate_waiver", None) != gate_token(owner)
+
+
+def gate_token(owner):
+    """What the latched gate stands on now, and the transcript's last movement."""
+    return (tuple(sorted(getattr(owner, "transcript_gate_pending_types", None) or ())),
+            getattr(owner, "transcript_gate_untyped_at", None),
+            getattr(owner, "transcript_activity_at", None),
+            getattr(owner, "last_transcript_turn_at", None))
 
 
 def owner_matches(owner, expected):
@@ -780,8 +792,12 @@ HOLD_NOTICE_WINDOW_SECONDS = 1800.0
 HOLD_QUEUE_ID = re.compile(r"[0-9a-f]{8,64}\Z")
 HOLD_RESUME_TEXT = ("APPROVAL TIMEOUT, not a refusal: nobody answered in time, the operator is away "
                     "and decided nothing. Leave that one step to the operator and do not repeat it. "
-                    "Take a safer route where there is one, and carry on now with all other open work. "
-                    "Then read any new mail.")
+                    "Take a safer route where there is one, and carry on now with all other open work.")
+# Timeouts in a row, without a completed turn between them, are slowed and
+# reported from the fourth on. They are never a reason to stop: that would be the
+# standstill again (R-0462). Each one already takes the full hold time.
+HOLD_RESUME_BURST = 3
+HOLD_RESUME_COOLDOWN_SECONDS = 600.0
 # A seat that is idle on screen and in its records for this long is idle, even
 # when nothing recorded the end of a turn.
 def quiet_idle_seconds(raw):
@@ -804,6 +820,17 @@ def hold_notice_record(owner, queue_id, warm):
         # can run out on a seat that is already idle (four did, ten minutes apart,
         # on 27 Dec 2026); waking the seat for each would be noise.
         owner.mailcortex_hold_cut_turn = owner.status != "idle" or bool(getattr(owner, "turn_open", False))
+        owner.mailcortex_hold_deliver_at = current
+        if owner.mailcortex_hold_cut_turn:
+            previous = getattr(owner, "mailcortex_hold_run_at", None)
+            stopped = owner.last_normal_stop
+            fresh = previous is None or (stopped is not None and stopped > previous)
+            owner.mailcortex_hold_run = 1 if fresh else owner.mailcortex_hold_run + 1
+            owner.mailcortex_hold_run_at = current
+            if owner.mailcortex_hold_run > HOLD_RESUME_BURST:
+                owner.mailcortex_hold_deliver_at = current + HOLD_RESUME_COOLDOWN_SECONDS
+                if owner.mailcortex_hold_run == HOLD_RESUME_BURST + 1:
+                    owner._guard_log("hold-resume-slowed", timeouts=owner.mailcortex_hold_run)
         owner.mailcortex_hold_denied_at = current
         owner.mailcortex_hold_notice_next = current + HOLD_NOTICE_SETTLE_SECONDS
         owner._guard_log("hold-notice-pending", queued=owner.mailcortex_hold_notice)
@@ -837,9 +864,11 @@ def hold_notice_tick(owner, warm):
             # the silent standstill again.
             owner.mailcortex_hold_late = True
             owner._guard_log("hold-resume-late", reason=admission_refusal_reason(owner))
-        if owner.mailcortex_input_dirty or (owner.last_local_input is not None and owner.last_local_input >= denied):
+        if owner.last_local_input is not None and owner.last_local_input >= denied:
             # Someone is at this terminal; they speak for themselves.
             return hold_notice_drop(owner, "human-present")
+        if owner.mailcortex_input_dirty:
+            return "draft"  # never typed over; still pending, reported when late
         if owner.last_normal_stop is not None and owner.last_normal_stop > denied:
             # Another message started a turn after the denial and it ended.
             return hold_notice_drop(owner, "seat-moved-on")
@@ -869,6 +898,8 @@ def hold_notice_tick(owner, warm):
             owner._guard_log("hold-notice-local", queued=queued)
             owner._write_state()
             return "local"
+        if current < owner.mailcortex_hold_deliver_at:
+            return "cooldown"
         deliver = getattr(owner, "_hold_resume_deliver", None)
         outcome = deliver(HOLD_RESUME_TEXT) if callable(deliver) else "unavailable"
         if outcome not in {"accepted", "unknown"}:
@@ -921,17 +952,13 @@ def quiet_idle_tick(owner, warm):
         owner.mailcortex_quiet_since = None
         quiet = int(current - since[0])
         if reason == "transcript-gate-blocked":
-            # Age the latch to its own limit; its one reader then expires it and
-            # tolerates these types, exactly as it does after the full hour.
-            aged = current - warm.gate_max
-            types_pending = sorted(getattr(owner, "transcript_gate_pending_types", None) or ())
-            owner.transcript_gate_pending_first_at = {name: aged for name in types_pending}
-            if getattr(owner, "transcript_gate_untyped_at", None) is not None:
-                owner.transcript_gate_untyped_at = aged
-            owner.transcript_gate_blocked_at = aged
-            owner._guard_log("quiet-idle-gate-released", record_types=",".join(types_pending)[:200], quiet_seconds=quiet)
+            # The latch itself is not touched: an unknown record may be an open
+            # step, and a compaction must keep waiting for it.
+            owner.mailcortex_gate_waiver = gate_token(owner)
+            owner._guard_log("quiet-idle-gate-waived-for-mail", quiet_seconds=quiet,
+                             record_types=",".join(owner.mailcortex_gate_waiver[0])[:200])
             owner._write_state()
-            return "gate-released"
+            return "gate-waived"
         owner.mailcortex_hold_idle_at = current
         owner._guard_log("quiet-idle-boundary", reason=reason, quiet_seconds=quiet)
         owner._write_state()
@@ -999,8 +1026,10 @@ def forget_previous_child(owner):
     owner.mailcortex_startup_idle_at = None
     owner.mailcortex_post_compact_idle_at = None
     owner.mailcortex_hold_idle_at = None
-    owner.mailcortex_hold_notice = None
+    if not getattr(owner, "mailcortex_hold_cut_turn", False):
+        owner.mailcortex_hold_notice = None  # a cut-off turn is still told to go on
     owner.mailcortex_quiet_since = None
+    owner.mailcortex_gate_waiver = None
     owner.status = "starting"
     owner.screen_state = None
     owner.screen_classifier.reset()
@@ -1217,7 +1246,8 @@ def launch(argv):
     sys.modules[loader.name] = warm
     loader.exec_module(warm)
     base = warm.Supervisor
-    warm.OPERATOR_ALERT_EVENTS = warm.OPERATOR_ALERT_EVENTS | {"hold-resume-unknown", "hold-resume-late"}
+    warm.OPERATOR_ALERT_EVENTS = warm.OPERATOR_ALERT_EVENTS | {
+        "hold-resume-unknown", "hold-resume-late", "hold-resume-slowed"}
 
     class MailOwner(base):
         def __init__(self, *args, **kwargs):
@@ -1300,8 +1330,7 @@ def launch(argv):
             # Before the notice: a latched gate must not hold the notice back.
             try:
                 quiet_idle_tick(self, types.SimpleNamespace(
-                    now=warm.now, open_tool_use=warm.transcript_has_open_tool_use,
-                    gate_max=warm.TRANSCRIPT_GATE_MAX_SECONDS))
+                    now=warm.now, open_tool_use=warm.transcript_has_open_tool_use))
             except (OSError, ValueError, AttributeError, RuntimeError, TypeError) as error:
                 if not getattr(self, "mailcortex_quiet_failed", False):
                     self.mailcortex_quiet_failed = True
@@ -1421,7 +1450,8 @@ def launch(argv):
                 elif message.get("event") in {"session-start", "session-end"}:
                     self.mailcortex_post_compact_idle_at = None
                     self.mailcortex_hold_idle_at = None
-                    self.mailcortex_hold_notice = None
+                    if not getattr(self, "mailcortex_relaunched", False):
+                        self.mailcortex_hold_notice = None
                 self.mailcortex_startup_idle_at = None
                 new_child = previous_session is None or getattr(self, "mailcortex_relaunched", False)
                 if message.get("event") == "session-start":
