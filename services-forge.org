@@ -60,7 +60,10 @@ INSTALL_DIR = "/usr/local/lib/forge-setup/bin"
 CRON_PATH = "/etc/cron.d/helmcortex-forge"
 SECRET_FILES = {
     "server": (
-        "/etc/forgejo/secrets/forgejo.env",
+        "/etc/forgejo/secrets/secret_key",
+        "/etc/forgejo/secrets/internal_token",
+        "/etc/forgejo/secrets/oauth2_jwt_secret",
+        "/etc/forgejo/secrets/lfs_jwt_secret",
         "/etc/woodpecker/secrets/woodpecker.env",
         "/etc/forge/backup/borg.pass",
     ),
@@ -946,7 +949,8 @@ class Setup:
         if not helper.exists():
             helper = self.path(INSTALL_DIR + "/forge-agent-net")
         uid = self.user_ids("woodpecker-agent")[0]
-        if self._egress_need_uid or uid:
+        # A first dry-run has no installed allowlist; the rules from preflight stand.
+        if (self._egress_need_uid or uid) and (self.apply or allow.is_file()):
             cmd = [sys.executable, str(helper), "--allowlist", str(allow), "--uid", str(uid)]
             result = subprocess.run(cmd, text=True, capture_output=True, check=False)
             if result.returncode != 0:
@@ -1136,8 +1140,11 @@ class Setup:
     def managed_dirs(self) -> list[tuple[str, int, str, str]]:
         if self.role == "server":
             return [
+                ("/usr/local/lib/forge-setup", 0o755, "root", "root"),
+                (INSTALL_DIR, 0o755, "root", "root"),
                 ("/run/forge", 0o755, "root", "root"),
-                ("/srv/scratch/forge", 0o750, "root", "root"),
+                # Traversal only: each service user reaches its own directory below.
+                ("/srv/scratch/forge", 0o751, "root", "root"),
                 ("/srv/scratch/forge/forgejo", 0o750, "forgejo", "forgejo"),
                 ("/srv/scratch/forge/forgejo/data", 0o700, "forgejo", "forgejo"),
                 ("/srv/scratch/forge/forgejo/repos", 0o700, "forgejo", "forgejo"),
@@ -1158,6 +1165,8 @@ class Setup:
                 ("/var/log/forge", 0o750, "root", "root"),
             ]
         return [
+            ("/usr/local/lib/forge-setup", 0o755, "root", "root"),
+            (INSTALL_DIR, 0o755, "root", "root"),
             ("/run/forge", 0o755, "root", "root"),
             ("/etc/forge", 0o755, "root", "root"),
             ("/etc/woodpecker", 0o750, "root", "woodpecker-agent"),
@@ -2726,19 +2735,23 @@ import sys
 
 TAG = "forge-secrets-init"
 DEFAULTS = {
-    "forgejo": ("/etc/forgejo/secrets", "forgejo.env"),
+    "forgejo": ("/etc/forgejo/secrets", ""),
     "woodpecker": ("/etc/woodpecker/secrets", "woodpecker.env"),
     "agent": ("/etc/woodpecker/secrets", "agent.env"),
     "backup": ("/etc/forge/backup", "borg.pass"),
 }
+# Forgejo reads each secret from its own file through the *_URI settings in
+# app.ini. It ignores FORGEJO__ variables and would otherwise try to write
+# generated secrets into app.ini, which its user may not change. The two JWT
+# secrets must be 32 bytes in unpadded URL-safe base64.
+FORGEJO_FILES = {
+    "secret_key": lambda: secrets.token_hex(32),
+    "internal_token": lambda: secrets.token_urlsafe(64),
+    "oauth2_jwt_secret": lambda: secrets.token_urlsafe(32),
+    "lfs_jwt_secret": lambda: secrets.token_urlsafe(32),
+}
 KEYS = {
-    "forgejo": (
-        "FORGEJO__security__SECRET_KEY",
-        "FORGEJO__security__INTERNAL_TOKEN",
-        "FORGEJO__oauth2__JWT_SECRET",
-        "FORGEJO__server__LFS_JWT_SECRET",
-    ),
-    "woodpecker": ("WOODPECKER_AGENT_SECRET", "WOODPECKER_FORGEJO_SECRET"),
+    "woodpecker": ("WOODPECKER_AGENT_SECRET", "WOODPECKER_FORGEJO_SECRET", "WOODPECKER_GRPC_SECRET"),
     "agent": ("WOODPECKER_AGENT_SECRET",),
     "backup": (),
 }
@@ -2752,6 +2765,35 @@ def chown_if_root(path: Path, owner: str | None) -> None:
         os.chown(path, entry.pw_uid, entry.pw_gid)
     except KeyError:
         pass
+
+
+def ensure_secret(path: Path, role: str, owner: str | None, make) -> int:
+    if path.exists() or path.is_symlink():
+        if path.is_symlink() or not path.is_file():
+            print(f"{TAG}: {path} is not a regular file", file=sys.stderr)
+            return 2
+        if path.stat().st_mode & 0o777 != 0o600:
+            os.chmod(path, 0o600)
+        chown_if_root(path, owner)
+        print(f"{TAG}: {role} secrets already present at {path} (0600)")
+        return 0
+    content = make()
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+    os.chmod(path, 0o600)
+    chown_if_root(path, owner)
+    print(f"{TAG}: generated {role} secrets at {path} (0600)")
+    return 0
 
 
 def main(argv: list[str]) -> int:
@@ -2771,39 +2813,17 @@ def main(argv: list[str]) -> int:
     else:
         directory.mkdir(parents=True, mode=0o700, exist_ok=True)
         os.chmod(directory, 0o700)
-    if args.role == "backup":
+    if args.role == "forgejo":
+        wanted = FORGEJO_FILES
+    elif args.role == "backup":
         # Borg passphrase file defaults to /etc/forge/backup/borg.pass, not inside a nested backup dir.
-        filename = "borg.pass"
-    path = directory / filename
-    if path.exists():
-        if path.is_symlink() or not path.is_file():
-            print(f"{TAG}: {path} is not a regular file", file=sys.stderr)
-            return 2
-        if path.stat().st_mode & 0o777 != 0o600:
-            os.chmod(path, 0o600)
-        chown_if_root(path, args.owner)
-        print(f"{TAG}: {args.role} secrets already present at {path} (0600)")
-        return 0
-    if args.role == "backup":
-        content = secrets.token_hex(32)
+        wanted = {filename: lambda: secrets.token_hex(32)}
     else:
-        lines = [f"{key}={secrets.token_hex(32)}" for key in KEYS[args.role]]
-        content = "\n".join(lines) + "\n"
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-    except BaseException:
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
-        raise
-    os.chmod(path, 0o600)
-    chown_if_root(path, args.owner)
-    print(f"{TAG}: generated {args.role} secrets at {path} (0600)")
+        wanted = {filename: lambda: "".join(f"{key}={secrets.token_hex(32)}\n" for key in KEYS[args.role])}
+    for name, make in wanted.items():
+        code = ensure_secret(directory / name, args.role, args.owner, make)
+        if code:
+            return code
     return 0
 
 
@@ -3162,6 +3182,7 @@ OFFLINE_MODE = true
 DISABLE_SSH = true
 START_SSH_SERVER = false
 LFS_START_SERVER = true
+LFS_JWT_SECRET_URI = file:/etc/forgejo/secrets/lfs_jwt_secret
 LFS_PATH = /srv/scratch/forge/forgejo/lfs
 LANDING_PAGE = login
 
@@ -3170,7 +3191,11 @@ ROOT = /srv/scratch/forge/forgejo/repos
 DEFAULT_PRIVATE = private
 FORCE_PRIVATE = true
 DISABLE_MIGRATIONS = true
-DISABLE_MIRRORS = true
+
+[database]
+DB_TYPE = sqlite3
+PATH = /srv/scratch/forge/forgejo/data/forgejo.db
+SQLITE_JOURNAL_MODE = WAL
 
 [service]
 DISABLE_REGISTRATION = true
@@ -3179,6 +3204,11 @@ ENABLE_NOTIFY_MAIL = false
 
 [security]
 INSTALL_LOCK = true
+SECRET_KEY_URI = file:/etc/forgejo/secrets/secret_key
+INTERNAL_TOKEN_URI = file:/etc/forgejo/secrets/internal_token
+
+[oauth2]
+JWT_SECRET_URI = file:/etc/forgejo/secrets/oauth2_jwt_secret
 
 [mailer]
 ENABLED = false
@@ -3235,7 +3265,8 @@ WOODPECKER_GRPC_SECURE=false
 WOODPECKER_DISABLE_VERSION_CHECK=true
 WOODPECKER_TELEMETRY=false
 WOODPECKER_LOG_LEVEL=info
-WOODPECKER_DEFAULT_PIPELINE_TIMEOUT=30m
+# Minutes, as a plain number.
+WOODPECKER_DEFAULT_PIPELINE_TIMEOUT=30
 #+END_SRC
 
 #+BEGIN_SRC text :tangle all/.local/share/dotcortex/forge/templates/woodpecker-agent.env :tangle-mode (identity #o644)
@@ -3428,8 +3459,10 @@ ROLES = ("forgejo", "woodpecker", "agent")
 SERVICE_USER = {"forgejo": "forgejo", "woodpecker": "woodpecker", "agent": "woodpecker-agent"}
 SERVICE_HOME = {"forgejo": "/var/lib/forgejo", "woodpecker": "/var/lib/woodpecker", "agent": "/var/lib/woodpecker-agent"}
 GOMEM = {"forgejo": "768MiB", "woodpecker": "384MiB", "agent": "1GiB"}
+# Forgejo reads its secret files itself (app.ini *_URI); nothing goes into its environment.
+FORGEJO_SECRETS_DIR = "/etc/forgejo/secrets"
+FORGEJO_SECRET_NAMES = ("secret_key", "internal_token", "oauth2_jwt_secret", "lfs_jwt_secret")
 DEFAULT_SECRETS = {
-    "forgejo": Path("/etc/forgejo/secrets/forgejo.env"),
     "woodpecker": Path("/etc/woodpecker/secrets/woodpecker.env"),
     "agent": Path("/etc/woodpecker/secrets/agent.env"),
 }
@@ -3759,10 +3792,15 @@ class Supervisor:
         return DEFAULT_SECRETS[self.role]
 
     def ensure_secrets(self) -> Path:
-        path = self.secrets_path()
-        if path.is_file():
-            return path
-        directory = Path(self.value("FORGE_SECRETS_DIR", str(path.parent)))
+        if self.role == "forgejo" and not self.value("FORGE_SECRETS_FILE", ""):
+            path = directory = Path(self.value("FORGE_SECRETS_DIR", FORGEJO_SECRETS_DIR))
+            if all((directory / name).is_file() for name in FORGEJO_SECRET_NAMES):
+                return path
+        else:
+            path = self.secrets_path()
+            if path.is_file():
+                return path
+            directory = Path(self.value("FORGE_SECRETS_DIR", str(path.parent)))
         cmd = [sys.executable, str(SIBLING / "forge-secrets-init"), "--role", self.role, "--secrets-dir", str(directory)]
         if os.geteuid() == 0:
             cmd.extend(["--owner", SERVICE_USER[self.role]])
@@ -3828,7 +3866,8 @@ class Supervisor:
             log_dir.mkdir(parents=True, exist_ok=True)
             log_path = log_dir / f"{self.role}.log"
             with log_path.open("ab") as log:
-                proc = subprocess.Popen(cmd, env=env, start_new_session=True, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+                # Never the caller's folder: the service user may not be allowed to read it.
+                proc = subprocess.Popen(cmd, env=env, cwd="/", start_new_session=True, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         except OSError as exc:
             print(f"{TAG}: failed to start {self.role}: {exc}", file=sys.stderr)
             self.alert("service_start_failed", "critical", f"{self.role} failed to start", str(exc), {"role": self.role})
