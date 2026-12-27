@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+#!/usr/bin/env python3
+"""Tell whether the operator is playing a game, from /proc and play settings."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+
+TAG = "forge-play-check"
+WAITING = 3
+SIBLING = Path(__file__).resolve().parent
+if str(SIBLING) not in sys.path:
+    sys.path.insert(0, str(SIBLING))
+from forge_common import load_env
+
+KEYS = (
+    "enabled", "wait_seconds", "game_patterns", "helper_patterns",
+    "browser_processes", "browser_profile_dirs", "windows_program_pattern", "play_uid",
+)
+DEFAULTS = {
+    "enabled": "1",
+    "wait_seconds": "120",
+    "game_patterns": r"retroarch,steamapps[/\\]common,lutris,dosbox,gamemode,gamescope",
+    "helper_patterns": (
+        r"wineserver,winedevice\.exe,services\.exe,wineboot\.exe,explorer\.exe,cmd\.exe,"
+        r"conhost\.exe,plugplay\.exe,svchost\.exe,rpcss\.exe,start\.exe,wineconsole,"
+        r"winemenubuilder\.exe,gamemoded,^wine(64)?$,wine-preloader,^redstone$,^redstone-"
+    ),
+    "browser_processes": "firefox,chrome,chromium,brave,librewolf,waterfox,vivaldi,opera",
+    "browser_profile_dirs": "games,play",
+    "windows_program_pattern": r"\.exe$",
+    "play_uid": "",
+}
+
+
+def parse_settings(path: Path) -> dict:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"cannot read {path}: {exc}") from None
+    raw: dict[str, str] = {}
+    for lineno, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "=" not in stripped:
+            raise ValueError(f"{path}:{lineno}: expected key=value")
+        key, value = stripped.split("=", 1)
+        key = key.strip()
+        if key not in KEYS:
+            raise ValueError(f"{path}:{lineno}: unknown setting {key}")
+        raw[key] = value.strip()
+    values = dict(DEFAULTS)
+    values.update(raw)
+    if values["enabled"] not in ("0", "1"):
+        raise ValueError(f"{path}: enabled must be 0 or 1")
+    if not re.fullmatch(r"\d+", values["wait_seconds"]):
+        raise ValueError(f"{path}: wait_seconds must be a whole number of seconds")
+    if values["play_uid"] and not re.fullmatch(r"\d+", values["play_uid"]):
+        raise ValueError(f"{path}: play_uid must be empty or a numeric uid")
+
+    def compiled(key: str) -> list[re.Pattern[str]]:
+        patterns: list[re.Pattern[str]] = []
+        for piece in values[key].split(","):
+            piece = piece.strip()
+            if not piece:
+                continue
+            try:
+                patterns.append(re.compile(piece, re.IGNORECASE))
+            except re.error as exc:
+                raise ValueError(f"{path}: {key}: invalid pattern {piece!r}: {exc}") from None
+        return patterns
+
+    return {
+        "enabled": values["enabled"] == "1",
+        "wait_seconds": int(values["wait_seconds"]),
+        "game_patterns": compiled("game_patterns"),
+        "helper_patterns": compiled("helper_patterns"),
+        "browser_processes": compiled("browser_processes"),
+        "browser_profile_dirs": {
+            piece.strip().strip("/\\").lower()
+            for piece in values["browser_profile_dirs"].split(",")
+            if piece.strip()
+        },
+        "windows_program_pattern": compiled("windows_program_pattern"),
+        "play_uid": int(values["play_uid"]) if values["play_uid"] else None,
+    }
+
+
+def basename(value: str) -> str:
+    return value.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].lower()
+
+
+def profile_targets(cmdline: list[str]):
+    for index, token in enumerate(cmdline):
+        lower = token.lower()
+        for prefix in ("--user-data-dir=", "-profile=", "--profile=", "--profile-directory="):
+            if lower.startswith(prefix):
+                yield token[len(prefix):]
+                break
+        else:
+            if lower in ("--user-data-dir", "-profile", "--profile", "--profile-directory"):
+                if index + 1 < len(cmdline):
+                    yield cmdline[index + 1]
+
+
+def process_matches(cmdline: list[str], comm: str, settings: dict) -> bool:
+    tokens = [token for token in cmdline if token]
+    names: list[str] = []
+    if comm.strip():
+        names.append(comm.strip().lower())
+    for token in tokens:
+        name = basename(token)
+        if name:
+            names.append(name)
+    if not names:
+        return False
+
+    def matches(patterns: list[re.Pattern[str]], name: str) -> bool:
+        return any(pattern.search(name) for pattern in patterns)
+
+    windows_patterns = settings["windows_program_pattern"]
+    helper_patterns = settings["helper_patterns"]
+    windows_candidates = [name for name in names if matches(windows_patterns, name)]
+
+    def helper_name(name: str) -> bool:
+        return matches(helper_patterns, name)
+
+    if windows_candidates:
+        if all(helper_name(name) for name in windows_candidates):
+            return False
+    elif any(helper_name(name) for name in names):
+        return False
+
+    full = " ".join(tokens + ([comm] if comm.strip() else []))
+    if any(pattern.search(full) for pattern in settings["game_patterns"]):
+        return True
+
+    primary = names[:1] + ([basename(tokens[0])] if tokens else [])
+    if any(any(pattern.search(name) for pattern in settings["browser_processes"]) for name in primary):
+        if settings["browser_profile_dirs"]:
+            for target in profile_targets(tokens):
+                if basename(target.strip()) in settings["browser_profile_dirs"]:
+                    return True
+
+    if windows_candidates and any(not helper_name(name) for name in windows_candidates):
+        return True
+    return False
+
+
+def read_cmdline(proc_root: Path, pid: str) -> list[str] | None:
+    try:
+        raw = (proc_root / pid / "cmdline").read_bytes()
+    except OSError:
+        return None
+    return [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
+
+
+def read_comm(proc_root: Path, pid: str) -> str:
+    try:
+        return (proc_root / pid / "comm").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def read_uid(proc_root: Path, pid: str) -> int | None:
+    try:
+        for line in (proc_root / pid / "status").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("Uid:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    return int(parts[1])
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def game_running(proc_root: Path, settings: dict) -> bool:
+    try:
+        entries = sorted(proc_root.iterdir(), key=lambda entry: entry.name)
+    except OSError as exc:
+        raise OSError(f"cannot read {proc_root}: {exc}") from None
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        if settings["play_uid"] is not None:
+            uid = read_uid(proc_root, entry.name)
+            if uid is None or uid != settings["play_uid"]:
+                continue
+        cmdline = read_cmdline(proc_root, entry.name)
+        comm = read_comm(proc_root, entry.name)
+        if cmdline is None and not comm:
+            continue
+        if process_matches(cmdline or [], comm, settings):
+            return True
+    return False
+
+
+def state_path(value) -> Path:
+    raw = value("FORGE_PLAY_STATE", "")
+    if raw:
+        return Path(raw)
+    return Path(value("FORGE_STATE_DIR", "/run/forge")) / "play.json"
+
+
+def read_state(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def write_state(path: Path, now: float) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"schema": "forge.play.v1", "last_game_seen": now}, sort_keys=True) + "\n", encoding="utf-8")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Check whether the operator is playing a game.")
+    parser.add_argument("--status", action="store_true", help="read-only; do not update the cooldown state")
+    args = parser.parse_args(argv[1:])
+    config = load_env()
+
+    def value(key: str, default: str = "") -> str:
+        return os.environ.get(key, config.get(key, default))
+
+    settings_path = Path(value("FORGE_PLAY_SETTINGS", "/etc/forge/play.conf"))
+    proc_root = Path(os.environ.get("FORGE_PROC_ROOT", "/proc"))
+    try:
+        settings = parse_settings(settings_path)
+    except ValueError as exc:
+        print(f"{TAG}: WAITING: settings unreadable: {exc}")
+        return WAITING
+    if not settings["enabled"]:
+        print(f"{TAG}: disabled; allowed")
+        return 0
+    now = time.time()
+    override = os.environ.get("FORGE_PLAY_NOW", "")
+    if override:
+        try:
+            now = float(override)
+        except ValueError:
+            print(f"{TAG}: WAITING: settings unreadable: FORGE_PLAY_NOW is not a number")
+            return WAITING
+    try:
+        running = game_running(proc_root, settings)
+    except OSError as exc:
+        print(f"{TAG}: WAITING: process table unreadable: {exc}")
+        return WAITING
+    if running:
+        if not args.status:
+            write_state(state_path(value), now)
+        print(f"{TAG}: WAITING: a game is running")
+        return WAITING
+    last = read_state(state_path(value)).get("last_game_seen")
+    if isinstance(last, (int, float)) and now < float(last) + settings["wait_seconds"]:
+        print(f"{TAG}: WAITING: a game ended recently")
+        return WAITING
+    print(f"{TAG}: no game; allowed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

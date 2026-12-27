@@ -195,6 +195,111 @@ class Supervisor:
         result = subprocess.run([sys.executable, str(helper)], text=True, capture_output=True, check=False)
         return result.returncode == 0
 
+    def play_ok(self) -> tuple[bool, str]:
+        if self.role != "agent":
+            return True, "ok"
+        helper = SIBLING / "forge-play-check"
+        if not helper.exists():
+            return False, "settings unreadable: missing forge-play-check helper"
+        result = subprocess.run([sys.executable, str(helper)], text=True, capture_output=True, check=False)
+        if result.returncode == 0:
+            return True, "ok"
+        line = (result.stdout.strip() or result.stderr.strip()).splitlines()
+        detail = line[0] if line else "play check refused"
+        if detail.startswith("forge-play-check:"):
+            detail = detail.split(":", 1)[1].strip()
+        if detail.upper().startswith("WAITING:"):
+            detail = detail.split(":", 1)[1].strip()
+        return False, detail or "a game is running"
+
+    def cgroup_path(self, name: str) -> Path:
+        return Path(self.value("FORGE_CGROUP_BASE", "/sys/fs/cgroup/forge")) / "agent" / name
+
+    def write_cgroup_value(self, name: str, value: str) -> None:
+        path = self.cgroup_path(name)
+        if not path.exists():
+            return
+        try:
+            current = path.read_text(encoding="utf-8").strip()
+            if current == value.strip():
+                return
+            path.write_text(value + "\n", encoding="utf-8")
+        except OSError as exc:
+            print(f"{TAG}: warning: could not write {path}: {exc}", file=sys.stderr)
+
+    def apply_play_hold(self) -> None:
+        if self.role != "agent":
+            return
+        self.write_cgroup_value("cpu.weight", "1")
+        self.write_cgroup_value("io.weight", "default 1")
+        self.write_cgroup_value("cpu.max", self.value("FORGE_PLAY_CPU_MAX", "5000 100000"))
+
+    def release_play_hold(self) -> None:
+        if self.role != "agent":
+            return
+        self.write_cgroup_value("cpu.weight", "100")
+        self.write_cgroup_value("io.weight", "default 100")
+        self.write_cgroup_value("cpu.max", "max 100000")
+
+    def process_tree(self, root_pid: int) -> list[tuple[int, list[str]]]:
+        parents: dict[int, int] = {}
+        cmdlines: dict[int, list[str]] = {}
+        proc = Path("/proc")
+        try:
+            entries = list(proc.iterdir())
+        except OSError:
+            return []
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            try:
+                stat_text = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+                rparen = stat_text.rfind(")")
+                if rparen < 0:
+                    continue
+                fields = stat_text[rparen + 2:].split()
+                ppid = int(fields[1])
+                raw = (entry / "cmdline").read_bytes()
+                cmdlines[pid] = [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
+                parents[pid] = ppid
+            except (OSError, ValueError, IndexError):
+                continue
+        tree: list[int] = []
+        queue = [root_pid]
+        while queue:
+            current = queue.pop(0)
+            if current in tree:
+                continue
+            if current in cmdlines:
+                tree.append(current)
+            queue.extend(pid for pid, parent in parents.items() if parent == current and pid not in tree)
+        return [(pid, cmdlines.get(pid, [])) for pid in tree]
+
+    def agent_process_pids(self) -> list[int]:
+        root_pid = self.verified_pid()
+        if root_pid is None:
+            return []
+        tree = self.process_tree(root_pid)
+        inner = [
+            pid for pid, cmd in tree
+            if pid != root_pid and any(Path(token.replace("\\", "/")).name == "woodpecker-agent" for token in cmd)
+        ]
+        if inner:
+            return inner
+        root_cmd = next((cmd for pid, cmd in tree if pid == root_pid), [])
+        sandboxed = any(Path(token.replace("\\", "/")).name == "forge-agent-sandbox" for token in root_cmd)
+        if sandboxed:
+            return []
+        return [root_pid]
+
+    def signal_agent_processes(self, sig: int) -> None:
+        for pid in self.agent_process_pids():
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
+
     def read_pid(self, path: Path | None = None) -> int | None:
         target = path or self.pid_file
         if not target.is_file():
@@ -226,6 +331,13 @@ class Supervisor:
                     os.kill(pid, sig)
                 except OSError:
                     pass
+        try:
+            os.killpg(pid, signal.SIGCONT)
+        except OSError:
+            pass
+        if self.state.get("play_hold"):
+            self.release_play_hold()
+            self.state["play_hold"] = False
         signal_child(signal.SIGTERM)
         wait = float(self.value("FORGE_STOP_WAIT_SECONDS", "3"))
         deadline = time.monotonic() + wait
@@ -350,6 +462,28 @@ class Supervisor:
             return 4
         if self.role == "agent":
             self.state["battery"] = "ok"
+        if self.role == "agent":
+            play_allowed, play_detail = self.play_ok()
+            if not play_allowed:
+                self.state["play"] = "waiting"
+                self.state["play_detail"] = play_detail
+                if self.pid_alive():
+                    self.signal_agent_processes(signal.SIGSTOP)
+                    self.state["play_hold"] = True
+                    self.apply_play_hold()
+                elif self.state.get("play_hold"):
+                    self.release_play_hold()
+                    self.state["play_hold"] = False
+                self.save_state()
+                print(f"{TAG}: waiting: {play_detail}", file=sys.stderr)
+                return 9
+            self.state["play"] = "ok"
+            self.state["play_detail"] = "ok"
+            if self.state.get("play_hold"):
+                self.release_play_hold()
+                self.signal_agent_processes(signal.SIGCONT)
+                self.state["play_hold"] = False
+            self.save_state()
         if self.role == "agent" and (not self.agent_net_ready or not self.pid_alive()):
             if not self.ensure_agent_net():
                 if self.pid_alive() or self.pid_file.exists():

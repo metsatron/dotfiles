@@ -23,6 +23,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -270,6 +271,30 @@ class ManifestAndPinTests(unittest.TestCase):
                 rows.append(line.split("|"))
         return rows
 
+    def write_tar_gz(self, path: Path, entries: list[tuple[str, bytes | None, str]]) -> None:
+        with tarfile.open(path, "w:gz") as archive:
+            for name, payload, kind in entries:
+                info = tarfile.TarInfo(name)
+                if kind == "file":
+                    data = payload or b""
+                    info.size = len(data)
+                    info.mode = 0o755
+                    archive.addfile(info, io.BytesIO(data))
+                elif kind == "symlink":
+                    info.type = tarfile.SYMTYPE
+                    info.linkname = (payload or b"").decode("utf-8")
+                    archive.addfile(info)
+                elif kind == "hardlink":
+                    info.type = tarfile.LNKTYPE
+                    info.linkname = (payload or b"").decode("utf-8")
+                    archive.addfile(info)
+                elif kind == "dir":
+                    info.type = tarfile.DIRTYPE
+                    info.mode = 0o755
+                    archive.addfile(info)
+                else:
+                    raise AssertionError(kind)
+
     def test_one_manifest_pins_three_binaries(self):
         manifest = ROOT / "all/.local/share/dotcortex/forge/manifest.ssv"
         rows = self.manifest_rows(manifest.read_text(encoding="utf-8"))
@@ -279,81 +304,126 @@ class ManifestAndPinTests(unittest.TestCase):
         self.assertEqual(by_name["forgejo"][1], "server")
         self.assertEqual(by_name["woodpecker-server"][1], "server")
         self.assertEqual(by_name["woodpecker-agent"][1], "agent")
-        self.assertEqual(by_name["forgejo"][2], "15.0.12")
-        self.assertTrue(by_name["woodpecker-server"][2].startswith("3.21"))
-        self.assertTrue(by_name["woodpecker-agent"][2].startswith("3.21"))
+        forgejo = by_name["forgejo"]
+        self.assertEqual(forgejo[2], "15.0.15")
+        self.assertIn("v15.0.15/forgejo-15.0.15-linux-amd64.xz", forgejo[3])
+        self.assertEqual(forgejo[4], "413dd9f21c0c528c7904f892c8b996def58f17ae538396a3717fbbc2899d6c80")
+        self.assertTrue(forgejo[5].endswith("forgejo-15.0.15-linux-amd64.xz.asc"))
+        self.assertEqual(forgejo[6], "EB114F5E6C0DC2BCDD183550A4B61A2DC5923710")
+        self.assertEqual(forgejo[8], "forgejo-15.0.15-linux-amd64")
+        for name, member, digest in (
+            ("woodpecker-server", "woodpecker-server", "ccb5575e4933b50c5a536ab87d781f5288f027c59bc7940cc7663c5fec27a530"),
+            ("woodpecker-agent", "woodpecker-agent", "eae3f45dde45926919017c45e873a82009d32f056df3ad4bbaf3c12946be39f7"),
+        ):
+            row = by_name[name]
+            self.assertEqual(row[2], "3.21.0")
+            self.assertTrue(row[3].endswith(f"v3.21.0/{name}_linux_amd64.tar.gz"))
+            self.assertEqual(row[4], digest)
+            self.assertEqual(row[5], "NONE_PUBLISHED")
+            self.assertEqual(row[6], "NONE_PUBLISHED")
+            self.assertEqual(row[7], f"/usr/local/lib/forge-setup/bin/{name}")
+            self.assertEqual(row[8], member)
         for row in rows:
             self.assertTrue(row[3].startswith("https://"))
-            self.assertTrue(row[5].startswith("https://"))
-            self.assertEqual(row[4], "TO_BE_VERIFIED")
-            self.assertEqual(row[6], "TO_BE_VERIFIED")
+            self.assertTrue(row[5] == "NONE_PUBLISHED" or row[5].startswith("https://"))
+            self.assertNotIn("TO_BE_VERIFIED", row)
             self.assertTrue(row[7].startswith("/usr/local/lib/forge-setup/bin/"))
 
     def test_show_fetch_names_artifact_and_signature(self):
         result = run([str(script("forge-install-pins")), "--manifest", str(ROOT / "all/.local/share/dotcortex/forge/manifest.ssv"), "--show-fetch"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("forgejo-15.0.12-linux-amd64.xz", result.stdout)
-        self.assertIn("forgejo-15.0.12-linux-amd64.xz.asc", result.stdout)
-        self.assertIn("woodpecker-server_linux_amd64", result.stdout)
-        self.assertIn("woodpecker-agent_linux_amd64", result.stdout)
+        self.assertIn("forgejo-15.0.15-linux-amd64.xz", result.stdout)
+        self.assertIn("forgejo-15.0.15-linux-amd64.xz.asc", result.stdout)
+        self.assertIn("woodpecker-server_linux_amd64.tar.gz", result.stdout)
+        self.assertIn("woodpecker-agent_linux_amd64.tar.gz", result.stdout)
+        self.assertIn("NONE_PUBLISHED", result.stdout)
+        self.assertEqual(result.stdout.count("checksum only, not signed"), 2)
 
     def test_install_refuses_while_checksum_placeholder_remains(self):
         with tmpdir() as td:
             base = Path(td)
             manifest = base / "manifest.ssv"
-            shutil.copyfile(ROOT / "all/.local/share/dotcortex/forge/manifest.ssv", manifest)
+            text = (ROOT / "all/.local/share/dotcortex/forge/manifest.ssv").read_text(encoding="utf-8")
+            text = text.replace("413dd9f21c0c528c7904f892c8b996def58f17ae538396a3717fbbc2899d6c80", "TO_BE_VERIFIED")
+            manifest.write_text(text, encoding="utf-8")
             dest = base / "root"
             result = run([str(script("forge-install-pins")), "--manifest", str(manifest), "--cache", str(base / "cache"), "--dest-root", str(dest), "--role", "server"])
             self.assertEqual(result.returncode, 3)
             self.assertIn("TO_BE_VERIFIED", result.stderr)
             self.assertFalse(dest.exists())
 
+    def make_pin_fixture(self, base: Path):
+        cache = base / "cache"
+        cache.mkdir()
+        primary = "EB114F5E6C0DC2BCDD183550A4B61A2DC5923710"
+        subkey = "c" * 40
+        forgejo_payload = b"#!/bin/sh\necho forgejo\n"
+        forgejo_archive = cache / "forgejo-15.0.15-linux-amd64.xz"
+        forgejo_archive.write_bytes(lzma.compress(forgejo_payload))
+        (cache / "forgejo-15.0.15-linux-amd64.xz.asc").write_text("sig")
+        server_payload = b"#!/bin/sh\necho woodpecker-server\n"
+        server_archive = cache / "woodpecker-server_linux_amd64.tar.gz"
+        self.write_tar_gz(server_archive, [("woodpecker-server", server_payload, "file")])
+        agent_payload = b"#!/bin/sh\necho woodpecker-agent\n"
+        agent_archive = cache / "woodpecker-agent_linux_amd64.tar.gz"
+        self.write_tar_gz(agent_archive, [("woodpecker-agent", agent_payload, "file")])
+        keyring = base / "keys.gpg"
+        keyring.write_bytes(b"keyring")
+        gpg = base / "gpg"
+        gpg.write_text(
+            "#!/bin/sh\n"
+            "printf '%s\\n' \"$@\" >> '" + str(base / "gpg-calls") + "'\n"
+            "printf '[GNUPG:] VALIDSIG %s 2026-12-23 1798000000 0 4 0 1 8 00 %s\\n' '" + subkey + "' '" + primary + "'\n"
+        )
+        gpg.chmod(0o755)
+        digests = {
+            "forgejo": hashlib.sha256(forgejo_archive.read_bytes()).hexdigest(),
+            "woodpecker-server": hashlib.sha256(server_archive.read_bytes()).hexdigest(),
+            "woodpecker-agent": hashlib.sha256(agent_archive.read_bytes()).hexdigest(),
+        }
+        return cache, keyring, gpg, digests, primary, subkey, forgejo_payload, server_payload, agent_payload
+
+    def write_pin_manifest(self, base: Path, cache: Path, digests: dict[str, str], name: str = "manifest.ssv", edit=None) -> Path:
+        rows = self.manifest_rows((ROOT / "all/.local/share/dotcortex/forge/manifest.ssv").read_text(encoding="utf-8"))
+        out_lines = ["# name|role|version|artifact_url|sha256|signature_url|signer_key|install_path|archive_member"]
+        for row in rows:
+            row = list(row)
+            row[4] = digests[row[0]]
+            if edit is not None:
+                edit(row)
+            out_lines.append("|".join(row))
+        manifest = base / name
+        manifest.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+        return manifest
+
     def test_verified_install_and_refusals(self):
         with tmpdir() as td:
             base = Path(td)
-            cache = base / "cache"
-            cache.mkdir()
-            key = "a" * 40
-            # Forgejo artifact is xz-compressed single binary; Woodpecker artifacts are raw binaries.
-            forgejo_payload = b"#!/bin/sh\necho forgejo\n"
-            forgejo_archive = cache / "forgejo-15.0.12-linux-amd64.xz"
-            forgejo_archive.write_bytes(lzma.compress(forgejo_payload))
-            (cache / "forgejo-15.0.12-linux-amd64.xz.asc").write_text("sig")
-            server_payload = b"#!/bin/sh\necho woodpecker-server\n"
-            (cache / "woodpecker-server_linux_amd64").write_bytes(server_payload)
-            (cache / "woodpecker-server_linux_amd64.asc").write_text("sig")
-            agent_payload = b"#!/bin/sh\necho woodpecker-agent\n"
-            (cache / "woodpecker-agent_linux_amd64").write_bytes(agent_payload)
-            (cache / "woodpecker-agent_linux_amd64.asc").write_text("sig")
-            keyring = base / "keys.gpg"
-            keyring.write_bytes(b"keyring")
-            gpg = base / "gpg"
-            gpg.write_text("#!/bin/sh\nprintf '[GNUPG:] VALIDSIG %s 2026-01-01\\n' '" + key + "'\n")
-            gpg.chmod(0o755)
-            manifest = base / "manifest.ssv"
-            rows = self.manifest_rows((ROOT / "all/.local/share/dotcortex/forge/manifest.ssv").read_text(encoding="utf-8"))
-            out_lines = ["# name|role|version|artifact_url|sha256|signature_url|signer_key|install_path|archive_member"]
-            digests = {
-                "forgejo": hashlib.sha256(forgejo_archive.read_bytes()).hexdigest(),
-                "woodpecker-server": hashlib.sha256((cache / "woodpecker-server_linux_amd64").read_bytes()).hexdigest(),
-                "woodpecker-agent": hashlib.sha256((cache / "woodpecker-agent_linux_amd64").read_bytes()).hexdigest(),
-            }
-            for row in rows:
-                row = list(row)
-                row[4] = digests[row[0]]
-                row[6] = key
-                out_lines.append("|".join(row))
-            manifest.write_text("\n".join(out_lines) + "\n")
+            cache, keyring, gpg, digests, _primary, _subkey, forgejo_payload, server_payload, agent_payload = self.make_pin_fixture(base)
+            manifest = self.write_pin_manifest(base, cache, digests)
             dest = base / "root"
             env = {"FORGE_GPG_BIN": str(gpg)}
             result = run([str(script("forge-install-pins")), "--manifest", str(manifest), "--cache", str(cache), "--keyring", str(keyring), "--dest-root", str(dest), "--role", "server"], env=env)
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("checksum only, not signed", result.stdout)
+            self.assertIn("checksum only, not signed", result.stderr + result.stdout)
             installed_forgejo = dest / "usr/local/lib/forge-setup/bin/forgejo"
             installed_server = dest / "usr/local/lib/forge-setup/bin/woodpecker-server"
             self.assertEqual(installed_forgejo.read_bytes(), forgejo_payload)
             self.assertEqual(installed_server.read_bytes(), server_payload)
             self.assertTrue(os.access(installed_forgejo, os.X_OK))
             self.assertFalse((dest / "usr/local/lib/forge-setup/bin/woodpecker-agent").exists())
+
+            # The unsigned agent row installs without running gpg or needing a keyring.
+            gpg_calls = base / "gpg-calls"
+            gpg_calls.unlink(missing_ok=True)
+            agent_dest = base / "agentroot"
+            agent_env = {"FORGE_GPG_BIN": str(base / "missing-gpg")}
+            agent_result = run([str(script("forge-install-pins")), "--manifest", str(manifest), "--cache", str(cache), "--keyring", str(base / "missing-keyring"), "--dest-root", str(agent_dest), "--role", "agent"], env=agent_env)
+            self.assertEqual(agent_result.returncode, 0, agent_result.stderr)
+            self.assertIn("checksum only, not signed", agent_result.stdout)
+            self.assertEqual((agent_dest / "usr/local/lib/forge-setup/bin/woodpecker-agent").read_bytes(), agent_payload)
+            self.assertFalse(gpg_calls.exists())
 
             # Wrong digest fails before installing.
             bad_manifest = base / "bad.ssv"
@@ -365,19 +435,97 @@ class ManifestAndPinTests(unittest.TestCase):
             self.assertIn("sha256 mismatch", result.stderr)
             self.assertFalse(bad_dest.exists())
 
-            # A signature that does not name the pinned fingerprint is refused.
+            # A signature under a subkey of the pinned primary key is accepted above;
+            # one whose primary key is not the pinned one is refused.
             bad_gpg = base / "bad-gpg"
-            bad_gpg.write_text("#!/bin/sh\nprintf '[GNUPG:] VALIDSIG %s 2026-01-01\\n' '" + ("b" * 40) + "'\n")
+            bad_gpg.write_text("#!/bin/sh\nprintf '[GNUPG:] VALIDSIG %s 2026-12-23 1798000000 0 4 0 1 8 00 %s\\n' '" + ("d" * 40) + "' '" + ("b" * 40) + "'\n")
             bad_gpg.chmod(0o755)
-            result = run([str(script("forge-install-pins")), "--manifest", str(manifest), "--cache", str(cache), "--keyring", str(keyring), "--dest-root", str(base / "sigroot"), "--role", "agent"], env={"FORGE_GPG_BIN": str(bad_gpg)})
+            result = run([str(script("forge-install-pins")), "--manifest", str(manifest), "--cache", str(cache), "--keyring", str(keyring), "--dest-root", str(base / "sigroot"), "--role", "server"], env={"FORGE_GPG_BIN": str(bad_gpg)})
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("signature verification failed", result.stderr)
+            self.assertFalse((base / "sigroot").exists())
+
+            # A missing signature is never read as a good one: empty and unknown values are refused.
+            for name, sig_value, key_value in (
+                ("empty-sig.ssv", "", "NONE_PUBLISHED"),
+                ("unknown-sig.ssv", "NONE", "NONE"),
+                ("unknown-key.ssv", "NONE_PUBLISHED", "not-a-fingerprint"),
+                ("half-none.ssv", "NONE_PUBLISHED", "a" * 40),
+            ):
+                def edit(row, sig_value=sig_value, key_value=key_value):
+                    if row[0] == "woodpecker-agent":
+                        row[5] = sig_value
+                        row[6] = key_value
+                policy_manifest = self.write_pin_manifest(base, cache, digests, name=name, edit=edit)
+                refused = run([str(script("forge-install-pins")), "--manifest", str(policy_manifest), "--cache", str(cache), "--keyring", str(keyring), "--dest-root", str(base / ("refused-" + name)), "--role", "agent"], env=env)
+                self.assertNotEqual(refused.returncode, 0, name + refused.stdout + refused.stderr)
+                self.assertFalse((base / ("refused-" + name)).exists())
 
             # No downloader is hidden in the installer.
             text = script("forge-install-pins").read_text(encoding="utf-8")
             self.assertNotIn("urllib.request", text)
             self.assertNotIn("curl ", text)
             self.assertNotIn("wget ", text)
+
+    def test_woodpecker_tar_gz_requires_exactly_one_plain_regular_member(self):
+        with tmpdir() as td:
+            base = Path(td)
+            cache, keyring, gpg, _digests, _primary, _subkey, _f, _s, _a = self.make_pin_fixture(base)
+            payload = b"#!/bin/sh\necho agent\n"
+            bad_archives = {
+                "symlink": [("woodpecker-agent", b"target", "symlink")],
+                "hardlink": [("woodpecker-agent", b"target", "hardlink")],
+                "path": [("bin/woodpecker-agent", payload, "file")],
+                "path-plus-plain": [("bin/woodpecker-agent", payload, "file"), ("woodpecker-agent", payload, "file")],
+                "duplicate": [("woodpecker-agent", payload, "file"), ("woodpecker-agent", payload, "file")],
+                "missing": [("other-name", payload, "file")],
+                "directory": [("woodpecker-agent", None, "dir")],
+            }
+            env = {"FORGE_GPG_BIN": str(gpg)}
+            for label, entries in bad_archives.items():
+                case = base / label
+                case_cache = case / "cache"
+                case_cache.mkdir(parents=True)
+                archive = case_cache / "woodpecker-agent_linux_amd64.tar.gz"
+                self.write_tar_gz(archive, entries)
+                digests = {"woodpecker-agent": hashlib.sha256(archive.read_bytes()).hexdigest()}
+                manifest = self.write_pin_manifest(case, cache, {"forgejo": "0" * 64, "woodpecker-server": "0" * 64, "woodpecker-agent": digests["woodpecker-agent"]}, name="manifest.ssv")
+                # Only the agent row is used.
+                lines = [line for line in manifest.read_text(encoding="utf-8").splitlines() if line.startswith("#") or line.startswith("woodpecker-agent|")]
+                manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                dest = case / "root"
+                result = run([str(script("forge-install-pins")), "--manifest", str(manifest), "--cache", str(case_cache), "--keyring", str(keyring), "--dest-root", str(dest), "--role", "agent"], env=env)
+                self.assertNotEqual(result.returncode, 0, label + result.stdout + result.stderr)
+                self.assertFalse(dest.exists(), label)
+                self.assertNotIn("Traceback", result.stderr, label)
+
+            # The good single regular member installs, and its checksum is compared before unpacking.
+            good_cache = base / "good-cache"
+            good_cache.mkdir()
+            good_archive = good_cache / "woodpecker-agent_linux_amd64.tar.gz"
+            self.write_tar_gz(good_archive, [("woodpecker-agent", payload, "file")])
+            good_digest = hashlib.sha256(good_archive.read_bytes()).hexdigest()
+            manifest = base / "good-manifest.ssv"
+            rows = self.manifest_rows((ROOT / "all/.local/share/dotcortex/forge/manifest.ssv").read_text(encoding="utf-8"))
+            out = ["# header"]
+            for row in rows:
+                if row[0] != "woodpecker-agent":
+                    continue
+                row = list(row)
+                row[4] = good_digest
+                out.append("|".join(row))
+            manifest.write_text("\n".join(out) + "\n", encoding="utf-8")
+            dest = base / "good-root"
+            result = run([str(script("forge-install-pins")), "--manifest", str(manifest), "--cache", str(good_cache), "--keyring", str(keyring), "--dest-root", str(dest), "--role", "agent"], env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((dest / "usr/local/lib/forge-setup/bin/woodpecker-agent").read_bytes(), payload)
+            # A checksum mismatch refuses before any unpacking and leaves no destination.
+            manifest.write_text(manifest.read_text(encoding="utf-8").replace(good_digest, "f" * 64), encoding="utf-8")
+            bad_dest = base / "bad-tar-root"
+            mismatch = run([str(script("forge-install-pins")), "--manifest", str(manifest), "--cache", str(good_cache), "--keyring", str(keyring), "--dest-root", str(bad_dest), "--role", "agent"], env=env)
+            self.assertNotEqual(mismatch.returncode, 0)
+            self.assertIn("sha256 mismatch", mismatch.stderr)
+            self.assertFalse(bad_dest.exists())
 
 
 class RootSetupTests(unittest.TestCase):
@@ -2830,7 +2978,16 @@ class SupervisionTests(unittest.TestCase):
             "FORGE_SECRETS_DIR": str(base / "secrets"),
             "FORGE_STOP_WAIT_SECONDS": "0.3",
             "FORGE_PERSISTENT_STATE_DIR": str(base / "persist"),
+            "FORGE_PROC_ROOT": str(base / "proc-empty"),
+            "FORGE_PLAY_SETTINGS": str(base / "play.conf"),
+            "FORGE_PLAY_STATE": str(base / "play-state.json"),
+            "FORGE_CGROUP_BASE": str(base / "cgroup/forge"),
         }
+        (base / "proc-empty").mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(
+            ROOT / "all/.local/share/dotcortex/forge/templates/play.conf",
+            base / "play.conf",
+        )
         return env, scratch, mountinfo, db_dir
 
     def test_supervisor_stops_on_volume_loss_alerts_once_and_checks_db_before_restart(self):
@@ -3344,6 +3501,386 @@ def pid_alive_pid(pid: int) -> bool:
         return True
     except OSError:
         return False
+
+
+class PlayCheckTests(unittest.TestCase):
+    def write_proc(self, root: Path, processes: list[tuple[str, list[str]]]) -> Path:
+        root.mkdir(parents=True, exist_ok=True)
+        for index, (comm, argv) in enumerate(processes):
+            entry = root / str(1000 + index)
+            entry.mkdir()
+            (entry / "comm").write_text(comm + "\n", encoding="utf-8")
+            (entry / "cmdline").write_bytes(b"\0".join(part.encode("utf-8") for part in argv) + (b"\0" if argv else b""))
+        return root
+
+    def play_settings(self, base: Path, extra: str = "") -> Path:
+        path = base / "play.conf"
+        text = (ROOT / "all/.local/share/dotcortex/forge/templates/play.conf").read_text(encoding="utf-8")
+        if extra:
+            text += extra
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def play_env(self, base: Path, processes: list[tuple[str, list[str]]], settings: Path | None = None) -> dict[str, str]:
+        proc = self.write_proc(base / "proc", processes)
+        settings = settings or self.play_settings(base)
+        return {
+            "FORGE_PROC_ROOT": str(proc),
+            "FORGE_PLAY_SETTINGS": str(settings),
+            "FORGE_PLAY_STATE": str(base / "play-state.json"),
+            "FORGE_STATE_DIR": str(base / "state"),
+        }
+
+    def test_no_game_is_allowed(self):
+        with tmpdir() as td:
+            base = Path(td)
+            env = self.play_env(base, [("bash", ["/bin/bash", "-c", "sleep 1"]), ("python3", ["/usr/bin/python3", "server.py"])])
+            result = run([str(script("forge-play-check"))], env=env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("no game; allowed", result.stdout)
+
+    def test_each_kind_of_game_counts(self):
+        cases = [
+            ("retroarch", "/usr/bin/retroarch", ["/usr/bin/retroarch", "-f"]),
+            ("steam game", "game", ["/home/operator/.local/share/Steam/steamapps/common/Cool Game/game"]),
+            ("lutris game", "lutris", ["/usr/bin/lutris", "/home/operator/Games/example"]),
+            ("dosbox", "dosbox-X", ["dosbox-X", "-conf", "game.conf"]),
+            ("gamemode client", "gamemoderun", ["/usr/bin/gamemoderun", "/usr/bin/game"]),
+            ("browser profile folder", "firefox", ["/usr/lib/firefox/firefox", "-profile", "/home/operator/.mozilla/firefox/games"]),
+            ("browser user-data-dir", "chrome", ["/usr/bin/chrome", "--user-data-dir=/tmp/play"]),
+            ("windows program outside helpers", "game.exe", ["/home/operator/.wine/drive_c/Games/Cool/game.exe"]),
+        ]
+        for label, comm, argv in cases:
+            with self.subTest(kind=label), tmpdir() as td:
+                base = Path(td)
+                env = self.play_env(base, [(comm, argv)])
+                result = run([str(script("forge-play-check"))], env=env)
+                self.assertEqual(result.returncode, 3, label + result.stdout + result.stderr)
+                self.assertIn("a game is running", result.stdout)
+                self.assertNotIn("Cool", result.stdout)
+                self.assertNotIn("retroarch", result.stdout.lower())
+                self.assertNotIn("dosbox", result.stdout.lower())
+
+    def test_browser_with_other_profile_is_not_a_game(self):
+        with tmpdir() as td:
+            base = Path(td)
+            env = self.play_env(base, [("firefox", ["/usr/lib/firefox/firefox", "-profile", "/home/operator/.mozilla/firefox/default"])])
+            result = run([str(script("forge-play-check"))], env=env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("no game; allowed", result.stdout)
+
+    def test_only_wine_helpers_and_redstone_command_window_do_not_count(self):
+        with tmpdir() as td:
+            base = Path(td)
+            env = self.play_env(base, [
+                ("wineserver", ["/usr/lib/wine/wineserver64"]),
+                ("winedevice.exe", ["C:\\windows\\system32\\winedevice.exe"]),
+                ("redstone-bash-cmd", ["urxvt", "-name", "redstone-bash-cmd", "-e", "bash", "-lc", "exec wine cmd.exe"]),
+                ("redstone", ["/usr/bin/redstone"]),
+                ("cmd.exe", ["wine", "cmd.exe"]),
+                ("gamemoded", ["/usr/bin/gamemoded", "-d"]),
+            ])
+            result = run([str(script("forge-play-check"))], env=env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("no game; allowed", result.stdout)
+
+    def test_game_ends_then_waiting_time_before_builder_returns(self):
+        with tmpdir() as td:
+            base = Path(td)
+            proc = base / "proc"
+            self.write_proc(proc, [("retroarch", ["/usr/bin/retroarch"])])
+            settings = self.play_settings(base)
+            env = {
+                "FORGE_PROC_ROOT": str(proc),
+                "FORGE_PLAY_SETTINGS": str(settings),
+                "FORGE_PLAY_STATE": str(base / "play-state.json"),
+                "FORGE_PLAY_NOW": "2000000000",
+            }
+            first = run([str(script("forge-play-check"))], env=env)
+            self.assertEqual(first.returncode, 3, first.stdout + first.stderr)
+            self.assertIn("a game is running", first.stdout)
+            self.assertTrue((base / "play-state.json").is_file())
+            # Game ends: the default two-minute wait keeps the builder away.
+            shutil.rmtree(proc)
+            proc.mkdir()
+            cooldown_env = dict(env, FORGE_PLAY_NOW="2000000119")
+            still = run([str(script("forge-play-check"))], env=cooldown_env)
+            self.assertEqual(still.returncode, 3, still.stdout + still.stderr)
+            self.assertIn("a game ended recently", still.stdout)
+            done_env = dict(env, FORGE_PLAY_NOW="2000000120")
+            done = run([str(script("forge-play-check"))], env=done_env)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertIn("no game; allowed", done.stdout)
+            # A custom wait time in the settings file is honoured.
+            custom = base / "patched.conf"
+            custom.write_text(settings.read_text(encoding="utf-8").replace("wait_seconds=120", "wait_seconds=5"), encoding="utf-8")
+            env2 = dict(env, FORGE_PLAY_SETTINGS=str(custom), FORGE_PLAY_NOW="2000000005")
+            self.write_proc(proc, [("retroarch", ["/usr/bin/retroarch"])])
+            run([str(script("forge-play-check"))], env=dict(env2, FORGE_PLAY_NOW="2000000000"))
+            shutil.rmtree(proc); proc.mkdir()
+            allowed = run([str(script("forge-play-check"))], env=env2)
+            self.assertEqual(allowed.returncode, 0, allowed.stdout + allowed.stderr)
+
+    def test_broken_or_missing_settings_waits_and_says_so(self):
+        with tmpdir() as td:
+            base = Path(td)
+            proc = self.write_proc(base / "proc", [("retroarch", ["/usr/bin/retroarch"])])
+            missing = base / "missing.conf"
+            env = {"FORGE_PROC_ROOT": str(proc), "FORGE_PLAY_SETTINGS": str(missing), "FORGE_PLAY_STATE": str(base / "state.json")}
+            result = run([str(script("forge-play-check"))], env=env)
+            self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+            self.assertIn("settings unreadable", result.stdout)
+            self.assertIn("cannot read", result.stdout)
+            self.assertNotIn("retroarch", result.stdout.lower())
+            for label, body in (
+                ("bad-syntax", "enabled=1\nthis-is-not-key-value\n"),
+                ("unknown-key", "enabled=1\nsurprise=1\n"),
+                ("bad-regex", "enabled=1\ngame_patterns=([\n"),
+                ("bad-wait", "enabled=1\nwait_seconds=soon\n"),
+                ("bad-enabled", "enabled=maybe\n"),
+            ):
+                with self.subTest(kind=label):
+                    path = base / f"{label}.conf"
+                    path.write_text(body, encoding="utf-8")
+                    bad = run([str(script("forge-play-check"))], env=dict(env, FORGE_PLAY_SETTINGS=str(path)))
+                    self.assertEqual(bad.returncode, 3, label + bad.stdout + bad.stderr)
+                    self.assertIn("settings unreadable", bad.stdout)
+
+    def test_enabled_zero_switches_the_wait_off(self):
+        with tmpdir() as td:
+            base = Path(td)
+            settings = self.play_settings(base)
+            settings.write_text(settings.read_text(encoding="utf-8").replace("enabled=1", "enabled=0"), encoding="utf-8")
+            env = self.play_env(base, [("retroarch", ["/usr/bin/retroarch"])], settings=settings)
+            result = run([str(script("forge-play-check"))], env=env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("disabled; allowed", result.stdout)
+
+    def make_agent_env(self, base: Path, processes: list[tuple[str, list[str]]], settings_text: str | None = None) -> tuple[dict, Path, Path]:
+        env, _scratch, _mountinfo, _db = SupervisionTests().make_supervisor_fixture(base)
+        proc = self.write_proc(base / "proc", processes)
+        settings = base / "play-agent.conf"
+        if settings_text is None:
+            settings.write_text((ROOT / "all/.local/share/dotcortex/forge/templates/play.conf").read_text(encoding="utf-8"), encoding="utf-8")
+        else:
+            settings.write_text(settings_text, encoding="utf-8")
+        env.update({
+            "FORGE_ROLE": "agent",
+            "FORGE_HOST": "t480s",
+            "FORGE_STATE_DIR": str(base / "agent-run"),
+            "FORGE_PROC_ROOT": str(proc),
+            "FORGE_PLAY_SETTINGS": str(settings),
+            "FORGE_PLAY_STATE": str(base / "play-state.json"),
+            "FORGE_CGROUP_BASE": str(base / "cgroup/forge"),
+        })
+        allow = base / "allowlist.txt"
+        allow.write_text("forge.test 8222\n", encoding="utf-8")
+        resolve = base / "resolve.txt"
+        resolve.write_text("forge.test 203.0.113.10\n", encoding="utf-8")
+        dns = base / "resolv.conf"
+        dns.write_text("nameserver 203.0.113.53\n", encoding="utf-8")
+        nft = base / "fake-nft"
+        nft.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            "with open(os.environ['FAKE_NFT_LOG'], 'a') as handle: handle.write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "sys.exit(0)\n"
+        )
+        nft.chmod(0o755)
+        bat = base / "power"
+        bat.mkdir(exist_ok=True)
+        env.update({
+            "FORGE_AGENT_UID": "390",
+            "FORGE_BATTERY_ROOT": str(bat),
+            "FORGE_AGENT_ALLOWLIST": str(allow),
+            "FORGE_AGENT_NET_RESOLVE_FILE": str(resolve),
+            "FORGE_AGENT_DNS_FILE": str(dns),
+            "FORGE_NFT_BIN": str(nft),
+            "FAKE_NFT_LOG": str(base / "nft.log"),
+            "FORGE_AGENT_NO_SANDBOX": "1",
+        })
+        return env, proc, settings
+
+    def status_env_for(self, base: Path, env: dict) -> dict:
+        env_file = base / "agent-forge.env"
+        env_file.write_text(
+            "FORGE_ROLE=agent\nFORGE_HOST=t480s\n" +
+            f"FORGE_PLAY_SETTINGS={env['FORGE_PLAY_SETTINGS']}\n" +
+            f"FORGE_PLAY_STATE={env['FORGE_PLAY_STATE']}\n" +
+            f"FORGE_STATE_DIR={env['FORGE_STATE_DIR']}\n",
+            encoding="utf-8",
+        )
+        return {
+            "FORGE_ENV_FILE": str(env_file),
+            "FORGE_ROLE": "agent",
+            "FORGE_HOST": "t480s",
+            "FORGE_STATE_DIR": env["FORGE_STATE_DIR"],
+            "FORGE_PROC_ROOT": env["FORGE_PROC_ROOT"],
+            "FORGE_PLAY_SETTINGS": env["FORGE_PLAY_SETTINGS"],
+            "FORGE_PLAY_STATE": env["FORGE_PLAY_STATE"],
+            "FORGE_CGROUP_BASE": env.get("FORGE_CGROUP_BASE", str(base / "cgroup/forge")),
+            "FORGE_ALERT_SPOOL": env["FORGE_ALERT_SPOOL"],
+            "FORGE_PLAY_NOW": env.get("FORGE_PLAY_NOW", ""),
+        }
+
+    def test_supervisor_waits_for_game_without_starting_a_build_or_naming_the_game(self):
+        with tmpdir() as td:
+            base = Path(td)
+            env, _proc, _settings = self.make_agent_env(base, [("retroarch", ["/usr/bin/retroarch", "--content", "SecretGameTitle.sfc"])])
+            marker = base / "child-ran"
+            child = base / "fake-agent"
+            child.write_text("#!/bin/sh\necho ran > '" + str(marker) + "'\nexec sleep 30\n")
+            child.chmod(0o755)
+            env["FORGE_SERVICE_BINARY"] = str(child)
+            result = run([str(script("forge-supervise")), "--role", "agent", "--once"], env=env)
+            self.assertEqual(result.returncode, 9, result.stdout + result.stderr)
+            self.assertFalse(marker.exists(), "no build or agent may start while a game runs")
+            self.assertFalse((base / "agent-run/agent.pid").exists())
+            self.assertIn("waiting:", result.stderr)
+            combined = result.stdout + result.stderr
+            self.assertNotIn("SecretGameTitle", combined)
+            self.assertNotIn("retroarch", combined.lower())
+            state = json.loads((base / "agent-run/agent.state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state.get("play"), "waiting")
+            self.assertNotIn("SecretGameTitle", json.dumps(state))
+            self.assertNotIn("retroarch", json.dumps(state).lower())
+            spool = base / "spool"
+            self.assertFalse(spool.exists() and list(spool.glob("*.json")), "play waiting must send no alert")
+
+            status = run([str(script("forge-status"))], env=self.status_env_for(base, env))
+            self.assertEqual(status.returncode, 0, status.stdout + status.stderr)
+            self.assertIn("play: YELLOW (waiting: a game is running)", status.stdout)
+            self.assertIn("overall=GREEN", status.stdout)
+            self.assertNotIn(": RED", status.stdout)
+            self.assertNotIn("SecretGameTitle", status.stdout)
+            self.assertNotIn("retroarch", status.stdout.lower())
+            self.assertFalse(spool.exists() and list(spool.glob("*.json")))
+
+    def test_supervisor_broken_settings_waits_no_alert_and_status_is_yellow(self):
+        with tmpdir() as td:
+            base = Path(td)
+            env, _proc, settings = self.make_agent_env(base, [], settings_text="enabled=1\nthis is broken\n")
+            marker = base / "child-ran"
+            child = base / "fake-agent"
+            child.write_text("#!/bin/sh\necho ran > '" + str(marker) + "'\nexec sleep 30\n")
+            child.chmod(0o755)
+            env["FORGE_SERVICE_BINARY"] = str(child)
+            result = run([str(script("forge-supervise")), "--role", "agent", "--once"], env=env)
+            self.assertEqual(result.returncode, 9, result.stdout + result.stderr)
+            self.assertIn("settings unreadable", result.stderr)
+            self.assertFalse(marker.exists())
+            spool = base / "spool"
+            self.assertFalse(spool.exists() and list(spool.glob("*.json")))
+            status = run([str(script("forge-status"))], env=self.status_env_for(base, env))
+            self.assertEqual(status.returncode, 0, status.stdout + status.stderr)
+            self.assertIn("play: YELLOW (waiting: settings unreadable", status.stdout)
+            self.assertNotIn(": RED", status.stdout)
+            self.assertNotIn("overall=RED", status.stdout)
+
+    def test_build_running_is_held_down_not_killed_and_resumes_after_cooldown(self):
+        import fcntl
+        with tmpdir() as td:
+            base = Path(td)
+            env, proc, _settings = self.make_agent_env(base, [("retroarch", ["/usr/bin/retroarch"])])
+            state_dir = Path(env["FORGE_STATE_DIR"])
+            state_dir.mkdir(parents=True)
+            cgroup = Path(env["FORGE_CGROUP_BASE"]) / "agent"
+            cgroup.mkdir(parents=True)
+            (cgroup / "cpu.weight").write_text("100\n", encoding="utf-8")
+            (cgroup / "io.weight").write_text("default 100\n", encoding="utf-8")
+            (cgroup / "cpu.max").write_text("max 100000\n", encoding="utf-8")
+            # A running build holds the build lock; its agent process must not be killed.
+            build_lock = state_dir / "agent.job.lock"
+            lock_handle = open(build_lock, "a+")
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            sleeper = subprocess.Popen(["sleep", "30"])
+            write_service_identity(state_dir / "agent.pid", sleeper.pid, "agent")
+            try:
+                waiting = run([str(script("forge-supervise")), "--role", "agent", "--once"], env=env)
+                self.assertEqual(waiting.returncode, 9, waiting.stdout + waiting.stderr)
+                self.assertIsNone(sleeper.poll(), "a running build/agent must not be killed during play")
+                self.assertEqual((cgroup / "cpu.weight").read_text(encoding="utf-8").strip(), "1")
+                self.assertEqual((cgroup / "io.weight").read_text(encoding="utf-8").strip(), "default 1")
+                self.assertEqual((cgroup / "cpu.max").read_text(encoding="utf-8").strip(), "5000 100000")
+                stat_text = Path(f"/proc/{sleeper.pid}/stat").read_text(encoding="utf-8")
+                state = stat_text.rsplit(")", 1)[1].split()[0]
+                self.assertEqual(state, "T", "the agent process is suspended so it takes no further workflow")
+                self.assertFalse((base / "spool").exists() and list((base / "spool").glob("*.json")))
+                status = run([str(script("forge-status"))], env=self.status_env_for(base, env))
+                self.assertEqual(status.returncode, 0, status.stdout + status.stderr)
+                self.assertIn("play: YELLOW (waiting: a game is running)", status.stdout)
+                self.assertIn("agent: GREEN", status.stdout)
+                self.assertNotIn(": RED", status.stdout)
+                # Game ends but cooldown keeps it held.
+                shutil.rmtree(proc); proc.mkdir()
+                (base / "play-state.json").write_text(
+                    json.dumps({"schema": "forge.play.v1", "last_game_seen": time.time()}), encoding="utf-8"
+                )
+                held = run([str(script("forge-supervise")), "--role", "agent", "--once"], env=env)
+                self.assertEqual(held.returncode, 9, held.stdout + held.stderr)
+                self.assertIsNone(sleeper.poll())
+                self.assertEqual((cgroup / "cpu.max").read_text(encoding="utf-8").strip(), "5000 100000")
+                # After the wait, the builder comes back: cgroup restored and agent resumed.
+                (base / "play-state.json").write_text(
+                    json.dumps({"schema": "forge.play.v1", "last_game_seen": 0}), encoding="utf-8"
+                )
+                resumed = run([str(script("forge-supervise")), "--role", "agent", "--once"], env=env)
+                self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+                self.assertIsNone(sleeper.poll())
+                self.assertEqual((cgroup / "cpu.weight").read_text(encoding="utf-8").strip(), "100")
+                self.assertEqual((cgroup / "io.weight").read_text(encoding="utf-8").strip(), "default 100")
+                self.assertEqual((cgroup / "cpu.max").read_text(encoding="utf-8").strip(), "max 100000")
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    stat_text = Path(f"/proc/{sleeper.pid}/stat").read_text(encoding="utf-8")
+                    if stat_text.rsplit(")", 1)[1].split()[0] != "T":
+                        break
+                    time.sleep(0.05)
+                stat_text = Path(f"/proc/{sleeper.pid}/stat").read_text(encoding="utf-8")
+                self.assertNotEqual(stat_text.rsplit(")", 1)[1].split()[0], "T", "agent must resume after the wait")
+            finally:
+                try:
+                    os.kill(sleeper.pid, signal.SIGCONT)
+                    os.kill(sleeper.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    sleeper.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+                lock_handle.close()
+
+    def test_supervisor_starts_after_old_game_state_and_play_off_allows_start(self):
+        with tmpdir() as td:
+            base = Path(td)
+            env, proc, _settings = self.make_agent_env(base, [("retroarch", ["/usr/bin/retroarch"])])
+            marker = base / "child-ran"
+            child = base / "fake-agent"
+            child.write_text("#!/bin/sh\necho ran > '" + str(marker) + "'\nexec sleep 30\n")
+            child.chmod(0o755)
+            env["FORGE_SERVICE_BINARY"] = str(child)
+            (base / "play-state.json").write_text(
+                json.dumps({"schema": "forge.play.v1", "last_game_seen": 0}), encoding="utf-8"
+            )
+            settings = Path(env["FORGE_PLAY_SETTINGS"])
+            settings.write_text(settings.read_text(encoding="utf-8").replace("enabled=1", "enabled=0"), encoding="utf-8")
+            started = run([str(script("forge-supervise")), "--role", "agent", "--once"], env=env)
+            self.assertEqual(started.returncode, 0, started.stdout + started.stderr)
+            pid = int((base / "agent-run/agent.pid").read_text(encoding="utf-8"))
+            try:
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline and not marker.exists():
+                    time.sleep(0.05)
+                self.assertTrue(marker.exists())
+            finally:
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline and pid_alive_pid(pid):
+                    time.sleep(0.05)
 
 
 class AgentSandboxTests(unittest.TestCase):
@@ -4425,7 +4962,16 @@ print("REAL_NET_TEST_OK")
             self.assertIn("drop", egress)
             self.assertTrue((root / "usr/local/lib/forge-setup/bin/forge-agent-sandbox").is_file())
             self.assertTrue((root / "usr/local/lib/forge-setup/bin/forge-battery-check").is_file())
+            self.assertTrue((root / "usr/local/lib/forge-setup/bin/forge-play-check").is_file())
             self.assertTrue((root / "usr/local/lib/forge-setup/bin/forge-agent-net").is_file())
+            play_conf = (root / "etc/forge/play.conf").read_text(encoding="utf-8")
+            self.assertIn("enabled=1", play_conf)
+            self.assertIn("wait_seconds=120", play_conf)
+            self.assertIn("retroarch", play_conf)
+            self.assertIn("dosbox", play_conf)
+            self.assertIn("browser_profile_dirs=", play_conf)
+            self.assertIn("wineserver", play_conf)
+            self.assertEqual((root / "etc/forge/play.conf").stat().st_mode & 0o777, 0o644)
 
 
 class JobEntryTests(unittest.TestCase):
@@ -5259,6 +5805,27 @@ class DocsTests(unittest.TestCase):
         self.assertIn(sentence, doc)
         self.assertIn(sentence.replace("`", "="), org)
         self.assertEqual(sentence.count("."), 1)
+
+    def test_operator_page_describes_play_wait_and_how_to_switch_it_off(self):
+        doc = (ROOT / "docs/forge-setup.md").read_text(encoding="utf-8")
+        lines = [line for line in doc.splitlines() if "forge-play-check" in line]
+        self.assertEqual(len(lines), 1, "the play wait should be one short paragraph")
+        paragraph = lines[0]
+        for phrase in (
+            "builder waits while you play",
+            "reads `/proc` against `/etc/forge/play.conf`",
+            "RetroArch", "Steam", "Lutris", "DOSBox", "GameMode",
+            "browser started with a named profile folder",
+            "Wine helpers and the redstone command window never count",
+            "no new build starts",
+            "lowest CPU and I/O weight",
+            "hard CPU cap",
+            "two minutes after the game ends",
+            "`waiting: a game is running` in yellow",
+            "sends no alert and never names the game",
+            "Set `enabled=0` in `/etc/forge/play.conf` to switch this off",
+        ):
+            self.assertIn(phrase, paragraph)
 
     def test_operator_page_is_honest_about_service_secrets_and_missing_per_job_memory_limit(self):
         doc = (ROOT / "docs/forge-setup.md").read_text(encoding="utf-8")
