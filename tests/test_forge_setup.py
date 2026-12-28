@@ -557,6 +557,43 @@ class RootSetupTests(unittest.TestCase):
             "--grpc-host", "forge.test", "--forge-admin", "admin-test",
         ]
 
+    def test_service_users_can_reach_programs_and_data_whatever_the_umask(self):
+        for host in ("kikin-kushi", "t480s"):
+            with self.subTest(host=host), tmpdir() as td:
+                root, home = self.make_root(Path(td))
+                command = shlex.join(self.base_args(root, home, host) + ["--apply"])
+                result = run(["/bin/sh", "-c", "umask 077; exec " + command])
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                folders = ["usr/local/lib/forge-setup", "usr/local/lib/forge-setup/bin"]
+                if host == "kikin-kushi":
+                    folders.append("srv/scratch/forge")
+                for folder in folders:
+                    self.assertTrue((root / folder).stat().st_mode & 0o001, folder)
+                # A folder left too strict by an earlier run is repaired by the next one.
+                os.chmod(root / folders[1], 0o700)
+                again = run(["/bin/sh", "-c", "umask 077; exec " + command])
+                self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+                self.assertEqual((root / folders[1]).stat().st_mode & 0o777, 0o755)
+
+    def test_first_agent_dry_run_works_before_the_allowlist_is_installed(self):
+        with tmpdir() as td:
+            base = Path(td)
+            root, home = self.make_root(base)
+            code = (
+                "import importlib.machinery, importlib.util, sys\n"
+                "from pathlib import Path\n"
+                "loader = importlib.machinery.SourceFileLoader('rs', sys.argv[1])\n"
+                "spec = importlib.util.spec_from_loader('rs', loader)\n"
+                "mod = importlib.util.module_from_spec(spec); loader.exec_module(mod)\n"
+                "s = mod.Setup(Path(sys.argv[2]), 'agent', 't480s', False, 'operator', False)\n"
+                "s._egress_rules = 'rules from preflight'; s._egress_need_uid = True\n"
+                "s.ensure_agent_net()\n"
+            )
+            result = run([sys.executable, "-c", code, str(script("forge-root-setup")), str(root)])
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("/etc/forge/agent-egress.nft", result.stdout)
+            self.assertFalse((root / "etc/forge").exists())
+
     def test_dry_run_prints_steps_and_changes_nothing(self):
         with tmpdir() as td:
             base = Path(td)
@@ -719,7 +756,7 @@ class RootSetupTests(unittest.TestCase):
             root, home = self.make_root(base)
             args = self.base_args(root, home, "kikin-kushi")
             self.assertEqual(run(args + ["--apply"]).returncode, 0)
-            secret = root / "etc/forgejo/secrets/forgejo.env"
+            secret = root / "etc/forgejo/secrets/secret_key"
             secret.write_text("SECRET=keep\n", encoding="utf-8")
             os.chmod(secret, 0o600)
             (root / "srv/scratch/forge/forgejo/USER_DATA.txt").write_text("data\n", encoding="utf-8")
@@ -729,7 +766,7 @@ class RootSetupTests(unittest.TestCase):
             self.assertTrue(record_path.is_file())
             record = json.loads(record_path.read_text(encoding="utf-8"))
             self.assertEqual(record["schema"], "forge.kept-paths.v1")
-            for abs_path in ("/srv/scratch/forge", "/etc/forgejo/secrets", "/etc/forgejo/secrets/forgejo.env"):
+            for abs_path in ("/srv/scratch/forge", "/etc/forgejo/secrets", "/etc/forgejo/secrets/secret_key"):
                 self.assertIn(abs_path, record["entries"])
                 entry = record["entries"][abs_path]
                 st = (root / abs_path.lstrip("/")).lstat()
@@ -1290,7 +1327,10 @@ class RootSetupTests(unittest.TestCase):
             args2 = self.base_args(root2, home2, "kikin-kushi")
             self.assertEqual(run(args2 + ["--apply"]).returncode, 0)
             secret_paths = (
-                root2 / "etc/forgejo/secrets/forgejo.env",
+                root2 / "etc/forgejo/secrets/secret_key",
+                root2 / "etc/forgejo/secrets/internal_token",
+                root2 / "etc/forgejo/secrets/oauth2_jwt_secret",
+                root2 / "etc/forgejo/secrets/lfs_jwt_secret",
                 root2 / "etc/woodpecker/secrets/woodpecker.env",
                 root2 / "etc/forge/backup/borg.pass",
             )
@@ -1946,12 +1986,11 @@ class SecretsAndAlertTests(unittest.TestCase):
         with tmpdir() as td:
             base = Path(td)
             expected_keys = {
-                "forgejo": ["FORGEJO__security__SECRET_KEY", "FORGEJO__security__INTERNAL_TOKEN", "FORGEJO__oauth2__JWT_SECRET", "FORGEJO__server__LFS_JWT_SECRET"],
-                "woodpecker": ["WOODPECKER_AGENT_SECRET", "WOODPECKER_FORGEJO_SECRET"],
+                "woodpecker": ["WOODPECKER_AGENT_SECRET", "WOODPECKER_FORGEJO_SECRET", "WOODPECKER_GRPC_SECRET"],
                 "agent": ["WOODPECKER_AGENT_SECRET"],
                 "backup": [],
             }
-            for role in ("forgejo", "woodpecker", "agent", "backup"):
+            for role in ("woodpecker", "agent", "backup"):
                 directory = base / role
                 result = run([str(script("forge-secrets-init")), "--role", role, "--secrets-dir", str(directory)])
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -1975,6 +2014,120 @@ class SecretsAndAlertTests(unittest.TestCase):
                 self.assertEqual(again.returncode, 0)
                 self.assertEqual(path.read_bytes(), before)
                 self.assertIn("already present", again.stdout)
+
+    def test_forgejo_secrets_are_one_file_each_in_the_form_forgejo_accepts(self):
+        names = {"secret_key", "internal_token", "oauth2_jwt_secret", "lfs_jwt_secret"}
+        with tmpdir() as td:
+            directory = Path(td) / "forgejo"
+            command = [str(script("forge-secrets-init")), "--role", "forgejo", "--secrets-dir", str(directory)]
+            first = run(command)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            values = {p.name: p.read_text(encoding="utf-8") for p in directory.iterdir()}
+            self.assertEqual(set(values), names)
+            self.assertEqual(len(set(values.values())), 4)
+            for name, value in values.items():
+                self.assertEqual((directory / name).stat().st_mode & 0o777, 0o600)
+                self.assertEqual(value, value.strip())
+                self.assertNotIn(value, first.stdout + first.stderr)
+            for name in ("oauth2_jwt_secret", "lfs_jwt_secret"):
+                self.assertRegex(values[name], r"\A[A-Za-z0-9_-]{43}\Z")
+            # An interrupted first run is completed without touching what exists.
+            (directory / "lfs_jwt_secret").unlink()
+            self.assertEqual(run(command).returncode, 0)
+            for name in names - {"lfs_jwt_secret"}:
+                self.assertEqual((directory / name).read_text(encoding="utf-8"), values[name])
+            self.assertTrue((directory / "lfs_jwt_secret").is_file())
+            (directory / "secret_key").unlink()
+            (directory / "secret_key").symlink_to(directory / "elsewhere")
+            self.assertEqual(run(command).returncode, 2)
+            self.assertFalse((directory / "elsewhere").exists())
+        # Every generated file is named in app.ini, kept on undo and known to the supervisor.
+        ini = (ROOT / "all/.local/share/dotcortex/forge/templates/forgejo.app.ini").read_text(encoding="utf-8")
+        self.assertEqual(set(re.findall(r"_URI = file:/etc/forgejo/secrets/(\w+)", ini)), names)
+        setup = script("forge-root-setup").read_text(encoding="utf-8")
+        self.assertEqual(set(re.findall(r'"/etc/forgejo/secrets/(\w+)"', setup)), names)
+
+    SECRET_FILES = {
+        "forgejo": ("secret_key", "internal_token", "oauth2_jwt_secret", "lfs_jwt_secret"),
+        "woodpecker": ("woodpecker.env",),
+        "agent": ("agent.env",),
+        "backup": ("borg.pass",),
+    }
+
+    def test_empty_secret_is_made_again_and_a_cut_off_one_is_refused_and_kept(self):
+        for role, names in self.SECRET_FILES.items():
+            for name in names:
+                with self.subTest(role=role, name=name), tmpdir() as td:
+                    path = Path(td) / name
+                    command = [str(script("forge-secrets-init")), "--role", role, "--secrets-dir", td]
+                    self.assertEqual(run(command).returncode, 0)
+                    whole = path.read_text(encoding="utf-8")
+                    others = {n: (Path(td) / n).read_text(encoding="utf-8") for n in names if n != name}
+                    path.write_text("", encoding="utf-8")
+                    repaired = run(command)
+                    self.assertEqual(repaired.returncode, 0, repaired.stderr)
+                    again = path.read_text(encoding="utf-8")
+                    self.assertEqual(len(again), len(whole))
+                    self.assertNotEqual(again, whole)
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                    for other, value in others.items():
+                        self.assertEqual((Path(td) / other).read_text(encoding="utf-8"), value)
+                    for damaged in (whole[:10], whole[:-1] if whole.endswith("\n") else whole[:-3], "\0" * len(whole)):
+                        path.write_text(damaged, encoding="utf-8")
+                        refused = run(command)
+                        self.assertEqual(refused.returncode, 2, refused.stdout)
+                        self.assertIn(str(path), refused.stderr)
+                        self.assertNotIn(damaged, refused.stdout + refused.stderr)
+                        self.assertEqual(path.read_text(encoding="utf-8"), damaged, "a damaged secret is never overwritten")
+
+    def test_operator_values_stay_and_a_missing_setting_is_added(self):
+        with tmpdir() as td:
+            env_file = Path(td) / "woodpecker.env"
+            kept = "WOODPECKER_AGENT_SECRET=" + "a" * 64 + "\nWOODPECKER_FORGEJO_SECRET=gto_" + "b" * 52 + "\n"
+            env_file.write_text(kept, encoding="utf-8")
+            result = run([str(script("forge-secrets-init")), "--role", "woodpecker", "--secrets-dir", td])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            text = env_file.read_text(encoding="utf-8")
+            self.assertTrue(text.startswith(kept))
+            self.assertRegex(text[len(kept):], r"\AWOODPECKER_GRPC_SECRET=[0-9a-f]{64}\n\Z")
+            passphrase = Path(td) / "borg.pass"
+            passphrase.write_text("correct horse battery staple of mine\n", encoding="utf-8")
+            self.assertEqual(run([str(script("forge-secrets-init")), "--role", "backup", "--secrets-dir", td]).returncode, 0)
+            self.assertEqual(passphrase.read_text(encoding="utf-8"), "correct horse battery staple of mine\n")
+
+    def test_crash_while_writing_leaves_no_half_secret_behind(self):
+        with tmpdir() as td:
+            code = (
+                "import importlib.machinery, importlib.util, os, sys\n"
+                "loader = importlib.machinery.SourceFileLoader('si', sys.argv[1])\n"
+                "spec = importlib.util.spec_from_loader('si', loader)\n"
+                "mod = importlib.util.module_from_spec(spec); loader.exec_module(mod)\n"
+                "os.fsync = lambda fd: os._exit(9)\n"
+                "mod.main(['x', '--role', 'forgejo', '--secrets-dir', sys.argv[2]])\n"
+            )
+            crashed = run([sys.executable, "-c", code, str(script("forge-secrets-init")), td])
+            self.assertEqual(crashed.returncode, 9, crashed.stderr)
+            names = set(self.SECRET_FILES["forgejo"])
+            self.assertFalse(names & {p.name for p in Path(td).iterdir()}, "a name appears only once its secret is complete")
+            result = run([str(script("forge-secrets-init")), "--role", "forgejo", "--secrets-dir", td])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual({p.name for p in Path(td).iterdir()}, names, "the leftover of the crash is gone")
+
+    def test_folder_and_files_go_to_the_service_user(self):
+        from unittest import mock
+        loader = importlib.machinery.SourceFileLoader("forge_secrets_init", str(script("forge-secrets-init")))
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader("forge_secrets_init", loader))
+        loader.exec_module(module)
+        with tmpdir() as td:
+            directory = Path(td) / "new"
+            owned = []
+            with mock.patch.object(module.os, "geteuid", return_value=0), \
+                    mock.patch.object(module.pwd, "getpwnam", return_value=types.SimpleNamespace(pw_uid=4321, pw_gid=4322)), \
+                    mock.patch.object(module.os, "fchown", side_effect=lambda fd, uid, gid: owned.append((os.readlink(f"/proc/self/fd/{fd}"), uid, gid))), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(module.main(["x", "--role", "woodpecker", "--owner", "woodpecker", "--secrets-dir", str(directory)]), 0)
+            self.assertIn((str(directory), 4321, 4322), owned)
+            self.assertEqual(len(owned), 2, owned)
 
     def test_alert_publishes_schema_event_atomically(self):
         with tmpdir() as td:
@@ -2824,7 +2977,8 @@ class NetworkSurfaceTests(unittest.TestCase):
         self.assertIn("FORCE_PRIVATE = true", ini)
         self.assertIn("OFFLINE_MODE = true", ini)
         self.assertIn("DISABLE_MIGRATIONS = true", ini)
-        self.assertIn("DISABLE_MIRRORS = true", ini)
+        self.assertNotIn("DISABLE_MIRRORS", ini)
+        self.assertIn("DB_TYPE = sqlite3\nPATH = /srv/scratch/forge/forgejo/data/forgejo.db\n", ini)
         for section in ("mailer", "actions", "cron", "update_checker", "mirror", "metrics", "telemetry", "federation"):
             match = re.search(rf"\[{section}\](.*?)(?=\n\[|\Z)", ini, re.S)
             self.assertIsNotNone(match, section)
@@ -2996,7 +3150,7 @@ class SupervisionTests(unittest.TestCase):
             env, scratch, mountinfo, db_dir = self.make_supervisor_fixture(base)
             child = base / "fake-service"
             marker = base / "child-env.txt"
-            child.write_text("#!/bin/sh\nprintf 'GOMEMLIMIT=%s\\n' \"$GOMEMLIMIT\" > '" + str(marker) + "'\nexec sleep 30\n")
+            child.write_text("#!/bin/sh\nprintf 'GOMEMLIMIT=%s\\nFOLDER=%s\\n' \"$GOMEMLIMIT\" \"$(pwd -P)\" > '" + str(marker) + "'\nexec sleep 30\n")
             child.chmod(0o755)
             env.update({"FORGE_SERVICE_BINARY": str(child), "FORGE_AGENT_NO_SANDBOX": "1"})
             # Simulate a running service under the supervisor before the volume disappears.
@@ -3051,9 +3205,12 @@ class SupervisionTests(unittest.TestCase):
                         time.sleep(0.05)
                     self.assertTrue(marker.exists())
                     self.assertIn("GOMEMLIMIT=768MiB", marker.read_text(encoding="utf-8"))
-                    secret_file = base / "secrets" / "forgejo.env"
-                    self.assertTrue(secret_file.is_file())
-                    self.assertEqual(secret_file.stat().st_mode & 0o777, 0o600)
+                    self.assertIn("FOLDER=/\n", marker.read_text(encoding="utf-8"), "the service must not inherit the caller's folder")
+                    for name in ("secret_key", "internal_token", "oauth2_jwt_secret", "lfs_jwt_secret"):
+                        secret_file = base / "secrets" / name
+                        self.assertTrue(secret_file.is_file(), name)
+                        self.assertEqual(secret_file.stat().st_mode & 0o777, 0o600)
+                        self.assertNotIn(secret_file.read_text(encoding="utf-8"), marker.read_text(encoding="utf-8"))
                 finally:
                     try:
                         os.kill(pid, signal.SIGTERM)
@@ -3068,6 +3225,47 @@ class SupervisionTests(unittest.TestCase):
                 if sleeper.poll() is None:
                     sleeper.kill()
                     sleeper.wait()
+
+    def test_service_starts_only_with_complete_secrets(self):
+        cases = {
+            "forgejo": ("secret_key", "internal_token", "oauth2_jwt_secret", "lfs_jwt_secret"),
+            "woodpecker": ("woodpecker.env",),
+        }
+        for role, names in cases.items():
+            for damage in ("symlink", "cut off", "empty"):
+                with self.subTest(role=role, damage=damage), tmpdir() as td:
+                    base = Path(td)
+                    env, *_ = self.make_supervisor_fixture(base)
+                    marker = base / "child-started"
+                    child = base / "fake-service"
+                    child.write_text("#!/bin/sh\necho \"${WOODPECKER_AGENT_SECRET:-none}\" > '" + str(marker) + "'\nexec sleep 30\n")
+                    child.chmod(0o755)
+                    env.update({"FORGE_SERVICE_BINARY": str(child), "FORGE_AGENT_NO_SANDBOX": "1", "FORGE_ROLE_ENV_FILE": str(base / "none.env")})
+                    folder = base / "secrets"
+                    folder.mkdir(mode=0o700)
+                    for name in names:
+                        if damage == "symlink":
+                            (base / name).write_text("elsewhere\n", encoding="utf-8")
+                            (folder / name).symlink_to(base / name)
+                        else:
+                            (folder / name).write_text("" if damage == "empty" else "abc", encoding="utf-8")
+                    result = run([str(script("forge-supervise")), "--role", role, "--once"], env=env)
+                    pid_file = base / "run" / f"{role}.pid"
+                    if damage != "empty":
+                        self.assertEqual(result.returncode, 6, result.stdout + result.stderr)
+                        self.assertIn("REFUSED", result.stderr)
+                        self.assertFalse(pid_file.exists())
+                        self.assertFalse(marker.exists(), "the service must not start on a bad secret")
+                        continue
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    try:
+                        deadline = time.monotonic() + 3
+                        while time.monotonic() < deadline and not (marker.exists() and marker.read_text(encoding="utf-8")):
+                            time.sleep(0.05)
+                        self.assertTrue(all((folder / name).stat().st_size for name in names))
+                        self.assertRegex(marker.read_text(encoding="utf-8"), r"\A[0-9a-f]{64}\n\Z" if role == "woodpecker" else r"\Anone\n\Z")
+                    finally:
+                        os.killpg(int(pid_file.read_text(encoding="utf-8")), signal.SIGKILL)
 
     def test_server_refuses_missing_or_empty_database_after_it_was_set_up(self):
         with tmpdir() as td:
@@ -5771,7 +5969,7 @@ class DocsTests(unittest.TestCase):
         for line in admin_lines:
             self.assertIn("--random-password", line)
             self.assertIn("--must-change-password", line)
-        self.assertIn("could not be checked against a binary", doc)
+        self.assertIn("checked against Forgejo 15.0.15", doc)
         self.assertIn("/proc/<pid>/cmdline", doc)
 
     def test_backup_account_shell_runs_forced_command_and_ssh_dir_modes_are_given(self):
