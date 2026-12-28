@@ -2,7 +2,7 @@
 
 ;; The packages of the Redstone EXP sanctuary, in a profile of their own (R-0498). They must not go into =room-windows-compat=: that room holds the Wine that Redstone 9x runs on, and both bring a program called =wine=. A launcher for Redstone EXP sources =core=, =desktop-common= and this room, never =room-windows-compat= after it.
 
-;; Besides the two win4wine packages the room carries exactly what the headless test of 2026-12-12 needed: Python with Xlib, GObject and cairo for the session scripts, the image and text libraries they load, D-Bus for the session's own bus, and =xrandr= and =xsetroot=. The test's =xvfb-run=, =xorg-server=, =xauth= and =imagemagick= are left out: a launcher brings its own display. =glib= is not listed either, because =python-pygobject= brings its own and Guix refuses a second one.
+;; Besides the two win4wine packages the room carries what the headless test of 2026-12-12 needed: Python with Xlib, GObject and cairo for the session scripts, the image and text libraries they load, D-Bus for the session's own bus, and =xrandr= and =xsetroot=. Two more that win4wine calls and the test did not need: =setxkbmap= for the keyboard layout, and =xterm= for its recovery window. The test's =xvfb-run=, =xorg-server=, =xauth= and =imagemagick= are left out: a launcher brings its own display. =glib= is not listed either, because =python-pygobject= brings its own and Guix refuses a second one.
 
 
 ;; [[file:../../../../../package-guix-habitat-win4wine.org::*room-win4wine][room-win4wine:1]]
@@ -15,5 +15,5 @@
        (specifications->manifest
         '("python" "python-xlib" "python-pygobject" "python-pycairo"
           "gobject-introspection" "gdk-pixbuf" "librsvg" "pango"
-          "dbus" "xrandr" "xsetroot"))))
+          "dbus" "xrandr" "xsetroot" "setxkbmap" "xterm"))))
 ;; room-win4wine:1 ends here
