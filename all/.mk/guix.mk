@@ -15,7 +15,7 @@ BENCH_DIR := $(GUIX_HOME)/.bench
 PULL_CACHE := $(BENCH_DIR)/pull-url
 FALLBACK_PULL_URLS ?= https://git.cbaines.net/guix/guix https://codeberg.org/guix/guix.git https://git.savannah.gnu.org/git/guix.git
 
-.PHONY: guix-dirs guix-pull-bench guix-pull guix-core guix-dev guix-gc guix-nonguix guix-desktop-common guix-sanctuary-qtile guix-sanctuary-gnustep guix-sanctuary-cde guix-sanctuary-godzilla-xs guix-sanctuary-mide guix-sanctuary-nscde guix-room-gaming guix-room-windows-compat guix-room-fvwm95 guix-room-ice2k guix-room-retropie
+.PHONY: guix-dirs guix-pull-bench guix-pull guix-core guix-dev guix-gc guix-nonguix guix-desktop-common guix-sanctuary-qtile guix-sanctuary-gnustep guix-sanctuary-cde guix-sanctuary-godzilla-xs guix-sanctuary-mide guix-sanctuary-nscde guix-room-gaming guix-room-windows-compat guix-room-win4wine guix-room-fvwm95 guix-room-ice2k guix-room-retropie
 
 guix-dirs:
 | @chmod +x $(HOME)/.local/bin/guix-mkdirs 2>/dev/null || true
@@ -127,6 +127,11 @@ guix-room-windows-compat: guix-desktop-common
 | h="$(HOME)/.local/bin/host-excludes"; [ -x "$$h" ] || h="$(HOME)/DotCortex/all/.local/bin/host-excludes"; if [ -x "$$h" ] && "$$h" guix room-windows-compat; then echo "skip: room-windows-compat (host-excluded)"; exit 0; fi
 | mkdir -p $(EXTRA)/room-windows-compat
 | $(GUIX) package -L $(LOCAL_PKGS) -m $(GUIX_HOME)/manifests/sanctuaries/room-windows-compat.scm -p $(EXTRA)/room-windows-compat/room-windows-compat
+
+guix-room-win4wine: guix-desktop-common
+| h="$(HOME)/.local/bin/host-excludes"; [ -x "$$h" ] || h="$(HOME)/DotCortex/all/.local/bin/host-excludes"; if [ -x "$$h" ] && "$$h" guix room-win4wine; then echo "skip: room-win4wine (host-excluded)"; exit 0; fi
+| mkdir -p $(EXTRA)/room-win4wine
+| $(GUIX) package -L $(LOCAL_PKGS) -m $(GUIX_HOME)/manifests/sanctuaries/room-win4wine.scm -p $(EXTRA)/room-win4wine/room-win4wine
 
 guix-room-fvwm95: guix-dirs
 | mkdir -p $(EXTRA)/room-fvwm95
