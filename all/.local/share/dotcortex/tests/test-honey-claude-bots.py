@@ -341,7 +341,8 @@ class LauncherTests(AlarmLeakGuard):
 
 class ServiceTests(AlarmLeakGuard):
     def test_one_body_for_the_three_services(self):
-        self.assertEqual(sorted(p.name for p in OPENRC.iterdir()), ["honey-bot", "honey-claude-install"])
+        self.assertEqual(sorted(p.name for p in OPENRC.iterdir()),
+                         ["honey-bot", "honey-claude-install", "honey-claude-routing-watch"])
 
     def test_script_rules(self):
         text = (OPENRC / "honey-bot").read_text()

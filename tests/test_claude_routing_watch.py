@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -63,6 +64,67 @@ class FalseValues(unittest.TestCase):
         self.assertEqual(len(alarms), 1)
         self.assertIn("Zero-thinking spike: 100% of last 25 turns", alarms[0])
 
+
+INIT = Path(__file__).resolve().parents[1] / "all/.local/share/dotcortex/honey-claude/openrc/honey-claude-routing-watch"
+
+
+class RebootStart(unittest.TestCase):
+    """start_pre under stub helpers; OpenRC itself is never run."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.home = root / "home"
+        self.bin = root / "co/all/.local/bin/claude-routing-watch"
+        self.lib = root / "co/all/.local/lib/dotcortex/claude_routing_watch.py"
+        self.config = self.home / ".config/dotcortex/claude-routing-watch.json"
+        for path, mode in ((self.bin, 0o755), (self.lib, 0o644), (self.config, 0o600)):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("{}")
+            path.chmod(mode)
+
+    def start_pre(self):
+        script = 'eerror() { echo "$*" >&2; }; checkpath() { :; }; . "$1"; start_pre'
+        env = {"PATH": "/usr/bin:/bin", "RC_SVCNAME": "honey-claude-routing-watch",
+               "watch_home": str(self.home), "honey_claude_checkout": str(Path(self.tmp.name) / "co")}
+        return subprocess.run(["sh", "-c", script, "sh", str(INIT)], env=env, capture_output=True, text=True)
+
+    def refused(self, words):
+        done = self.start_pre()
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn(words, done.stderr)
+
+    def test_complete_setup_starts(self):
+        done = self.start_pre()
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_missing_program(self):
+        self.lib.unlink()
+        self.refused("missing")
+
+    def test_program_writable_by_others(self):
+        self.lib.chmod(0o664)
+        self.refused("writable by others")
+
+    def test_older_copy_in_the_account(self):
+        old = self.home / ".local/lib/dotcortex/claude_routing_watch.py"
+        old.parent.mkdir(parents=True)
+        old.write_text("")
+        self.refused("older copy")
+
+    def test_missing_settings(self):
+        self.config.unlink()
+        self.refused("claude-routing-watch.json")
+
+    def test_rules(self):
+        text = INIT.read_text()
+        self.assertTrue(text.startswith("#!/sbin/openrc-run\n"))
+        self.assertIn("use net dns", text)
+        self.assertNotIn("need net", text)
+        self.assertIn("supervisor=supervise-daemon", text)
+        self.assertIn(': "${watch_user:=agent-claude}"', text)
+        self.assertNotIn("/home/gille", text)
 
 if __name__ == "__main__":
     unittest.main()
