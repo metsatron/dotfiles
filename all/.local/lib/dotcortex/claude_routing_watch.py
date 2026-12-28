@@ -716,7 +716,9 @@ class SessionWatch:
         elif t == "api-request-route":
             route = [d.get("provider"), d.get("credential")]
             ts = parse_ts(d.get("timestamp"))
-            if st["first_route"] is None:
+            if "unrecorded" in route:
+                pass  # restored after a compaction or a resume: no value, so no change
+            elif st["first_route"] is None:
                 st["first_route"] = route
             elif route != st["first_route"]:
                 # Guard: resumed sessions latch ['unrecorded','unrecorded']
@@ -739,6 +741,12 @@ class SessionWatch:
             return
         model = m.get("model")
         if not model or model == "<synthetic>":
+            return
+        # Answers rewritten by an offline compaction, or without usage at all,
+        # hold no measurement. Counting them as zero thinking raised a false
+        # alarm after every compaction.
+        if "_offline_compaction_usage" in d or not isinstance(m.get("usage"), dict):
+            self.state["unmeasured"] = self.state.get("unmeasured", 0) + 1
             return
         ts = parse_ts(d.get("timestamp"))
         effort = d.get("effort")
@@ -772,7 +780,8 @@ class SessionWatch:
         for field, expected in (("speed", "standard"), ("service_tier", "standard"),
                                 ("inference_geo", "global")):
             val = u.get(field)
-            if val is not None and val != expected:
+            # "not_available" is the absence of a value (Haiku 4.5 always reports it)
+            if val is not None and val != "not_available" and val != expected:
                 key = "drift:%s:%s" % (field, val)
                 if key not in st["warned"]:
                     st["warned"].append(key)
@@ -824,6 +833,7 @@ class SessionWatch:
                 "ft_tms": None,
                 "total_tms": 0,
                 "tt": 0,
+                "tt_known": False,
                 "ot": 0,
                 "cr": 0,
                 "cc": 0,
@@ -848,7 +858,10 @@ class SessionWatch:
         r["cr"] = max(r["cr"], u.get("cache_read_input_tokens") or 0)
         r["cc"] = max(r["cc"], u.get("cache_creation_input_tokens") or 0)
         r["ctx"] = max(r["ctx"], u_ctx)
-        r["tt"] = max(r["tt"], (u.get("output_tokens_details") or {}).get("thinking_tokens") or 0)
+        thinking = (u.get("output_tokens_details") or {}).get("thinking_tokens")
+        if thinking is not None:
+            r["tt_known"] = True
+            r["tt"] = max(r["tt"], thinking)
         diag = d.get("diagnostics") or m.get("diagnostics")
         if diag:
             r["diag"] = diag
@@ -959,7 +972,8 @@ class SessionWatch:
         # -- statistical: zero-thinking rate + thinking depth (works < 500k) --
         zc = prof["zero_think"]
         dc = prof["think_depth"]
-        st["windows"]["think_tokens"].append(r["tt"])
+        if r.get("tt_known", True):  # unknown is not zero
+            st["windows"]["think_tokens"].append(r["tt"])
         del st["windows"]["think_tokens"][:-max(zc["window"], dc["window"])]
         win = st["windows"]["think_tokens"][-zc["window"]:]
         if len(win) >= zc["min_turns"]:
