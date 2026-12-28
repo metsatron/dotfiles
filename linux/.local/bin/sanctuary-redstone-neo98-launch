@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SANCTUARY="sanctuary-redstone-neo98"
+IMAGE="sanctuary-neo98:ubuntu-24.04"
+DISPLAY_NUM="${NEO98_DISPLAY:-:98}"
+REPO_ROOT="${DOTCORTEX_ROOT:-${HOME}/DotCortex}"
+GUEST_HOME="${XDG_DATA_HOME:-$HOME/.local/share}/dotcortex/guests/${SANCTUARY}/home"
+REQUEST="${GUEST_HOME}/.cache/redstone-neo98/open"
+GAME="${SANCTUARY_DESKTOP:-windows98}"
+[[ "${GAME}" != windows98 ]] || GAME=""
+APP="${NEO98_APP:-${HOME}/.local/neo98.app}"
+CONTEXT="${REPO_ROOT}/linux/.local/share/dotcortex/neo98"
+SESSION="${NEO98_SESSION:-${HOME}/.local/bin/sanctuary-redstone-neo98-session}"
+
+usage() {
+  cat <<EOF
+sanctuary-redstone-neo98-launch - Redstone with Windows 98 as its desktop (Neo98)
+
+Usage:
+  sanctuary-redstone-neo98-launch             Open the desktop, or the game in SANCTUARY_DESKTOP
+  sanctuary-redstone-neo98-launch build       Build the room's image
+  sanctuary-redstone-neo98-launch preflight   Check readiness without changing anything
+  sanctuary-redstone-neo98-launch open PATH   Start a program, e.g. 'C:\\BOWEP\\TETRIS.EXE'
+  sanctuary-redstone-neo98-launch health      Report container, display and Windows
+  sanctuary-redstone-neo98-launch stop        End Windows and its display
+
+Display: ${DISPLAY_NUM} (override: NEO98_DISPLAY)
+Normally invoked via: sanctuary-enter ${SANCTUARY}
+EOF
+}
+
+neo98_pids() {   # of this container only, on whatever display
+  local pid
+  while read -r pid; do
+    if tr '\0' '\n' 2>/dev/null < "/proc/${pid}/environ" | grep -Fxq "CONTAINER_ID=${SANCTUARY}"; then
+      printf '%s\n' "${pid}"
+    fi
+  done < <(pgrep -u "$(id -u)" -x neo98-host 2>/dev/null || true)
+}
+
+end_neo98() {
+  local pids pid
+  pids="$(neo98_pids)"
+  [[ -n "${pids}" ]] || return 0
+  for pid in ${pids}; do kill -TERM "${pid}" 2>/dev/null || true; done
+  for _ in $(seq 1 50); do
+    [[ -n "$(neo98_pids)" ]] || return 0
+    sleep 0.2
+  done
+  echo "${SANCTUARY}: Windows did not end within ten seconds" >&2
+  return 1
+}
+
+container_state() {
+  podman inspect --format '{{.State.Status}}' "${SANCTUARY}" 2>/dev/null || printf 'missing\n'
+}
+
+machine_folder() {
+  local record="${GUEST_HOME}/.config/neo98/machine-path"
+  [[ -r "${record}" ]] && head -n 1 "${record}"
+}
+
+build() {
+  [[ -f "${CONTEXT}/Containerfile" ]] \
+    || { echo "${SANCTUARY}: missing ${CONTEXT}/Containerfile — tangle first" >&2; exit 1; }
+  podman build --tag "${IMAGE}" --file "${CONTEXT}/Containerfile" "${CONTEXT}"
+}
+
+preflight() {
+  local failures=0 tool
+  _pass() { printf 'PASS  %s\n' "$1"; }
+  _fail() { printf 'FAIL  %s\n' "$1" >&2; failures=$((failures + 1)); }
+  for tool in podman distrobox sanctuary-exec Xephyr; do
+    command -v "${tool}" >/dev/null 2>&1 && _pass "command: ${tool}" || _fail "command missing: ${tool}"
+  done
+  [[ -x "${APP}/AppRun" ]] && _pass "Neo98: $("${APP}/AppRun" --version 2>/dev/null)" \
+    || _fail "Neo98 missing: ${APP} (loom app:apply)"
+  podman image exists "${IMAGE}" 2>/dev/null && _pass "image: ${IMAGE}" \
+    || _fail "image missing: ${IMAGE} (sanctuary-redstone-neo98-launch build)"
+  podman container exists "${SANCTUARY}" 2>/dev/null && _pass "container: ${SANCTUARY}" \
+    || _fail "container missing (distrobox-sanctuaries-create ${SANCTUARY})"
+  [[ -d "${GUEST_HOME}" ]] && _pass "guest home: ${GUEST_HOME}" || _fail "guest home missing (vm-homes-init)"
+  if [[ "$(uname -m)" == x86_64 ]] && printf '5.11\n%s\n' "$(uname -r)" | sort -VC; then
+    _pass "kernel: $(uname -r)"
+  else
+    _fail "kernel: $(uname -mr); Neo98 needs x86_64 and Linux 5.11"
+  fi
+  (( failures == 0 )) || { printf '%s: preflight failed (%d)\n' "${SANCTUARY}" "${failures}" >&2; return 1; }
+  printf '%s: preflight passed\n' "${SANCTUARY}"
+}
+
+health() {
+  local display=stopped neo98=stopped overall=degraded
+  pgrep -u "$(id -u)" -f "^Xephyr ${DISPLAY_NUM} " >/dev/null && display=running
+  [[ -n "$(neo98_pids)" ]] && neo98=running overall=healthy
+  printf 'sanctuary=%s\ncontainer=%s\ndisplay=%s %s\nneo98=%s\nmachine=%s\noverall=%s\n' \
+    "${SANCTUARY}" "$(container_state)" "${DISPLAY_NUM}" "${display}" "${neo98}" \
+    "$(machine_folder || printf 'not set up')" "${overall}"
+  [[ "${overall}" == healthy ]]
+}
+
+desktop() {
+  local host_display="${DISPLAY:?no host display}" geometry disc=""
+  rm -f "${REQUEST}"
+  if [[ -n "${GAME}" ]]; then
+    local found status=0
+    found="$(redstone-neo98-programs game "${GAME}")" || status=$?
+    (( status == 0 || status == 3 )) || exit "${status}"
+    disc="$(sed -n 1p <<< "${found}")"
+    if (( status == 0 )); then
+      if [[ -z "${SANCTUARY_XEPHYR_NORESET:-}" && -n "$(neo98_pids)" ]]; then
+        [[ -z "${disc}" || -d "${disc}" ]] || hand_over "${disc}"
+        hand_over "$(sed -n 2p <<< "${found}")"
+        exit 0
+      fi
+      mkdir -p "$(dirname "${REQUEST}")"
+      sed -n 2p <<< "${found}" > "${REQUEST}"
+    fi
+    export NEO98_CDROM="${NEO98_CDROM:-${disc}}"
+  fi
+  end_neo98
+  if [[ -n "${GAME}" && -z "${SANCTUARY_XEPHYR_NORESET:-}" ]]; then
+    "${SESSION}"   # on the desk's own display, where Vulkan has the graphics card
+    return
+  fi
+  sanctuary-teardown-stale-session "${SANCTUARY}" "${DISPLAY_NUM}"
+  mapfile -t geometry < <(sanctuary-xephyr-geometry)
+  Xephyr "${DISPLAY_NUM}" "${geometry[@]}" -br -ac -dpi 96 -no-host-grab &
+  xephyr_pid=$!
+  trap 'kill ${xephyr_pid} 2>/dev/null || true' EXIT
+  timeout 10 sh -c "until DISPLAY=${DISPLAY_NUM} xdpyinfo >/dev/null 2>&1; do sleep 0.1; done" \
+    || { echo "${SANCTUARY}: Xephyr ${DISPLAY_NUM} did not become ready" >&2; exit 1; }
+  sanctuary-xephyr-place "${DISPLAY_NUM}" "${host_display}" "${SANCTUARY}"
+  sanctuary-clip-bridge "${host_display}" "${DISPLAY_NUM}" &
+  clip_pid=$!
+  trap 'end_neo98 || true; kill ${xephyr_pid} ${clip_pid} 2>/dev/null || true' EXIT
+  DISPLAY="${DISPLAY_NUM}" "${SESSION}"
+}
+
+hand_over() {   # hand_over <Windows path or disc image>: to the Windows that is running
+  mkdir -p "$(dirname "${REQUEST}")"
+  printf '%s\n' "$1" > "${REQUEST}"
+  DISPLAY="${DISPLAY:-${DISPLAY_NUM}}" "${SESSION}" --open
+}
+
+open_program() {
+  local program="${1:?open needs a Windows path, e.g. 'C:\\BOWEP\\TETRIS.EXE'}"
+  [[ "${program}" =~ ^[A-Za-z]:\\ ]] || { echo "${SANCTUARY}: not a Windows path: ${program}" >&2; exit 2; }
+  [[ -n "$(neo98_pids)" ]] || { echo "${SANCTUARY}: Windows is not running" >&2; exit 3; }
+  hand_over "${program}"
+}
+
+stop() {
+  end_neo98 || true
+  pkill -u "$(id -u)" -f "^Xephyr ${DISPLAY_NUM} " 2>/dev/null || true
+}
+
+case "${1:-desktop}" in
+  -h|--help|help) usage ;;
+  desktop) desktop ;;
+  build) build ;;
+  preflight) preflight ;;
+  health) health ;;
+  open) open_program "${2:-}" ;;
+  stop) stop ;;
+  running) [[ -n "$(neo98_pids)" ]] ;;
+  *) usage >&2; exit 2 ;;
+esac

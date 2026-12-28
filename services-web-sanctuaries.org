@@ -1,0 +1,632 @@
+#+TITLE: Services — Sanctuaries in Caddy
+#+DESCRIPTION: Every sanctuary of sanctuary-enter as a desktop in the browser: one gateway on a private socket, an Xpra display per open room, started on demand
+#+AUTHOR: Mètsàtron — Sovereign Weaver
+#+LANGUAGE: en
+#+PROPERTY: header-args :mkdirp yes :results silent :comments no
+
+* What this is
+
+The browser counterpart of =sanctuary-enter=. The command line lists the sanctuaries in
+fzf and opens the chosen one in Xephyr; this lists the same ones on a page in Caddy and
+opens the chosen one in a browser tab or a Centre window. Both read the same table, so a
+sanctuary added to =sanctuary-enter= is in Caddy too.
+
+| Address under the site    | What it shows                                              |
+|---------------------------+------------------------------------------------------------|
+| =/=                       | Every sanctuary this machine has, and those of its peers   |
+| =/redstone-9x/=           | One sanctuary: started if it is not running, then shown    |
+| =/redstone-9x-fvwm95/=    | A desktop other than the sanctuary's default one           |
+| =/t480s/redstone-9x/=     | The same on a peer                                         |
+
+* How a room gets into the browser
+
+No launcher had to change. A room's launcher opens Xephyr on whatever =DISPLAY= it is
+given, so the gateway gives it the display of an Xpra server:
+
+#+BEGIN_EXAMPLE
+browser ── Caddy gate ── caddy-sanctuary-serve ── Xpra :110 ── Xephyr :93 ── IceWM
+           sign-in       one private socket       one per open room
+#+END_EXAMPLE
+
+- Nothing runs for a room until somebody opens it. The first page sends the size of the
+  browser window, and the display is made in that size.
+- Closing the tab leaves the room running; opening it again shows it where it was. Leaving
+  the desktop from its own menu ends the room and its Xpra server.
+- A room can be open once, as on the command line. If it is open on the desk already, the
+  page says so and asks first, because its launcher ends the older session.
+- The Xpra rooms (Cortex, Redstone NT) keep running in their own Xpra server on their own
+  host. The gateway shows them through =xpra attach=, as =sanctuary-enter= does.
+
+The Xpra display has no graphics card: OpenGL in it is drawn by the processor. Desktops
+and 2D programs do not need more. On the desk Xephyr runs with =-glamor= and has the card.
+
+Without a card, Xephyr with =-glamor= refuses every client after its first reset, which
+the launchers' readiness probe causes. So the gateway sets =SANCTUARY_XEPHYR_NORESET=, and
+=sanctuary-xephyr-geometry= adds =-noreset= for it. On the desk nothing changes.
+
+* Machines
+
+No host is named here. The gateway runs on every machine that has sanctuaries, and serves
+only a unix socket. The machine Caddy runs on gets the others as peers, by their SSH alias
+(rule 21): it forwards each peer's socket over SSH, so no machine opens a port for this.
+
+#+BEGIN_EXAMPLE
+caddy-sanctuary-cron-apply --host kikin-kushi --peer t480s     # where Caddy runs
+caddy-sanctuary-cron-apply --host ThinkPad-T480s               # a machine with sanctuaries
+#+END_EXAMPLE
+
+* Response headers
+
+Xpra's own web server answers every page with =frame-ancestors 'self'=, which keeps the
+Centre from showing the page in a window. A browser obeys the strictest of several
+policies, so the gate's own =frame-ancestors= cannot undo it. This file is read after
+Xpra's and replaces the policy with the same one less that part. The gate says who may
+frame the app, as it does for every other door.
+
+#+BEGIN_SRC conf :tangle linux/.config/caddy-sanctuary/xpra/http-headers/50-caddy.txt
+# Read after /etc/xpra/http-headers. frame-ancestors is left to Caddy's gate.
+Content-Security-Policy: script-src 'self' 'unsafe-inline' ; font-src 'self' ; object-src 'none' ; child-src 'self' ; worker-src 'self' ; form-action 'self'
+#+END_SRC
+
+* The gateway: caddy-sanctuary-serve
+
+The contract of the other =caddy-*-serve= launchers
+([[file:services-web-terminal.org][services-web-terminal]]): foreground, unix socket only, 0600 in a 0700 folder, =--check=
+answers 0 when live and 3 when down.
+
+- Starting a room needs a =POST= with a header of its own, which no other site's page can
+  send. A link can show a room, never start one by itself elsewhere.
+- Xpra lets a connected page start commands on the host, move files and print by default.
+  All of that is off.
+- =POST stop= ends a room the same way, with its own header.
+- A room outlives the gateway: after a restart the gateway finds it again by its socket.
+
+#+BEGIN_SRC python :tangle linux/.local/bin/caddy-sanctuary-serve :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
+"""caddy-sanctuary-serve [--check]: every sanctuary of sanctuary-enter as a desktop in the browser."""
+import html
+import http.client
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+HOME = Path.home()
+RUN = Path(os.environ.get("CADDY_SANCTUARY_RUN") or HOME / ".local/state/caddy-sanctuary/run")
+DOOR = RUN / "sanctuary.sock"
+ROOMS = RUN / "rooms"
+CONFIG = Path(os.environ.get("CADDY_SANCTUARY_CONFIG") or HOME / ".config/caddy-sanctuary/xpra")
+# Rebuilds a login's environment (Guix profiles, ~/.local/bin), then runs sanctuary-enter.
+ENTER = [str(HOME / ".local/bin/sanctuary-menu-launch"), "enter"]
+PEERS = os.environ.get("CADDY_SANCTUARY_PEERS", "").split()
+LOCK, STARTED = threading.Lock(), {}                     # slug -> (process, time) of the last start
+
+
+def connect(path, timeout=None):
+    """A connection to a unix socket, or None when nobody answers."""
+    link = socket.socket(socket.AF_UNIX)
+    link.settimeout(timeout)
+    for _ in range(100):
+        try:
+            link.connect(str(path))
+            return link
+        except BlockingIOError:                          # Xpra's short queue is full, as when a page loads its files
+            time.sleep(0.05)
+        except OSError:
+            break
+    link.close()
+    return None
+
+
+def live(path):
+    link = connect(path, 3)
+    if link:
+        link.close()
+    return bool(link)
+
+
+# --- the rooms ----------------------------------------------------------------------------------------
+
+class Listing:
+    """The lines of `sanctuary-enter --list`, kept for a few seconds."""
+    lock, when, rooms = threading.Lock(), 0, {}
+
+    @classmethod
+    def read(cls):
+        with cls.lock:
+            if time.monotonic() - cls.when > 10:
+                done = subprocess.run([*ENTER, "--list"], capture_output=True, text=True, timeout=30)
+                rooms, seen = {}, set()
+                for line in done.stdout.splitlines():
+                    profile, _, title = line.partition("\t")
+                    name, _, desktop = profile.partition(":")
+                    if not title:
+                        continue
+                    slug = re.sub(r"[^a-z0-9]+", "-", name.lower().removeprefix("sanctuary-"))
+                    if name in seen:                     # the first desktop listed is the default one
+                        slug += "-" + re.sub(r"[^a-z0-9]+", "-", desktop.lower())
+                    seen.add(name)
+                    rooms[slug] = (profile, title)
+                cls.rooms, cls.when = rooms, time.monotonic()
+            return cls.rooms
+
+
+def room_socket(slug):
+    return ROOMS / (slug + ".sock")
+
+
+def launcher_of(profile, verb=None):
+    """The launcher of a room and its text; with a verb, only if it has that one."""
+    path = shutil.which(profile.partition(":")[0] + "-launch", path=str(HOME / ".local/bin"))
+    text = Path(path).read_text() if path else ""
+    return (path, text) if not verb or re.search(r"^  %s\)" % verb, text, re.M) else (None, "")
+
+
+def in_use(profile):
+    """Whether the room is open already: its launcher says so, or the Xephyr it names is there."""
+    path, _ = launcher_of(profile, "running")
+    if path:
+        return not subprocess.run([path, "running"], stdin=subprocess.DEVNULL, timeout=30).returncode
+    found = re.search(r'^DISPLAY_NUM="?(?:\$\{\w+:-)?(:\d+)', launcher_of(profile)[1], re.M)
+    return bool(found) and not subprocess.run(
+        ["pgrep", "-u", str(os.getuid()), "-f", "^Xephyr %s " % found.group(1)], stdout=subprocess.DEVNULL).returncode
+
+
+def free_display():
+    return next(":%d" % n for n in range(110, 200)
+                if not os.path.exists("/tmp/.X11-unix/X%d" % n) and not os.path.exists("/tmp/.X%d-lock" % n))
+
+
+def start(slug, profile, size):
+    ROOMS.mkdir(exist_ok=True)
+    path = room_socket(slug)
+    path.unlink(missing_ok=True)
+    env = dict(os.environ, XPRA_USER_CONF_DIRS=str(CONFIG), SANCTUARY_XEPHYR_NORESET="1",
+               GST_PLUGIN_SYSTEM_PATH="/usr/lib/x86_64-linux-gnu/gstreamer-1.0",
+               XAUTHORITY=os.environ.get("XAUTHORITY") or str(HOME / ".Xauthority"))
+    command = [
+        "xpra", "start-desktop", free_display(), "--daemon=no", "--exit-with-children=yes",
+        "--bind=auto", "--bind=%s" % path, "--socket-permissions=600", "--html=on", "--mdns=no",
+        "--resize-display=%s" % size, "--min-quality=70", "--min-speed=40", "--video-scaling=off", "--av-sync=no",
+        "--start-new-commands=no", "--file-transfer=no", "--open-files=no", "--open-url=no", "--printing=no",
+        "--webcam=no", "--microphone=no", "--notifications=no", "--system-tray=no",
+        "--start-child=%s" % shlex.join([*ENTER, profile])]
+    with open(ROOMS / (slug + ".log"), "w") as log:
+        STARTED[slug] = (subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env,
+                                          start_new_session=True), time.monotonic())
+
+
+def stop(slug, profile):
+    """End a room. A launcher that knows how to end its session cleanly is asked first."""
+    path = room_socket(slug)
+    if not live(path):
+        return
+    launcher, _ = launcher_of(profile, "stop")
+    if launcher:
+        subprocess.run([launcher, "stop"], timeout=60, stdin=subprocess.DEVNULL)
+    subprocess.run(["pkill", "-u", str(os.getuid()), "-f", "--", "--bind=%s " % re.escape(str(path))])
+
+
+def state(slug):
+    if live(room_socket(slug)):
+        return "live"
+    process, _ = STARTED.get(slug, (None, 0))
+    if not process:
+        return "closed"
+    return "starting" if process.poll() is None else "ended"
+
+
+def last_words(slug):
+    """What the launcher said, without Xpra's own lines."""
+    try:
+        lines = (ROOMS / (slug + ".log")).read_text(errors="replace").splitlines()
+    except OSError:
+        return ""
+    theirs = r"\d{4}-\d\d-\d\d |>|The XKEYBOARD|Errors from xkbcomp|Warning: |\s|$"
+    ours = [line for line in lines if not re.match(theirs, line)]
+    return "\n".join(ours[-8:])
+
+
+# --- peers --------------------------------------------------------------------------------------------
+
+def peer_socket(alias):
+    return RUN / ("peer-%s.sock" % alias)
+
+
+def keep_peer(alias):
+    """Forward the peer's gateway socket to this machine, for as long as the gateway runs."""
+    while True:
+        subprocess.run(["ssh", "-N", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
+                        "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
+                        "-o", "StreamLocalBindUnlink=yes", "-L", "%s:%s" % (peer_socket(alias), DOOR), alias],
+                       stdin=subprocess.DEVNULL)
+        time.sleep(30)
+
+
+class UnixClient(http.client.HTTPConnection):
+    def __init__(self, path):
+        super().__init__("localhost", timeout=15)
+        self.path = path
+
+    def connect(self):
+        self.sock = connect(self.path, self.timeout)
+        if not self.sock:
+            raise OSError("not reachable")
+
+
+def peer_rooms(alias):
+    """The peer's rooms, or None when it cannot be reached."""
+    try:
+        client = UnixClient(peer_socket(alias))
+        client.request("GET", "/list.json")
+        return json.load(client.getresponse())
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+
+
+# --- pages --------------------------------------------------------------------------------------------
+
+STYLE = """<style>
+:root{color-scheme:light dark;background:Canvas}body{font:15px system-ui,sans-serif;margin:2rem auto;max-width:44rem;padding:0 1rem}
+h1{font-size:1.3rem}h2{font-size:1rem;margin-top:2rem}ul{list-style:none;padding:0}
+li a{display:flex;justify-content:space-between;gap:1rem;padding:.7rem .9rem;margin:.4rem 0;border:1px solid #8886;
+border-radius:6px;color:inherit;text-decoration:none}li a:hover,li a:focus{border-color:currentColor}
+small{opacity:.7}button{font:inherit;padding:.5rem 1rem}pre{white-space:pre-wrap;border-left:3px solid #8886;padding-left:.8rem}
+</style>"""
+
+ROOM_SCRIPT = """<script>
+const say = text => { document.getElementById('state').textContent = text; };
+const wait = async () => {
+  for (;;) {
+    const now = await (await fetch('state')).text();
+    if (now === 'live') return location.reload();
+    if (now === 'ended') return location.reload();
+    await new Promise(done => setTimeout(done, 700));
+  }
+};
+const start = async () => {
+  document.getElementById('start').hidden = true;
+  say('Starting…');
+  const move = document.body.dataset.state === 'desk' ? '&move' : '';
+  await fetch('start?size=' + innerWidth + 'x' + innerHeight + move, {method: 'POST', headers: {'X-Sanctuary': 'start'}});
+  await wait();
+};
+document.getElementById('start').onclick = start;
+if (document.body.dataset.state === 'starting') wait();
+if (document.body.dataset.state === 'closed') start();
+</script>"""
+
+
+def page(title, body, attributes=""):
+    return ('<!DOCTYPE html><html lang="en"><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width"><title>%s</title>%s<body %s>%s</body></html>'
+            % (html.escape(title), STYLE, attributes, body))
+
+
+def items(rooms, prefix=""):
+    return "<ul>%s</ul>" % "".join(
+        '<li><a href="%s%s/"><span>%s</span><small>%s</small></a></li>'
+        % (prefix, html.escape(slug), html.escape(room["title"]), "open" if room["live"] else "") for slug, room in rooms.items())
+
+
+def sorted_items(rooms, prefix=""):
+    """The rooms, and folded below them the games of Neo98."""
+    games = {slug: room for slug, room in rooms.items() if slug.startswith("redstone-neo98-")}
+    return items({slug: room for slug, room in rooms.items() if slug not in games}, prefix) + (
+        "<details><summary>Neo98 games (%d)</summary>%s</details>" % (len(games), items(games, prefix)) if games else "")
+
+
+def own_rooms():
+    return {slug: {"title": title, "live": live(room_socket(slug))} for slug, (_, title) in Listing.read().items()}
+
+
+def front_page():
+    body = "<h1>Sanctuaries</h1>" + (sorted_items(own_rooms()) if Listing.read() else "" if PEERS else "<p>No sanctuaries here yet.</p>")
+    for alias in PEERS:
+        rooms = peer_rooms(alias)
+        body += "<h2>%s</h2>" % html.escape(alias)
+        body += sorted_items(rooms, alias + "/") if rooms else "<p>%s</p>" % ("Not reachable." if rooms is None else "No sanctuaries yet.")
+    return page("Sanctuaries", body)
+
+
+def room_page(slug, profile, title):
+    now, words, button = state(slug), "", "Start"
+    if now in ("closed", "ended") and in_use(profile):
+        now, button = "desk", "Open it here"
+        words = "<p id=state>Open in another place. Opening it here ends that session.</p>"
+    elif now == "ended":
+        said = last_words(slug)
+        words = "<p id=state>This sanctuary has closed.</p>" + ("<pre>%s</pre>" % html.escape(said) if said else "")
+        button = "Start it again"
+    else:
+        words = "<p id=state>Starting…</p>"
+    hidden = "" if now in ("ended", "desk") else " hidden"
+    return page(title, "<h1>%s</h1>%s<p><button id=start%s>%s</button></p>%s"
+                % (html.escape(title), words, hidden, button, ROOM_SCRIPT), 'data-state="%s"' % now)
+
+
+# --- the door -----------------------------------------------------------------------------------------
+
+class Door(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+    request_queue_size = 64
+
+
+class Visit(socketserver.BaseRequestHandler):
+    """One connection. Pages are answered here; a room's traffic is passed to its Xpra server as it is."""
+
+    def handle(self):
+        head = b""
+        self.request.settimeout(30)
+        try:
+            while b"\r\n\r\n" not in head:
+                data = self.request.recv(65536)
+                if not data or len(head) > 65536:
+                    return
+                head += data
+            head, _, rest = head.partition(b"\r\n\r\n")
+            first, *lines = head.decode("latin-1").split("\r\n")
+            method, target, _ = first.split(" ", 2)
+        except (OSError, ValueError):
+            return
+        try:
+            self.route(method, target, lines, rest)
+        except OSError:
+            pass
+
+    def answer(self, status, body="", kind="text/html; charset=utf-8", extra=""):
+        data = body.encode()
+        self.request.sendall(("HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nCache-Control: no-store\r\n"
+                              "%sConnection: close\r\n\r\n" % (status, kind, len(data), extra)).encode() + data)
+
+    def route(self, method, target, lines, rest):
+        path, _, query = target.partition("?")
+        slug, slash, inner = path.lstrip("/").partition("/")
+        if not slug:
+            return self.answer("200 OK", front_page())
+        if path == "/list.json":
+            return self.answer("200 OK", json.dumps(own_rooms()), "application/json")
+        peer = slug in PEERS
+        if not peer and slug not in Listing.read():
+            return self.answer("404 Not Found", page("Sanctuaries", "<p>No sanctuary of that name.</p>"))
+        if not slash:
+            return self.answer("302 Found", extra="Location: %s/\r\n" % slug)
+        if peer:
+            return self.pass_on(peer_socket(slug), method, target, slug, lines, rest) \
+                or self.answer("502 Bad Gateway", page(slug, "<h1>%s</h1><p>Not reachable.</p>" % html.escape(slug)))
+        profile, title = Listing.read()[slug]
+        if inner == "stop":
+            if method != "POST" or not any(line.lower().replace(" ", "") == "x-sanctuary:stop" for line in lines):
+                return self.answer("403 Forbidden")
+            stop(slug, profile)
+            return self.answer("204 No Content")
+        if inner == "state":
+            return self.answer("200 OK", state(slug), "text/plain")
+        if inner == "start":
+            if method != "POST" or not any(line.lower().replace(" ", "") == "x-sanctuary:start" for line in lines):
+                return self.answer("403 Forbidden")
+            size = re.fullmatch(r"size=(\d{3,4})x(\d{3,4})(&move)?", query)
+            width, height = map(int, size.groups()[:2]) if size else (1280, 960)
+            if profile.startswith("xpra-"):               # these keep the size of their own Xpra server
+                width, height = 1920, 1080
+            with LOCK:
+                if state(slug) not in ("live", "starting"):
+                    if in_use(profile) and not (size and size.group(3)):
+                        return self.answer("409 Conflict")
+                    start(slug, profile, "%dx%d" % (max(width, 640) // 8 * 8, max(height, 480)))
+            return self.answer("204 No Content")
+        if self.pass_on(room_socket(slug), method, target, slug, lines, rest):
+            return None
+        if inner == "connect.html":                      # where Xpra's page goes when the room has ended
+            return self.answer("302 Found", extra="Location: ./\r\n")
+        if inner:
+            return self.answer("503 Service Unavailable")
+        return self.answer("200 OK", room_page(slug, profile, title))
+
+    def pass_on(self, path, method, target, slug, lines, rest):
+        """Hand the request, and what follows on the connection, to another server. False if it is not there."""
+        there = connect(path, 10)
+        if not there:
+            return False
+        upgrade = any(line.lower().startswith("upgrade:") for line in lines)
+        if not upgrade:                                  # one request a connection, so that each is routed
+            lines = [line for line in lines if not line.lower().startswith(("connection:", "keep-alive:"))]
+            lines.append("Connection: close")
+        head = "\r\n".join(["%s %s HTTP/1.1" % (method, target[len(slug) + 1:]), *lines]) + "\r\n\r\n"
+        self.request.settimeout(None)
+        there.settimeout(None)
+        with there:
+            there.sendall(head.encode("latin-1") + rest)
+            back = threading.Thread(target=self.copy, args=(there, self.request), daemon=True)
+            back.start()
+            self.copy(self.request, there)
+            back.join()
+        return True
+
+    @staticmethod
+    def copy(source, target):
+        try:
+            while data := source.recv(65536):
+                target.sendall(data)
+        except OSError:
+            pass
+        try:
+            target.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+def main():
+    if sys.argv[1:] == ["--check"]:
+        sys.exit(0 if live(DOOR) else 3)
+    if sys.argv[1:]:
+        print("Usage: caddy-sanctuary-serve [--check]", file=sys.stderr)
+        sys.exit(2)
+    for program in ("xpra", ENTER[0]):
+        if not shutil.which(program):
+            print("caddy-sanctuary-serve: missing " + program, file=sys.stderr)
+            sys.exit(69)
+    os.umask(0o077)
+    RUN.mkdir(parents=True, exist_ok=True)
+    RUN.chmod(0o700)
+    if live(DOOR):
+        print("caddy-sanctuary-serve: already live: %s" % DOOR, file=sys.stderr)
+        return
+    DOOR.unlink(missing_ok=True)
+    for alias in PEERS:
+        threading.Thread(target=keep_peer, args=(alias,), daemon=True).start()
+    with Door(str(DOOR), Visit) as door:
+        door.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
+#+END_SRC
+
+* One sanctuary from a script: caddy-sanctuary
+
+For whatever starts sanctuaries without a browser, such as the sanctuary list Caddy
+already has: start, stop and state of one sanctuary, and the address of its page below the
+site of the gateway. A peer's sanctuary is named =t480s/redstone-9x=.
+
+#+BEGIN_SRC bash :tangle linux/.local/bin/caddy-sanctuary :shebang "#!/usr/bin/env bash" :tangle-mode (identity #o755)
+set -euo pipefail
+
+SOCKET="${CADDY_SANCTUARY_RUN:-$HOME/.local/state/caddy-sanctuary/run}/sanctuary.sock"
+
+usage() {
+  cat <<EOF
+caddy-sanctuary - start, stop and look at the sanctuaries of caddy-sanctuary-serve
+
+Usage:
+  caddy-sanctuary list                      JSON: name, title and whether it is open
+  caddy-sanctuary start NAME [WIDTHxHEIGHT] Start it, wait until it is up, print its address
+  caddy-sanctuary stop NAME                 End it
+  caddy-sanctuary state NAME                live, starting, closed or ended
+  caddy-sanctuary address NAME              Its page below the gateway's site
+EOF
+}
+
+ask() { curl -sf --max-time 90 --unix-socket "$SOCKET" "$@"; }
+
+case "${1:-}" in
+  list) ask http://localhost/list.json; echo ;;
+  start|stop|state|address)
+    name="${2:?$1 needs a sanctuary, see: caddy-sanctuary list}"
+    state="$(ask "http://localhost/$name/state")" || { echo "caddy-sanctuary: no sanctuary '$name' here" >&2; exit 2; }
+    case "$1" in
+      state) echo "$state" ;;
+      address) echo "/$name/" ;;
+      stop) ask -X POST -H 'X-Sanctuary: stop' "http://localhost/$name/stop" ;;
+      start)
+        ask -X POST -H 'X-Sanctuary: start' "http://localhost/$name/start?size=${3:-1920x1080}" \
+          || { echo "caddy-sanctuary: $name is open in another place" >&2; exit 1; }
+        for _ in $(seq 1 60); do
+          state="$(ask "http://localhost/$name/state")"
+          [ "$state" = starting ] || break
+          sleep 0.5
+        done
+        [ "$state" = live ] || { echo "caddy-sanctuary: $name is $state" >&2; exit 1; }
+        echo "/$name/" ;;
+    esac ;;
+  -h|--help|help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac
+#+END_SRC
+
+* Cron contract: caddy-sanctuary-cron-apply
+
+The supervisor is =caddy-terminal-supervise=, which already takes any launcher and lock
+file. This writes its two lines into a block of their own, so it and
+=caddy-terminal-cron-apply --apps= can run in any order. =--host= has to be the machine it
+runs on and an active name in =hosts.ssv= ([[file:layers.org][layers]]).
+
+#+BEGIN_SRC bash :tangle linux/.local/bin/caddy-sanctuary-cron-apply :shebang "#!/usr/bin/env bash" :tangle-mode (identity #o755)
+set -euo pipefail
+
+TAG="caddy-sanctuary-cron-apply"
+EXPECTED_HOST=""
+PEERS=""
+DRY=0
+REMOVE=0
+HOSTNAME_BIN="${CADDY_SANCTUARY_HOSTNAME_BIN:-hostname}"
+CRON_BIN="${CADDY_SANCTUARY_CRON_BIN:-crontab}"
+HOSTS="${DOTCORTEX_HOSTS_SSV:-$HOME/.config/dotcortex/hosts.ssv}"
+BEGIN="# BEGIN dotcortex-caddy-sanctuary (managed by $TAG)"
+END="# END dotcortex-caddy-sanctuary (managed by $TAG)"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --host) [ "$#" -ge 2 ] || { echo "$TAG: --host requires a value" >&2; exit 2; }; EXPECTED_HOST="$2"; shift ;;
+    --peer)
+      [[ "${2:-}" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || { echo "$TAG: --peer requires an SSH alias" >&2; exit 2; }
+      PEERS="${PEERS:+$PEERS }$2"; shift ;;
+    --dry-run) DRY=1 ;;
+    --remove) REMOVE=1 ;;
+    -h|--help|help) echo "Usage: $TAG --host EXACT_HOST [--peer SSH_ALIAS]... [--dry-run] | --remove [--dry-run]"; exit 0 ;;
+    *) echo "$TAG: unknown argument: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+existing="$("$CRON_BIN" -l 2>/dev/null || true)"
+desired="$(printf '%s\n' "$existing" | awk -v begin="$BEGIN" -v end="$END" '
+  $0 == begin { skip = 1; next }
+  $0 == end { skip = 0; next }
+  !skip { print }
+')"
+
+if [ "$REMOVE" = 0 ]; then
+  [ -n "$EXPECTED_HOST" ] || { echo "$TAG: --host EXACT_HOST is required" >&2; exit 2; }
+  CURRENT_HOST="$("$HOSTNAME_BIN" -s)"
+  [ "$CURRENT_HOST" = "$EXPECTED_HOST" ] || { echo "$TAG: refusing installation on $CURRENT_HOST; expected $EXPECTED_HOST" >&2; exit 1; }
+  awk -v host="$EXPECTED_HOST" '
+    $1 !~ /^#/ && $3 == "active" { n = split($2, names, ","); for (i = 1; i <= n; i++) if (names[i] == host) found = 1 }
+    END { exit !found }
+  ' "$HOSTS" || { echo "$TAG: $EXPECTED_HOST is not an active host in $HOSTS" >&2; exit 1; }
+  SUPERVISOR="$HOME/.local/bin/caddy-terminal-supervise"
+  LAUNCHER="$HOME/.local/bin/caddy-sanctuary-serve"
+  for program in "$SUPERVISOR" "$LAUNCHER"; do
+    [ "$DRY" = 1 ] || [ -x "$program" ] || { echo "$TAG: missing $program; tangle and stow first" >&2; exit 1; }
+  done
+  line="HOME=$HOME PATH=$HOME/.guix-extra-profiles/core/core/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin XDG_RUNTIME_DIR=/run/user/$(id -u) CADDY_SANCTUARY_PEERS=\"$PEERS\" CADDY_TERMINAL_SUPERVISE_LAUNCHER=$LAUNCHER CADDY_TERMINAL_SUPERVISE_LOCK=$HOME/.local/state/caddy-terminal/caddy-sanctuary-serve.lock $SUPERVISOR --expected-host $EXPECTED_HOST"
+  [ -z "$desired" ] || desired="$desired
+"
+  desired="$desired$BEGIN
+@reboot $line --delay 30 --retry-seconds 10
+*/2 * * * * $line
+$END"
+fi
+
+if [ "$DRY" = 1 ]; then
+  printf '%s\n' "$desired"
+elif [ -z "$(printf '%s' "$desired" | tr -d '[:space:]')" ]; then
+  [ -z "$existing" ] || "$CRON_BIN" -r
+else
+  printf '%s\n' "$desired" | "$CRON_BIN" -
+fi
+[ "$DRY" = 1 ] || echo "$TAG: done"
+#+END_SRC
+
+* The entry in Caddy's registry
+
+The front door, sign-in and window come from HelmCortex =CORE/Caddy/dock/apps.json=, which
+is not part of this repo. The gateway needs one gate, like the one of Emacs or VSCodium:
+
+| Field    | Value                                                     |
+|----------+-----------------------------------------------------------|
+| id       | =sanctuaries=                                             |
+| address  | =:7688= on the tailnet                                    |
+| program  | =$HOME/.local/state/caddy-sanctuary/run/sanctuary.sock= (unix) |
+| launcher | =caddy-sanctuary-serve=                                   |
+
+One entry opens the page with all of them. A sanctuary that should have an icon of its own
+gets an entry with the same gate and its own path, for example =/redstone-neo98/=. Then
+=caddy-serve config apps= to look at the result and =caddy-serve apps-on= to install it.
