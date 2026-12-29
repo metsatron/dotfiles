@@ -33,7 +33,7 @@ class LutrisTests(unittest.TestCase):
         self.db = sqlite3.connect(self.home / ".local/share/lutris/pga.db")
         self.addCleanup(self.db.close)
         self.db.executescript(
-            "CREATE TABLE games (id INTEGER PRIMARY KEY, name, sortname, slug, runner, directory, installed, year,"
+            "CREATE TABLE games (id INTEGER PRIMARY KEY, name, sortname, slug, runner, platform, directory, installed, year,"
             " configpath, lastplayed, playtime, service_id);"
             "CREATE TABLE categories (id INTEGER PRIMARY KEY, name); CREATE TABLE games_categories (game_id, category_id);")
 
@@ -62,9 +62,23 @@ class LutrisTests(unittest.TestCase):
         self.db.execute("INSERT INTO categories VALUES (7, '.hidden')")
         self.db.execute("INSERT INTO games_categories VALUES (?, 7)", (hidden,))
         self.db.commit()
-        games = self.program.listing(True)
-        self.assertEqual([game["name"] for game in games], ["Alpha", "beta"])
+        games = self.program.listing(True)["titles"]
+        self.assertEqual([game["title"] for game in games], ["Alpha", "beta"])
         self.assertFalse(games[0]["windows"]["ok"])
+
+    def test_a_title_has_the_names_of_the_playnite_list(self):
+        number = self.game("Alpha", "linux")
+        self.db.execute("UPDATE games SET playtime = 1.5, lastplayed = 1798000000, platform = 'Linux'")
+        self.db.commit()
+        picture = self.file(".local/share/lutris/coverart/alpha.jpg")
+        answer = self.program.listing()
+        title = answer["titles"][0]
+        self.assertEqual([title[key] for key in ("id", "title", "system", "state", "played", "playtime")],
+                         [str(number), "Alpha", "PC (Linux)", "ready", 1798000000, 5400])
+        self.assertEqual(title["machines"], [answer["machines"][0]["name"]])
+        self.assertGreater(answer["made"], 1798000000)
+        os.utime(picture, (1, 1))
+        self.assertNotEqual(self.program.listing()["titles"][0]["cover"], title["cover"])
 
     def test_a_game_in_the_shared_folder_gets_an_entry(self):
         self.file("RetroPie/pfx/drive_c/Old Game/Game.EXE")
