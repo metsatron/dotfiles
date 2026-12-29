@@ -49,6 +49,11 @@ Sync (lutris-sync, runs host-side; guests reach it via host-spawn):
            covers; runners synced additively by version directory
   never  = runtime/, cache — machine-local caches Lutris rebuilds itself
 
+Where a launch opens (lutris-play):
+  Redstone 9X    on the desk, outside its Xephyr, with the graphics card
+  Godzilla XS    inside its Xephyr, as before
+  desk, Caddy    on the desk
+
 Lease law (answers the two-machine overlap hazard):
   A launch on machine B while machine A holds the lease is REFUSED with a
   message naming A and the lease age. Same-machine relaunches are permissive
@@ -394,8 +399,15 @@ Every Lutris launch on every machine and in every sanctuary goes through this. I
 
 *Sanctuary launches execute on the HOST, not in the guest.* Discovered 2026-07-23 while smoke-testing the first gen-2 launch: game payloads and Wine prefixes live under =~/Games=, an autofs path that never propagates into containers (and is tmpfs-masked by the trash shield), and the containers carry no Games bind — so a wine-runner game launched in-guest finds no prefix and Lutris starts creating one into the mask. The host traverses autofs fine, and the sanctuary's X socket lives in shared =/tmp=, so the correct shape is: in-guest =lutris-play= relays the entire launch to its host-side twin via =host-spawn= (forwarding =DISPLAY=/=XAUTHORITY= so the game renders inside the sanctuary), and the host-side twin runs =lutris-sync= directly plus the flatpak with =HOME= pointed at the guest home (=sanctuary-flatpak-run= accepts that; =SANCTUARY_FLATPAK_SYSTEM_DIR= is repointed to the host's real =/var/lib/flatpak= since =/run/host= only exists in-guest). The host bus address comes from the projected =~/.config/sanctuary/host-session-bus=. If the relay plumbing is missing the game still launches in-guest with a loud warning — degraded (RetroPie-payload games may work; Games-payload ones cannot), never silent.
 
+*Redstone 9X launches open on the desk (2026-12-29).* Redstone's Xephyr has no GL path, so a Proton game drawn into it never reaches the graphics card. The game runs on the host anyway, so only its display had to change: for the guests in =outside_guests= the host-side twin takes =DISPLAY= and =XAUTHORITY= from the environment of the Xephyr the launch came from, which is the display that Xephyr itself is shown on. Nothing is projected into the guest, so no restart of the room is needed. The Lutris window opens on the desk too: Lutris is one instance per session bus, and a game started from the menu while the window sat inside Xephyr would follow it back in. A second guest joins by adding its name to the list.
+
+Two things go with it. =sanctuary-xephyr-place= keeps a room's window /above/ all others, which hides anything that opens on the desk behind it (seen with xfwm4: the game had the keyboard and could not be seen). So the rooms on that display lose =above= while Lutris is open and get it back afterwards. And a launch handed to a Lutris that is already open returns at once, long before the game ends. So the shim waits until =net.lutris.Lutris= has left the session bus before it pushes the state and frees the lease. For the same reason it refuses when the open Lutris has another library: a Lutris started from the desktop menu keeps its state in =~/.var/app/net.lutris.Lutris= unless that is linked to the machine's, and would start whatever game has that number there.
+
 #+BEGIN_SRC bash :tangle linux/.local/bin/lutris-play :shebang "#!/bin/bash" :tangle-mode (identity #o755)
 set -u
+
+# Guests whose launches open on the desk instead of inside their Xephyr.
+outside_guests="sanctuary-redstone-9x"
 
 usage() {
   cat <<'EOF'
@@ -406,10 +418,11 @@ lutris-sync begin/end envelope. Refuses to launch when another machine
 holds the playtime lease. LUTRIS_PLAY_STEAL=1 overrides the refusal.
 
 In-guest invocations relay the whole launch to the host via host-spawn
-(game payloads live behind autofs the guest cannot traverse); the game
-renders back into the sanctuary display. --guest-home is the host-side
-half of that relay: sync runs against the host state while the launch
-command runs with HOME set to the guest home.
+(game payloads live behind autofs the guest cannot traverse). The game
+opens on the desk for the guests in outside_guests, and in the sanctuary
+display for the others. --guest-home is the host-side half of that relay:
+sync runs against the host state while the launch command runs with HOME
+set to the guest home.
 EOF
 }
 
@@ -455,6 +468,64 @@ fi
 
 sync_bin="$host_home/.local/bin/lutris-sync"
 
+# The bus Lutris runs on: the one projected into the guest home, else our own.
+lutris_bus="${DBUS_SESSION_BUS_ADDRESS:-}"
+if [[ -n "$guest_home" && -r "$guest_home/.config/sanctuary/host-session-bus" ]]; then
+  lutris_bus="$(head -n1 "$guest_home/.config/sanctuary/host-session-bus")"
+fi
+
+lutris_is_open() {
+  [[ -n "$lutris_bus" ]] && DBUS_SESSION_BUS_ADDRESS="$lutris_bus" \
+    gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+    --method org.freedesktop.DBus.NameHasOwner net.lutris.Lutris 2>/dev/null | grep -q true
+}
+
+# Whether the open Lutris shows another library than this machine's, as one started
+# from the desktop menu can: it would take the launch and look the number up there.
+other_library_open() {
+  local pid data="" other=1
+  [[ -n "$guest_home" ]] && lutris_is_open || return 1
+  for pid in $(pgrep -u "$(id -u)" -f 'bin/lutris( |$)'); do
+    grep -qzx 'FLATPAK_ID=net.lutris.Lutris' "/proc/$pid/environ" 2>/dev/null || continue
+    data="$(tr '\0' '\n' < "/proc/$pid/environ" | sed -n 's/^XDG_DATA_HOME=//p' | head -n1)"
+    [[ -f "$data/lutris/pga.db" ]] || continue
+    [[ "$data/lutris/pga.db" -ef "$host_home/.local/share/lutris/pga.db" ]] && return 1
+    other=0
+  done
+  return "$other"
+}
+
+# Point DISPLAY at the server the guest's Xephyr is shown on.
+leave_xephyr() {
+  local guest pid entry display="" authority=""
+  guest="${guest_home%/home}"
+  guest="${guest##*/}"
+  [[ -n "$guest" && -n "${DISPLAY:-}" && " $outside_guests " = *" $guest "* ]] || return 0
+  pid="$(pgrep -u "$(id -u)" -f "^([^ ]*/)?Xephyr ${DISPLAY%.*}( |\$)" | head -n1)"
+  [[ -n "$pid" ]] || return 0
+  while IFS= read -r -d '' entry; do
+    case "$entry" in
+      DISPLAY=*) display="${entry#*=}" ;;
+      XAUTHORITY=*) authority="${entry#*=}" ;;
+    esac
+  done < "/proc/$pid/environ"
+  [[ -n "$display" ]] || return 0
+  export DISPLAY="$display" XAUTHORITY="${authority:-$host_home/.Xauthority}"
+}
+
+# The sanctuary windows on this display, which sanctuary-xephyr-place keeps above the rest.
+rooms=()
+find_rooms() {
+  command -v xdotool >/dev/null 2>&1 && command -v wmctrl >/dev/null 2>&1 || return 0
+  mapfile -t rooms < <(xdotool search --onlyvisible --name '^Xephyr on :[0-9]+\.0 xephyr$' 2>/dev/null)
+}
+rooms_above() {   # remove | add
+  local room
+  for room in "${rooms[@]}"; do
+    wmctrl -i -r "$room" -b "$1,above" 2>/dev/null || true
+  done
+}
+
 launch() {
   if [[ -n "$guest_home" ]]; then
     if [[ "$#" -eq 0 ]]; then
@@ -479,6 +550,11 @@ if [[ "$in_guest" -eq 1 ]]; then
   exit $?
 fi
 
+if other_library_open; then
+  notify "Lutris is open with a library of its own — close that window first"
+  exit 4
+fi
+
 "$sync_bin" begin
 begin_rc=$?
 if [[ "$begin_rc" -eq 3 ]]; then
@@ -488,10 +564,22 @@ elif [[ "$begin_rc" -ne 0 ]]; then
   notify "lutris-sync begin failed (rc=$begin_rc) — launching on local state anyway"
 fi
 
+leave_xephyr
+find_rooms
+rooms_above remove
 launch "$@"
 run_rc=$?
+while lutris_is_open; do sleep 2; done
+rooms_above add
 
-"$sync_bin" end || notify "lutris-sync end failed — run 'lutris-sync push' when the hub is reachable"
+# Several launches can wait for the same Lutris. The first one through ends the
+# session; for the others the local state is clean again and nothing is left to do.
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/lutris-sync"
+exec 9> "$state_dir/play.lock"
+flock 9
+if [[ -e "$state_dir/dirty" ]]; then
+  "$sync_bin" end 9>&- || notify "lutris-sync end failed — run 'lutris-sync push' when the hub is reachable"
+fi
 
 exit "$run_rc"
 #+END_SRC
@@ -538,7 +626,7 @@ exec bash "$script" "$@"
 
 * Ports Bridge
 
-Unifies the Lutris catalogue with the sanctuary Ports lane. ~40 library entries are RetroPie-style =.sh= wrappers (=isos/ports/=) that =cd ~/RetroPie/roms/ports/<engine>/= and exec a self-contained engine bundle (=bin/gzdoom-4.10.0/= + =libs/=) shipped inside the shared tree. Those scripts work in-guest (the guest's =~/RetroPie= resolves through the =/run/dotcortex/retropie= bind — the Redstone Ports menu execs them directly) and on the fileserver natively, but die with exit 127 inside the host-side Lutris flatpak sandbox, whose view of the guest-home symlink chain is dead. Rather than forking per-machine configs, the Lutris entry execs this bridge: it escapes the sandbox via =flatpak-spawn --host= (org.freedesktop.portal.Flatpak is reachable because the wrapper already runs Lutris on the host bus), then relays the script into the running sanctuary with the live session environment — the exact lane the Ports menu uses — or falls back to direct execution where the tree is native (fileserver) or no sanctuary is up. Lutris keeps monitoring the bridge process, so playtime still lands in =pga.db=.
+Unifies the Lutris catalogue with the sanctuary Ports lane. ~40 library entries are RetroPie-style =.sh= wrappers (=isos/ports/=) that =cd ~/RetroPie/roms/ports/<engine>/= and exec a self-contained engine bundle (=bin/gzdoom-4.10.0/= + =libs/=) shipped inside the shared tree. Those scripts work in-guest (the guest's =~/RetroPie= resolves through the =/run/dotcortex/retropie= bind — the Redstone Ports menu execs them directly) and on the fileserver natively, but die with exit 127 inside the host-side Lutris flatpak sandbox, whose view of the guest-home symlink chain is dead. Rather than forking per-machine configs, the Lutris entry execs this bridge: it escapes the sandbox via =flatpak-spawn --host= (org.freedesktop.portal.Flatpak is reachable because the wrapper already runs Lutris on the host bus), then relays the script into the running sanctuary with the live session environment — the exact lane the Ports menu uses — or falls back to direct execution where the tree is native (fileserver) or no sanctuary is up. Lutris keeps monitoring the bridge process, so playtime still lands in =pga.db=. The engine draws on the display Lutris is on, so a Redstone launch puts these on the desk as well; the guest reaches it through the shared =/tmp= socket and the host's Xauthority file.
 
 #+BEGIN_SRC bash :tangle linux/.local/bin/lutris-ports-bridge :shebang "#!/bin/bash" :tangle-mode (identity #o755)
 set -u
@@ -555,7 +643,11 @@ host_home="${SANCTUARY_HOST_HOME:-/home/metsatron}"
 # sandbox sees this script through the wrapper's read-only ~/.local/bin
 # mount; the host-side re-exec runs the real thing with full host mounts.
 if [[ -n "${FLATPAK_ID:-}" ]]; then
-  exec flatpak-spawn --host --env=DISPLAY="${DISPLAY:-}" \
+  display_env=(--env=DISPLAY="${DISPLAY:-}")
+  # The sandbox's own copy of the cookie does not exist outside it.
+  [[ -z "${XAUTHORITY:-}" || "$XAUTHORITY" = /run/flatpak/* ]] \
+    || display_env+=(--env=XAUTHORITY="$XAUTHORITY")
+  exec flatpak-spawn --host "${display_env[@]}" \
     "${host_home}/.local/bin/lutris-ports-bridge" "$@"
 fi
 
@@ -578,10 +670,11 @@ if command -v podman >/dev/null 2>&1 \
   # so Lutris and the menu resolve engines identically.
   exec podman exec --user metsatron \
     -e BRIDGE_DISPLAY="${DISPLAY:-:93}" -e BRIDGE_SCRIPT="$guest_script" \
+    -e BRIDGE_XAUTHORITY="${XAUTHORITY:-$host_home/.Xauthority}" \
     "$guest" bash -c '
       IPID=$(pgrep -u 1000 -n icewm) || exit 1
       while IFS= read -r -d "" kv; do export "$kv" 2>/dev/null || true; done < "/proc/${IPID}/environ"
-      export DISPLAY="$BRIDGE_DISPLAY"
+      export DISPLAY="$BRIDGE_DISPLAY" XAUTHORITY="$BRIDGE_XAUTHORITY"
       exec "$HOME/.local/bin/ports-engine-run" "$BRIDGE_SCRIPT"'
 fi
 
@@ -613,6 +706,15 @@ echo "Live state (must be REAL local directories, not symlinks)"
 show_path "$HOME/.config/lutris"
 show_path "$HOME/.local/share/lutris"
 show_path "$HOME/.cache/lutris"
+
+echo
+echo "Library of a Lutris started from the desktop menu"
+show_path "$HOME/.var/app/net.lutris.Lutris/data/lutris"
+if [[ "$HOME/.var/app/net.lutris.Lutris/data/lutris/pga.db" -ef "$HOME/.local/share/lutris/pga.db" ]]; then
+  echo "  the same as this machine's"
+else
+  echo "  NOT this machine's library"
+fi
 
 echo
 echo "Payload roots (shared, hub-resident)"
