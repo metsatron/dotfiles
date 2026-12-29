@@ -35,6 +35,8 @@ class RetroPieTests(unittest.TestCase):
         self.program.STATE.mkdir(parents=True)
         self.program.SYSTEMS.parent.mkdir()
         self.program.SYSTEMS.write_bytes((HERE.parent / ".emulationstation-config/es_systems.cfg").read_bytes())
+        self.program.CONFIG.mkdir(parents=True)
+        (self.program.CONFIG / "systems.ssv").write_bytes((HERE.parent / ".config/retropie-library/systems.ssv").read_bytes())
         self.games = self.home / "hub/RetroPie/roms/n64"
         (self.games / "more").mkdir(parents=True)
         (self.home / "RetroPie").symlink_to(self.home / "hub/RetroPie")
@@ -88,6 +90,58 @@ class RetroPieTests(unittest.TestCase):
         self.assertEqual((one["file"], one["name"], one["own"]), ("One (U).z64", "One & Only", "kept"))
         self.assertEqual(one["image"], "%s/RetroPie/stow/.emulationstation/downloaded_images/n64/one.png" % self.home)
         self.assertEqual((two["file"], two["name"]), ("more/Two.n64", "Two"))
+
+    def test_the_list_speaks_the_names_of_the_other_lists(self):
+        image = self.program.STATION / "downloaded_images/n64/one.png"
+        image.parent.mkdir(parents=True)
+        image.write_bytes(b"picture")
+        (self.games / "gamelist.xml").write_text(LIST.replace("<own>", """<desc>Long.</desc><rating>0.8</rating>
+            <releasedate>19960623T000000</releasedate><genre>Action, Puzzle</genre><developer>Dev</developer>
+            <favorite>true</favorite><lastplayed>20260102T030405</lastplayed><own>"""))
+        answer = self.program.listing()
+        one, two = answer["titles"]
+        self.assertEqual({key: one[key] for key in ("id", "title", "system", "state", "genres", "developers", "release", "year",
+                                                    "community_score", "play_count", "favorite")},
+                         {"id": "n64/One (U).z64", "title": "One & Only", "system": "Nintendo 64", "state": "ready",
+                          "genres": ["Action", "Puzzle"], "developers": ["Dev"], "release": "1996-06-23", "year": 1996,
+                          "community_score": 80, "play_count": 4, "favorite": True})
+        self.assertEqual(one["played"], one["machines"][0]["played"])
+        self.assertEqual(one["machines"][0]["roms"], ["roms/n64/One (U).z64"])
+        self.assertEqual([way["backend"] for way in one["ways"]], ["retroarch", "emulatorjs"])
+        self.assertTrue(one["ways"][1]["heavy"])
+        self.assertEqual((two["title"], two["cover"]), ("Two", None))
+        self.assertFalse({"favorite", "play_count", "genres", "played"} & set(two))
+        self.assertEqual(self.program.cover(one["cover"]), image)
+        self.assertEqual(self.program.cover(one["id"]), image)
+        self.assertEqual(self.program.opened(one["id"])["description"], "Long.")
+        for name in ("n64-0-0", "n64", two["id"], "n64/../x.z64"):
+            self.assertRaises(self.program.Refused, self.program.cover, name)
+        os.utime(image, (1, 1))
+        again = self.program.listing()
+        self.assertNotEqual(again["titles"][0]["cover"], one["cover"])
+        self.assertNotEqual(again["version"], answer["version"])
+
+    def test_what_the_browser_can_run_is_marked_and_linked_folders_count_once(self):
+        roms = self.games.parent
+        (roms / "megadrive").mkdir()
+        (roms / "genesis").symlink_to("megadrive")
+        (roms / "megadrive/Sonic.md").write_text("x")
+        (roms / "psx").mkdir()
+        for name in ("A.chd", "B.pbp"):
+            (roms / "psx" / name).write_text("x")
+        titles = {title["id"]: title for title in self.program.listing()["titles"]}
+        self.assertEqual(sorted(titles), ["megadrive/Sonic.md", "n64/One (U).z64", "n64/more/Two.n64", "psx/A.chd", "psx/B.pbp"])
+        sonic = titles["megadrive/Sonic.md"]
+        self.assertEqual((sonic["system"], sonic["categories"]), ("Sega Genesis", ["Sega Mega Drive"]))
+        self.assertEqual([(way["id"], way["launcher"]) for way in sonic["ways"]], [("emulatorjs", "genesis_plus_gx")])
+        self.assertEqual((titles["psx/A.chd"]["state"], titles["psx/B.pbp"]["state"]), ("missing", "ready"))
+        self.assertEqual(set(self.program.known()), set(self.program.systems()))
+
+    def test_a_damaged_list_costs_no_games(self):
+        (self.games / "gamelist.xml").write_text("<gameList><game>")
+        answer = self.program.listing()
+        self.assertIn("damaged", answer["error"])
+        self.assertEqual(len(answer["titles"]), 2)
 
     def test_a_played_game_is_counted_and_the_rest_stays(self):
         shared = self.program.STATION / "gamelists/n64/gamelist.xml"

@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
 """retropie-library: this machine's RetroPie for other programs.
 
-  systems                      JSON: every system, whether it can start here, and why not
-  games SYSTEM                 JSON: its games, with what the game list and the artwork say
-  start SYSTEM FILE            Start a game on the desk, answer in JSON once it runs
-  play SYSTEM FILE             The same, and end when the game ends
-  state                        JSON: the games that run now
-  favourite SYSTEM FILE yes|no Mark a game in the game list
-  room-systems                 es_systems.cfg for the room, whose games start through `play`
+  list                 JSON: all games, in the field names of Caddy's other game lists
+  title ID             JSON: what is only shown when a game is opened
+  cover NAME           The picture itself, for a "cover" of the list or the ID of a game
+  start ID             Start a game on the desk, answer in JSON once it runs
+  state                JSON: the game that runs now
+  favourite ID yes|no  Mark a game in the game list
+  systems              JSON: every system, whether it can start here, and why not
+  games SYSTEM         JSON: its games as EmulationStation's own list has them
+  play SYSTEM FILE     Start a game and end when it ends. For the room
+  room-systems         es_systems.cfg for the room, whose games start through `play`
 
-FILE is relative to the system's folder.
+An ID is SYSTEM/FILE, with FILE relative to the system's folder.
 """
 import fcntl
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
@@ -19,6 +23,7 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -26,6 +31,7 @@ import xml.etree.ElementTree as xml
 from pathlib import Path
 
 HOME = Path.home()
+HOST = socket.gethostname().partition(".")[0]
 SYSTEMS = HOME / ".emulationstation-config/es_systems.cfg"
 LIBRARY = HOME / "RetroPie"
 PROFILE = HOME / ".guix-extra-profiles/room-retropie/room-retropie"
@@ -34,6 +40,7 @@ SHARED = LIBRARY / "stow/.config/retroarch"              # settings per core and
 CONFIG = HOME / ".config/retropie-library"
 STATE = HOME / ".local/state/retropie-library"
 MARK = "RETROPIE_GAME"                                   # in the environment of a game: who started it, SYSTEM/FILE
+PICTURES = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 PATIENCE = 3                                             # a missing BIOS or a broken file ends a game sooner
 
 
@@ -96,18 +103,20 @@ class System:
         return path
 
     def found(self):
-        """Its games as names relative to the folder, as EmulationStation finds them."""
+        """Its games as EmulationStation finds them: name relative to the folder -> where the file really is."""
         if not self.folder.is_dir():
             raise Refused(self.why_not() or "Its folder is not reachable.")
-        files, seen = [], set()
+        files, seen = {}, set()
         for folder, below, names in os.walk(self.folder, followlinks=True):
             real = os.path.realpath(folder)              # his folders link to each other
             if real in seen:
                 below.clear()
                 continue
             seen.add(real)
-            files += [Path(folder, name).relative_to(self.folder).as_posix() for name in names if self.takes(Path(name))]
-        return sorted(files)
+            for name in names:
+                if self.takes(Path(name)):
+                    files[Path(folder, name).relative_to(self.folder).as_posix()] = os.path.join(real, name)
+        return dict(sorted(files.items()))
 
 
 def systems():
@@ -142,12 +151,11 @@ def running():
 class GameList:
     """gamelist.xml where EmulationStation has it: with the games, else in its own folder."""
 
-    def __init__(self, system):
-        self.system = system
+    def __init__(self, system, read=True):
+        self.system, self.root = system, None
         self.path = next((path for path in (system.folder / "gamelist.xml",
                                             STATION / "gamelists" / system.name / "gamelist.xml") if path.is_file()), None)
-        self.root = None
-        if self.path:
+        if self.path and read:
             parser = xml.XMLParser(target=xml.TreeBuilder(insert_comments=True))
             try:
                 self.root = xml.parse(self.path, parser).getroot()
@@ -240,6 +248,152 @@ def favourite(name, file, yes):
     except OSError as error:
         raise Refused("The game list could not be written (%s)." % error.strerror) from error
     return {"favourite": yes, "error": ""}
+
+
+# --- the list for Caddy ---------------------------------------------------------------------------------
+
+def known():
+    """What es_systems.cfg can't say of a system: Playnite's name for it, and EmulatorJS's core."""
+    found = {}
+    for line in (CONFIG / "systems.ssv").read_text().splitlines():
+        words = shlex.split(line, comments=True)
+        if words:
+            name, platform, core, load, files = words
+            found[name] = {"platform": platform, "browser": {"core": core, "heavy": load == "heavy", "files": files.split()} if core else None}
+    return found
+
+
+def filled(fields):
+    return {field: value for field, value in fields.items() if value}
+
+
+def number(text):
+    try:
+        return float(text)
+    except ValueError:
+        return 0
+
+
+def seconds(text):
+    try:
+        return int(time.mktime(time.strptime(text, "%Y%m%dT%H%M%S")))
+    except (ValueError, OverflowError):
+        return 0
+
+
+def released(text):
+    """EmulationStation's 19960623T000000 as 1996-06-23. 1970 is what scrapers write for unknown."""
+    date = re.match(r"(\d{4})(\d\d)(\d\d)", text)
+    if not date or not "1970" < date[1]:
+        return ""
+    return date[1] if date[2] == "00" else "-".join(date.groups()[:2 if date[3] == "00" else 3])
+
+
+def picture(games, entry):
+    """The path of a game's picture and when it changed, or nothing."""
+    for tag in ("image", "thumbnail"):
+        text = (entry.findtext(tag) or "").strip() if entry is not None else ""
+        path = games.place(text)
+        if text and path.suffix.lower() in PICTURES:
+            try:
+                return path, path.stat().st_mtime_ns // 1000
+            except OSError:
+                pass
+    return None, 0
+
+
+def short(file):
+    return hashlib.sha1(file.encode()).hexdigest()[:16]
+
+
+def title(games, file, entry, extra, ready, playing):
+    system = games.system
+    def text(tag):
+        return (entry.findtext(tag) or "").strip() if entry is not None else ""
+    ident, name = "%s/%s" % (system.name, file), text("name") or Path(file).stem
+    platform, browser = extra.get("platform") or system.title, extra.get("browser")
+    path, changed = picture(games, entry)
+    ways = []
+    if ready:
+        ways.append({"id": "retroarch@" + HOST, "title": "RetroArch", "machine": HOST, "backend": "retroarch", "kind": "emulator",
+                     "launcher": system.core.name.removesuffix("_libretro.so") if system.core else None})
+    if browser and Path(file).suffix.lower().lstrip(".") in browser["files"]:
+        way = {"id": "emulatorjs", "title": "EmulatorJS", "machine": None, "backend": "emulatorjs", "kind": "emulator", "launcher": browser["core"]}
+        ways.insert(len(ways) if browser["heavy"] else 0, {**way, **filled({"heavy": browser["heavy"]})})
+    release, count = released(text("releasedate")), int(number(text("playcount")))
+    return {
+        "id": ident, "title": name, "system": platform, "cover": "%s-%s-%x" % (system.name, short(file), changed) if path else None,
+        "state": "playing" if ident in playing else "ready" if ways else "missing", "ways": ways,
+        "machines": [{"name": HOST, "id": ident, "installed": ready, "roms": ["roms/%s/%s" % (system.folder.name, file)],
+                      **filled({"played": seconds(text("lastplayed"))})}],
+        "sort": name.casefold().removeprefix("the "),
+        **filled({
+            "platforms": [platform], "categories": [system.title] if system.title != platform else [],
+            "genres": [genre.strip() for genre in text("genre").split(",") if genre.strip()],
+            "developers": [text("developer")] if text("developer") else [], "publishers": [text("publisher")] if text("publisher") else [],
+            "release": release, "year": int(release[:4] or 0), "community_score": round(number(text("rating")) * 100),
+            "play_count": count, "played": seconds(text("lastplayed")),
+            "favorite": text("favorite") == "true", "hidden": text("hidden") == "true"})}
+
+
+def machine(playing, now):
+    names = [{"id": ident, "name": Path(ident).stem} for ident in playing]
+    return {"name": HOST, "state": "on", "as_of": now, "open": None, "running": names[0] if names else None}
+
+
+def listing():
+    """Every game once. Folders of his link to each other, such as genesis and megadrive: the real one counts."""
+    if not (LIBRARY / "roms").is_dir():
+        raise Refused("The games folder is not reachable from this machine.")
+    playing, now, extra, titles, errors = running(), int(time.time()), known(), {}, []
+    for system in systems().values():
+        if not system.folder.is_dir():
+            continue
+        home, ready = os.path.join(os.path.realpath(LIBRARY / "roms"), system.folder.name, ""), not system.why_not()
+        files = system.found()
+        try:
+            games = GameList(system)
+            entries = games.entries()
+        except Refused as why:                           # its games are still there, by their file names
+            errors.append(str(why))
+            games, entries = GameList(system, read=False), {}
+        for file, real in files.items():
+            if real not in titles or real == home + file:
+                titles[real] = title(games, file, entries.get(file), extra.get(system.name, {}), ready, playing)
+    titles = sorted(titles.values(), key=lambda one: one["sort"])
+    version = hashlib.sha1(json.dumps(titles).encode()).hexdigest()[:12]
+    return {"backend": "retroarch", "version": version, "as_of": now, "machines": [machine(playing, now)],
+            **filled({"error": " ".join(errors)}), "titles": titles}
+
+
+def opened(ident):
+    """What a page shows of an opened game."""
+    system, file = split(ident)
+    entry = GameList(system).entries().get(file)
+    return {"id": ident, "description": (entry.findtext("desc") or "").strip() if entry is not None else ""}
+
+
+def split(ident):
+    name, _, file = ident.partition("/")
+    system = system_of(name)
+    system.game(file)
+    return system, file
+
+
+def cover(name):
+    """The path behind a "cover" of the list, or of the game with that ID."""
+    if "/" in name:
+        system, file = split(name)
+        games = GameList(system)
+        entry = games.entries().get(file)
+    else:
+        parts = name.rsplit("-", 2)
+        games = GameList(system_of(parts[0]))
+        entry = next((entry for file, entry in games.entries().items() if short(file) == parts[1]), None) if len(parts) == 3 else None
+    path = picture(games, entry)[0]
+    if not path:
+        raise Refused("There is no such picture.")
+    return path
 
 
 # --- starting -------------------------------------------------------------------------------------------
@@ -371,17 +525,26 @@ def main():
     words = sys.argv[1:]
     verb, count = words[0] if words else "", len(words)
     try:
-        if words == ["systems"]:
-            answer = {name: {"title": one.title, "theme": one.theme, "files": one.files,
-                             "ready": not one.why_not(), "why": one.why_not()} for name, one in systems().items()}
+        if words == ["list"]:
+            answer = listing()
         elif words == ["state"]:
-            answer = {"running": running()}
+            now = int(time.time())
+            answer = {"backend": "retroarch", "as_of": now, "machines": [machine(running(), now)]}
+        elif verb == "title" and count == 2:
+            answer = opened(words[1])
+        elif verb == "cover" and count == 2:
+            return sys.stdout.buffer.write(cover(words[1]).read_bytes())
+        elif words == ["systems"]:
+            extra = known()
+            answer = {name: {"title": one.title, "system": extra.get(name, {}).get("platform") or one.title, "theme": one.theme,
+                             "files": one.files, "ready": not one.why_not(), "why": one.why_not(),
+                             "browser": extra.get(name, {}).get("browser")} for name, one in systems().items()}
         elif verb == "games" and count == 2:
             answer = GameList(system_of(words[1])).games()
-        elif verb == "start" and count == 3:
-            answer = start(*words[1:])
-        elif verb == "favourite" and count == 4 and words[3] in ("yes", "no"):
-            answer = favourite(*words[1:3], words[3] == "yes")
+        elif verb == "start" and count == 2:
+            answer = start(*words[1].partition("/")[::2])
+        elif verb == "favourite" and count == 3 and words[2] in ("yes", "no"):
+            answer = favourite(*words[1].partition("/")[::2], words[2] == "yes")
         elif verb == "play" and count == 3:
             sys.exit(play(*words[1:]))
         elif words == ["room-systems"]:
@@ -391,9 +554,11 @@ def main():
             print(__doc__, file=None if asked else sys.stderr)
             sys.exit(0 if asked else 2)
     except Refused as why:
-        if verb in ("play", "room-systems"):
+        if verb in ("play", "room-systems", "cover"):
             sys.exit("retropie-library: %s" % why)
         answer = {"state": "failed", "error": str(why)}
+    except OSError as error:
+        answer = {"state": "failed", "error": "The games folder did not answer (%s)." % error.strerror}
     print(json.dumps(answer, ensure_ascii=False))
     sys.exit(isinstance(answer, dict) and answer.get("state") == "failed")
 
