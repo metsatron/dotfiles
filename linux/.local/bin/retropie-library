@@ -1,0 +1,567 @@
+#!/usr/bin/env python3
+"""retropie-library: this machine's RetroPie for other programs.
+
+  list                 JSON: all games, in the field names of Caddy's other game lists
+  title ID             JSON: what is only shown when a game is opened
+  cover NAME           The picture itself, for a "cover" of the list or the ID of a game
+  start ID             Start a game on the desk, answer in JSON once it runs
+  state                JSON: the game that runs now
+  favourite ID yes|no  Mark a game in the game list
+  systems              JSON: every system, whether it can start here, and why not
+  games SYSTEM         JSON: its games as EmulationStation's own list has them
+  play SYSTEM FILE     Start a game and end when it ends. For the room
+  room-systems         es_systems.cfg for the room, whose games start through `play`
+
+An ID is SYSTEM/FILE, with FILE relative to the system's folder.
+"""
+import fcntl
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as xml
+from pathlib import Path
+
+HOME = Path.home()
+HOST = socket.gethostname().partition(".")[0]
+SYSTEMS = HOME / ".emulationstation-config/es_systems.cfg"
+LIBRARY = HOME / "RetroPie"
+PROFILE = HOME / ".guix-extra-profiles/room-retropie/room-retropie"
+STATION = LIBRARY / "stow/.emulationstation"             # game lists and artwork, for every machine
+SHARED = LIBRARY / "stow/.config/retroarch"              # settings per core and changed buttons, too
+CONFIG = HOME / ".config/retropie-library"
+STATE = HOME / ".local/state/retropie-library"
+MARK = "RETROPIE_GAME"                                   # in the environment of a game: who started it, SYSTEM/FILE
+PICTURES = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+PATIENCE = 3                                             # a missing BIOS or a broken file ends a game sooner
+
+
+class Refused(Exception):
+    """Why something can't be done, as a sentence for a page."""
+
+
+def desk():
+    """lutris-library, which knows the desk of whoever is logged in."""
+    path = str(Path(__file__).resolve().parent / "lutris-library")
+    loader = importlib.machinery.SourceFileLoader("lutris_library", path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("lutris_library", loader))
+    sys.dont_write_bytecode = True
+    loader.exec_module(module)
+    return module
+
+
+# --- what there is --------------------------------------------------------------------------------------
+
+class System:
+    def __init__(self, entry):
+        def text(tag):
+            return (entry.findtext(tag) or "").strip()
+        self.name, self.title, self.theme = text("name"), text("fullname"), text("theme")
+        self.folder = Path(os.path.expanduser(text("path")))
+        self.files = sorted({kind.lower().lstrip(".") for kind in text("extension").split()})
+        self.command = [os.path.expanduser(word) for word in shlex.split(text("command"))]
+
+    @property
+    def core(self):
+        return Path(self.command[self.command.index("-L") + 1]) if "-L" in self.command[:-1] else None
+
+    def why_not(self):
+        """Why no game of it can start here, or nothing."""
+        if not PROFILE.exists():
+            return "RetroPie is not installed on this machine (loom guix:retropie-apply)."
+        if not self.command or not os.access(self.command[0], os.X_OK):
+            return "Its emulator is missing on this machine."
+        if self.core and not self.core.is_file():
+            return "Its core %s is missing on this machine." % self.core.name
+        if not (LIBRARY / "roms").is_dir():
+            return "The games folder is not reachable from this machine."
+        if not self.folder.is_dir():
+            return "It has no folder %s." % self.folder.name
+        return ""
+
+    def takes(self, path):
+        return path.suffix.lower().lstrip(".") in self.files
+
+    def game(self, name):
+        """The path of one of its games."""
+        parts = name.split("/")
+        if not name.isprintable() or any(part in ("", ".", "..") for part in parts):
+            raise Refused("That is not the name of a game.")
+        path = self.folder.joinpath(*parts)
+        if not self.takes(path):
+            raise Refused("%s does not take files of that type." % self.title)
+        if not path.is_file():
+            raise Refused("That game is not in the folder %s." % self.folder.name)
+        return path
+
+    def found(self):
+        """Its games as EmulationStation finds them: name relative to the folder -> where the file really is."""
+        if not self.folder.is_dir():
+            raise Refused(self.why_not() or "Its folder is not reachable.")
+        files, seen = {}, set()
+        for folder, below, names in os.walk(self.folder, followlinks=True):
+            real = os.path.realpath(folder)              # his folders link to each other
+            if real in seen:
+                below.clear()
+                continue
+            seen.add(real)
+            for name in names:
+                if self.takes(Path(name)):
+                    files[Path(folder, name).relative_to(self.folder).as_posix()] = os.path.join(real, name)
+        return dict(sorted(files.items()))
+
+
+def systems():
+    try:
+        return {system.name: system for system in map(System, xml.parse(SYSTEMS).getroot().iter("system"))}
+    except (OSError, xml.ParseError) as error:
+        raise Refused("The list of systems could not be read (%s)." % type(error).__name__) from error
+
+
+def system_of(name):
+    system = systems().get(name)
+    if not system:
+        raise Refused("There is no system of that name.")
+    return system
+
+
+def running():
+    environment, found = desk().environment, set()
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdigit():
+            owner, _, game = environment(entry.name).get(MARK, "").partition(" ")
+            try:                                         # a helper the game left behind has the mark, not the parent
+                if game and "\nPPid:\t%s\n" % owner in (entry / "status").read_text():
+                    found.add(game)
+            except OSError:
+                pass
+    return sorted(found)
+
+
+# --- the game list --------------------------------------------------------------------------------------
+
+class GameList:
+    """gamelist.xml where EmulationStation has it: with the games, else in its own folder."""
+
+    def __init__(self, system, read=True):
+        self.system, self.root = system, None
+        self.path = next((path for path in (system.folder / "gamelist.xml",
+                                            STATION / "gamelists" / system.name / "gamelist.xml") if path.is_file()), None)
+        if self.path and read:
+            parser = xml.XMLParser(target=xml.TreeBuilder(insert_comments=True))
+            try:
+                self.root = xml.parse(self.path, parser).getroot()
+            except xml.ParseError as error:
+                raise Refused("The game list of %s is damaged (%s)." % (system.name, error)) from error
+
+    def place(self, text):
+        """A path of the list on this machine. "~" is the home EmulationStation ran in."""
+        if text.startswith("~/.emulationstation/"):
+            return STATION / text[len("~/.emulationstation/"):]
+        if text.startswith("~/"):
+            return HOME / text[2:]
+        for home in ("/RetroPie/", "/.emulationstation/"):
+            if text.startswith("/") and home in text:    # written out by a scraper on another machine
+                return (LIBRARY if home == "/RetroPie/" else STATION) / text.partition(home)[2]
+        return self.system.folder / text
+
+    def entries(self):
+        """FILE -> its entry in the list"""
+        found = {}
+        for entry in self.root.iter("game") if self.root is not None else ():
+            path = os.path.normpath(self.place((entry.findtext("path") or "").strip()))
+            if path.startswith(str(self.system.folder) + "/"):
+                found[path[len(str(self.system.folder)) + 1:]] = entry
+        return found
+
+    def games(self):
+        entries, games = self.entries(), []
+        for file in self.system.found():
+            game = {"file": file, "name": Path(file).stem}
+            for item in entries.get(file, ()):
+                text = (item.text or "").strip()
+                if not text or not isinstance(item.tag, str) or item.tag == "path":
+                    continue
+                game[item.tag] = str(self.place(text)) if item.tag in ("image", "video", "marquee", "thumbnail") else text
+            games.append(game)
+        return games
+
+    def change(self, file, change):
+        """Change one entry and put the list in place whole, so that no reader sees half of it."""
+        entry = self.entries().get(file)
+        if entry is None:
+            entry = xml.SubElement(self.root, "game")
+            xml.SubElement(entry, "path").text = "./" + file
+            xml.SubElement(entry, "name").text = Path(file).stem
+        change(entry)
+        xml.indent(self.root, "\t")
+        target = self.path.resolve()
+        part = target.with_name(".gamelist.%s.%d" % (os.uname().nodename, os.getpid()))
+        try:
+            part.write_bytes(b'<?xml version="1.0"?>\n' + xml.tostring(self.root, encoding="utf-8") + b"\n")
+            shutil.copymode(target, part)
+            os.replace(part, target)
+        finally:
+            part.unlink(missing_ok=True)
+
+
+def note(system, file, change):
+    """Change a game's entry, one writer at a time across the machines."""
+    STATION.mkdir(parents=True, exist_ok=True)
+    with open(STATION / ".gamelists.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        games = GameList(system)
+        # Without a list none is made: one in the games folder would hide the one of the X230's own station.
+        if games.path:
+            games.change(file, change)
+        return bool(games.path)
+
+
+def set_tag(entry, tag, text):
+    item = entry.find(tag)
+    if item is None:
+        item = xml.SubElement(entry, tag)
+    item.text = text
+
+
+def played(entry):
+    """What EmulationStation writes after a game."""
+    count = (entry.findtext("playcount") or "").strip()
+    set_tag(entry, "playcount", str((int(count) if count.isdecimal() else 0) + 1))
+    set_tag(entry, "lastplayed", time.strftime("%Y%m%dT%H%M%S"))
+
+
+def favourite(name, file, yes):
+    system = system_of(name)
+    system.game(file)
+    try:
+        if not note(system, file, lambda entry: set_tag(entry, "favorite", "true" if yes else "false")):
+            raise Refused("%s has no game list yet." % system.title)
+    except OSError as error:
+        raise Refused("The game list could not be written (%s)." % error.strerror) from error
+    return {"favourite": yes, "error": ""}
+
+
+# --- the list for Caddy ---------------------------------------------------------------------------------
+
+def known():
+    """What es_systems.cfg can't say of a system: Playnite's name for it, and EmulatorJS's core."""
+    found = {}
+    for line in (CONFIG / "systems.ssv").read_text().splitlines():
+        words = shlex.split(line, comments=True)
+        if words:
+            name, platform, core, load, files = words
+            found[name] = {"platform": platform, "browser": {"core": core, "heavy": load == "heavy", "files": files.split()} if core else None}
+    return found
+
+
+def filled(fields):
+    return {field: value for field, value in fields.items() if value}
+
+
+def number(text):
+    try:
+        return float(text)
+    except ValueError:
+        return 0
+
+
+def seconds(text):
+    try:
+        return int(time.mktime(time.strptime(text, "%Y%m%dT%H%M%S")))
+    except (ValueError, OverflowError):
+        return 0
+
+
+def released(text):
+    """EmulationStation's 19960623T000000 as 1996-06-23. 1970 is what scrapers write for unknown."""
+    date = re.match(r"(\d{4})(\d\d)(\d\d)", text)
+    if not date or not "1970" < date[1]:
+        return ""
+    return date[1] if date[2] == "00" else "-".join(date.groups()[:2 if date[3] == "00" else 3])
+
+
+def picture(games, entry):
+    """The path of a game's picture and when it changed, or nothing."""
+    for tag in ("image", "thumbnail"):
+        text = (entry.findtext(tag) or "").strip() if entry is not None else ""
+        path = games.place(text)
+        if text and path.suffix.lower() in PICTURES:
+            try:
+                return path, path.stat().st_mtime_ns // 1000
+            except OSError:
+                pass
+    return None, 0
+
+
+def short(file):
+    return hashlib.sha1(file.encode()).hexdigest()[:16]
+
+
+def title(games, file, entry, extra, ready, playing):
+    system = games.system
+    def text(tag):
+        return (entry.findtext(tag) or "").strip() if entry is not None else ""
+    ident, name = "%s/%s" % (system.name, file), text("name") or Path(file).stem
+    platform, browser = extra.get("platform") or system.title, extra.get("browser")
+    path, changed = picture(games, entry)
+    ways = []
+    if ready:
+        ways.append({"id": "retroarch@" + HOST, "title": "RetroArch", "machine": HOST, "backend": "retroarch", "kind": "emulator",
+                     "launcher": system.core.name.removesuffix("_libretro.so") if system.core else None})
+    if browser and Path(file).suffix.lower().lstrip(".") in browser["files"]:
+        way = {"id": "emulatorjs", "title": "EmulatorJS", "machine": None, "backend": "emulatorjs", "kind": "emulator", "launcher": browser["core"]}
+        ways.insert(len(ways) if browser["heavy"] else 0, {**way, **filled({"heavy": browser["heavy"]})})
+    release, count = released(text("releasedate")), int(number(text("playcount")))
+    return {
+        "id": ident, "title": name, "system": platform, "cover": "%s-%s-%x" % (system.name, short(file), changed) if path else None,
+        "state": "playing" if ident in playing else "ready" if ways else "missing", "ways": ways,
+        "machines": [{"name": HOST, "id": ident, "installed": ready, "roms": ["roms/%s/%s" % (system.folder.name, file)],
+                      **filled({"played": seconds(text("lastplayed"))})}],
+        "sort": name.casefold().removeprefix("the "),
+        **filled({
+            "platforms": [platform], "categories": [system.title] if system.title != platform else [],
+            "genres": [genre.strip() for genre in text("genre").split(",") if genre.strip()],
+            "developers": [text("developer")] if text("developer") else [], "publishers": [text("publisher")] if text("publisher") else [],
+            "release": release, "year": int(release[:4] or 0), "community_score": round(number(text("rating")) * 100),
+            "play_count": count, "played": seconds(text("lastplayed")),
+            "favorite": text("favorite") == "true", "hidden": text("hidden") == "true"})}
+
+
+def machine(playing, now):
+    names = [{"id": ident, "name": Path(ident).stem} for ident in playing]
+    return {"name": HOST, "state": "on", "as_of": now, "open": None, "running": names[0] if names else None}
+
+
+def listing():
+    """Every game once. Folders of his link to each other, such as genesis and megadrive: the real one counts."""
+    if not (LIBRARY / "roms").is_dir():
+        raise Refused("The games folder is not reachable from this machine.")
+    playing, now, extra, titles, errors = running(), int(time.time()), known(), {}, []
+    for system in systems().values():
+        if not system.folder.is_dir():
+            continue
+        home, ready = os.path.join(os.path.realpath(LIBRARY / "roms"), system.folder.name, ""), not system.why_not()
+        files = system.found()
+        try:
+            games = GameList(system)
+            entries = games.entries()
+        except Refused as why:                           # its games are still there, by their file names
+            errors.append(str(why))
+            games, entries = GameList(system, read=False), {}
+        for file, real in files.items():
+            if real not in titles or real == home + file:
+                titles[real] = title(games, file, entries.get(file), extra.get(system.name, {}), ready, playing)
+    titles = sorted(titles.values(), key=lambda one: one["sort"])
+    version = hashlib.sha1(json.dumps(titles).encode()).hexdigest()[:12]
+    return {"backend": "retroarch", "version": version, "as_of": now, "machines": [machine(playing, now)],
+            **filled({"error": " ".join(errors)}), "titles": titles}
+
+
+def opened(ident):
+    """What a page shows of an opened game."""
+    system, file = split(ident)
+    entry = GameList(system).entries().get(file)
+    return {"id": ident, "description": (entry.findtext("desc") or "").strip() if entry is not None else ""}
+
+
+def split(ident):
+    name, _, file = ident.partition("/")
+    system = system_of(name)
+    system.game(file)
+    return system, file
+
+
+def cover(name):
+    """The path behind a "cover" of the list, or of the game with that ID."""
+    if "/" in name:
+        system, file = split(name)
+        games = GameList(system)
+        entry = games.entries().get(file)
+    else:
+        parts = name.rsplit("-", 2)
+        games = GameList(system_of(parts[0]))
+        entry = next((entry for file, entry in games.entries().items() if short(file) == parts[1]), None) if len(parts) == 3 else None
+    path = picture(games, entry)[0]
+    if not path:
+        raise Refused("There is no such picture.")
+    return path
+
+
+# --- starting -------------------------------------------------------------------------------------------
+
+def settings():
+    """The files RetroArch reads over its own, the last one with this machine's paths."""
+    paths = {"system_directory": LIBRARY / "BIOS", "rgui_config_directory": SHARED / "config",
+             "input_remapping_directory": SHARED / "config/remaps"}
+    paths["input_remapping_directory"].mkdir(parents=True, exist_ok=True)
+    here = STATE / "paths.cfg"
+    here.write_text("".join('%s = "%s"\n' % one for one in paths.items()))
+    return "|".join(str(path) for path in (CONFIG / "central.cfg", here) if path.is_file())
+
+
+def command(system, path):
+    words = [str(path) if word == "%ROM%" else word for word in system.command]
+    if system.core:
+        if "--appendconfig" in words:
+            at = words.index("--appendconfig")
+            del words[at:at + 2]
+        main = STATE / "retroarch.cfg"
+        main.touch()                                     # without this file RetroArch skips the others as well
+        words[1:1] = ["--config", str(main), "--appendconfig", settings()]
+    # Guix sets an environment for the programs of a profile in its etc/profile.
+    return ["bash", "-c", 'export GUIX_PROFILE="$0"; . "$0/etc/profile"; exec "$@"', str(PROFILE), *words]
+
+
+def ready(name, file):
+    """(system, path, FILE) of a game that can start here."""
+    system = system_of(name)
+    try:
+        why = system.why_not()
+        if why:
+            raise Refused(why)
+        path = system.game(file)
+        if not os.access(path.parent, os.W_OK):
+            raise Refused("This machine can't write to the games folder, so the save would be lost.")
+    except OSError as error:
+        raise Refused("The games folder did not answer (%s)." % error.strerror) from error
+    return system, path
+
+
+def outside(display):
+    """The display that shows a room's Xephyr, or nothing."""
+    pattern = r"^([^ ]*/)?Xephyr %s( |$)" % re.escape(display.partition(".")[0])
+    for pid in subprocess.run(["pgrep", "-u", str(os.getuid()), "-f", pattern], capture_output=True, text=True).stdout.split():
+        env = desk().environment(pid)
+        if env.get("DISPLAY"):
+            return {"DISPLAY": env["DISPLAY"], "XAUTHORITY": env.get("XAUTHORITY") or str(HOME / ".Xauthority")}
+    return {}
+
+
+def rooms_above(verb, env, rooms=None):
+    """Rooms are kept above all windows, which would hide the game. lutris-play does the same."""
+    if not shutil.which("xdotool") or not shutil.which("wmctrl"):
+        return []
+    if rooms is None:
+        rooms = subprocess.run(["xdotool", "search", "--onlyvisible", "--name", r"^Xephyr on :[0-9]+\.0 xephyr$"],
+                               env=env, capture_output=True, text=True).stdout.split()
+    for room in rooms:
+        subprocess.run(["wmctrl", "-i", "-r", room, "-b", verb + ",above"], env=env, stderr=subprocess.DEVNULL)
+    return rooms
+
+
+def play(name, file):
+    """Run a game until it ends. EmulationStation in the room calls this with the whole path it knows."""
+    if file.startswith("/"):
+        folder = "/%s/" % system_of(name).folder.relative_to(LIBRARY)
+        file = file.partition(folder)[2]
+    system, path = ready(name, file)
+    env = desk().desktop() or (dict(os.environ) if os.environ.get("DISPLAY") else None)
+    if not env:
+        raise Refused("Nobody is logged in to the desktop of this machine.")
+    env.update(outside(os.environ.get("DISPLAY", "")), **{MARK: "%d %s/%s" % (os.getpid(), name, file)})
+    STATE.mkdir(parents=True, exist_ok=True)
+    rooms = rooms_above("remove", env)
+    try:
+        process = subprocess.Popen(command(system, path), stdin=subprocess.DEVNULL, env=env, cwd=HOME)
+        try:
+            code = process.wait(PATIENCE)
+        except subprocess.TimeoutExpired:
+            try:
+                note(system, file, played)
+            except (OSError, Refused) as error:          # never a reason to end a game
+                print("retropie-library: play count not written: %s" % error, file=sys.stderr)
+            code = process.wait()
+        return code
+    finally:
+        rooms_above("add", env, rooms)
+
+
+def start(name, file):
+    """Start a game on the desk. Returns the answer in JSON's terms, as lutris-library does."""
+    if name + "/" + file in running():
+        return {"state": "running", "error": ""}
+    ready(name, file)
+    if not desk().desktop():
+        raise Refused("Nobody is logged in to the desktop of this machine.")
+    STATE.mkdir(parents=True, exist_ok=True)
+    log = STATE / "last-start.log"
+    with open(log, "w") as out:
+        # Without this caller's DISPLAY, which can be one that SSH brought along.
+        env = {key: value for key, value in os.environ.items() if key not in ("DISPLAY", "XAUTHORITY")}
+        process = subprocess.Popen([sys.executable, __file__, "play", name, file], stdin=subprocess.DEVNULL,
+                                   stdout=out, stderr=out, env=env, start_new_session=True)
+    try:
+        code = process.wait(PATIENCE + 2)
+    except subprocess.TimeoutExpired:
+        return {"state": "running", "error": ""}
+    if code:
+        said = [line for line in log.read_text(errors="replace").splitlines() if line.startswith("retropie-library: ")]
+        raise Refused(said[-1].removeprefix("retropie-library: ") if said else
+                      "The emulator closed at once (code %d). Its words are in %s." % (code, log))
+    return {"state": "ended", "error": ""}
+
+
+# --- the room -----------------------------------------------------------------------------------------
+
+def room_systems():
+    """The same systems, each game handed to this program on the host."""
+    tree = xml.parse(SYSTEMS)
+    for entry in tree.getroot().iter("system"):
+        entry.find("command").text = "/usr/bin/host-spawn -no-pty -env DISPLAY %s play %s %%ROM%%" % (
+            shlex.quote(str(HOME / ".local/bin/retropie-library")), shlex.quote(entry.findtext("name").strip()))
+    print(xml.tostring(tree.getroot(), encoding="unicode"))
+
+
+def main():
+    words = sys.argv[1:]
+    verb, count = words[0] if words else "", len(words)
+    try:
+        if words == ["list"]:
+            answer = listing()
+        elif words == ["state"]:
+            now = int(time.time())
+            answer = {"backend": "retroarch", "as_of": now, "machines": [machine(running(), now)]}
+        elif verb == "title" and count == 2:
+            answer = opened(words[1])
+        elif verb == "cover" and count == 2:
+            return sys.stdout.buffer.write(cover(words[1]).read_bytes())
+        elif words == ["systems"]:
+            extra = known()
+            answer = {name: {"title": one.title, "system": extra.get(name, {}).get("platform") or one.title, "theme": one.theme,
+                             "files": one.files, "ready": not one.why_not(), "why": one.why_not(),
+                             "browser": extra.get(name, {}).get("browser")} for name, one in systems().items()}
+        elif verb == "games" and count == 2:
+            answer = GameList(system_of(words[1])).games()
+        elif verb == "start" and count == 2:
+            answer = start(*words[1].partition("/")[::2])
+        elif verb == "favourite" and count == 3 and words[2] in ("yes", "no"):
+            answer = favourite(*words[1].partition("/")[::2], words[2] == "yes")
+        elif verb == "play" and count == 3:
+            sys.exit(play(*words[1:]))
+        elif words == ["room-systems"]:
+            return room_systems()
+        else:
+            asked = words in (["-h"], ["--help"])
+            print(__doc__, file=None if asked else sys.stderr)
+            sys.exit(0 if asked else 2)
+    except Refused as why:
+        if verb in ("play", "room-systems", "cover"):
+            sys.exit("retropie-library: %s" % why)
+        answer = {"state": "failed", "error": str(why)}
+    except OSError as error:
+        answer = {"state": "failed", "error": "The games folder did not answer (%s)." % error.strerror}
+    print(json.dumps(answer, ensure_ascii=False))
+    sys.exit(isinstance(answer, dict) and answer.get("state") == "failed")
+
+
+if __name__ == "__main__":
+    main()
