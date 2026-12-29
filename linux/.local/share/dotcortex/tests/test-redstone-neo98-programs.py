@@ -80,7 +80,8 @@ with tempfile.TemporaryDirectory() as temporary:
     write(prefix / "windows/system/WINE.DLL", b"Wine's own")
     write(prefix / "windows/ENCARTA.INI", b"[Encarta]\r\nBookPath=F:\\ENCYC94\\\r\n")
     write(prefix / "windows/win.ini", b"[Encarta]\r\nDctFile=F:\\A.DCT\r\n[Fonts]\r\nArial=other\r\nV1 Lucida Sans=V1SP.FON\r\n")
-    env = dict(os.environ, XDG_DATA_HOME=str(data), NEO98_WIN98_ROOT=str(c), DOTCORTEX_ROOT=str(REPO))
+    share = data / "Games"
+    env = dict(os.environ, XDG_DATA_HOME=str(data), NEO98_WIN98_ROOT=str(c), DOTCORTEX_ROOT=str(REPO), NEO98_SHARE=str(share))
 
     def run(*words):
         return subprocess.run([sys.executable, str(TOOL), *words], env=env, capture_output=True, text=True)
@@ -120,12 +121,39 @@ with tempfile.TemporaryDirectory() as temporary:
     check("with its disc, Windows opens to install it", disc.returncode == 3 and disc.stdout.strip().endswith("starcraft.iso"))
     write(c / "Program Files/StarCraft/StarCraft.exe", NE)
     write(c / "GAMES/quake2/quake2.exe", NE)
+    write(c / "GAMES/revolt/rvgl.exe", NE)
+    write(c / "GAMES/revolt/SETUP.EXE", NE)
     write(c / "Program Files/Accessories/pinball.exe", NE)
     found = run("game", "starcraft")
     check("an installed game is found", found.returncode == 0 and found.stdout.splitlines()[1].endswith("\\Redstone 9X\\Games\\StarCraft.lnk"))
     run("game", "quake2")
     check("arguments are in the shortcut", "+set gl_driver opengl32".encode() in (top / "Games/Quake II.lnk").read_bytes())
+    check("a program of another name is found in the game's own folder", run("game", "revolt").returncode == 0)
     check("another program of the same name is not taken", run("game", "pinball").returncode == 1)
+
+    for path in ("Unreal Tournament/System/UnrealTournament.exe", "lutris/half-life/drive_c/SIERRA/Half-Life/hl.exe",
+                 "Age of Empires II/EMPIRES2.EXE", "Age of Empires/empires.exe", "starcraft/StarCraft.exe",
+                 "space/drive_c/Program Files/Windows NT/Pinball/PINBALL.EXE", "old/windows/quake/WINQUAKE.EXE",
+                 "Forsaken/ProjectX.exe", "Forsaken/setup.exe", "Diablo II/Game.exe", "discs/Diablo II.iso", "discs/Diablo.iso", "discs/Quake III Arena.iso", "discs/Quake II.iso"):
+        write(share / path, NE)
+    said = run("share")
+    links = {path.name: os.readlink(path) for path in (c / "GAMES").iterdir() if path.is_symlink()}
+    room_share = "/run/dotcortex/games/"
+    check("the share's games run from the share: " + said.stderr.strip(), links == {
+        "forsaken": room_share + "Forsaken", "ut": room_share + "Unreal Tournament", "uplink": room_share + "lutris/half-life/drive_c/SIERRA/Half-Life",
+        "aoe": room_share + "Age of Empires", "aoe2": room_share + "Age of Empires II"})
+    discs = {path.name: os.readlink(path) for path in (data / "dotcortex/guests/sanctuary-redstone-neo98/media/games").iterdir() if path.is_symlink()}
+    check("a disc goes to its own part of a series", discs == {
+        "diablo.iso": room_share + "discs/Diablo.iso", "quake3.iso": room_share + "discs/Quake III Arena.iso"})
+    found = run("game", "ut")
+    check("a game of the share starts by its path there: " + found.stderr.strip(), found.returncode == 0
+          and b"C:\\GAMES\\ut\\System\\UnrealTournament.exe\0" in (top / "Games/Unreal Tournament.lnk").read_bytes())
+    share.rename(data / "gone")
+    listed = run("games").stdout
+    check("without the share the list still stands", "Unreal Tournament \u2014 Neo98 game\n" in listed)
+    check("and the game says the share is missing", "does not reach" in run("game", "ut").stderr)
+    check("and sharing again changes nothing", "stay as they were" in run("share").stdout and (c / "GAMES/ut").is_symlink())
+    (data / "gone").rename(share)
 
     lock = open(str(c.resolve()) + ".host-lock", "a")
     import fcntl
@@ -134,4 +162,5 @@ with tempfile.TemporaryDirectory() as temporary:
     lock.close()
     run("unlink")
     check("unlink leaves the prefix alone", not (c / "BOWEP").exists() and (prefix / "BOWEP/TETRIS.EXE").exists() and not top.exists())
+    check("and the share", not (c / "GAMES/ut").is_symlink() and (share / "Unreal Tournament/System/UnrealTournament.exe").exists())
 print("%d checks passed" % checks)

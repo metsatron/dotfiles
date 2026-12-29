@@ -1,0 +1,200 @@
+#+TITLE: Sanctuary Library — start any sanctuary on the desk, for other programs
+#+DESCRIPTION: The sanctuaries and Neo98 games of sanctuary-enter as JSON with a start by id, and desk-run, which runs a command on the desktop of whoever is logged in
+#+AUTHOR: Mètsàtron — Sovereign Weaver
+#+LANGUAGE: en
+#+PROPERTY: header-args :mkdirp yes :results silent :comments no
+
+* What this is
+
+What a front end needs to offer the sanctuaries of this machine, such as Caddy, a menu or
+another machine over SSH. The commands and answers have the shape of =lutris-library=, so
+one caller serves both:
+
+#+BEGIN_EXAMPLE
+sanctuary-library list        [{"id": "sanctuary-redstone-neo98:starcraft", "name": "…", "kind": "game"}, …]
+sanctuary-library start ID    {"state": "running" | "starting" | "failed", "error": "…"}; exit 1 when failed
+sanctuary-library state       {"running": ["sanctuary-redstone-9x"]}
+#+END_EXAMPLE
+
+- The list is that of =sanctuary-enter=, read through it. There is no second one. =kind= is
+  =sanctuary=, =game= or =remote= (an Xpra desktop on another machine).
+- =start= takes an id of that list and nothing else, and opens it on the desk, with the
+  graphics card. It returns when the room is open, with =starting= after 45 seconds. A room
+  that is open already stays as it is; a Neo98 game starts in the Windows that is open.
+- In a browser the same rooms open through =caddy-sanctuary=
+  ([[file:services-web-sanctuaries.org][services-web-sanctuaries]]), without the card. That is the choice between the two: 3D games
+  belong on the desk.
+
+* desk-run
+
+A caller from cron, SSH or a web service has no display. This runs a command with the
+display, session bus and cookie of the desktop that is logged in here, as the same user. A
+sanctuary's own desktop is never taken for it: sanctuaries share the process table, and
+Distrobox marks their processes with =CONTAINER_ID=.
+
+#+BEGIN_SRC python :tangle linux/.local/bin/desk-run :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
+"""desk-run: run a command on the desktop of whoever is logged in here.
+
+  desk-run COMMAND [ARGUMENT...]   with that desktop's display, session bus and cookie
+  desk-run --check                 say which display it is; exit code 68 when nobody is logged in
+"""
+import os
+import sys
+from pathlib import Path
+
+SESSION = {"xfce4-session", "xfwm4", "xfce4-panel", "plasmashell", "kwin_x11", "kwin_wayland", "gnome-shell",
+           "mate-session", "lxsession", "openbox", "i3", "bspwm", "awesome", "icewm", "sway", "Hyprland"}
+KEYS = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "PULSE_SERVER")
+
+
+def desktop():
+    """The variables of the desk's session, or None."""
+    found = []
+    for entry in Path("/proc").iterdir():
+        try:
+            if not entry.name.isdigit() or entry.stat().st_uid != os.getuid() \
+                    or (entry / "comm").read_text().strip() not in SESSION:
+                continue
+            items = (entry / "environ").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        env = dict(item.decode(errors="replace").split("=", 1) for item in items if b"=" in item)
+        if env.get("DISPLAY") and "CONTAINER_ID" not in env and "/dotcortex/guests/" not in env.get("HOME", ""):
+            found.append((env["DISPLAY"], int(entry.name), {key: env[key] for key in KEYS if key in env}))
+    return min(found, key=lambda one: one[:2])[2] if found else None
+
+
+def main():
+    words = sys.argv[1:]
+    if not words or words[0] in ("-h", "--help"):
+        print(__doc__)
+        sys.exit(0 if words else 2)
+    env = desktop()
+    if not env:
+        print("Nobody is logged in to a desktop on %s." % os.uname().nodename, file=sys.stderr)
+        sys.exit(68)
+    if words == ["--check"]:
+        print(env["DISPLAY"])
+        return
+    env.setdefault("XAUTHORITY", str(Path.home() / ".Xauthority"))
+    try:
+        os.execvpe(words[0], words, dict(os.environ) | env)
+    except OSError as error:
+        print("desk-run: %s: %s" % (words[0], error.strerror), file=sys.stderr)
+        sys.exit(127)
+
+
+if __name__ == "__main__":
+    main()
+#+END_SRC
+
+* sanctuary-library
+
+Whether a room is open is asked of its launcher when it has a =running= verb, else it is
+whether the Xephyr that launcher names is there. =caddy-sanctuary-serve= asks the same
+question through =is-open=.
+
+#+BEGIN_SRC python :tangle linux/.local/bin/sanctuary-library :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
+"""sanctuary-library: this machine's sanctuaries for other programs. All answers are JSON.
+
+  sanctuary-library list         the entries of sanctuary-enter
+  sanctuary-library start ID     open one on the desk of whoever is logged in here
+  sanctuary-library state        which are open
+  sanctuary-library is-open ID   no answer, exit code 0 when it is open and 1 when not
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+BIN = HOME / ".local/bin"
+ENTER = [str(BIN / "sanctuary-menu-launch"), "enter"]    # rebuilds a login's environment first
+LOG = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "sanctuary-library/last-start.log"
+NEO98 = "sanctuary-redstone-neo98"
+
+
+def rooms():
+    done = subprocess.run([*ENTER, "--list"], capture_output=True, text=True, timeout=60)
+    found = []
+    for line in done.stdout.splitlines():
+        room, _, name = line.partition("\t")
+        if name:
+            game = room.startswith(NEO98 + ":") and room != NEO98 + ":windows98"
+            found.append({"id": room, "name": name,
+                          "kind": "game" if game else "remote" if room.startswith("xpra-") else "sanctuary"})
+    if not found:
+        said = [line for line in done.stderr.splitlines() if line.strip()]
+        sys.exit("sanctuary-library: no sanctuary found" + (": " + said[-1] if said else ""))
+    return found
+
+
+def is_open(room):
+    path = shutil.which(room.partition(":")[0] + "-launch", path=str(BIN))
+    if not path:
+        return False
+    text = Path(path).read_text()
+    if re.search(r"^  running\)", text, re.M):
+        return not subprocess.run([path, "running"], stdin=subprocess.DEVNULL, timeout=30).returncode
+    display = re.search(r'^DISPLAY_NUM="?(?:\$\{\w+:-)?(:\d+)', text, re.M)
+    return bool(display) and not subprocess.run(
+        ["pgrep", "-u", str(os.getuid()), "-f", "^Xephyr %s " % display.group(1)], stdout=subprocess.DEVNULL).returncode
+
+
+def last_words():
+    """The launcher's last own line, without the noise of the X server."""
+    noise = r"\s|>|$|The XKEYBOARD|Errors from xkbcomp|Warning"
+    lines = [line for line in LOG.read_text(errors="replace").splitlines() if not re.match(noise, line)]
+    return lines[-1].strip() if lines else ""
+
+
+def start(room, patience=45):
+    entry = next((one for one in rooms() if room in (one["id"], one["id"].partition(":")[0])), None)
+    if not entry:                                        # a name without a desktop means its first one
+        return {"state": "failed", "error": "There is no sanctuary %s here." % room}
+    room = entry["id"]
+    if entry["kind"] == "sanctuary" and is_open(room):
+        return {"state": "running", "error": ""}
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with open(LOG, "w") as log:
+        process = subprocess.Popen([str(BIN / "desk-run"), *ENTER, room], stdin=subprocess.DEVNULL, stdout=log,
+                                   stderr=log, cwd=HOME, start_new_session=True)
+    began = time.monotonic()
+    while time.monotonic() - began < patience:
+        code = process.poll()
+        if code:
+            return {"state": "failed", "error": last_words() or "The launcher ended with exit code %d." % code}
+        if code == 0:                                    # handed over to a room that is open, or closed again
+            return {"state": "running", "error": ""} if is_open(room) \
+                else {"state": "failed", "error": last_words() or "It closed again at once."}
+        if is_open(room) or entry["kind"] == "remote" and time.monotonic() - began > 5:
+            return {"state": "running", "error": ""}
+        time.sleep(0.5)
+    return {"state": "starting", "error": ""}
+
+
+def main():
+    words = sys.argv[1:]
+    if words == ["list"]:
+        print(json.dumps(rooms(), ensure_ascii=False))
+    elif words == ["state"]:
+        names = dict.fromkeys(one["id"].partition(":")[0] for one in rooms() if one["kind"] == "sanctuary")
+        print(json.dumps({"running": [name for name in names if is_open(name)]}))
+    elif len(words) == 2 and words[0] == "is-open":
+        sys.exit(0 if is_open(words[1]) else 1)
+    elif len(words) == 2 and words[0] == "start":
+        answer = start(words[1])
+        print(json.dumps(answer, ensure_ascii=False))
+        sys.exit(answer["state"] == "failed")
+    else:
+        print(__doc__)
+        sys.exit(0 if words in (["-h"], ["--help"]) else 2)
+
+
+if __name__ == "__main__":
+    main()
+#+END_SRC
