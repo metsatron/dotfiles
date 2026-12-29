@@ -5,10 +5,11 @@
   cover NAME         The picture itself, for a "cover" of the list
   start ID           Start a game on the desk, wait until it runs, answer in JSON
   open               The same for the Lutris window
-  state              JSON: the ids of the games that Lutris runs now
+  state              JSON: the list without its titles: its version, and the game that runs now
   windows-list       The games Windows can start itself, as a list for Caddy Helper
   windows-report     How many those are, and why the others can't
 """
+import hashlib
 import json
 import os
 import re
@@ -41,14 +42,17 @@ def library():
     try:
         db.row_factory = sqlite3.Row
         games = [dict(row) for row in db.execute("SELECT * FROM games WHERE installed = 1")]
-        try:                                             # newer versions keep it in a category, older ones in a column
-            hidden = {row[0] for row in db.execute("SELECT game_id FROM games_categories JOIN categories"
-                                                   " ON categories.id = category_id WHERE name = '.hidden'")}
+        try:
+            groups = list(db.execute("SELECT game_id, name FROM games_categories JOIN categories"
+                                     " ON categories.id = category_id ORDER BY name"))
         except sqlite3.OperationalError:
-            hidden = set()
+            groups = []
     finally:
         db.close()
-    games = [game for game in games if game["id"] not in hidden and not game.get("hidden") and game["name"]]
+    for game in games:
+        game["categories"] = [name for number, name in groups if number == game["id"]]
+    # Newer versions keep hidden games in a category, older ones have a column.
+    games = [game for game in games if ".hidden" not in game["categories"] and not game.get("hidden") and game["name"]]
     return sorted(games, key=lambda game: (game.get("sortname") or game["name"]).casefold())
 
 
@@ -67,26 +71,75 @@ def cover(game):
     return "%d-%x" % (game["id"], path.stat().st_mtime_ns // 1000) if path else None
 
 
+# Lutris's names where Playnite has others, so that the same system is one group in Caddy.
+SYSTEMS = {
+    "Windows": "PC (Windows)", "Linux": "PC (Linux)", "MS-DOS": "PC (DOS)", "DOS": "PC (DOS)", "Flash": "Adobe Flash",
+    "3DO": "3DO Interactive Multiplayer", "Amiga": "Commodore Amiga",
+    "Amiga CD32": "Commodore Amiga CD32", "Atari 8bit computers": "Atari 8-bit", "Atari ST": "Atari ST/STE",
+    "C64": "Commodore 64", "CPC": "Amstrad CPC",
+    "ColecoVision": "Coleco ColecoVision", "Intellivision": "Mattel Intellivision", "Jaguar": "Atari Jaguar",
+    "Lynx": "Atari Lynx", "Magnavox Odyssey²": "Magnavox Odyssey 2", "MSX, MSX2, MSX2+, MSX turboR": "Microsoft MSX",
+    "NEC PC Engine TurboGrafx-16": "NEC TurboGrafx 16", "Nintendo Game Boy (Color)": "Nintendo Game Boy Color",
+    "Nintendo NES": "Nintendo Entertainment System", "Sega Genesis/Mega Drive": "Sega Genesis",
+    "SNK Neo Geo Pocket (Color)": "SNK Neo Geo Pocket Color", "Wii U": "Nintendo Wii U", "Xbox": "Microsoft Xbox",
+    "ZX Spectrum": "Sinclair ZX Spectrum",
+}
+# The shops, by Playnite's names. True where Lutris and Playnite number a shop's games alike.
+SHOPS = {
+    "steam": ("Steam", True), "steamwindows": ("Steam", True), "steamfamily": ("Steam", True), "gog": ("GOG", True),
+    "egs": ("Epic", True), "amazon": ("Amazon Games", False), "battlenet": ("Battle.net", False),
+    "ea_app": ("EA app", False), "humblebundle": ("Humble", False), "itchio": ("itch.io", False),
+    "ubisoft": ("Ubisoft Connect", False),
+}
+
+
 def system(game):
-    """The platform, with Playnite's names for a PC."""
     name = game.get("platform") or game["runner"] or ""
-    return {"Windows": "PC (Windows)", "Linux": "PC (Linux)", "MS-DOS": "PC (DOS)"}.get(name, name)
+    if name.startswith("Amiga ") and name not in SYSTEMS:
+        name = "Amiga"                                   # Amiga 500, 1200 and so on
+    return SYSTEMS.get(name, name)
+
+
+def filled(**fields):
+    """Without what is empty, zero or false."""
+    return {key: value for key, value in fields.items() if value}
+
+
+def title(game, machine, names):
+    """One game, in the field names that Caddy's lists share."""
+    number, runner = str(game["id"]), game["runner"] or ""
+    shop, alike = SHOPS.get(game.get("service") or runner, (None, False))
+    played = filled(played=int(game.get("lastplayed") or 0), playtime=round((game.get("playtime") or 0) * 3600))
+    return {
+        "id": number, "title": game["name"], "system": system(game), "cover": cover(game),
+        "state": "playing" if game["name"] in names else "ready",
+        "ways": [{"id": number, "title": "Lutris", "machine": machine, "backend": "lutris",
+                  "kind": runner or None, "launcher": "Lutris"}],
+        "machines": [{"name": machine, "id": number, "installed": True,
+                      **filled(library=shop, store_id=alike and str(game.get("service_id") or "")), **played}],
+        **filled(sort=(game.get("sortname") or game["name"]).casefold().removeprefix("the "), year=game.get("year"),
+                 release=str(game.get("year") or ""), platforms=[system(game)] if system(game) else [],
+                 categories=[name for name in game["categories"] if not name.startswith((".", "favorite"))],
+                 favorite="favorite" in game["categories"], libraries=[shop] if shop else []), **played}
 
 
 def listing(with_windows=False):
-    """The games, in the field names that caddy-playnite-serve uses too."""
-    machine, now = socket.gethostname().partition(".")[0], int(time.time())
-    windows, names, titles = Windows(), set(running()), []
-    for game in library():
-        titles.append({"id": str(game["id"]), "title": game["name"],
-                       "sort": (game.get("sortname") or game["name"]).casefold(), "system": system(game),
-                       "runner": game["runner"] or "", "year": game.get("year"), "cover": cover(game),
-                       "machines": [machine], "state": "running" if game["name"] in names else "ready",
-                       "played": game.get("lastplayed") or 0, "playtime": round((game.get("playtime") or 0) * 3600)})
-        if with_windows:
+    """The library, as one of the lists behind Caddy's games page."""
+    machine, now, names = socket.gethostname().partition(".")[0], int(time.time()), set(running())
+    games = library()
+    titles = [title(game, machine, names) for game in games]
+    playing = next(({"id": one["id"], "name": one["title"]} for one in titles if one["state"] == "playing"), None)
+    answer = {
+        "backend": "lutris", "version": hashlib.sha1(json.dumps(titles).encode()).hexdigest()[:12], "as_of": now,
+        "machines": [{"name": machine, "state": "on" if (DATA / "pga.db").is_file() else "empty", "as_of": now,
+                      "open": None, "running": playing}],
+        "titles": titles}
+    if with_windows:
+        windows = Windows()
+        for game, one in zip(games, titles):
             why = windows.start(game)[1]
-            titles[-1]["windows"] = {"ok": not why, "why": why}
-    return {"made": now, "machines": [{"name": machine, "state": "on", "made": now}], "titles": titles}
+            one["windows"] = {"ok": not why, "why": why}
+    return answer
 
 
 # --- starting -----------------------------------------------------------------------------------------
@@ -327,9 +380,9 @@ def main():
     if words in (["list"], ["list", "--windows"]):
         print(json.dumps(listing(len(words) == 2), ensure_ascii=False))
     elif words == ["state"]:
-        names = set(running())
-        print(json.dumps({"made": int(time.time()),
-                          "running": [str(game["id"]) for game in library() if game["name"] in names]}))
+        answer = listing()
+        del answer["titles"]
+        print(json.dumps(answer, ensure_ascii=False))
     elif len(words) == 2 and words[0] == "cover" and re.fullmatch(r"[0-9]+(-[0-9a-f]+)?", words[1]):
         game = next((game for game in library() if game["id"] == int(words[1].partition("-")[0])), None)
         path = game and picture(game)
@@ -346,7 +399,7 @@ def main():
             game = next((game for game in library() if game["id"] == int(words[1])), None)
         answer = start(game) if game or words == ["open"] else {
             "state": "failed", "error": "That game is not installed here."}
-        print(json.dumps({"made": int(time.time()), **answer}, ensure_ascii=False))
+        print(json.dumps({**answer, "as_of": int(time.time())}, ensure_ascii=False))
         sys.exit(answer["state"] == "failed")
     else:
         print(__doc__, file=None if words in (["-h"], ["--help"]) else sys.stderr)

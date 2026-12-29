@@ -34,7 +34,7 @@ class LutrisTests(unittest.TestCase):
         self.addCleanup(self.db.close)
         self.db.executescript(
             "CREATE TABLE games (id INTEGER PRIMARY KEY, name, sortname, slug, runner, platform, directory, installed, year,"
-            " configpath, lastplayed, playtime, service_id);"
+            " configpath, lastplayed, playtime, service, service_id);"
             "CREATE TABLE categories (id INTEGER PRIMARY KEY, name); CREATE TABLE games_categories (game_id, category_id);")
 
     def game(self, name, runner="wine", config="", directory="", installed=1):
@@ -66,19 +66,39 @@ class LutrisTests(unittest.TestCase):
         self.assertEqual([game["title"] for game in games], ["Alpha", "beta"])
         self.assertFalse(games[0]["windows"]["ok"])
 
-    def test_a_title_has_the_names_of_the_playnite_list(self):
-        number = self.game("Alpha", "linux")
-        self.db.execute("UPDATE games SET playtime = 1.5, lastplayed = 1798000000, platform = 'Linux'")
+    def test_a_title_has_the_names_that_caddys_lists_share(self):
+        self.game("The Alpha", "linux")
+        self.db.execute("UPDATE games SET playtime = 1.5, lastplayed = 1798000000, platform = 'Linux', slug = 'alpha',"
+                        " service = 'gog', service_id = 77")
+        self.db.execute("INSERT INTO categories VALUES (1, 'favorite'), (2, 'Arena')")
+        self.db.execute("INSERT INTO games_categories VALUES (1, 1), (1, 2)")
         self.db.commit()
         picture = self.file(".local/share/lutris/coverart/alpha.jpg")
+        self.program.running = lambda: ["The Alpha"]
         answer = self.program.listing()
-        title = answer["titles"][0]
-        self.assertEqual([title[key] for key in ("id", "title", "system", "state", "played", "playtime")],
-                         [str(number), "Alpha", "PC (Linux)", "ready", 1798000000, 5400])
-        self.assertEqual(title["machines"], [answer["machines"][0]["name"]])
-        self.assertGreater(answer["made"], 1798000000)
+        host, title = answer["machines"][0]["name"], answer["titles"][0]
+        self.assertEqual(answer["machines"][0]["running"], {"id": "1", "name": "The Alpha"})
+        self.assertGreater(answer["as_of"], 1798000000)
+        cover = title.pop("cover")
+        self.assertEqual(title, {
+            "id": "1", "title": "The Alpha", "system": "PC (Linux)", "state": "playing",
+            "ways": [{"id": "1", "title": "Lutris", "machine": host, "backend": "lutris", "kind": "linux",
+                      "launcher": "Lutris"}],
+            "machines": [{"name": host, "id": "1", "installed": True, "library": "GOG", "store_id": "77",
+                          "played": 1798000000, "playtime": 5400}],
+            "sort": "alpha", "platforms": ["PC (Linux)"], "categories": ["Arena"], "favorite": True,
+            "libraries": ["GOG"], "played": 1798000000, "playtime": 5400})
+        self.assertEqual(self.program.listing()["version"], answer["version"])
         os.utime(picture, (1, 1))
-        self.assertNotEqual(self.program.listing()["titles"][0]["cover"], title["cover"])
+        self.assertNotEqual(self.program.listing()["titles"][0]["cover"], cover)
+        self.assertNotEqual(self.program.listing()["version"], answer["version"])
+
+    def test_what_is_empty_is_left_out(self):
+        self.game("Beta", "vice")
+        title = self.program.listing()["titles"][0]
+        self.assertEqual(set(title), {"id", "title", "system", "cover", "state", "ways", "machines", "sort", "platforms"})
+        self.assertIsNone(title["cover"])
+        self.assertEqual(self.program.system({"platform": "Amiga 1200", "runner": "fsuae"}), "Commodore Amiga")
 
     def test_a_game_in_the_shared_folder_gets_an_entry(self):
         self.file("RetroPie/pfx/drive_c/Old Game/Game.EXE")
