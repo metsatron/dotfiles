@@ -1,0 +1,470 @@
+#!/usr/bin/env python3
+"""caddy-playnite-serve [--check | --helper-games]: the Playnite libraries of the gaming machines, for Caddy."""
+import hashlib
+import html
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unicodedata
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+HOME = Path.home()
+STATE = Path(os.environ.get("CADDY_PLAYNITE_STATE") or HOME / ".local/state/caddy-playnite")
+DOOR = STATE / "run/playnite.sock"
+COVERS = STATE / "covers"
+PAGE = Path(os.environ.get("CADDY_PLAYNITE_PAGE") or HOME / ".local/share/dotcortex/caddy-playnite/page.html")
+APP = "Playnite via Caddy"                               # the entry in Sunshine's list, see playnite-caddy-install.ps1
+THERE = ".caddy-playnite/"                               # in the Windows user's folder, see CaddyPlaynite.psm1
+SSH = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3"]
+IMAGES = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".ico", ".tif", ".tiff", ".tga"}
+WATCHED, IDLE = 20, 900                                  # seconds between two looks: page open, nobody there
+LAST_VISIT = 0
+
+
+def sftp(alias, lines, timeout=60):
+    """Run sftp commands on a machine. False when it cannot be reached; a line starting with - may fail."""
+    try:
+        return subprocess.run(["sftp", "-q", *SSH, "-b", "-", alias], input="\n".join(lines) + "\n", text=True,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout).returncode == 0
+    except subprocess.TimeoutExpired:
+        return False
+
+
+def quoted(path):
+    return '"%s"' % str(path).replace("\\", "\\\\").replace('"', '\\"')
+
+
+def read_json(path):
+    try:
+        return json.loads(Path(path).read_text("utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+
+
+def write_whole(path, data):
+    part = path.with_name(path.name + ".part")
+    part.write_bytes(data)
+    part.replace(path)
+
+
+# --- machines with a Playnite library ------------------------------------------------------------------
+
+class Machine:
+    """One gaming machine. Its library stays here, so its titles are listed while it is off."""
+
+    def __init__(self, alias, stream_name):
+        self.alias, self.stream_name = alias, stream_name
+        self.folder = STATE / "machines" / alias
+        self.lock, self.wake = threading.Lock(), threading.Event()
+        self.state, self.looked = "unknown", 0           # unknown, on, off, or empty: reached, but no add-on there
+        self.now, self.session, self.games = {}, None, {}
+        self.keep()
+
+    def keep(self):
+        """Read the library that is kept here."""
+        library = read_json(self.folder / "library.json") or {}
+        self.games = {game["id"]: game for game in library.get("games", []) if valid_id(game.get("id")) and game.get("name")}
+
+    def look(self):
+        """Ask the machine what it is doing, and fetch its library if that has changed."""
+        with self.lock:
+            self.folder.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=self.folder) as here:
+                reached = sftp(self.alias, ["-get %s%s %s" % (THERE, name, quoted(Path(here, name)))
+                                            for name in ("now.json", "session.json")])
+                now = read_json(Path(here, "now.json"))
+                self.session = read_json(Path(here, "session.json"))
+                self.state = "off" if not reached else "on" if now else "empty"
+                self.looked = time.monotonic()
+                if not now:
+                    return
+                self.now = now
+                if now.get("library") != read_json(self.folder / "have.json"):
+                    fresh = Path(here, "library.json")
+                    if sftp(self.alias, ["get %slibrary.json %s" % (THERE, quoted(fresh))], 300) and read_json(fresh):
+                        write_whole(self.folder / "library.json", fresh.read_bytes())
+                        write_whole(self.folder / "have.json", json.dumps(now.get("library")).encode())
+                        self.keep()
+                        Shelf.build()
+
+    def cover_name(self, game):
+        """Playnite gives a changed cover a new file name, so the path tells whether we have it."""
+        path = game.get("cover") or ""
+        return hashlib.sha1((self.alias + "\n" + path).encode()).hexdigest() \
+            if os.path.splitext(path)[1].lower() in IMAGES else None
+
+    def fetch_covers(self):
+        missing = {}
+        for game in self.games.values():
+            name = self.cover_name(game)
+            if name and not (COVERS / name).exists():
+                missing[name] = game["cover"].replace("\\", "/")
+        names = sorted(missing)
+        for first in range(0, len(names), 40):
+            with tempfile.TemporaryDirectory(dir=COVERS) as here:
+                some = names[first:first + 40]
+                # A Windows path is /C:/... for sftp.
+                if not sftp(self.alias, ["-get %s %s" % (quoted("/" + missing[name].lstrip("/")), quoted(Path(here, name)))
+                                         for name in some], 300):
+                    return
+                for name in some:
+                    # An empty file says that there is none to have, so it is not asked for again.
+                    write_whole(COVERS / name, small(Path(here, name)))
+            Shelf.build()
+
+    def follow(self):
+        while True:
+            try:
+                self.look()
+                self.fetch_covers()
+            except Exception as problem:                 # a broken file from one machine must not end its watch
+                print("caddy-playnite-serve: %s: %r" % (self.alias, problem), file=sys.stderr)
+            self.wake.clear()
+            self.wake.wait(WATCHED if time.monotonic() - LAST_VISIT < 60 else IDLE)
+
+    def shown(self):
+        session = self.session or {}
+        running = self.now if self.state == "on" and self.now.get("status") in ("starting", "running") else {}
+        return {"name": self.alias, "state": self.state, "games": len(self.games),
+                "open": {"id": session["id"], "name": session.get("name")} if self.state == "on" and session.get("id") else None,
+                "running": {"id": running["id"], "name": running.get("name")} if running.get("id") else None}
+
+
+def valid_id(text):
+    try:
+        return str(uuid.UUID(str(text))) == text
+    except ValueError:
+        return False
+
+
+def small(path):
+    """The cover, no wider than the page shows it. Needs Pillow; without it the picture stays as it is."""
+    if not path.exists():
+        return b""
+    try:
+        from PIL import Image
+        with Image.open(path) as image:
+            if image.width > 480:
+                image.thumbnail((480, 960))
+                image = image.convert("RGB")
+                out = path.with_suffix(".small")
+                image.save(out, "JPEG", quality=85)
+                return out.read_bytes()
+    except Exception:
+        pass
+    return path.read_bytes()
+
+
+def kind(data):
+    for start, name in ((b"\xff\xd8", "image/jpeg"), (b"\x89PNG", "image/png"), (b"GIF8", "image/gif"), (b"BM", "image/bmp"),
+                        (b"\0\0\1\0", "image/x-icon")):
+        if data.startswith(start):
+            return name
+    return "image/webp" if data[8:12] == b"WEBP" else "application/octet-stream"
+
+
+def named(variable):
+    """'one two=RIG-2' as {'one': 'one', 'two': 'RIG-2'}."""
+    return dict((word.partition("=")[0], word.partition("=")[2] or word) for word in os.environ.get(variable, "").split())
+
+
+MACHINES = {}                                            # alias -> Machine, in the order they were named
+SCREENS = os.environ.get("CADDY_PLAYNITE_SCREENS", "").split()
+
+
+# --- one library out of several ------------------------------------------------------------------------
+
+NO_STORE = "00000000-0000-0000-0000-000000000000"
+
+
+def plain(name):
+    """A title without what differs between stores: case, accents, trademark signs, punctuation, a leading The."""
+    text = unicodedata.normalize("NFKD", re.sub("[™®©℠]", "", name)).casefold().replace("&", " and ")
+    text = "".join(letter for letter in text if not unicodedata.combining(letter))
+    text = " ".join(re.sub(r"[^\w]+", " ", re.sub(r"['’`]", "", text)).split())
+    return text.removeprefix("the ") or name
+
+
+def platform(game):
+    return tuple(sorted(plain(name) for name in game.get("platforms") or [])) or ("pc windows",)
+
+
+def merge(copies):
+    """Copies that are the same title, grouped. A copy is (machine alias, game)."""
+    group = list(range(len(copies)))
+
+    def top(n):
+        while group[n] != n:
+            n = group[n]
+        return n
+
+    def join(some):
+        for n in some[1:]:
+            group[top(n)] = top(some[0])
+
+    # The same game of the same store.
+    by_store, by_name = {}, {}
+    for n, (_, game) in enumerate(copies):
+        if game.get("store") not in (None, NO_STORE) and game.get("store_id"):
+            by_store.setdefault((game["store"], game["store_id"]), []).append(n)
+        by_name.setdefault((plain(game["name"]), platform(game)), []).append(n)
+    for some in by_store.values():
+        join(some)
+    # The same name on the same platform, unless the years say that it is a remake. Stores differ by a year at times.
+    for some in by_name.values():
+        dated = sorted((copies[n][1]["year"], n) for n in some if copies[n][1].get("year"))
+        ages = []
+        for year, n in dated:
+            if ages and year - ages[-1][0] <= 1:
+                ages[-1][1].append(n)
+                ages[-1][0] = year
+            else:
+                ages.append([year, [n]])
+        if len(ages) < 2:
+            join(some)
+        for _, same in ages:
+            join(same)
+    titles = {}
+    for n, copy in enumerate(copies):
+        titles.setdefault(top(n), []).append(copy)
+    return list(titles.values())
+
+
+def words(copies, field):
+    return list(dict.fromkeys(name for _, game in copies for name in game.get(field) or []))
+
+
+def first(copies, field):
+    return next((game[field] for _, game in copies if game.get(field) not in (None, "")), None)
+
+
+def largest(copies, field):
+    return max((game.get(field) or 0 for _, game in copies), default=0)
+
+
+def text_of(markup):
+    """Playnite keeps descriptions as HTML. The page shows text."""
+    text = re.sub(r"(?is)<(script|style).*?</\1>", "", markup or "")
+    text = re.sub(r"(?i)<li[^>]*>", "\n• ", re.sub(r"(?i)<br\s*/?>|</(p|h\d|ul|ol|div)>", "\n", text))
+    text = html.unescape(re.sub(r"<[^>]+>", "", text))
+    return re.sub(r"\n\s*\n\s*", "\n\n", re.sub(r"[ \t]+", " ", text)).strip()
+
+
+class Shelf:
+    """All machines' titles as the page gets them."""
+    lock, version, titles, more = threading.Lock(), "", [], {}
+
+    @classmethod
+    def build(cls):
+        with cls.lock:
+            copies = [(machine.alias, game) for machine in list(MACHINES.values()) for game in list(machine.games.values())]
+            titles, more = [], {}
+            for some in merge(copies):
+                covers = (MACHINES[alias].cover_name(game) for alias, game in some)
+                key = hashlib.sha1(("%s\n%s" % (some[0][0], some[0][1]["id"])).encode()).hexdigest()[:16]
+                titles.append({
+                    "key": key, "name": some[0][1]["name"], "sort": plain(first(some, "sort") or some[0][1]["name"]),
+                    "year": first(some, "year"), "platforms": words(some, "platforms"), "genres": words(some, "genres"),
+                    "favorite": any(game.get("favorite") for _, game in some), "hidden": all(game.get("hidden") for _, game in some),
+                    "added": largest(some, "added"), "played": largest(some, "played"), "playtime": largest(some, "playtime"),
+                    "cover": next((name for name in covers if name and (COVERS / name).exists() and (COVERS / name).stat().st_size), None),
+                    "copies": [{"machine": alias, "id": game["id"], "source": game.get("source"), "installed": bool(game.get("installed")),
+                                "roms": game.get("roms") or [],
+                                "played": game.get("played"), "playtime": game.get("playtime") or 0} for alias, game in some]})
+                more[key] = {"description": text_of(first(some, "description")), "status": first(some, "status"),
+                             "user_score": first(some, "user_score"), "critic_score": first(some, "critic_score"),
+                             **{field: words(some, field) for field in
+                                ("developers", "publishers", "series", "categories", "tags", "features")}}
+            titles.sort(key=lambda title: title["sort"])
+            cls.titles, cls.more = titles, more
+            cls.version = hashlib.sha1(json.dumps(titles).encode()).hexdigest()[:12]
+
+
+# --- opening a title -----------------------------------------------------------------------------------
+
+class Refused(Exception):
+    def __init__(self, status, **said):
+        super().__init__(said.get("error"))
+        self.status, self.said = status, said
+
+
+def play(alias, game_id, screen, end_other):
+    """Tell the machine which title to start, then open the stream on the chosen screen."""
+    machine = MACHINES.get(alias)
+    game = machine and machine.games.get(game_id)
+    if not game:
+        raise Refused(404, error="That title is not in the library of %s." % alias)
+    if screen != "helper" and screen not in SCREENS:
+        raise Refused(400, error="There is no screen of that name.")
+    machine.look()
+    if machine.state == "off":
+        raise Refused(503, error="%s is off or cannot be reached." % alias)
+    if machine.state == "empty":
+        raise Refused(503, error="%s answers, but its Playnite has not sent a library yet." % alias)
+    other = machine.session if machine.session and machine.session.get("id") != game_id else None
+    if other and not end_other:
+        raise Refused(409, error="busy", open={"id": other.get("id"), "name": other.get("name")})
+    with tempfile.TemporaryDirectory(dir=machine.folder) as here:
+        request = Path(here, "request.json")
+        request.write_text(json.dumps({"id": game_id, "name": game["name"]}))
+        if not sftp(alias, ["put %s %srequest.json" % (quoted(request), THERE)]):
+            raise Refused(503, error="%s did not take the request." % alias)
+    if screen == "helper":                               # Caddy's tray helper on the machine the browser runs on
+        return {"helper": "moonlight-" + alias, "end_first": "moonlight-%s-quit" % alias if other else None}
+    command = ["stream", machine.stream_name, APP] + (["--end-other"] if other else [])
+    if screen == "local":
+        command = [str(HOME / ".local/bin/caddy-moonlight"), *command]
+    else:
+        command = ["ssh", *SSH, screen, ".local/bin/caddy-moonlight " + shlex.join(command)]
+    try:
+        done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        raise Refused(504, error="Moonlight on %s did not answer." % screen)
+    if done.returncode:
+        said = done.stderr.strip().splitlines()
+        raise Refused(502, error="%s is off or cannot be reached." % screen if done.returncode == 255 and screen != "local"
+                      else "Moonlight did not open on %s: %s" % (screen, said[-1] if said else "no reason given"))
+    machine.wake.set()
+    return {"screen": screen}
+
+
+def helper_games():
+    """Entries for the tray helper's games.toml: two a machine, whatever the number of titles."""
+    for alias, name in named("CADDY_PLAYNITE_MACHINES").items():
+        for suffix, title, args in (("", "Playnite on " + alias, ["stream", name, APP]), ("-quit", "End the stream of " + alias, ["quit", name])):
+            print('[[game]]\nid = "moonlight-%s%s"\nname = "%s"\nargs = %s\n'
+                  'windows = { program = "C:/Program Files/Moonlight Game Streaming/Moonlight.exe" }\n'
+                  'linux = { program = "{home}/.local/share/flatpak/exports/bin/com.moonlight_stream.Moonlight" }\n'
+                  % (alias, suffix, title, json.dumps(args)))
+
+
+# --- the door ------------------------------------------------------------------------------------------
+
+class Visit(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = 60
+
+    def address_string(self):
+        return "caddy"
+
+    def log_request(self, *_):
+        pass
+
+    def answer(self, status, data, kind="application/json", keep="no-store"):
+        if not isinstance(data, bytes):
+            data = (data if isinstance(data, str) else json.dumps(data)).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", keep)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "default-src 'none'; img-src 'self'; connect-src 'self'; "
+                                                    "style-src 'unsafe-inline'; script-src 'unsafe-inline'")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        global LAST_VISIT
+        path = self.path.partition("?")[0]
+        if path == "/" and PAGE.is_file():               # the page is Caddy's part, not this repo's
+            return self.answer(200, PAGE.read_bytes(), "text/html; charset=utf-8")
+        if path == "/healthz":
+            return self.answer(200, "ok", "text/plain")
+        if path in ("/state.json", "/library.json"):
+            LAST_VISIT = time.monotonic()
+            for machine in MACHINES.values():
+                if LAST_VISIT - machine.looked > WATCHED:
+                    machine.wake.set()
+            said = {"version": Shelf.version, "machines": [machine.shown() for machine in MACHINES.values()], "screens": SCREENS}
+            if path == "/library.json":
+                said["titles"] = Shelf.titles
+            return self.answer(200, said)
+        if match := re.fullmatch(r"/title/([0-9a-f]{16})", path):
+            more = Shelf.more.get(match[1])
+            return self.answer(200, more) if more else self.answer(404, {"error": "No such title."})
+        if match := re.fullmatch(r"/cover/([0-9a-f]{40})", path):
+            try:
+                data = (COVERS / match[1]).read_bytes()
+            except OSError:
+                data = b""
+            return self.answer(200, data, kind(data), "private, max-age=31536000, immutable") if data else self.answer(404, "")
+        return self.answer(404, {"error": "Nothing here."})
+
+    def do_POST(self):
+        size = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(size) if size <= 4096 else b""
+        # A page of another site cannot send this header, so only Caddy's own page starts a game.
+        if self.path != "/play" or self.headers.get("X-Playnite") != "play":
+            self.close_connection = True
+            return self.answer(403, {"error": "Not from here."})
+        try:
+            wish = json.loads(body)
+            said = play(str(wish["machine"]), str(wish["id"]), str(wish["screen"]), wish.get("end_other") is True)
+        except (ValueError, KeyError, TypeError):
+            return self.answer(400, {"error": "That request makes no sense."})
+        except Refused as no:
+            return self.answer(no.status, no.said)
+        return self.answer(200, said)
+
+
+class Door(ThreadingHTTPServer):
+    address_family = socket.AF_UNIX
+    daemon_threads = True
+    request_queue_size = 64
+
+    def server_bind(self):
+        self.socket.bind(self.server_address)
+        self.server_name, self.server_port = "caddy", 0
+
+
+def live():
+    with socket.socket(socket.AF_UNIX) as link:
+        link.settimeout(3)
+        try:
+            link.connect(str(DOOR))
+            link.sendall(b"GET /healthz HTTP/1.0\r\n\r\n")
+            return b" 200 " in link.recv(64)
+        except OSError:
+            return False
+
+
+def main():
+    if sys.argv[1:] == ["--check"]:
+        sys.exit(0 if live() else 3)
+    if sys.argv[1:] == ["--helper-games"]:
+        return helper_games()
+    if sys.argv[1:]:
+        print("Usage: caddy-playnite-serve [--check | --helper-games]", file=sys.stderr)
+        sys.exit(2)
+    for program in ("ssh", "sftp"):
+        if not shutil.which(program):
+            print("caddy-playnite-serve: missing " + program, file=sys.stderr)
+            sys.exit(69)
+    os.umask(0o077)
+    for folder in (DOOR.parent, COVERS):
+        folder.mkdir(parents=True, exist_ok=True)
+        folder.chmod(0o700)
+    if live():
+        print("caddy-playnite-serve: already live: %s" % DOOR, file=sys.stderr)
+        return
+    DOOR.unlink(missing_ok=True)
+    MACHINES.update((alias, Machine(alias, name)) for alias, name in named("CADDY_PLAYNITE_MACHINES").items())
+    Shelf.build()
+    for machine in MACHINES.values():
+        threading.Thread(target=machine.follow, daemon=True).start()
+    with Door(str(DOOR), Visit) as door:
+        door.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
