@@ -80,24 +80,20 @@ class Playnite(unittest.TestCase):
             (folder / "session.json").write_text(json.dumps(session))
 
     def titles(self):
-        return {(title["name"], title["year"]): [copy["machine"] for copy in title["copies"]] for title in self.serve.Shelf.titles}
+        return {(title["title"], title.get("year")): [copy["name"] for copy in title["machines"]] for title in self.serve.Shelf.titles}
 
-    def play(self, alias, number, screen="desk", option=None, end_other=False):
-        return self.serve.play(alias, number, option, screen, end_other)
-
-    def refused(self, *wish, **more):
-        with self.assertRaises(self.serve.Refused) as no:
-            self.play(*wish, **more)
-        return no.exception.status
-
-    def choose(self, name, screen="desk"):
-        """What "Play" does: the option it starts, or what the page has to ask or say."""
-        key = next(title["key"] for title in self.serve.Shelf.titles if title["name"] == name)
+    def ask(self, name, screen="desk", way=None, end_other=False):
+        """What the page gets: an answer, the ways to choose from, or the number of the refusal."""
+        title = next((title for title in self.serve.Shelf.titles if title["title"] == name), None)
+        if isinstance(way, tuple):
+            way = next(one["id"] for one in title["ways"] if (one["machine"], one["title"]) == way)
         try:
-            way = self.serve.choose(key, screen)
-            return way["machine"], way["name"]
+            return self.serve.play(self.serve.choose(title and title["id"], way, screen), screen, end_other)
         except self.serve.Refused as no:
-            return [(way["machine"], way["name"]) for way in no.said["ways"]] if "ways" in no.said else no.status
+            return [(one["machine"], one["title"]) for one in no.said["ways"]] if "ways" in no.said else (no.status, no.said["error"])
+
+    def asked(self, alias="one"):
+        return json.loads((self.home / alias / ".caddy-playnite/request.json").read_text())
 
     def test_one_library(self):
         self.assertEqual(self.titles(), {
@@ -107,7 +103,7 @@ class Playnite(unittest.TestCase):
             ("Moon Garden", 1994): ["one"], ("Moon Garden", None): ["two"],     # two platforms
             ("Kestrel Down", None): ["two"]})
         self.assertEqual(self.serve.Shelf.titles[0]["playtime"], 90)
-        self.assertEqual([rom for title in self.serve.Shelf.titles for copy in title["copies"] for rom in copy["roms"]],
+        self.assertEqual([rom for title in self.serve.Shelf.titles for copy in title["machines"] for rom in copy.get("roms", [])],
                          ["D:\\roms\\snes\\garden.sfc"])
 
     def test_a_machine_that_is_off_keeps_its_titles(self):
@@ -115,7 +111,9 @@ class Playnite(unittest.TestCase):
         self.serve.MACHINES["two"].look()
         self.assertEqual(self.serve.MACHINES["two"].shown()["state"], "off")
         self.assertIn(("Kestrel Down", None), self.titles())
-        self.assertEqual(self.refused("two", TWO[4]["id"]), 503)
+        self.assertEqual(self.ask("Kestrel Down")[0], 503)
+        self.assertEqual({title["title"]: title["state"] for title in self.serve.Shelf.shown(True)["titles"]}["Kestrel Down"], "away")
+        self.assertGreater(self.serve.Shelf.shown(False)["as_of"], 0)
         self.assertEqual(len(self.serve.Machine("two", "TWO").games), 5)                 # also after a restart
         (self.home / "gone").rename(self.home / "two")
         self.send("two", TWO + [game(16, "New Arrival")], 2)
@@ -127,56 +125,60 @@ class Playnite(unittest.TestCase):
         picture.parent.mkdir(parents=True)
         picture.write_bytes(b"\x89PNG picture")
         self.serve.MACHINES["one"].fetch_covers()
-        name = next(title["cover"] for title in self.serve.Shelf.titles if title["name"] == "Hollow Lantern")
+        name = next(title["cover"] for title in self.serve.Shelf.titles if title["title"] == "Hollow Lantern")
         self.assertEqual((self.serve.COVERS / name).read_bytes(), b"\x89PNG picture")
 
     def test_play(self):
-        self.assertEqual(self.play("one", ONE[0]["id"]), {"screen": "desk"})
-        asked = json.loads((self.home / "one/.caddy-playnite/request.json").read_text())
-        self.assertEqual(asked["id"], ONE[0]["id"])
+        both = [("one", "Playnite"), ("two", "Playnite")]
+        self.assertEqual(self.ask("Hollow Lantern"), both)                               # on two machines: which one?
+        self.assertEqual(self.ask("Hollow Lantern", way=both[0]), {"screen": "desk"})
+        self.assertEqual(self.asked()["id"], ONE[0]["id"])
         self.assertEqual((self.home / "ssh.log").read_text(), ".local/bin/caddy-moonlight stream ONE 'Playnite via Caddy'\n")
-        self.assertEqual(self.refused("one", TWO[0]["id"]), 404)                         # not in that library
-        self.assertEqual(self.refused("one", ONE[0]["id"], "desk; reboot"), 400)
-        self.assertEqual(self.play("one", ONE[0]["id"], "helper")["helper"], "moonlight-one")
+        self.assertEqual(self.ask("No such title")[0], 404)
+        self.assertEqual(self.ask("Kestrel Down", "desk; reboot")[0], 400)
+        self.assertEqual(self.ask("Kestrel Down", "helper")["helper"], "moonlight-two")
 
     def test_another_title_is_open(self):
         self.send("one", ONE, 1, {"id": ONE[1]["id"], "name": "The Sable Coast"})
-        self.assertEqual(self.refused("one", ONE[0]["id"]), 409)
-        self.assertEqual(self.play("one", ONE[1]["id"]), {"screen": "desk"})             # back to the open one
-        self.play("one", ONE[0]["id"], end_other=True)
+        self.assertEqual(self.ask("Hollow Lantern", way=("one", "Playnite")), (409, "busy"))
+        self.assertEqual(self.ask("The Sable Coast™"), {"screen": "desk"})               # back to the open one
+        self.assertEqual(self.asked()["id"], ONE[1]["id"])
+        self.ask("Hollow Lantern", way=("one", "Playnite"), end_other=True)
         self.assertTrue((self.home / "ssh.log").read_text().endswith("--end-other\n"))
 
     def test_several_ways_to_start(self):
         store = {"key": "library/Start using Epic", "name": "Start using Epic", "launcher": "Epic", "kind": "library", "index": 0}
         maker = {"key": "file/Own launcher", "name": "Own launcher", "launcher": None, "kind": "file", "index": 1}
-        gate, waves = "Gate of Reeds", "Low Waves"
-        self.send("one", [game(1, gate, launch=[maker]), game(2, waves, launch=[store, maker]), game(3, "Not Here", installed=False)], 2)
+        gate, waves, own = "Gate of Reeds", "Low Waves", "Own launcher"
+        self.send("one", [game(1, gate, launch=[maker]), game(2, waves, launch=[store, maker]), game(3, "Not Here", installed=False, source="GOG")], 2)
         self.send("two", [game(11, waves, launch=[store])], 2)
         self.send("hand", [game(21, gate, launch=[maker]), game(22, waves, launch=[store, maker]), game(23, "Only Here", launch=[maker])], 1)
         self.serve.MACHINES["hand"] = self.serve.Machine("hand", None)                   # opens its own, streams none
         for machine in self.serve.MACHINES.values():
             machine.look()
         self.assertEqual(len(self.serve.Shelf.titles), 4)
-        self.assertEqual(self.choose(gate), ("one", "Own launcher"))                     # by stream: the handheld does not count
-        self.assertEqual(self.choose(gate, "hand"), ("hand", "Own launcher"))            # in front of it: its own
-        self.assertEqual(self.choose(waves), [("one", "Epic"), ("one", "Own launcher"), ("two", "Epic")])
-        self.assertEqual(self.choose(waves, "hand"), [("hand", "Epic"), ("hand", "Own launcher")])
-        self.assertEqual(self.choose("Only Here"), 503)
-        self.assertEqual(self.choose("Not Here"), 404)
-        low, request = game(2, "")["id"], self.home / "one/.caddy-playnite/request.json"
-        self.assertEqual(self.refused("one", low), 409)                                  # never Playnite's own question
-        self.assertFalse(request.exists())
-        self.play("one", low, option=maker["key"])
-        self.assertEqual(json.loads(request.read_text())["option"], maker["key"])
-        self.assertEqual(self.play("hand", game(22, "")["id"], "hand", store["key"]), {"helper": "playnite-here", "end_first": None})
-        self.assertEqual(self.play("one", low, "hand", store["key"])["helper"], "moonlight-one")
-        self.assertEqual(self.refused("hand", game(23, "")["id"]), 503)
+        self.assertEqual(self.ask(gate), {"screen": "desk"})                             # by stream: the handheld does not count
+        self.assertEqual(self.asked()["option"], maker["key"])
+        self.assertEqual(self.ask(gate, "hand"), {"helper": "playnite-here", "end_first": None})        # in front of it: its own
+        self.assertEqual(self.asked("hand")["option"], maker["key"])
+        (self.home / "one/.caddy-playnite/request.json").unlink()
+        self.assertEqual(self.ask(waves), [("one", "Epic"), ("one", own), ("two", "Epic")])
+        self.assertEqual(self.ask(waves, "hand"), [("hand", "Epic"), ("hand", own)])
+        self.assertFalse((self.home / "one/.caddy-playnite/request.json").exists())      # never Playnite's own question
+        self.ask(waves, way=("one", own))
+        self.assertEqual(self.asked()["option"], maker["key"])
+        self.assertEqual(self.ask(waves, "hand", way=("one", "Epic"))["helper"], "moonlight-one")
+        self.assertEqual(self.ask("Only Here")[0], 503)
+        self.assertEqual(self.ask("Not Here"), [("one", "GOG")])                         # asks before it installs
+        self.assertEqual(self.ask("Not Here", way=("one", "GOG")), {"screen": "desk"})
+        states = {title["title"]: title["state"] for title in self.serve.Shelf.shown(True)["titles"]}
+        self.assertEqual(states, {gate: "ready", waves: "ready", "Only Here": "ready", "Not Here": "missing"})
         self.send("one", [game(2, waves, launch=[store])], 3)                            # edited in Playnite meanwhile
-        self.assertEqual(self.refused("one", low, option=maker["key"]), 409)
-        self.assertEqual(self.play("one", game(2, "")["id"]), {"screen": "desk"})
+        self.assertEqual(self.ask(waves, way=("one", own)), [("one", "Epic")])
         (self.home / "one").rename(self.home / "gone")
         self.serve.MACHINES["one"].look()
-        self.assertEqual(self.choose(waves), ("two", "Epic"))                            # the one that is awake
+        self.assertEqual(self.ask(waves), {"screen": "desk"})                            # the one that is awake
+        self.assertEqual(self.asked("two")["option"], store["key"])
 
     def test_description(self):
         self.assertEqual(self.serve.text_of("<p>Knight &amp; lamp<br>x</p><script>bad()</script>"), "Knight & lamp\nx")

@@ -30,6 +30,7 @@ Sunshine <── request.json ──────────sftp──        �
   looked for again.
 - *Playnite is the one manager.* Every machine that runs games has it, a handheld too, and
   this service on the machine Caddy runs on keeps the joined library. The others only stream.
+- *Recompiled games are in Playnite too.* The add-on takes them over from their launchers.
 - *Every way to start a title comes along.* Two stores, a store and the maker's own launcher, or
   several emulators: Playnite's own list, on each machine. One way starts at once, among several
   the page asks, and the machine in front of the person comes first.
@@ -65,6 +66,7 @@ Nothing is installed, and a second run brings both up to date.
 | =library.json=                          | the add-on           | every title, see "What a title looks like"  |
 | =ways.json=                             | the add-on           | the ways to start each installed title      |
 | =now.json=                              | the add-on           | the library's version, the last game's state |
+| =recomps.json=                          | the add-on           | which entry is which recompiled game        |
 | =request.json=                          | caddy-playnite-serve | what to start, and how; good for 3 minutes |
 | =session.json=                          | session.ps1          | the title of the open stream                |
 
@@ -79,7 +81,7 @@ Type: Script
 
 #+BEGIN_SRC powershell :tangle win/.windows/playnite/CaddyPlaynite/CaddyPlaynite.psm1
 # Playnite loads this in Windows PowerShell 5.1. It writes three files for Caddy, in one folder
-# of this Windows user: library.json, ways.json, now.json, and nothing else. It opens no port.
+# of this Windows user: library.json, ways.json and now.json. It opens no port.
 
 function Get-CaddyFolder {
     $folder = $env:CADDY_PLAYNITE_FOLDER
@@ -223,6 +225,7 @@ function Get-CaddyGame($game) {
         sort        = $game.SortingName
         store       = $game.PluginId.ToString()
         store_id    = $game.GameId
+        library     = $script:Libraries[$game.PluginId.ToString()]
         source      = $source
         year        = $game.ReleaseYear
         installed   = $game.IsInstalled
@@ -265,6 +268,8 @@ function Get-CaddyGame($game) {
     }
 }
 
+$script:Libraries = @{}                                               # store id -> its name in Playnite
+
 # now.json: which library.json is the newest, and what the last started game is doing.
 $script:Now = [ordered]@{ library = 0; id = $null; name = $null; status = $null; at = 0; seconds = 0; process = 0; folder = $null }
 
@@ -282,6 +287,10 @@ function Set-CaddyStatus($game, $status, $seconds, $process) {
 }
 
 function Send-CaddyLibrary {
+    $script:Libraries = @{}
+    foreach ($plugin in $PlayniteApi.Addons.Plugins) {
+        if ($plugin -is [Playnite.SDK.Plugins.LibraryPlugin]) { $script:Libraries[$plugin.Id.ToString()] = [string]$plugin.Name }
+    }
     # One title at a time, so that no library is too long for ConvertTo-Json.
     $games = New-Object System.Collections.ArrayList
     $ways = New-Object System.Collections.ArrayList
@@ -297,8 +306,156 @@ function Send-CaddyLibrary {
     $__logger.Info("Caddy: wrote $($games.Count) games")
 }
 
-function OnApplicationStarted { Send-CaddyLibrary }
-function OnLibraryUpdated { Send-CaddyLibrary }
+# --- recompiled games ----------------------------------------------------------------------------------
+# recomps.ps1 says what their launchers have installed. This keeps Playnite's entries in step.
+
+. (Join-Path $PSScriptRoot 'recomps.ps1')
+
+function Get-CaddyPlainName($name) { (([string]$name).ToLowerInvariant() -replace '[^\p{L}\p{Nd}]+', ' ').Trim() }
+
+function Get-CaddyFolderName($folder) { ([string]$folder).Replace('/', '\').TrimEnd('\').ToLowerInvariant() }
+
+function Test-CaddyPc($game) {
+    foreach ($platform in $game.Platforms) { if ($platform -and $platform.SpecificationId -ne 'pc_windows' -and $platform.Name -notmatch '^PC') { return $false } }
+    $true
+}
+
+# The entry a recompiled game has already: made here, by hand, or by a plugin of its launcher.
+function Find-CaddyRecomp($recomp) {
+    $named = @()
+    foreach ($game in $PlayniteApi.Database.Games) {
+        if ($game.GameId -ceq $recomp.key -and $game.PluginId -eq [Guid]::Empty) { return $game }
+        if ($game.PluginId -ne [Guid]::Empty -and [string]$game.Source.Name -notmatch 'Recomp|Quiver') { continue }
+        if (-not (Test-CaddyPc $game)) { continue }
+        $same = (Get-CaddyPlainName $game.Name) -eq (Get-CaddyPlainName $recomp.name)
+        # Several games of one recomp share its folder, so there the name has to fit as well.
+        $place = $recomp.folder -and (Get-CaddyFolderName $game.InstallDirectory) -eq (Get-CaddyFolderName $recomp.folder)
+        if ($place -and ($same -or $recomp.key -notlike '*--*')) { return $game }
+        if ($same) { $named += $game }
+    }
+    if ($named.Count -eq 1) { $named[0] }
+}
+
+function New-CaddyRecomp($recomp) {
+    $game = New-Object Playnite.SDK.Models.Game $recomp.name
+    $game.GameId = $recomp.key
+    $game.Added = Get-Date
+    $game.SourceId = $PlayniteApi.Database.Sources.Add($recomp.launcher).Id
+    $pc = $PlayniteApi.Database.Platforms | Where-Object { $_.SpecificationId -eq 'pc_windows' } | Select-Object -First 1
+    if (-not $pc) { $pc = $PlayniteApi.Database.Platforms.Add('PC (Windows)') }
+    $game.PlatformIds = [Collections.Generic.List[Guid]]@($pc.Id)
+    if ($recomp.cover) { try { $game.CoverImage = $PlayniteApi.Database.AddFile($recomp.cover, $game.Id) } catch { } }
+    [void]$PlayniteApi.Database.Games.Add($game)
+    $PlayniteApi.Database.Games.Get($game.Id)
+}
+
+function Set-CaddyWay($action, $way) {
+    $action.Path = $way.program
+    $action.Arguments = $way.arguments
+    $action.WorkingDir = $way.folder
+    if ($way.follow) { $action.TrackingMode = 'Directory'; $action.TrackingPath = $way.follow }
+}
+
+# A launcher and what the entry got from it last time. Only what differs from that is written, so
+# whatever was changed or taken out in Playnite stays that way.
+function Update-CaddyRecomp($game, $recomp, $last) {
+    $changed = $false
+    if (-not $game.IsInstalled) { $game.IsInstalled = $true; $changed = $true }
+    if ($recomp.folder -and $game.InstallDirectory -ne $recomp.folder -and (-not $game.InstallDirectory -or $game.InstallDirectory -eq $last.folder)) {
+        $game.InstallDirectory = $recomp.folder; $changed = $true
+    }
+    if ($recomp.version -and $game.Version -ne $recomp.version -and (-not $game.Version -or $game.Version -eq $last.version)) {
+        $game.Version = $recomp.version; $changed = $true
+    }
+    if ($recomp.seconds -gt [long]$last.seconds -and $recomp.seconds -gt $game.Playtime) { $game.Playtime = [uint64]$recomp.seconds; $changed = $true }
+    if ($recomp.played -and (-not $game.LastActivity -or $game.LastActivity -lt $recomp.played)) { $game.LastActivity = $recomp.played; $changed = $true }
+    if ($null -eq $game.GameActions) { $game.GameActions = New-Object 'System.Collections.ObjectModel.ObservableCollection[Playnite.SDK.Models.GameAction]' }
+    foreach ($way in $recomp.ways) {
+        $before = $last.ways | Where-Object { $_.name -eq $way.name } | Select-Object -First 1
+        if ($before -and $before.program -eq $way.program -and $before.arguments -eq $way.arguments) { continue }
+        $there = $game.GameActions | Where-Object { $_.Path -eq $way.program -and [string]$_.Arguments -eq $way.arguments } | Select-Object -First 1
+        if ($there) { continue }
+        if ($before) {
+            $there = $game.GameActions | Where-Object { $_.Path -eq $before.program -and [string]$_.Arguments -eq [string]$before.arguments } | Select-Object -First 1
+            if ($there) { Set-CaddyWay $there $way; $changed = $true }
+            continue                                                  # otherwise it was taken out in Playnite
+        }
+        $action = New-Object Playnite.SDK.Models.GameAction
+        $action.Type = 'File'
+        $action.IsPlayAction = $true
+        $action.Name = $way.name
+        Set-CaddyWay $action $way
+        $game.GameActions.Add($action)
+        $changed = $true
+    }
+    $changed
+}
+
+# Gone from its launcher. True when the entry has changed.
+function Remove-CaddyRecomp($game, $last) {
+    $mine = @($game.GameActions | Where-Object {
+            $action = $_
+            @($last.ways | Where-Object { $_.program -eq $action.Path -and [string]$_.arguments -eq [string]$action.Arguments }).Count })
+    $others = @($game.GameActions | Where-Object { $_.IsPlayAction -and $mine -notcontains $_ })
+    if (-not $others.Count) {
+        if (-not $game.IsInstalled) { return $false }
+        $game.IsInstalled = $false
+        return $true
+    }
+    foreach ($action in $mine) { [void]$game.GameActions.Remove($action) }
+    $mine.Count -gt 0
+}
+
+function Sync-CaddyRecomps {
+    $found = Get-Recomps
+    $file = Join-Path (Get-CaddyFolder) 'recomps.json'
+    $last = @{}
+    if ([IO.File]::Exists($file)) {
+        foreach ($property in ([IO.File]::ReadAllText($file) | ConvertFrom-Json).PSObject.Properties) { $last[$property.Name] = $property.Value }
+    }
+    $games = $PlayniteApi.Database.Games
+    # None of the entries is left: another library, not a clean-up.
+    if ($last.Count -and -not @($last.Values | Where-Object { $games.ContainsItem([Guid]$_.entry) }).Count) { $last = @{} }
+    $next = [ordered]@{}
+    $new = 0
+    foreach ($launcher in $found.Keys) {
+        foreach ($recomp in $found[$launcher]) {
+            if (-not $recomp.ways.Count) { continue }
+            $before = $last[$recomp.key]
+            $game = $null
+            if ($before) {
+                if (-not $games.ContainsItem([Guid]$before.entry)) { $next[$recomp.key] = $before; continue }    # deleted in Playnite
+                $game = $games.Get([Guid]$before.entry)
+            }
+            else { $game = Find-CaddyRecomp $recomp }
+            if (-not $game) { $game = New-CaddyRecomp $recomp; $new++ }
+            # An entry of the launcher's own Playnite plugin is that plugin's to look after.
+            if ($game.PluginId -eq [Guid]::Empty -and (Update-CaddyRecomp $game $recomp $before)) { $games.Update($game) }
+            $next[$recomp.key] = [ordered]@{ entry = $game.Id.ToString(); folder = $recomp.folder; version = $recomp.version; seconds = $recomp.seconds; ways = $recomp.ways.ToArray(); gone = $false }
+        }
+    }
+    foreach ($key in $last.Keys) {
+        if ($next.Contains($key)) { continue }
+        $before = $last[$key]
+        $next[$key] = $before
+        if ($before.gone -or -not $found.Contains($key.Split('/')[0]) -or -not $games.ContainsItem([Guid]$before.entry)) { continue }
+        $game = $games.Get([Guid]$before.entry)
+        if ($game.PluginId -eq [Guid]::Empty -and (Remove-CaddyRecomp $game $before)) { $games.Update($game) }
+        # With other ways left its own were taken out, so after a new install they are added again.
+        if ($game.IsInstalled) { $before.ways = @() }
+        $before.gone = $true
+    }
+    if ($next.Count) { Write-CaddyText 'recomps.json' (ConvertTo-CaddyJson $next) }
+    if ($new) { $__logger.Info("Caddy: $new recompiled games are new") }
+}
+
+function Update-Caddy {
+    try { Sync-CaddyRecomps } catch { $__logger.Error("Caddy: recompiled games: $_") }       # the library goes out all the same
+    Send-CaddyLibrary
+}
+
+function OnApplicationStarted { Update-Caddy }
+function OnLibraryUpdated { Update-Caddy }
 function OnGameInstalled { param($evnArgs) Send-CaddyLibrary }
 function OnGameUninstalled { param($evnArgs) Send-CaddyLibrary }
 
@@ -330,12 +487,173 @@ function OnGameStopped {
 function GetMainMenuItems {
     param($menuArgs)
     $item = New-Object Playnite.SDK.Plugins.ScriptMainMenuItem
-    $item.Description = 'Send the library to Caddy'
-    $item.FunctionName = 'Send-CaddyLibraryFromMenu'
-    $item.MenuSection = '@'
+    $item.Description = 'Import recompiled games and send the library'
+    $item.FunctionName = 'Update-CaddyFromMenu'
+    $item.MenuSection = '@Caddy'
     $item
 }
-function Send-CaddyLibraryFromMenu { param($menuArgs) Send-CaddyLibrary }
+function Update-CaddyFromMenu { param($menuArgs) Update-Caddy }
+#+END_SRC
+
+** Recompiled games
+
+Launchers for recompiled console games keep lists of their own. The add-on reads those when
+Playnite starts, after a library update, and from the menu under Caddy, and keeps one entry in
+Playnite for each game. It writes nothing for the launchers.
+
+| Launcher       | Its list                                                                    | Started with                       |
+|----------------+-----------------------------------------------------------------------------+------------------------------------|
+| RecompLauncher | =%APPDATA%\com.recomplauncher.app\library.json=                             | =recomplauncher.exe --play ID=       |
+| Quiver         | =%APPDATA%\com.quiverlauncher.app\installs.json=, names in =library.json=     | =quiver-launcher.exe --launch ID=    |
+| RecompHub      | =%LOCALAPPDATA%\RecompHub\installed.json=                                   | the game's own program, no other way |
+
+- *Two ways to start.* The launcher first, because it looks after saves and play time, then the
+  game's own program. A recomp that holds several games has the launcher's way alone, one entry a game.
+- *No doubles.* =recomps.json= in =.caddy-playnite= remembers which entry belongs to which id of which
+  launcher. A game that stands in Playnite already, by hand, by the launcher's own Playnite plugin
+  or from another of these launchers, is that entry: the same folder, or the same name on the PC.
+  An entry of a store with the same name stays apart, and so does the console original.
+- *Edits stay.* Name, pictures and everything else are written once, when the entry is made. After
+  that only the version, the folder, the paths of the ways and more play time follow the launcher,
+  and only when they change there. A way or an entry that was deleted in Playnite does not come back.
+- *Uninstalled games* are marked as not installed when no other way to start them is left.
+
+A script add-on is enough for this. A library plugin would add Playnite's update button and its
+automatic download of metadata; here the pictures come from "Download metadata" in Playnite, and
+from RecompLauncher's catalog where that names one.
+
+Reading the launchers knows nothing of Playnite and has a file of its own.
+
+#+BEGIN_SRC powershell :tangle win/.windows/playnite/CaddyPlaynite/recomps.ps1
+# The games that RecompLauncher, Quiver and RecompHub have installed. Reads their lists, writes nothing.
+
+function Read-RecompList($path) {
+    if (-not [IO.File]::Exists($path)) { return $null }
+    [IO.File]::ReadAllText($path) | ConvertFrom-Json                  # a broken list is the caller's problem
+}
+
+# Only such an id may stand on a command line: one like "--quit" would be a command.
+function Test-RecompId($id) { [string]$id -cmatch '^[A-Za-z0-9_.][A-Za-z0-9_.-]*$' }
+
+function Get-RecompProgram($name, $file) {
+    $list = 'Software\Microsoft\Windows\CurrentVersion\Uninstall'
+    foreach ($key in "HKCU:\$list\$name", "HKLM:\$list\$name") {
+        $entry = Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue
+        if (-not $entry) { continue }
+        if ($entry.InstallLocation) {
+            $path = Join-Path ([string]$entry.InstallLocation).Trim('"') $file
+            if ([IO.File]::Exists($path)) { return $path }
+        }
+        if ($entry.DisplayIcon) {
+            $path = ([string]$entry.DisplayIcon -replace ',-?\d+$', '').Trim('"')
+            if ([IO.File]::Exists($path) -and [IO.Path]::GetFileName($path) -eq $file) { return $path }
+        }
+    }
+    $path = [IO.Path]::Combine([string]$env:LOCALAPPDATA, $name, $file)
+    if ([IO.File]::Exists($path)) { $path } else { $null }
+}
+
+# follow: the launcher may hand the game over and leave, so its folder is watched instead.
+function New-RecompWay($name, $program, $arguments, $folder, $follow) {
+    [pscustomobject]@{ name = $name; program = $program; arguments = $arguments; folder = $folder; follow = $follow }
+}
+
+function New-Recomp($launcher, $id, $name, $folder) {
+    [pscustomobject]@{
+        key = "$launcher/$id"; launcher = $launcher; name = [string]$name; folder = $folder
+        version = $null; seconds = 0; played = $null; cover = $null; ways = (New-Object System.Collections.ArrayList)
+    }
+}
+
+function Get-RecompPath($folder, $file) {
+    if ($folder -and $file) { [IO.Path]::Combine($folder, ([string]$file).Replace('/', [IO.Path]::DirectorySeparatorChar)) }
+}
+
+function Get-RecompLauncherGames($data) {
+    $library = Read-RecompList (Join-Path $data 'library.json')
+    if (-not $library -or -not $library.installed) { return }
+    $catalog = $null
+    try { $catalog = Read-RecompList ([IO.Path]::Combine($data, 'cache', 'pc-catalog.json')) } catch { }
+    $program = Get-RecompProgram 'RecompLauncher' 'recomplauncher.exe'
+    foreach ($property in $library.installed.PSObject.Properties) {
+        $id, $app = $property.Name, $property.Value
+        if (-not (Test-RecompId $id) -or -not $app.path) { continue }
+        $known = $catalog.apps | Where-Object { $_.id -ceq $id } | Select-Object -First 1
+        # One recomp can hold several games, each with an id of its own.
+        $parts = @()
+        foreach ($list in $app.release_file.games, $known.games) {
+            if (-not $parts.Count) { $parts = @($list | Where-Object { $_.name -and (Test-RecompId $_.id) }) }
+            if ($parts.Count -lt 2) { $parts = @() }
+        }
+        $wanted = @(foreach ($part in $parts) { [pscustomobject]@{ id = "$id--$($part.id)"; name = $part.name } })
+        if (-not $wanted.Count) {
+            $name = $app.name
+            if (-not $name) { $name = $id }
+            $wanted = @([pscustomobject]@{ id = $id; name = $name })
+        }
+        foreach ($one in $wanted) {
+            $game = New-Recomp 'RecompLauncher' $one.id $one.name $app.path
+            $game.version = $app.tag
+            if ($known.cover -match '^https?://') { $game.cover = $known.cover }
+            if ($wanted.Count -eq 1) {
+                $game.seconds = [long]$app.played_secs
+                if ($app.last_played) { $game.played = [DateTimeOffset]::FromUnixTimeSeconds([long]$app.last_played).LocalDateTime }
+            }
+            if ($program) { [void]$game.ways.Add((New-RecompWay 'RecompLauncher' $program "--play $($one.id)" ([IO.Path]::GetDirectoryName($program)) $app.path)) }
+            $exe = Get-RecompPath $app.path $app.exe
+            if ($exe -and $wanted.Count -eq 1) { [void]$game.ways.Add((New-RecompWay 'Without launcher' $exe ([string]$app.args) $app.path $null)) }
+            $game
+        }
+    }
+}
+
+function Get-QuiverGames($data) {
+    $installs = Read-RecompList (Join-Path $data 'installs.json')
+    if (-not $installs) { return }
+    $names = @{}
+    foreach ($app in (Read-RecompList (Join-Path $data 'library.json'))) { if ($app.id) { $names[[string]$app.id] = $app.name } }
+    $program = Get-RecompProgram 'Quiver Launcher' 'quiver-launcher.exe'
+    foreach ($property in $installs.PSObject.Properties) {
+        $id, $app = $property.Name, $property.Value
+        if (-not (Test-RecompId $id)) { continue }
+        $name = @($names[$id], $app.folder, $id | Where-Object { $_ })[0]
+        $game = New-Recomp 'Quiver' $id $name $app.dir                # no dir: it is in Quiver's usual folder
+        $game.version = $app.version
+        $game.seconds = [long]$app.playTime
+        if ($app.lastPlayed) { $game.played = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$app.lastPlayed).LocalDateTime }
+        if ($program) { [void]$game.ways.Add((New-RecompWay 'Quiver' $program "--launch $id" ([IO.Path]::GetDirectoryName($program)) $null)) }
+        $exe = Get-RecompPath $app.dir @($app.executables)[0]
+        if ($exe) { [void]$game.ways.Add((New-RecompWay 'Without launcher' $exe '' $app.dir $null)) }
+        $game
+    }
+}
+
+function Get-RecompHubGames($data) {
+    $installed = Read-RecompList (Join-Path $data 'installed.json')
+    if (-not $installed -or -not $installed.apps) { return }
+    foreach ($property in $installed.apps.PSObject.Properties) {
+        $id, $app = $property.Name, $property.Value
+        $exe = Get-RecompPath $app.dir $app.exe
+        if (-not $exe) { continue }
+        $name = $app.name
+        if (-not $name) { $name = $id }
+        $game = New-Recomp 'RecompHub' $id $name $app.dir
+        $game.version = $app.version
+        [void]$game.ways.Add((New-RecompWay 'Play' $exe '' $app.dir $null))
+        $game
+    }
+}
+
+# Each launcher with its games. One whose list cannot be read is left out, so nothing counts as uninstalled.
+function Get-Recomps {
+    $quiver = $env:QUIVER_DATA
+    if (-not $quiver) { $quiver = Join-Path $env:APPDATA 'com.quiverlauncher.app' }
+    $found = [ordered]@{}
+    try { $found['RecompLauncher'] = @(Get-RecompLauncherGames (Join-Path $env:APPDATA 'com.recomplauncher.app')) } catch { Write-Warning "RecompLauncher: $_" }
+    try { $found['Quiver'] = @(Get-QuiverGames $quiver) } catch { Write-Warning "Quiver: $_" }
+    try { $found['RecompHub'] = @(Get-RecompHubGames (Join-Path $env:LOCALAPPDATA 'RecompHub')) } catch { Write-Warning "RecompHub: $_" }
+    $found
+}
 #+END_SRC
 
 ** The entry in Sunshine
@@ -604,9 +922,9 @@ socket only, owner-only, =--check= answers 0 when live and 3 when down.
 
 | Request             | Answer                                                                         |
 |---------------------+--------------------------------------------------------------------------------|
-| =GET /library.json= | =version=, =machines=, =screens= and =titles=                                  |
+| =GET /library.json= | =backend=, =version=, =as_of=, =machines=, =screens= and =titles=              |
 | =GET /state.json=   | the same without =titles=; get the library again when =version= changes        |
-| =GET /title/KEY=    | =description= as plain text, =developers=, =series=, =tags=, scores and so on  |
+| =GET /title/ID=     | =description= as plain text, links, notes, background and icon                 |
 | =GET /cover/NAME=   | the picture; a changed cover has a new name, so it may be kept for good        |
 | =POST /play=        | opens a title, see "Opening a title"                                           |
 | =GET /=             | =~/.local/share/dotcortex/caddy-playnite/page.html=, if there is one           |
@@ -617,23 +935,71 @@ minutes.
 ** What a title looks like
 
 #+BEGIN_EXAMPLE
-{"key": "5f0c…", "name": "Hollow Lantern", "sort": "hollow lantern", "year": 2020,
- "platforms": ["PC (Windows)"], "genres": ["Action"], "favorite": true, "hidden": false,
- "added": 1798523263, "played": 1798000000, "playtime": 93600, "cover": "9a1b…" or null,
- "ways": [{"machine": "ALIAS", "id": "PLAYNITE-ID", "option": "library/…", "name": "Epic", "launcher": "Epic", "kind": "library"},
-          {"machine": "ALIAS", "id": "PLAYNITE-ID", "option": "file/…", "name": "Kuro launcher", "launcher": null, "kind": "file"}],
- "copies": [{"machine": "ALIAS", "id": "PLAYNITE-ID", "source": "Steam", "installed": true,
-             "roms": [], "size": 128849018880, "version": null, "played": 1798000000, "playtime": 93600}]}
+{"id": "5f0c…", "title": "Hollow Lantern", "system": "PC (Windows)", "cover": "9a1b…" or null, "state": "ready",
+ "ways": [{"id": "c41e…", "title": "Epic", "machine": "ALIAS", "backend": "playnite", "launcher": "Epic", "kind": "library"},
+          {"id": "07bd…", "title": "Kuro launcher", "machine": "ALIAS", "backend": "playnite", "launcher": null, "kind": "file"}],
+ "machines": [{"name": "ALIAS", "id": "PLAYNITE-ID", "installed": true, "source": "Steam", "library": "Steam",
+               "folder": "D:\\Games\\…", "size": 128849018880, "played": 1798000000, "playtime": 93600}],
+ "sort": "hollow lantern", "favorite": true, "platforms": ["PC (Windows)"], "genres": ["Action"], "year": 2020,
+ "release": "2020-02-24", "added": 1798523263, "played": 1798000000, "playtime": 93600, …}
 #+END_EXAMPLE
 
-=ways= has every way to start the title on every machine that has it installed, in Playnite's order,
-with a =name= to show. =kind= is =library= (the store's own), =addon=, =file=, =url=, =emulator= or
-=script=. =option= names the way in =POST /play= and is no text for the page.
+Caddy shows one library with several back ends, Playnite, Lutris, RetroArch and EmulatorJS, and
+all of them use these names. =id=, =title=, =system=, =cover=, =state=, =ways= and =machines= are always
+there. =backend= says who starts a way, because a title can stand in two of the lists.
 
-=GET /title/KEY= has the rest: =description= and =notes=, =links= (name and address), =release=, the
-three scores, =developers=, =publishers=, =series=, =categories=, =tags=, =features=, =age_ratings=,
-=regions=, =play_count=, =modified=, =manual=, =hdr=, and =background= and =icon= for =/cover/NAME=. Its
-=copies= have the =folder= and the names of the other =actions= of the game on each machine.
+- =state= is =playing=, =ready= (on a machine that is awake), =away= (only on machines that are off) or
+  =missing= (installed nowhere).
+- =ways= has every way to start the title on every machine that has it, in Playnite's order, with a
+  =title= to show. =kind= is =library= (the store's own), =addon=, =file=, =url=, =emulator=, =script=, or =install=
+  for a machine that has it in its library but not installed. Only the =id= is sent back.
+- =machines= has the title as each machine's Playnite knows it. =roms= holds an emulated game's files
+  as that machine calls them, like =\\SERVER\share\roms\n64\NAME.z64=, so another page can find the title
+  that belongs to a file.
+
+What Playnite can group, sort and filter by is all in the list, so a page can do that by itself. The
+fields up to =machines= are always there. Of the others and those of a machine, one that is empty,
+zero or false is left out.
+
+| Playnite           | Field                                     | Group | Sort | Filter |
+|--------------------+-------------------------------------------+-------+------+--------|
+| Name               | =sort= to order by, =title= to show         | x     | x    | x      |
+| Platform           | =platforms=, the first one is =system=      | x     | x    | x      |
+| Library, Source    | =libraries=, =sources=                      | x     | x    | x      |
+| Genre, Category, Tag, Feature, Series | =genres=, =categories=, =tags=, =features=, =series= | x | x | x |
+| Developer, Publisher | =developers=, =publishers=                | x     | x    | x      |
+| Age rating, Region | =age_ratings=, =regions=                    | x     | x    | x      |
+| Completion status  | =status=                                    | x     | x    | x      |
+| Release            | =year=, =release= (a year, month or day)    | x     | x    | x      |
+| Scores             | =user_score=, =critic_score=, =community_score=, 0 to 100 | x | x | x |
+| Last played, Added, Modified | =played=, =added=, =modified=       | x     | x    | x      |
+| Recent activity    | the later one of =played= and =added=         | x     | x    | x      |
+| Time played        | =playtime=                                  | x     | x    | x      |
+| Play count         | =play_count=                                |       | x    |        |
+| Installed          | =state= is not =missing=; =installed= of a machine | x | x  | x      |
+| Install size, drive, folder | =size= and =folder= of a machine     | x     | x    | size   |
+| Version            | =version= of a machine                      |       | x    | x      |
+| ROM list           | =roms= of a machine                         |       | x    |        |
+| Favorite, Hidden   | =favorite=, =hidden=                        |       | x    | x      |
+
+Machine and =state= can group and filter as well, which Playnite has no need for. Playnite lists a
+title with two genres in both groups, and leaves hidden titles out unless they are asked for.
+
+Times are Unix seconds, play time is in seconds. Entries are one title when they have the same
+number in the same store, or the same name on the same platform with years at most one apart. A
+remake with the same name stays a title of its own.
+
+=as_of= in every answer says when the list was last known to be right, in Unix seconds: the oldest
+of the machines' own =as_of=. A machine in the list of =machines= has a =name=, its =state= (=on=, =off=, =unknown=, or
+=empty= when the add-on is missing), =streams= (false when it only starts its own titles), and =open=
+and =running= with the title that is streaming or being played there.
+
+Pictures are made no wider than 480 pixels when Pillow is there, which
+[[file:package-guix.org][package-guix]] has. Without it they stay as Playnite has them.
+
+=GET /title/ID= has the rest: =description= and =notes=, =links= (name and address), =manual=,
+=hdr=, and =background= and =icon= for =/cover/NAME=. Its =machines= have the names of the other =actions= of
+the game on each machine.
 
 Playnite's SDK does not say what a library's own way does, only its name. Data that other
 extensions keep for themselves, such as achievements, is not in the database. The scripts of a
@@ -655,32 +1021,28 @@ Pictures are made no wider than 480 pixels when Pillow is there, which
 
 #+BEGIN_EXAMPLE
 POST /play   X-Playnite: play
-{"title": "KEY", "screen": "ALIAS"}
-{"machine": "ALIAS", "id": "PLAYNITE-ID", "option": "OPTION", "screen": "ALIAS", "end_other": false}
+{"id": "TITLE", "screen": "ALIAS"}
+{"id": "TITLE", "way": "WAY", "screen": "ALIAS", "end_other": false}
 #+END_EXAMPLE
 
 The first form is for the button "Play". =screen= is the machine in front of the person: one of
 =screens=, or a gaming machine by its name in =machines=. If the title is installed on that very
 machine, its ways count, and otherwise those of the machines that stream and are awake. One way
-starts. Several come back to be chosen from, and the choice is sent in the second form, with
-=machine=, =id= and =option= as they stand in the chosen way. The page can offer all =ways= of a title
-beside the button and send the second form at once.
+starts at once. Several come back to be chosen from, and the second form names the chosen one. The
+page can offer all =ways= of a title beside the button and send the second form at once.
 
 No other site's page can send the header.
 
 | Status | Meaning                                                                                  |
 |--------+------------------------------------------------------------------------------------------|
 |    200 | ={"screen": …}=: Moonlight is opening. ={"helper": …}=: see below                            |
-|    409 | =error= is =choose=: ask which of =ways=. This also comes when the way is gone from Playnite |
-|    409 | =error= is =busy=: another title is open there, named in =open=. Ask, then send =end_other=; or send the open title's own =id= to go back to it |
-|    404 | not in the library, installed nowhere, or without a way to start                         |
+|    409 | =error= is =choose=: ask which of =ways=. Also when the chosen one is gone from Playnite, and when the title is installed nowhere: then they are ways to install it |
+|    409 | =error= is =busy=: another title is open there, named in =open=. Ask, then send =end_other=. The first form for the open title goes back to it |
+|    404 | not in the library, or without a way to start                                            |
 |    503 | the gaming machine is off, has no add-on, or streams nothing                             |
 |    502 | Moonlight did not open on the screen                                                     |
 
 Every other refusal has a sentence for the page in =error=.
-
-A copy that is not installed has no ways. The second form with its =machine= and =id= and no =option=
-opens it all the same, and Playnite then offers to install it.
 
 ** On a Windows machine in front of you
 
@@ -703,6 +1065,7 @@ CADDY_PLAYNITE_MACHINES="ALIAS=NAME" caddy-playnite-serve --helper-games
 
 #+BEGIN_SRC python :tangle linux/.local/bin/caddy-playnite-serve :shebang "#!/usr/bin/env python3" :tangle-mode (identity #o755)
 """caddy-playnite-serve [--check | --helper-games]: the Playnite libraries of the gaming machines, for Caddy."""
+import gzip
 import hashlib
 import html
 import json
@@ -802,6 +1165,16 @@ class Machine:
                         write_whole(self.folder / "have.json", json.dumps(now.get("library")).encode())
                         self.keep()
                         Shelf.build()
+                    else:
+                        return
+                (self.folder / "have.json").touch()      # as of now this is the machine's list
+
+    def as_of(self):
+        """When this machine last confirmed the list that is kept here, in Unix seconds."""
+        try:
+            return int((self.folder / "have.json").stat().st_mtime)
+        except OSError:
+            return None
 
     def picture_name(self, game, field):
         """Playnite gives a changed picture a new file name, so the path tells whether we have it."""
@@ -843,7 +1216,7 @@ class Machine:
     def shown(self):
         session = self.session or {}
         running = self.now if self.state == "on" and self.now.get("status") in ("starting", "running") else {}
-        return {"name": self.alias, "state": self.state, "streams": bool(self.stream_name), "games": len(self.games),
+        return {"name": self.alias, "state": self.state, "streams": bool(self.stream_name), "games": len(self.games), "as_of": self.as_of(),
                 "open": {"id": session["id"], "name": session.get("name")} if self.state == "on" and session.get("id") else None,
                 "running": {"id": running["id"], "name": running.get("name")} if running.get("id") else None}
 
@@ -949,26 +1322,40 @@ def merge(copies):
 
 
 def ways(copies):
-    """Every way to start a title, on every machine that has it installed, named for a person."""
+    """Every way to start a title, on every machine that has it, named for a person. Where it is not
+    installed the one way is to install it: Playnite does that instead of starting."""
     found = []
     for alias, game in copies:
-        if not game.get("installed"):
-            continue
         # A library from before the add-on knew ways: Playnite asks itself if there are several.
-        listed = game["launch"] if game.get("launch") is not None else [{"key": None, "name": game.get("source") or "Playnite"}]
+        listed = [{"kind": "install", "name": game.get("source") or "Playnite"}] if not game.get("installed") \
+            else game["launch"] if game.get("launch") is not None else [{"name": game.get("source") or "Playnite"}]
         used = []
         for way in listed:
             store = way.get("kind") == "library"
             name = (store and (way.get("launcher") or game.get("source"))) or way.get("name") or way.get("launcher") or "Playnite"
             used.append(name)
-            found.append({"machine": alias, "id": game["id"], "option": way.get("key"), "kind": way.get("kind"),
-                          "name": name if used.count(name) == 1 else "%s (%d)" % (name, used.count(name)),
-                          "launcher": way.get("launcher")})
+            found.append({"id": hashlib.sha1("\n".join((alias, game["id"], way.get("key") or way.get("kind") or "")).encode()).hexdigest()[:16],
+                          "title": name if used.count(name) == 1 else "%s (%d)" % (name, used.count(name)),
+                          "machine": alias, "backend": "playnite", "launcher": way.get("launcher"), "kind": way.get("kind"),
+                          "game": game["id"], "option": way.get("key")})
     return found
+
+
+def sent(some):
+    """Ways as a page gets them."""
+    return [{field: way[field] for field in ("id", "title", "machine", "backend", "launcher", "kind")} for way in some]
 
 
 def words(copies, field):
     return list(dict.fromkeys(name for _, game in copies for name in game.get(field) or []))
+
+
+def alike(copies, field):
+    return list(dict.fromkeys(game[field] for _, game in copies if game.get(field)))
+
+
+def filled(fields):
+    return {field: value for field, value in fields.items() if value}
 
 
 def first(copies, field):
@@ -987,6 +1374,12 @@ def text_of(markup):
     return re.sub(r"\n\s*\n\s*", "\n\n", re.sub(r"[ \t]+", " ", text)).strip()
 
 
+LISTS = ("platforms", "genres", "developers", "publishers", "categories", "tags", "features", "series", "age_ratings", "regions")
+FACTS = ("year", "release", "status", "user_score", "critic_score", "community_score")
+COUNTS = ("added", "modified", "played", "playtime", "play_count")
+OWN = ("source", "library", "store_id", "folder", "size", "version", "roms", "played", "playtime")       # may differ from machine to machine
+
+
 class Shelf:
     """All machines' titles as the page gets them."""
     lock, version, titles, more = threading.Lock(), "", [], {}
@@ -999,33 +1392,47 @@ class Shelf:
             for some in merge(copies):
                 covers = (MACHINES[alias].picture_name(game, "cover") for alias, game in some)
                 key = hashlib.sha1(("%s\n%s" % (some[0][0], some[0][1]["id"])).encode()).hexdigest()[:16]
+                title = {
+                    "sort": plain(first(some, "sort") or some[0][1]["name"]), "favorite": any(game.get("favorite") for _, game in some),
+                    "hidden": all(game.get("hidden") for _, game in some), "sources": alike(some, "source"), "libraries": alike(some, "library"),
+                    **{field: first(some, field) for field in FACTS}, **{field: largest(some, field) for field in COUNTS},
+                    **{field: words(some, field) for field in LISTS}}
+                # What Playnite can group, sort and filter by. An empty field is left out: thousands of titles go to the browser.
                 titles.append({
-                    "key": key, "name": some[0][1]["name"], "sort": plain(first(some, "sort") or some[0][1]["name"]),
-                    "year": first(some, "year"), "platforms": words(some, "platforms"), "genres": words(some, "genres"),
-                    "favorite": any(game.get("favorite") for _, game in some), "hidden": all(game.get("hidden") for _, game in some),
-                    "added": largest(some, "added"), "played": largest(some, "played"), "playtime": largest(some, "playtime"),
+                    "id": key, "title": some[0][1]["name"], "system": (title["platforms"] or ["PC (Windows)"])[0],
                     "cover": next((name for name in covers if name and (COVERS / name).exists() and (COVERS / name).stat().st_size), None),
                     "ways": ways(some),
-                    "copies": [{"machine": alias, "id": game["id"], "source": game.get("source"), "installed": bool(game.get("installed")),
-                                "roms": game.get("roms") or [], "size": game.get("size"), "version": game.get("version"),
-                                "played": game.get("played"), "playtime": game.get("playtime") or 0} for alias, game in some]})
+                    "machines": [{"name": alias, "id": game["id"], "installed": bool(game.get("installed")),
+                                  **filled({field: game.get(field) for field in OWN})} for alias, game in some],
+                    **filled(title)})
                 links = {link["url"]: link.get("name") or link["url"] for _, game in some for link in game.get("links") or []
                          if re.match(r"https?://", link.get("url") or "")}
                 more[key] = {"description": text_of(first(some, "description")),
                              "links": [{"name": name, "url": url} for url, name in links.items()],
                              **{field: next((MACHINES[alias].picture_name(game, field) for alias, game in some
                                              if MACHINES[alias].picture_name(game, field)), None) for field in ("background", "icon")},
-                             **{field: first(some, field) for field in
-                                ("status", "release", "user_score", "critic_score", "community_score", "notes", "manual")},
-                             **{field: largest(some, field) for field in ("play_count", "modified")},
-                             "hdr": any(game.get("hdr") for _, game in some),
-                             **{field: words(some, field) for field in ("developers", "publishers", "series", "categories",
-                                                                        "tags", "features", "age_ratings", "regions")},
-                             "copies": [{"machine": alias, "id": game["id"], "folder": game.get("folder"),
-                                         "actions": game.get("actions") or []} for alias, game in some]}
+                             "notes": first(some, "notes"), "manual": first(some, "manual"), "hdr": any(game.get("hdr") for _, game in some),
+                             "machines": [{"name": alias, "id": game["id"],
+                                           "actions": game.get("actions") or []} for alias, game in some]}
             titles.sort(key=lambda title: title["sort"])
             cls.titles, cls.more = titles, more
             cls.version = hashlib.sha1(json.dumps(titles).encode()).hexdigest()[:12]
+
+    @classmethod
+    def shown(cls, whole):
+        """The answer to a page. The version also changes when a title's state does."""
+        machines = [machine.shown() for machine in MACHINES.values()]
+        awake = {machine["name"] for machine in machines if machine["state"] not in ("off", "empty")}
+        playing = {(machine["name"], machine["running"]["id"]) for machine in machines if machine["running"]}
+        said = {"backend": "playnite", "version": "%s-%s" % (cls.version, hashlib.sha1(json.dumps([sorted(awake), sorted(playing)]).encode()).hexdigest()[:8]),
+                "as_of": min((machine["as_of"] or 0 for machine in machines), default=0), "machines": machines, "screens": SCREENS}
+
+        def state(title):
+            here = {(way["machine"], way["game"]) for way in title["ways"] if way["kind"] != "install"}
+            return "playing" if here & playing else "ready" if any(name in awake for name, _ in here) else "away" if here else "missing"
+        if whole:
+            said["titles"] = [{**title, "state": state(title), "ways": sent(title["ways"])} for title in cls.titles]
+        return said
 
 
 # --- opening a title -----------------------------------------------------------------------------------
@@ -1036,33 +1443,39 @@ class Refused(Exception):
         self.status, self.said = status, said
 
 
-def choose(key, screen):
+def choose(key, way_id, screen):
     """The one way to start a title in front of this screen. Several are the page's question."""
-    title = next((title for title in Shelf.titles if title["key"] == key), None)
+    title = next((title for title in Shelf.titles if title["id"] == key), None)
     if not title:
         raise Refused(404, error="There is no such title.")
-    here = [way for way in title["ways"] if way["machine"] == screen]
-    there = [way for way in title["ways"] if MACHINES[way["machine"]].stream_name]
+    if way_id is not None:
+        way = next((way for way in title["ways"] if way["id"] == way_id), None)
+        if way:
+            return way
+        raise Refused(409, error="choose", ways=sent(title["ways"]))    # gone since the page was drawn
+    for way in title["ways"]:                            # open already: back to it
+        session = MACHINES[way["machine"]].session or {}
+        if session.get("id") == way["game"] and session.get("option") in (None, way["option"]):
+            return way
+    real = [way for way in title["ways"] if way["kind"] != "install"]
+    there = [way for way in real if MACHINES[way["machine"]].stream_name]
     awake = [way for way in there if MACHINES[way["machine"]].state not in ("off", "empty")]
-    found = here or awake
+    found = [way for way in real if way["machine"] == screen] or awake
     if len(found) == 1:
         return found[0]
-    if found:
-        raise Refused(409, error="choose", ways=found)
-    names = ", ".join(dict.fromkeys(way["machine"] for way in there or title["ways"]))
+    if found or not real:                                # installed nowhere: ask before installing
+        raise Refused(409, error="choose", ways=sent(found or title["ways"]))
+    names = ", ".join(dict.fromkeys(way["machine"] for way in there or real))
     if there:
-        raise Refused(503, error="%s is on %s, which cannot be reached." % (title["name"], names))
-    if names:
-        raise Refused(503, error="%s can only be played on %s itself." % (title["name"], names))
-    raise Refused(404, error="%s is not installed on any machine." % title["name"])
+        raise Refused(503, error="%s is on %s, which cannot be reached." % (title["title"], names))
+    raise Refused(503, error="%s can only be played on %s itself." % (title["title"], names))
 
 
-def play(alias, game_id, option, screen, end_other):
+def play(way, screen, end_other):
     """Tell the machine what to start and how. Then open the stream on the chosen screen, or let the
     machine start it itself when that is the one in front of the person."""
-    machine = MACHINES.get(alias)
-    if not (machine and game_id in machine.games):
-        raise Refused(404, error="That title is not in the library of %s." % alias)
+    alias, game_id = way["machine"], way["game"]
+    machine = MACHINES[alias]
     if screen != "helper" and screen not in SCREENS and screen not in MACHINES:
         raise Refused(400, error="There is no screen of that name.")
     here = screen == alias
@@ -1076,21 +1489,17 @@ def play(alias, game_id, option, screen, end_other):
     game = machine.games.get(game_id)
     if not game:
         raise Refused(404, error="That title is no longer in the library of %s." % alias)
-    found = ways([(alias, game)])                        # none: not installed, and Playnite installs it
-    if option is None and len(found) > 1:
-        raise Refused(409, error="choose", ways=found)
-    if option is None and found:
-        option = found[0]["option"]
-    if option is not None and option not in [way["option"] for way in found]:
-        raise Refused(409, error="choose", ways=found)   # gone since the page was drawn
-    if game.get("installed") and not found:
+    now = ways([(alias, game)])
+    if not now:
         raise Refused(404, error="Playnite on %s has no way to start this title." % alias)
+    if way["id"] not in [one["id"] for one in now]:
+        raise Refused(409, error="choose", ways=sent(now))     # changed since the page was drawn
     other = machine.session if machine.session and machine.session.get("id") != game_id else None
     if other and not end_other:
         raise Refused(409, error="busy", open={"id": other.get("id"), "name": other.get("name")})
     with tempfile.TemporaryDirectory(dir=machine.folder) as folder:
         request = Path(folder, "request.json")
-        request.write_text(json.dumps({"id": game_id, "name": game["name"], "option": option}))
+        request.write_text(json.dumps({"id": game_id, "name": game["name"], "option": way["option"]}))
         if not sftp(alias, ["put %s %srequest.json" % (quoted(request), THERE)]):
             raise Refused(503, error="%s did not take the request." % alias)
     if here:                                             # Caddy's tray helper on that machine
@@ -1143,8 +1552,13 @@ class Visit(BaseHTTPRequestHandler):
     def answer(self, status, data, kind="application/json", keep="no-store"):
         if not isinstance(data, bytes):
             data = (data if isinstance(data, str) else json.dumps(data)).encode()
+        packed = len(data) > 9999 and kind == "application/json" and "gzip" in self.headers.get("Accept-Encoding", "")
+        if packed:
+            data = gzip.compress(data, 5)
         self.send_response(status)
         self.send_header("Content-Type", kind)
+        if packed:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", keep)
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -1165,10 +1579,7 @@ class Visit(BaseHTTPRequestHandler):
             for machine in MACHINES.values():
                 if LAST_VISIT - machine.looked > WATCHED:
                     machine.wake.set()
-            said = {"version": Shelf.version, "machines": [machine.shown() for machine in MACHINES.values()], "screens": SCREENS}
-            if path == "/library.json":
-                said["titles"] = Shelf.titles
-            return self.answer(200, said)
+            return self.answer(200, Shelf.shown(path == "/library.json"))
         if match := re.fullmatch(r"/title/([0-9a-f]{16})", path):
             more = Shelf.more.get(match[1])
             return self.answer(200, more) if more else self.answer(404, {"error": "No such title."})
@@ -1194,11 +1605,7 @@ class Visit(BaseHTTPRequestHandler):
             return self.answer(403, {"error": "Not from here."})
         try:
             wish = json.loads(body)
-            if "title" in wish:
-                wish.update(choose(wish["title"], wish["screen"]))
-            option = wish.get("option")
-            said = play(str(wish["machine"]), str(wish["id"]), option if option is None else str(option),
-                        str(wish["screen"]), wish.get("end_other") is True)
+            said = play(choose(wish["id"], wish.get("way"), wish["screen"]), wish["screen"], wish.get("end_other") is True)
         except (ValueError, KeyError, TypeError, AttributeError):
             return self.answer(400, {"error": "That request makes no sense."})
         except Refused as no:
@@ -1439,24 +1846,20 @@ class Playnite(unittest.TestCase):
             (folder / "session.json").write_text(json.dumps(session))
 
     def titles(self):
-        return {(title["name"], title["year"]): [copy["machine"] for copy in title["copies"]] for title in self.serve.Shelf.titles}
+        return {(title["title"], title.get("year")): [copy["name"] for copy in title["machines"]] for title in self.serve.Shelf.titles}
 
-    def play(self, alias, number, screen="desk", option=None, end_other=False):
-        return self.serve.play(alias, number, option, screen, end_other)
-
-    def refused(self, *wish, **more):
-        with self.assertRaises(self.serve.Refused) as no:
-            self.play(*wish, **more)
-        return no.exception.status
-
-    def choose(self, name, screen="desk"):
-        """What "Play" does: the option it starts, or what the page has to ask or say."""
-        key = next(title["key"] for title in self.serve.Shelf.titles if title["name"] == name)
+    def ask(self, name, screen="desk", way=None, end_other=False):
+        """What the page gets: an answer, the ways to choose from, or the number of the refusal."""
+        title = next((title for title in self.serve.Shelf.titles if title["title"] == name), None)
+        if isinstance(way, tuple):
+            way = next(one["id"] for one in title["ways"] if (one["machine"], one["title"]) == way)
         try:
-            way = self.serve.choose(key, screen)
-            return way["machine"], way["name"]
+            return self.serve.play(self.serve.choose(title and title["id"], way, screen), screen, end_other)
         except self.serve.Refused as no:
-            return [(way["machine"], way["name"]) for way in no.said["ways"]] if "ways" in no.said else no.status
+            return [(one["machine"], one["title"]) for one in no.said["ways"]] if "ways" in no.said else (no.status, no.said["error"])
+
+    def asked(self, alias="one"):
+        return json.loads((self.home / alias / ".caddy-playnite/request.json").read_text())
 
     def test_one_library(self):
         self.assertEqual(self.titles(), {
@@ -1466,7 +1869,7 @@ class Playnite(unittest.TestCase):
             ("Moon Garden", 1994): ["one"], ("Moon Garden", None): ["two"],     # two platforms
             ("Kestrel Down", None): ["two"]})
         self.assertEqual(self.serve.Shelf.titles[0]["playtime"], 90)
-        self.assertEqual([rom for title in self.serve.Shelf.titles for copy in title["copies"] for rom in copy["roms"]],
+        self.assertEqual([rom for title in self.serve.Shelf.titles for copy in title["machines"] for rom in copy.get("roms", [])],
                          ["D:\\roms\\snes\\garden.sfc"])
 
     def test_a_machine_that_is_off_keeps_its_titles(self):
@@ -1474,7 +1877,9 @@ class Playnite(unittest.TestCase):
         self.serve.MACHINES["two"].look()
         self.assertEqual(self.serve.MACHINES["two"].shown()["state"], "off")
         self.assertIn(("Kestrel Down", None), self.titles())
-        self.assertEqual(self.refused("two", TWO[4]["id"]), 503)
+        self.assertEqual(self.ask("Kestrel Down")[0], 503)
+        self.assertEqual({title["title"]: title["state"] for title in self.serve.Shelf.shown(True)["titles"]}["Kestrel Down"], "away")
+        self.assertGreater(self.serve.Shelf.shown(False)["as_of"], 0)
         self.assertEqual(len(self.serve.Machine("two", "TWO").games), 5)                 # also after a restart
         (self.home / "gone").rename(self.home / "two")
         self.send("two", TWO + [game(16, "New Arrival")], 2)
@@ -1486,56 +1891,60 @@ class Playnite(unittest.TestCase):
         picture.parent.mkdir(parents=True)
         picture.write_bytes(b"\x89PNG picture")
         self.serve.MACHINES["one"].fetch_covers()
-        name = next(title["cover"] for title in self.serve.Shelf.titles if title["name"] == "Hollow Lantern")
+        name = next(title["cover"] for title in self.serve.Shelf.titles if title["title"] == "Hollow Lantern")
         self.assertEqual((self.serve.COVERS / name).read_bytes(), b"\x89PNG picture")
 
     def test_play(self):
-        self.assertEqual(self.play("one", ONE[0]["id"]), {"screen": "desk"})
-        asked = json.loads((self.home / "one/.caddy-playnite/request.json").read_text())
-        self.assertEqual(asked["id"], ONE[0]["id"])
+        both = [("one", "Playnite"), ("two", "Playnite")]
+        self.assertEqual(self.ask("Hollow Lantern"), both)                               # on two machines: which one?
+        self.assertEqual(self.ask("Hollow Lantern", way=both[0]), {"screen": "desk"})
+        self.assertEqual(self.asked()["id"], ONE[0]["id"])
         self.assertEqual((self.home / "ssh.log").read_text(), ".local/bin/caddy-moonlight stream ONE 'Playnite via Caddy'\n")
-        self.assertEqual(self.refused("one", TWO[0]["id"]), 404)                         # not in that library
-        self.assertEqual(self.refused("one", ONE[0]["id"], "desk; reboot"), 400)
-        self.assertEqual(self.play("one", ONE[0]["id"], "helper")["helper"], "moonlight-one")
+        self.assertEqual(self.ask("No such title")[0], 404)
+        self.assertEqual(self.ask("Kestrel Down", "desk; reboot")[0], 400)
+        self.assertEqual(self.ask("Kestrel Down", "helper")["helper"], "moonlight-two")
 
     def test_another_title_is_open(self):
         self.send("one", ONE, 1, {"id": ONE[1]["id"], "name": "The Sable Coast"})
-        self.assertEqual(self.refused("one", ONE[0]["id"]), 409)
-        self.assertEqual(self.play("one", ONE[1]["id"]), {"screen": "desk"})             # back to the open one
-        self.play("one", ONE[0]["id"], end_other=True)
+        self.assertEqual(self.ask("Hollow Lantern", way=("one", "Playnite")), (409, "busy"))
+        self.assertEqual(self.ask("The Sable Coast™"), {"screen": "desk"})               # back to the open one
+        self.assertEqual(self.asked()["id"], ONE[1]["id"])
+        self.ask("Hollow Lantern", way=("one", "Playnite"), end_other=True)
         self.assertTrue((self.home / "ssh.log").read_text().endswith("--end-other\n"))
 
     def test_several_ways_to_start(self):
         store = {"key": "library/Start using Epic", "name": "Start using Epic", "launcher": "Epic", "kind": "library", "index": 0}
         maker = {"key": "file/Own launcher", "name": "Own launcher", "launcher": None, "kind": "file", "index": 1}
-        gate, waves = "Gate of Reeds", "Low Waves"
-        self.send("one", [game(1, gate, launch=[maker]), game(2, waves, launch=[store, maker]), game(3, "Not Here", installed=False)], 2)
+        gate, waves, own = "Gate of Reeds", "Low Waves", "Own launcher"
+        self.send("one", [game(1, gate, launch=[maker]), game(2, waves, launch=[store, maker]), game(3, "Not Here", installed=False, source="GOG")], 2)
         self.send("two", [game(11, waves, launch=[store])], 2)
         self.send("hand", [game(21, gate, launch=[maker]), game(22, waves, launch=[store, maker]), game(23, "Only Here", launch=[maker])], 1)
         self.serve.MACHINES["hand"] = self.serve.Machine("hand", None)                   # opens its own, streams none
         for machine in self.serve.MACHINES.values():
             machine.look()
         self.assertEqual(len(self.serve.Shelf.titles), 4)
-        self.assertEqual(self.choose(gate), ("one", "Own launcher"))                     # by stream: the handheld does not count
-        self.assertEqual(self.choose(gate, "hand"), ("hand", "Own launcher"))            # in front of it: its own
-        self.assertEqual(self.choose(waves), [("one", "Epic"), ("one", "Own launcher"), ("two", "Epic")])
-        self.assertEqual(self.choose(waves, "hand"), [("hand", "Epic"), ("hand", "Own launcher")])
-        self.assertEqual(self.choose("Only Here"), 503)
-        self.assertEqual(self.choose("Not Here"), 404)
-        low, request = game(2, "")["id"], self.home / "one/.caddy-playnite/request.json"
-        self.assertEqual(self.refused("one", low), 409)                                  # never Playnite's own question
-        self.assertFalse(request.exists())
-        self.play("one", low, option=maker["key"])
-        self.assertEqual(json.loads(request.read_text())["option"], maker["key"])
-        self.assertEqual(self.play("hand", game(22, "")["id"], "hand", store["key"]), {"helper": "playnite-here", "end_first": None})
-        self.assertEqual(self.play("one", low, "hand", store["key"])["helper"], "moonlight-one")
-        self.assertEqual(self.refused("hand", game(23, "")["id"]), 503)
+        self.assertEqual(self.ask(gate), {"screen": "desk"})                             # by stream: the handheld does not count
+        self.assertEqual(self.asked()["option"], maker["key"])
+        self.assertEqual(self.ask(gate, "hand"), {"helper": "playnite-here", "end_first": None})        # in front of it: its own
+        self.assertEqual(self.asked("hand")["option"], maker["key"])
+        (self.home / "one/.caddy-playnite/request.json").unlink()
+        self.assertEqual(self.ask(waves), [("one", "Epic"), ("one", own), ("two", "Epic")])
+        self.assertEqual(self.ask(waves, "hand"), [("hand", "Epic"), ("hand", own)])
+        self.assertFalse((self.home / "one/.caddy-playnite/request.json").exists())      # never Playnite's own question
+        self.ask(waves, way=("one", own))
+        self.assertEqual(self.asked()["option"], maker["key"])
+        self.assertEqual(self.ask(waves, "hand", way=("one", "Epic"))["helper"], "moonlight-one")
+        self.assertEqual(self.ask("Only Here")[0], 503)
+        self.assertEqual(self.ask("Not Here"), [("one", "GOG")])                         # asks before it installs
+        self.assertEqual(self.ask("Not Here", way=("one", "GOG")), {"screen": "desk"})
+        states = {title["title"]: title["state"] for title in self.serve.Shelf.shown(True)["titles"]}
+        self.assertEqual(states, {gate: "ready", waves: "ready", "Only Here": "ready", "Not Here": "missing"})
         self.send("one", [game(2, waves, launch=[store])], 3)                            # edited in Playnite meanwhile
-        self.assertEqual(self.refused("one", low, option=maker["key"]), 409)
-        self.assertEqual(self.play("one", game(2, "")["id"]), {"screen": "desk"})
+        self.assertEqual(self.ask(waves, way=("one", own)), [("one", "Epic")])
         (self.home / "one").rename(self.home / "gone")
         self.serve.MACHINES["one"].look()
-        self.assertEqual(self.choose(waves), ("two", "Epic"))                            # the one that is awake
+        self.assertEqual(self.ask(waves), {"screen": "desk"})                            # the one that is awake
+        self.assertEqual(self.asked("two")["option"], store["key"])
 
     def test_description(self):
         self.assertEqual(self.serve.text_of("<p>Knight &amp; lamp<br>x</p><script>bad()</script>"), "Knight & lamp\nx")

@@ -1,5 +1,5 @@
 # Playnite loads this in Windows PowerShell 5.1. It writes three files for Caddy, in one folder
-# of this Windows user: library.json, ways.json, now.json, and nothing else. It opens no port.
+# of this Windows user: library.json, ways.json and now.json. It opens no port.
 
 function Get-CaddyFolder {
     $folder = $env:CADDY_PLAYNITE_FOLDER
@@ -143,6 +143,7 @@ function Get-CaddyGame($game) {
         sort        = $game.SortingName
         store       = $game.PluginId.ToString()
         store_id    = $game.GameId
+        library     = $script:Libraries[$game.PluginId.ToString()]
         source      = $source
         year        = $game.ReleaseYear
         installed   = $game.IsInstalled
@@ -185,6 +186,8 @@ function Get-CaddyGame($game) {
     }
 }
 
+$script:Libraries = @{}                                               # store id -> its name in Playnite
+
 # now.json: which library.json is the newest, and what the last started game is doing.
 $script:Now = [ordered]@{ library = 0; id = $null; name = $null; status = $null; at = 0; seconds = 0; process = 0; folder = $null }
 
@@ -202,6 +205,10 @@ function Set-CaddyStatus($game, $status, $seconds, $process) {
 }
 
 function Send-CaddyLibrary {
+    $script:Libraries = @{}
+    foreach ($plugin in $PlayniteApi.Addons.Plugins) {
+        if ($plugin -is [Playnite.SDK.Plugins.LibraryPlugin]) { $script:Libraries[$plugin.Id.ToString()] = [string]$plugin.Name }
+    }
     # One title at a time, so that no library is too long for ConvertTo-Json.
     $games = New-Object System.Collections.ArrayList
     $ways = New-Object System.Collections.ArrayList
@@ -217,8 +224,156 @@ function Send-CaddyLibrary {
     $__logger.Info("Caddy: wrote $($games.Count) games")
 }
 
-function OnApplicationStarted { Send-CaddyLibrary }
-function OnLibraryUpdated { Send-CaddyLibrary }
+# --- recompiled games ----------------------------------------------------------------------------------
+# recomps.ps1 says what their launchers have installed. This keeps Playnite's entries in step.
+
+. (Join-Path $PSScriptRoot 'recomps.ps1')
+
+function Get-CaddyPlainName($name) { (([string]$name).ToLowerInvariant() -replace '[^\p{L}\p{Nd}]+', ' ').Trim() }
+
+function Get-CaddyFolderName($folder) { ([string]$folder).Replace('/', '\').TrimEnd('\').ToLowerInvariant() }
+
+function Test-CaddyPc($game) {
+    foreach ($platform in $game.Platforms) { if ($platform -and $platform.SpecificationId -ne 'pc_windows' -and $platform.Name -notmatch '^PC') { return $false } }
+    $true
+}
+
+# The entry a recompiled game has already: made here, by hand, or by a plugin of its launcher.
+function Find-CaddyRecomp($recomp) {
+    $named = @()
+    foreach ($game in $PlayniteApi.Database.Games) {
+        if ($game.GameId -ceq $recomp.key -and $game.PluginId -eq [Guid]::Empty) { return $game }
+        if ($game.PluginId -ne [Guid]::Empty -and [string]$game.Source.Name -notmatch 'Recomp|Quiver') { continue }
+        if (-not (Test-CaddyPc $game)) { continue }
+        $same = (Get-CaddyPlainName $game.Name) -eq (Get-CaddyPlainName $recomp.name)
+        # Several games of one recomp share its folder, so there the name has to fit as well.
+        $place = $recomp.folder -and (Get-CaddyFolderName $game.InstallDirectory) -eq (Get-CaddyFolderName $recomp.folder)
+        if ($place -and ($same -or $recomp.key -notlike '*--*')) { return $game }
+        if ($same) { $named += $game }
+    }
+    if ($named.Count -eq 1) { $named[0] }
+}
+
+function New-CaddyRecomp($recomp) {
+    $game = New-Object Playnite.SDK.Models.Game $recomp.name
+    $game.GameId = $recomp.key
+    $game.Added = Get-Date
+    $game.SourceId = $PlayniteApi.Database.Sources.Add($recomp.launcher).Id
+    $pc = $PlayniteApi.Database.Platforms | Where-Object { $_.SpecificationId -eq 'pc_windows' } | Select-Object -First 1
+    if (-not $pc) { $pc = $PlayniteApi.Database.Platforms.Add('PC (Windows)') }
+    $game.PlatformIds = [Collections.Generic.List[Guid]]@($pc.Id)
+    if ($recomp.cover) { try { $game.CoverImage = $PlayniteApi.Database.AddFile($recomp.cover, $game.Id) } catch { } }
+    [void]$PlayniteApi.Database.Games.Add($game)
+    $PlayniteApi.Database.Games.Get($game.Id)
+}
+
+function Set-CaddyWay($action, $way) {
+    $action.Path = $way.program
+    $action.Arguments = $way.arguments
+    $action.WorkingDir = $way.folder
+    if ($way.follow) { $action.TrackingMode = 'Directory'; $action.TrackingPath = $way.follow }
+}
+
+# A launcher and what the entry got from it last time. Only what differs from that is written, so
+# whatever was changed or taken out in Playnite stays that way.
+function Update-CaddyRecomp($game, $recomp, $last) {
+    $changed = $false
+    if (-not $game.IsInstalled) { $game.IsInstalled = $true; $changed = $true }
+    if ($recomp.folder -and $game.InstallDirectory -ne $recomp.folder -and (-not $game.InstallDirectory -or $game.InstallDirectory -eq $last.folder)) {
+        $game.InstallDirectory = $recomp.folder; $changed = $true
+    }
+    if ($recomp.version -and $game.Version -ne $recomp.version -and (-not $game.Version -or $game.Version -eq $last.version)) {
+        $game.Version = $recomp.version; $changed = $true
+    }
+    if ($recomp.seconds -gt [long]$last.seconds -and $recomp.seconds -gt $game.Playtime) { $game.Playtime = [uint64]$recomp.seconds; $changed = $true }
+    if ($recomp.played -and (-not $game.LastActivity -or $game.LastActivity -lt $recomp.played)) { $game.LastActivity = $recomp.played; $changed = $true }
+    if ($null -eq $game.GameActions) { $game.GameActions = New-Object 'System.Collections.ObjectModel.ObservableCollection[Playnite.SDK.Models.GameAction]' }
+    foreach ($way in $recomp.ways) {
+        $before = $last.ways | Where-Object { $_.name -eq $way.name } | Select-Object -First 1
+        if ($before -and $before.program -eq $way.program -and $before.arguments -eq $way.arguments) { continue }
+        $there = $game.GameActions | Where-Object { $_.Path -eq $way.program -and [string]$_.Arguments -eq $way.arguments } | Select-Object -First 1
+        if ($there) { continue }
+        if ($before) {
+            $there = $game.GameActions | Where-Object { $_.Path -eq $before.program -and [string]$_.Arguments -eq [string]$before.arguments } | Select-Object -First 1
+            if ($there) { Set-CaddyWay $there $way; $changed = $true }
+            continue                                                  # otherwise it was taken out in Playnite
+        }
+        $action = New-Object Playnite.SDK.Models.GameAction
+        $action.Type = 'File'
+        $action.IsPlayAction = $true
+        $action.Name = $way.name
+        Set-CaddyWay $action $way
+        $game.GameActions.Add($action)
+        $changed = $true
+    }
+    $changed
+}
+
+# Gone from its launcher. True when the entry has changed.
+function Remove-CaddyRecomp($game, $last) {
+    $mine = @($game.GameActions | Where-Object {
+            $action = $_
+            @($last.ways | Where-Object { $_.program -eq $action.Path -and [string]$_.arguments -eq [string]$action.Arguments }).Count })
+    $others = @($game.GameActions | Where-Object { $_.IsPlayAction -and $mine -notcontains $_ })
+    if (-not $others.Count) {
+        if (-not $game.IsInstalled) { return $false }
+        $game.IsInstalled = $false
+        return $true
+    }
+    foreach ($action in $mine) { [void]$game.GameActions.Remove($action) }
+    $mine.Count -gt 0
+}
+
+function Sync-CaddyRecomps {
+    $found = Get-Recomps
+    $file = Join-Path (Get-CaddyFolder) 'recomps.json'
+    $last = @{}
+    if ([IO.File]::Exists($file)) {
+        foreach ($property in ([IO.File]::ReadAllText($file) | ConvertFrom-Json).PSObject.Properties) { $last[$property.Name] = $property.Value }
+    }
+    $games = $PlayniteApi.Database.Games
+    # None of the entries is left: another library, not a clean-up.
+    if ($last.Count -and -not @($last.Values | Where-Object { $games.ContainsItem([Guid]$_.entry) }).Count) { $last = @{} }
+    $next = [ordered]@{}
+    $new = 0
+    foreach ($launcher in $found.Keys) {
+        foreach ($recomp in $found[$launcher]) {
+            if (-not $recomp.ways.Count) { continue }
+            $before = $last[$recomp.key]
+            $game = $null
+            if ($before) {
+                if (-not $games.ContainsItem([Guid]$before.entry)) { $next[$recomp.key] = $before; continue }    # deleted in Playnite
+                $game = $games.Get([Guid]$before.entry)
+            }
+            else { $game = Find-CaddyRecomp $recomp }
+            if (-not $game) { $game = New-CaddyRecomp $recomp; $new++ }
+            # An entry of the launcher's own Playnite plugin is that plugin's to look after.
+            if ($game.PluginId -eq [Guid]::Empty -and (Update-CaddyRecomp $game $recomp $before)) { $games.Update($game) }
+            $next[$recomp.key] = [ordered]@{ entry = $game.Id.ToString(); folder = $recomp.folder; version = $recomp.version; seconds = $recomp.seconds; ways = $recomp.ways.ToArray(); gone = $false }
+        }
+    }
+    foreach ($key in $last.Keys) {
+        if ($next.Contains($key)) { continue }
+        $before = $last[$key]
+        $next[$key] = $before
+        if ($before.gone -or -not $found.Contains($key.Split('/')[0]) -or -not $games.ContainsItem([Guid]$before.entry)) { continue }
+        $game = $games.Get([Guid]$before.entry)
+        if ($game.PluginId -eq [Guid]::Empty -and (Remove-CaddyRecomp $game $before)) { $games.Update($game) }
+        # With other ways left its own were taken out, so after a new install they are added again.
+        if ($game.IsInstalled) { $before.ways = @() }
+        $before.gone = $true
+    }
+    if ($next.Count) { Write-CaddyText 'recomps.json' (ConvertTo-CaddyJson $next) }
+    if ($new) { $__logger.Info("Caddy: $new recompiled games are new") }
+}
+
+function Update-Caddy {
+    try { Sync-CaddyRecomps } catch { $__logger.Error("Caddy: recompiled games: $_") }       # the library goes out all the same
+    Send-CaddyLibrary
+}
+
+function OnApplicationStarted { Update-Caddy }
+function OnLibraryUpdated { Update-Caddy }
 function OnGameInstalled { param($evnArgs) Send-CaddyLibrary }
 function OnGameUninstalled { param($evnArgs) Send-CaddyLibrary }
 
@@ -250,9 +405,9 @@ function OnGameStopped {
 function GetMainMenuItems {
     param($menuArgs)
     $item = New-Object Playnite.SDK.Plugins.ScriptMainMenuItem
-    $item.Description = 'Send the library to Caddy'
-    $item.FunctionName = 'Send-CaddyLibraryFromMenu'
-    $item.MenuSection = '@'
+    $item.Description = 'Import recompiled games and send the library'
+    $item.FunctionName = 'Update-CaddyFromMenu'
+    $item.MenuSection = '@Caddy'
     $item
 }
-function Send-CaddyLibraryFromMenu { param($menuArgs) Send-CaddyLibrary }
+function Update-CaddyFromMenu { param($menuArgs) Update-Caddy }
