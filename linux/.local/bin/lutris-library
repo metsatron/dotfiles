@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+"""lutris-library: this machine's Lutris library for other programs.
+
+  list [--windows]   JSON: the installed games; with --windows also why one can't start on Windows
+  start ID           Start a game on the desk, wait until it runs, answer in JSON
+  open               The same for the Lutris window
+  state              JSON: the names of the games that Lutris runs now
+  windows-list       The games Windows can start itself, as a list for Caddy Helper
+  windows-report     How many those are, and why the others can't
+"""
+import json
+import os
+import re
+import shlex
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+DATA, CONFIG = HOME / ".local/share/lutris", HOME / ".config/lutris"
+LOG = HOME / ".local/state/lutris-sync/last-start.log"
+GAMES_SHARE = HOME / ".local/state/lutris-sync/games-share"  # only on this machine: how Windows calls ~/Games
+PLAY = HOME / ".local/bin/lutris-play"
+# Redstone 9X's lane: the same wrapper and the same links to this machine's library.
+GUEST = HOME / ".local/share/dotcortex/guests/sanctuary-redstone-9x/home"
+SESSION = {"xfce4-session", "xfwm4", "xfce4-panel", "plasmashell", "kwin_x11", "kwin_wayland", "gnome-shell",
+           "mate-session", "lxsession", "openbox", "i3", "bspwm", "awesome", "icewm"}
+
+
+# --- the library --------------------------------------------------------------------------------------
+
+def library():
+    """The installed games that are not hidden, as Redstone's Lutris menu lists them."""
+    if not (DATA / "pga.db").is_file():
+        return []
+    db = sqlite3.connect("file:%s?mode=ro" % (DATA / "pga.db"), uri=True, timeout=5)
+    try:
+        db.row_factory = sqlite3.Row
+        games = [dict(row) for row in db.execute("SELECT * FROM games WHERE installed = 1")]
+        try:                                             # newer versions keep it in a category, older ones in a column
+            hidden = {row[0] for row in db.execute("SELECT game_id FROM games_categories JOIN categories"
+                                                   " ON categories.id = category_id WHERE name = '.hidden'")}
+        except sqlite3.OperationalError:
+            hidden = set()
+    finally:
+        db.close()
+    games = [game for game in games if game["id"] not in hidden and not game.get("hidden") and game["name"]]
+    return sorted(games, key=lambda game: (game.get("sortname") or game["name"]).casefold())
+
+
+def cover(slug):
+    for folder in ("coverart", "covers", "banners"):
+        for kind in ("jpg", "png"):
+            path = DATA / folder / ("%s.%s" % (slug, kind))
+            if path.is_file():
+                return str(path)
+    return None
+
+
+def listing(with_windows=False):
+    windows, games = Windows(), []
+    for game in library():
+        games.append({"id": game["id"], "name": game["name"], "slug": game["slug"], "runner": game["runner"] or "",
+                      "year": game.get("year"), "lastplayed": game.get("lastplayed") or 0,
+                      "hours": round(game.get("playtime") or 0, 1), "cover": cover(game["slug"])})
+        if with_windows:
+            why = windows.start(game)[1]
+            games[-1]["windows"] = {"ok": not why, "why": why}
+    return games
+
+
+# --- starting -----------------------------------------------------------------------------------------
+
+def environment(pid):
+    try:
+        items = Path("/proc/%s/environ" % pid).read_bytes().split(b"\0")
+    except OSError:
+        return {}
+    return dict(item.decode(errors="replace").split("=", 1) for item in items if b"=" in item)
+
+
+def desktop():
+    """What a program needs to open on the desk of whoever is logged in here, or None."""
+    found = []
+    for entry in Path("/proc").iterdir():
+        try:
+            if not entry.name.isdigit() or entry.stat().st_uid != os.getuid() \
+                    or (entry / "comm").read_text().strip() not in SESSION:
+                continue
+        except OSError:
+            continue
+        env = environment(entry.name)
+        if env.get("DISPLAY") and "CONTAINER_ID" not in env and "/dotcortex/guests/" not in env.get("HOME", ""):
+            found.append((env["DISPLAY"], int(entry.name), env))   # a sanctuary's desktop is not the desk
+    if not found:
+        return None
+    env = min(found, key=lambda one: one[:2])[2]
+    kept = {key: env[key] for key in ("DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR",
+                                      "PULSE_SERVER", "LANG", "PATH") if key in env}
+    return dict(os.environ, XAUTHORITY=str(HOME / ".Xauthority")) | kept
+
+
+def running():
+    """The games Lutris runs now, by name: its wrapper carries the name as its title."""
+    done = subprocess.run(["pgrep", "-u", str(os.getuid()), "-af", "^lutris-wrapper: "], capture_output=True, text=True)
+    return [line.partition("lutris-wrapper: ")[2].strip() for line in done.stdout.splitlines()]
+
+
+def start(game=None, patience=45):
+    """Start one game, or the Lutris window. Returns the answer in JSON's terms."""
+    def failed(why):
+        return {"state": "failed", "error": why}
+
+    env = desktop()
+    if not env:
+        return failed("Nobody is logged in to the desktop of this machine.")
+    if game and game["name"] in running():
+        return {"state": "running", "error": ""}
+    command, address = [str(PLAY)], ["lutris:rungameid/%d" % game["id"]] if game else []
+    if GUEST.is_dir():
+        bus = GUEST / ".config/sanctuary/host-session-bus"   # out of date until Redstone runs in this login
+        if env.get("DBUS_SESSION_BUS_ADDRESS"):
+            bus.parent.mkdir(parents=True, exist_ok=True)
+            bus.write_text(env["DBUS_SESSION_BUS_ADDRESS"] + "\n")
+        command += ["--guest-home", str(GUEST), "--", str(GUEST / ".local/bin/sanctuary-flatpak-run"),
+                    "net.lutris.Lutris", *(["--", *address] if address else [])]
+    else:
+        command += ["--", "flatpak", "run", "net.lutris.Lutris", *address]
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with open(LOG, "w") as out:
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=out, env=env,
+                                   cwd=HOME, start_new_session=True)
+    if not game:
+        patience = 3                                     # long enough for a refusal
+    until = time.monotonic() + patience
+    while time.monotonic() < until:
+        if game and game["name"] in running():
+            return {"state": "running", "error": ""}
+        code = process.poll()
+        if code is not None:
+            said = [line for line in LOG.read_text(errors="replace").splitlines() if line.startswith("lutris-play: ")]
+            return failed(said[-1].removeprefix("lutris-play: ") if said else
+                          "Lutris ended before the game ran (code %d)." % code)
+        time.sleep(0.3)
+    return {"state": "starting", "error": ""}            # a first start can fetch or unpack for minutes
+
+
+# --- the same game on Windows -------------------------------------------------------------------------
+
+class Windows:
+    """What Caddy Helper needs to start a game on Windows itself, without Wine: its list is `windows-list`.
+
+    A game qualifies when its .exe is in the shared games folder and Wine's own user folder holds no
+    saves. With saves there, Windows would look in its own user folder and start from nothing."""
+    IGNORE = {"microsoft", "temp", "cache", "crashdumps", "d3dscache", "nvidia", "nvidia corporation", "amd", "umu",
+              "openvr", "desktop.ini", "programs", "protonfixes", "gecko", "wine"}
+    PLACES = ("Documents", "My Documents", "Saved Games", "AppData/Roaming", "AppData/Local", "AppData/LocalLow",
+              "Application Data", "Local Settings/Application Data")
+
+    def __init__(self):
+        try:
+            import yaml
+            self.yaml = yaml
+        except ImportError:
+            self.yaml = None
+        names = {HOME / "RetroPie": "{share}"}               # what Caddy Helper calls the folder of its options
+        try:
+            names[HOME / "Games"] = GAMES_SHARE.read_text().strip().rstrip("/")
+        except OSError:
+            pass
+        # Each folder also under the name it has behind its link.
+        self.roots = {str(path): name for folder, name in names.items() for path in (folder, folder.resolve())}
+        self.saves = {}
+
+    def shared(self, path):
+        """A path in a shared folder, as Caddy Helper's list writes it, or None."""
+        for root, name in self.roots.items():
+            if path == root or path.startswith(root + "/"):
+                return name + path[len(root):]
+        return None
+
+    @staticmethod
+    def there(path):
+        """The file, also when only capitals differ, as Lutris and Windows find it."""
+        found = Path("/")
+        for part in Path(path).parts[1:]:
+            if not found.is_dir():
+                return False
+            if not (found / part).exists():
+                part = next((name for name in os.listdir(found) if name.lower() == part.lower()), part)
+            found /= part
+        return found.is_file()
+
+    def config(self, game):
+        """What Lutris keeps about the game: its options are under "game"."""
+        name = game.get("configpath") or ""
+        for folder in (CONFIG / "games", DATA / "games"):
+            path = folder / (name + ".yml")
+            if name and path.is_file():
+                try:
+                    return self.yaml.safe_load(path.read_text(errors="replace")) or {}
+                except self.yaml.YAMLError as error:
+                    raise ValueError from error
+        return {}
+
+    def start(self, game):
+        """(entry or None, why not)"""
+        if not self.yaml:
+            return None, "Python's yaml module is missing on this machine."
+        try:
+            entry = self.entry(game, (self.config(game).get("game") or {}))
+        except (OSError, ValueError, AttributeError) as error:
+            return None, "Its Lutris entry could not be read (%s)." % type(error).__name__
+        return (None, entry) if isinstance(entry, str) else (entry, "")
+
+    def entry(self, game, options):
+        runner = game["runner"] or ""
+        if runner == "steam":
+            appid = str(options.get("appid") or game.get("service_id") or "")
+            if not appid.isdigit():
+                return "Its Steam number is missing."
+            return {"program": "C:/Program Files (x86)/Steam/steam.exe", "args": ["-applaunch", appid]}
+        if runner == "linux":
+            return "It is a Linux program."
+        if runner != "wine":
+            return "It needs a Windows copy of %s." % (runner or "its emulator")
+        exe = os.path.expanduser(str(options.get("exe") or ""))
+        if exe and not os.path.isabs(exe):
+            exe = os.path.join(game.get("directory") or "", exe)
+        if not exe.lower().endswith(".exe"):
+            return "It starts from something other than an .exe."
+        program = self.shared(exe)
+        if not program:
+            return "It is outside the shared folders."
+        if not self.there(exe):
+            return "Its .exe is not there."
+        args = []
+        for word in shlex.split(str(options.get("args") or "")):
+            plain = word[2:].replace("\\", "/") if re.match(r"[zZ]:[\\/]", word) else word
+            path = self.shared(plain)
+            if not path and (plain != word or re.match(r"/(home|mnt|media|run)/", word)):
+                return "Its options point to a Linux folder."
+            # Caddy Helper turns the slashes round only after {share}.
+            args.append(word if not path else path if path.startswith("{share}") else path.replace("/", "\\"))
+        saves = self.saves_of(options.get("prefix"), exe)
+        if saves is None:
+            return "Its Wine folder was not found, so where it saves is unknown."
+        if saves:
+            return "It saves in Wine's user folder: %s." % ", ".join(saves[:3])
+        entry = {"program": program, "args": args}
+        folder = os.path.expanduser(str(options.get("working_dir") or ""))
+        if folder:
+            entry["dir"] = self.shared(folder)
+            if not entry["dir"]:
+                return "It runs in a folder outside the shared ones."
+        return entry
+
+    def saves_of(self, prefix, exe):
+        """What games left in the user folder of the Wine folder, or None without one."""
+        prefix = Path(os.path.expanduser(str(prefix))) if prefix else next(
+            (above for above in Path(exe).parents if (above / "drive_c").is_dir()), None)
+        if not prefix or not (prefix / "drive_c").is_dir():
+            return None
+        if prefix not in self.saves:
+            found = []
+            for user in sorted((prefix / "drive_c/users").glob("*")):
+                for place in self.PLACES if user.name.lower() != "public" else ():
+                    folder = user / place
+                    if folder.is_symlink() and not folder.resolve().is_relative_to(prefix.resolve()):
+                        found.append(place + " (linked to the Linux home)")
+                    elif folder.is_dir() and not folder.is_symlink():
+                        found += [place + "/" + one.name for one in sorted(folder.iterdir())
+                                  if one.name.lower() not in self.IGNORE and self.holds_files(one)]
+            self.saves[prefix] = found
+        return self.saves[prefix]
+
+    @staticmethod
+    def holds_files(path):
+        return not path.is_symlink() and (path.is_file() or any(files for _, _, files in os.walk(path)))
+
+
+def toml(value):
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")   # a JSON string is a TOML one
+
+
+def windows_list():
+    print("# Written by lutris-library windows-list. Caddy Helper starts these on Windows.")
+    windows = Windows()
+    for game in library():
+        entry, _ = windows.start(game)
+        if entry:
+            print('\n[[game]]\nid = "lutris-%d"\nname = %s\nwindows = { %s }'
+                  % (game["id"], toml(game["name"]), ", ".join("%s = %s" % (key, toml(entry[key])) for key in entry)))
+
+
+def windows_report():
+    windows, groups = Windows(), {}
+    for game in library():
+        _, why = windows.start(game)
+        groups.setdefault(why.partition(":")[0] or "Starts on Windows itself.", []).append(game["name"])
+    for why, names in sorted(groups.items(), key=lambda one: -len(one[1])):
+        print("%4d  %s\n      %s" % (len(names), why, ", ".join(names)))
+
+
+def main():
+    words = sys.argv[1:]
+    if words in (["list"], ["list", "--windows"]):
+        print(json.dumps(listing(len(words) == 2), ensure_ascii=False))
+    elif words == ["state"]:
+        print(json.dumps({"running": running()}, ensure_ascii=False))
+    elif words == ["windows-list"]:
+        windows_list()
+    elif words == ["windows-report"]:
+        windows_report()
+    elif words == ["open"] or len(words) == 2 and words[0] == "start" and words[1].isdecimal():
+        game = None
+        if words[0] == "start":
+            game = next((game for game in library() if game["id"] == int(words[1])), None)
+        answer = start(game) if game or words == ["open"] else {
+            "state": "failed", "error": "That game is not installed here."}
+        print(json.dumps(answer, ensure_ascii=False))
+        sys.exit(answer["state"] == "failed")
+    else:
+        print(__doc__, file=None if words in (["-h"], ["--help"]) else sys.stderr)
+        sys.exit(0 if words in (["-h"], ["--help"]) else 2)
+
+
+if __name__ == "__main__":
+    main()
