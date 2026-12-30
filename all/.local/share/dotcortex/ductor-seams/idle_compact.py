@@ -188,34 +188,6 @@ def _measure(home: Path, source: Path, sid: str, model: str) -> tuple[int, str |
     return conversation, "context-size" if full and conversation >= _CONVERSATION_CEILING else None
 
 
-def _drop_snapshots(path: Path) -> int:
-    """Remove stored system-prompt snapshots from the folded copy.
-
-    On resume the CLI reuses a stored snapshot and ignores what it is passed, so
-    a folded session would keep the old memory text, one copy per resume.  Each
-    removed record's children are re-parented to its parent.
-    """
-    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    gone = {
-        r["uuid"]: r.get("parentUuid")
-        for r in records
-        if r.get("uuid") and (r.get("attachment") or {}).get("type") == "prompt_snapshot"
-    }
-    if not gone:
-        return 0
-    kept = []
-    for record in records:
-        if record.get("uuid") in gone:
-            continue
-        for key in ("parentUuid", "logicalParentUuid", "leafUuid"):
-            while record.get(key) in gone:
-                record[key] = gone[record[key]]
-        kept.append(record)
-    path.write_text(
-        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in kept), encoding="utf-8")
-    return len(gone)
-
-
 def _offline_fold(home: Path, source: Path, sid: str) -> tuple[str | None, str]:
     """Fold a COPY of *source* and install it as a new session.
 
@@ -257,7 +229,8 @@ def _offline_fold(home: Path, source: Path, sid: str) -> tuple[str | None, str]:
     if hashlib.sha256(source.read_bytes()).digest() != digest:
         logger.warning("Offline compaction refused session=%s reason=source-changed", sid)
         return None, "failed"
-    _drop_snapshots(out)
+    if "snapshot_records_removed" not in report:
+        logger.warning("Offline compaction library keeps stored system prompts; old memory survives session=%s", sid)
     new_sid = str(uuid.uuid4())
     installed = oc.install_as_session(out, source.parent, new_sid)
     records = _load_compacted(home)

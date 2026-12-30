@@ -477,6 +477,24 @@ def _transcript(path: Path, turns: int, last_input: int, tail: list | None = Non
     path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
 
 
+def _name_snapshot_in_a_native_boundary(path: Path) -> None:
+    """Put a boundary under the transcript whose metadata names an old snapshot."""
+    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    base = {"isSidechain": False, "sessionId": path.stem, "timestamp": ago(120), "cwd": "/w"}
+    snap, boundary, summary = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+    head = [
+        base | {"type": "attachment", "uuid": snap, "parentUuid": None,
+                "attachment": {"type": "prompt_snapshot", "systemPrompt": ["older-memory " * 500]}},
+        base | {"type": "system", "subtype": "compact_boundary", "uuid": boundary, "parentUuid": None,
+                "compactMetadata": {"preservedMessages": {
+                    "uuids": [], "allUuids": [snap], "anchorUuid": summary}}},
+        base | {"type": "user", "uuid": summary, "parentUuid": boundary,
+                "message": {"role": "user", "content": "summary of earlier work"}},
+    ]
+    records[0]["parentUuid"] = summary
+    path.write_text("".join(json.dumps(r) + "\n" for r in head + records), encoding="utf-8")
+
+
 @unittest.skipUnless((_LIB / "offline_compact.py").is_file(), "offline compaction library not found")
 class OfflineClaudeTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -577,6 +595,27 @@ class OfflineClaudeTests(unittest.IsolatedAsyncioTestCase):
             await orch._cli_service.execute_streaming(AgentRequest(prompt="hi", resume_session=sid))
         self.assertIn("remembered-fact", self.cli.calls[0].append_system_prompt)
         self.assertIsNone(self.cli.calls[1].append_system_prompt)
+
+    async def test_next_turn_measure_counts_what_the_installed_file_loads(self):
+        _transcript(self.source, 6, _FIXED + 90_000)
+        _name_snapshot_in_a_native_boundary(self.source)  # one snapshot the fold must keep
+        comp, _ = self.make(ago(56))
+        await comp._tick(comp._settings())
+        new = (await self.session()).session_id
+        folded = self.projects / f"{new}.jsonl"
+        self.assertEqual(folded.read_text(encoding="utf-8").count("prompt_snapshot"), 1)
+        oc = ic._library("offline_compact")
+        records = oc.load_records(folded)
+        chain, _ = oc.main_chain(records)
+        view = oc.loader_visible_positions(records, chain, set())
+        loaded = oc.estimate_tokens(sum(
+            oc.all_text(records[p]) + oc.attachment_chars(records[p]) for p in view.positions))
+        kept = ic._load_compacted(self.home)[new]["kept"]
+        self.assertEqual(kept, loaded)  # the retained snapshot is kept on disk, not counted
+        with folded.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"type": "assistant", "message": {
+                "model": "m", "usage": {"input_tokens": _FIXED + kept}}}) + "\n")
+        self.assertEqual(ic._fixed_overhead(self.home, folded, new), _FIXED)
 
     def test_fixed_load_is_measured_again_after_a_fold(self):
         _transcript(self.source, 2, 40_000)

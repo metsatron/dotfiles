@@ -20,7 +20,7 @@ A resumed session whose provider cache has expired is re-read in full at the unc
 
 Mètsàtron's ruling (2026-09-26): Codex compacts before 30 minutes idle and Claude before an hour, because that is when each cache expires; the context window size itself is not the concern, since a large window that stays cached can cost less than a small one that compacts and re-reads more often. The fleet's other Codex governors (=codex-warm=, the HelmAstra adapter) use 27 minutes; Ductor uses 25 by his ruling.
 
-Claude is folded offline, by Mètsàtron's standing ruling that native compaction is never used on any seat. The seam copies the transcript, folds the copy with the fleet library (no model call), installs it under a new session id and points the chat at it; the original file is never written. It is due at 55 minutes idle, at 85 of 100 of the context window, or at once when the session has answered "Prompt is too long", and only when at least 70,000 tokens of conversation sit above the fixed harness load (except after that error). The harness load is measured from the provider's token counts, and measured again on the first turn after each fold, because the library's own estimate counts the stored system-prompt snapshot as conversation. The CLI reuses a stored system-prompt snapshot on resume and ignores what it is passed (tested with a codeword, Claude Code 2.1.354), so the fold removes those snapshot records from the copy; otherwise old memory text would survive every fold. A folded session does not restore appended memory by itself, so every turn on one passes =MAINMEMORY.md= again. The library is taken from =DUCTOR_OFFLINE_COMPACT_LIB=, else =~/.local/lib/dotcortex=, else the system checkout. The seam cannot fold in the middle of one long turn.
+Claude is folded offline, by Mètsàtron's standing ruling that native compaction is never used on any seat. The seam copies the transcript, folds the copy with the fleet library (no model call), installs it under a new session id and points the chat at it; the original file is never written. It is due at 55 minutes idle, at 85 of 100 of the context window, or at once when the session has answered "Prompt is too long", and only when at least 70,000 tokens of conversation sit above the fixed harness load (except after that error). The harness load is measured from the provider's token counts, and measured again on the first turn after each fold, because the library's own estimate counts the stored system-prompt snapshot as conversation. The CLI reuses a stored system-prompt snapshot on resume and ignores what it is passed (tested with a codeword, Claude Code 2.1.354), so the fold library (=index_fold=, the same one the warm seats use) removes those records from the copy, except any an active native boundary names; otherwise old memory text would survive every fold. Seam and library are updated together: an older library logs a warning and keeps the old text. A folded session does not restore appended memory by itself, so every turn on one passes =MAINMEMORY.md= again. The library is taken from =DUCTOR_OFFLINE_COMPACT_LIB=, else =~/.local/lib/dotcortex=, else the system checkout. The seam cannot fold in the middle of one long turn.
 
 The reviewed Codex subscription policy supersedes the historical idle-expiry
 assumption for verified ChatGPT connections from 2026-10-21T01:10:02Z. The
@@ -236,34 +236,6 @@ def _measure(home: Path, source: Path, sid: str, model: str) -> tuple[int, str |
     return conversation, "context-size" if full and conversation >= _CONVERSATION_CEILING else None
 
 
-def _drop_snapshots(path: Path) -> int:
-    """Remove stored system-prompt snapshots from the folded copy.
-
-    On resume the CLI reuses a stored snapshot and ignores what it is passed, so
-    a folded session would keep the old memory text, one copy per resume.  Each
-    removed record's children are re-parented to its parent.
-    """
-    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    gone = {
-        r["uuid"]: r.get("parentUuid")
-        for r in records
-        if r.get("uuid") and (r.get("attachment") or {}).get("type") == "prompt_snapshot"
-    }
-    if not gone:
-        return 0
-    kept = []
-    for record in records:
-        if record.get("uuid") in gone:
-            continue
-        for key in ("parentUuid", "logicalParentUuid", "leafUuid"):
-            while record.get(key) in gone:
-                record[key] = gone[record[key]]
-        kept.append(record)
-    path.write_text(
-        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in kept), encoding="utf-8")
-    return len(gone)
-
-
 def _offline_fold(home: Path, source: Path, sid: str) -> tuple[str | None, str]:
     """Fold a COPY of *source* and install it as a new session.
 
@@ -305,7 +277,8 @@ def _offline_fold(home: Path, source: Path, sid: str) -> tuple[str | None, str]:
     if hashlib.sha256(source.read_bytes()).digest() != digest:
         logger.warning("Offline compaction refused session=%s reason=source-changed", sid)
         return None, "failed"
-    _drop_snapshots(out)
+    if "snapshot_records_removed" not in report:
+        logger.warning("Offline compaction library keeps stored system prompts; old memory survives session=%s", sid)
     new_sid = str(uuid.uuid4())
     installed = oc.install_as_session(out, source.parent, new_sid)
     records = _load_compacted(home)
@@ -3420,6 +3393,24 @@ def _transcript(path: Path, turns: int, last_input: int, tail: list | None = Non
     path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
 
 
+def _name_snapshot_in_a_native_boundary(path: Path) -> None:
+    """Put a boundary under the transcript whose metadata names an old snapshot."""
+    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    base = {"isSidechain": False, "sessionId": path.stem, "timestamp": ago(120), "cwd": "/w"}
+    snap, boundary, summary = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+    head = [
+        base | {"type": "attachment", "uuid": snap, "parentUuid": None,
+                "attachment": {"type": "prompt_snapshot", "systemPrompt": ["older-memory " * 500]}},
+        base | {"type": "system", "subtype": "compact_boundary", "uuid": boundary, "parentUuid": None,
+                "compactMetadata": {"preservedMessages": {
+                    "uuids": [], "allUuids": [snap], "anchorUuid": summary}}},
+        base | {"type": "user", "uuid": summary, "parentUuid": boundary,
+                "message": {"role": "user", "content": "summary of earlier work"}},
+    ]
+    records[0]["parentUuid"] = summary
+    path.write_text("".join(json.dumps(r) + "\n" for r in head + records), encoding="utf-8")
+
+
 @unittest.skipUnless((_LIB / "offline_compact.py").is_file(), "offline compaction library not found")
 class OfflineClaudeTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -3520,6 +3511,27 @@ class OfflineClaudeTests(unittest.IsolatedAsyncioTestCase):
             await orch._cli_service.execute_streaming(AgentRequest(prompt="hi", resume_session=sid))
         self.assertIn("remembered-fact", self.cli.calls[0].append_system_prompt)
         self.assertIsNone(self.cli.calls[1].append_system_prompt)
+
+    async def test_next_turn_measure_counts_what_the_installed_file_loads(self):
+        _transcript(self.source, 6, _FIXED + 90_000)
+        _name_snapshot_in_a_native_boundary(self.source)  # one snapshot the fold must keep
+        comp, _ = self.make(ago(56))
+        await comp._tick(comp._settings())
+        new = (await self.session()).session_id
+        folded = self.projects / f"{new}.jsonl"
+        self.assertEqual(folded.read_text(encoding="utf-8").count("prompt_snapshot"), 1)
+        oc = ic._library("offline_compact")
+        records = oc.load_records(folded)
+        chain, _ = oc.main_chain(records)
+        view = oc.loader_visible_positions(records, chain, set())
+        loaded = oc.estimate_tokens(sum(
+            oc.all_text(records[p]) + oc.attachment_chars(records[p]) for p in view.positions))
+        kept = ic._load_compacted(self.home)[new]["kept"]
+        self.assertEqual(kept, loaded)  # the retained snapshot is kept on disk, not counted
+        with folded.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"type": "assistant", "message": {
+                "model": "m", "usage": {"input_tokens": _FIXED + kept}}}) + "\n")
+        self.assertEqual(ic._fixed_overhead(self.home, folded, new), _FIXED)
 
     def test_fixed_load_is_measured_again_after_a_fold(self):
         _transcript(self.source, 2, 40_000)

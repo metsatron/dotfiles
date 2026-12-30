@@ -403,6 +403,88 @@ class PageCutTests(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertEqual(result.reason, "page-splits-tool-pair")
 
+    def add_snapshot(self, after, marker="stale-memory"):
+        """A stored system prompt in the chain behind row ``after``, as the CLI writes it."""
+        rows = [json.loads(line) for line in self.source.read_text().splitlines()]
+        uid = str(uuid.uuid4())
+        snap = {"type": "attachment", "uuid": uid, "parentUuid": rows[after]["uuid"], "sessionId": SESSION,
+                "timestamp": rows[after]["timestamp"],
+                "attachment": {"type": "prompt_snapshot", "systemPrompt": [(marker + " ") * 4000]}}
+        for row in rows:
+            if row.get("parentUuid") == rows[after]["uuid"]:
+                row["parentUuid"] = uid
+        rows.insert(after + 1, snap)
+        self.source.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        return uid
+
+    def loaded_tokens(self, path):
+        records = oc.load_records(path)
+        chain, orphans = oc.main_chain(records)
+        view = oc.loader_visible_positions(records, chain, {o["position"] for o in orphans})
+        return oc.estimate_tokens(sum(
+            oc.all_text(records[p]) + oc.attachment_chars(records[p]) for p in view.positions))
+
+    def assert_no_dangling_parent(self, path):
+        records = oc.load_records(path)
+        known = {r.get("uuid") for r in records}
+        self.assertEqual([r for r in records if r.get("parentUuid") and r["parentUuid"] not in known], [])
+
+    def test_index_fold_removes_every_stored_system_prompt(self):
+        self.add_snapshot(44)  # newest turn
+        self.add_snapshot(4)   # an old turn
+        result = self.fold(ceiling_tokens=15000, fill=0.9)
+        self.assertTrue(result.ok, result.reason)
+        out = self.dir / "fold.jsonl"
+        self.assertNotIn("stale-memory", out.read_text(encoding="utf-8"))
+        self.assertIn("stale-memory", self.source.read_text(encoding="utf-8"))
+        self.assertEqual(
+            (result.report["snapshot_records_removed"], result.report["snapshot_records_retained"]), (2, 0))
+        self.assertEqual(result.report["est_tokens_after"], self.loaded_tokens(out))
+        self.assertTrue(result.report["identity_preserved"])
+        self.assertTrue(result.report["loaded_set_matches"])
+        self.assert_no_dangling_parent(out)
+
+    def test_index_fold_removes_a_stored_system_prompt_from_an_in_flight_tail(self):
+        rows = [json.loads(line) for line in self.source.read_text().splitlines()][:-2]
+        self.source.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        self.add_snapshot(len(rows) - 1)
+        result = self.fold(ceiling_tokens=15000, fill=0.9)
+        self.assertTrue(result.ok, result.reason)
+        self.assertNotIn("stale-memory", (self.dir / "fold.jsonl").read_text(encoding="utf-8"))
+        self.assert_no_dangling_parent(self.dir / "fold.jsonl")
+
+    def test_index_fold_keeps_a_stored_prompt_the_native_boundary_names(self):
+        rows = [json.loads(line) for line in self.source.read_text().splitlines()]
+        snap, boundary, summary = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+        base = {"sessionId": SESSION, "timestamp": "2026-12-04T00:00:00Z"}
+        head = [
+            base | {"type": "attachment", "uuid": snap, "parentUuid": None,
+                    "attachment": {"type": "prompt_snapshot", "systemPrompt": ["named-memory " * 4000]}},
+            base | {"type": "system", "subtype": "compact_boundary", "uuid": boundary, "parentUuid": None,
+                    "compactMetadata": {"preservedMessages": {
+                        "uuids": [], "allUuids": [snap], "anchorUuid": summary}}},
+            base | {"type": "user", "uuid": summary, "parentUuid": boundary,
+                    "message": {"role": "user", "content": "summary of earlier work"}},
+        ]
+        rows[0]["parentUuid"] = summary
+        self.source.write_text("".join(json.dumps(r) + "\n" for r in head + rows), encoding="utf-8")
+        result = self.fold(ceiling_tokens=15000, fill=0.9)
+        self.assertTrue(result.ok, result.reason)
+        out = self.dir / "fold.jsonl"
+        self.assertIn("named-memory", out.read_text(encoding="utf-8"))
+        self.assertEqual(result.report["snapshot_records_retained"], 1)
+        self.assertEqual(result.report["est_tokens_after"], self.loaded_tokens(out))
+        self.assertLess(result.report["est_tokens_after"], 12000)  # the named prompt is not loaded
+
+    def test_warm_seat_startup_fold_removes_the_stored_system_prompt(self):
+        self.add_snapshot(44)
+        outcome, owner, project, events = self.startup(
+            _load_main_idle_checkpoint=lambda source, sid: {"anchor": 0.0})
+        self.assertEqual(outcome, "compacted", events)
+        installed = project / f"{owner.session_override}.jsonl"
+        self.assertNotIn("stale-memory", installed.read_text(encoding="utf-8"))
+        self.assert_no_dangling_parent(installed)
+
     startup_strategy = "index"
 
     def startup(self, **changes):
