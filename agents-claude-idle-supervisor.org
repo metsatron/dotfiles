@@ -11514,6 +11514,8 @@ class LoaderView:
     boundary_uuid: str | None = None
     anchor_uuid: str | None = None
     preserved_uuids: frozenset[str] = frozenset()
+    # Every uuid the active boundary names (preserved, all-uuids and anchor).
+    native_uuids: frozenset[str] = frozenset()
 
     @property
     def positions(self) -> frozenset[int]:
@@ -11677,6 +11679,8 @@ def loader_visible_positions(
         boundary_uuid=boundary_id,
         anchor_uuid=anchor if isinstance(anchor, str) else None,
         preserved_uuids=frozenset(preserved),
+        native_uuids=frozenset(preserved + auxiliary) | (
+            frozenset({anchor}) if isinstance(anchor, str) else frozenset()),
     )
 
 
@@ -15253,10 +15257,22 @@ def index_fold(
     report["closing_tail_records"] = 0 if last_in_flight else len(in_flight_tail)
 
     in_flight_keep = set(in_flight_tail) | set(turns[last]["conv"]) if keep_last_tail else set()
+    # A stored system-prompt snapshot is not history: on resume the CLI reuses it
+    # and ignores what the launcher passes, so a fold that keeps one keeps the old
+    # instructions and memory.  Every one leaves the OUTPUT (the source keeps them
+    # all), attached or not.  The only ones retained are those the active native
+    # boundary names, because a missing named uuid is fatal on resume (D1a).
+    stored = {p for p, r in enumerate(records)
+              if (attachment_payload(r) or {}).get("type") == "prompt_snapshot"
+              and isinstance(r.get("uuid"), str) and r["uuid"]}
+    snapshots = {p for p in stored if records[p]["uuid"] not in view.native_uuids}
+    snapshot_parent = {records[p]["uuid"]: records[p].get("parentUuid") for p in snapshots}
+    report["snapshot_records_removed"] = len(snapshots)
+    report["snapshot_records_retained"] = len(stored - snapshots)
 
     def turn_records(i):
         if i == last and keep_last_tail:
-            return [q for q in turns[i]["members"] if q in in_flight_keep]
+            return [q for q in turns[i]["members"] if q in in_flight_keep and q not in snapshots]
         return turns[i]["conv"]
 
     def cost(turn_indexes) -> float:
@@ -15385,17 +15401,27 @@ def index_fold(
         # loader does not pull tool_use siblings in by message.id from off
         # the chain, so the original ids are kept.
         previous = records[p].get("uuid")
-    identities_before = identity_snapshot(records)
-    written = []
+    identities_before = identity_snapshot([r for p, r in enumerate(records) if p not in snapshots])
+    written, reattached = [], set()
     for p, record in enumerate(records):
         if p == kept[0]:
             written.append(note)
-        if p in new_parent or p in new_message_id:
+        if p in snapshots:
+            continue
+        orphaned = [k for k in ("parentUuid", "logicalParentUuid", "leafUuid")
+                    if record.get(k) in snapshot_parent]
+        if p in new_parent or p in new_message_id or orphaned:
             record = json.loads(json.dumps(record))
             if p in new_parent:
                 record["parentUuid"] = new_parent[p]
             if p in new_message_id and isinstance(record.get("message"), dict):
                 record["message"]["id"] = new_message_id[p]
+            # A record that hung off a removed snapshot moves to its parent.
+            for k in orphaned:
+                while record.get(k) in snapshot_parent:
+                    record[k] = snapshot_parent[record[k]]
+                    if k == "parentUuid":
+                        reattached.add(record.get("uuid"))
         written.append(record)
     out.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(out), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -15459,7 +15485,7 @@ def index_fold(
     chars_after = sum(all_text(check[p]) + attachment_chars(check[p]) for p in out_loaded)
     tokens_after = estimate_tokens(chars_after, chars_per_token)
     identities_after = identity_snapshot([r for r in check if r.get("uuid") != note_id])
-    declared_heads = {records[p].get("uuid") for p in new_parent}
+    declared_heads = {records[p].get("uuid") for p in new_parent} | reattached
     declared = [(a, b) for a, b in zip(identities_before, identities_after) if a != b]
     identity_ok = len(identities_before) == len(identities_after) and all(
         a[0] in declared_heads and a[0] == b[0] and a[2:] == b[2:] for a, b in declared)
