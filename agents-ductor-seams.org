@@ -15,10 +15,12 @@ A resumed session whose provider cache has expired is re-read in full at the unc
 
 | Provider | Compact after | Cache expires | Mechanism |
 |----------+---------------+---------------+-----------|
-| Claude   | 55 min idle   | 60 min        | =/compact= through Ductor's own CLI path (=claude -p --resume=) |
+| Claude   | 55 min idle   | 60 min        | offline fold of a copy (=offline_compact.index_fold=); never =/compact= |
 | Codex    | 25 min idle   | 30 min        | =thread/compact/start= through a short-lived =codex app-server= |
 
 Mètsàtron's ruling (2026-09-26): Codex compacts before 30 minutes idle and Claude before an hour, because that is when each cache expires; the context window size itself is not the concern, since a large window that stays cached can cost less than a small one that compacts and re-reads more often. The fleet's other Codex governors (=codex-warm=, the HelmAstra adapter) use 27 minutes; Ductor uses 25 by his ruling.
+
+Claude is folded offline, by Mètsàtron's standing ruling that native compaction is never used on any seat. The seam copies the transcript, folds the copy with the fleet library (no model call), installs it under a new session id and points the chat at it; the original file is never written. It is due at 55 minutes idle, at 85 of 100 of the context window, or at once when the session has answered "Prompt is too long", and only when at least 70,000 tokens of conversation sit above the fixed harness load (except after that error). The harness load is measured from the provider's token counts, and measured again on the first turn after each fold, because the library's own estimate counts the stored system-prompt snapshot as conversation. The CLI reuses a stored system-prompt snapshot on resume and ignores what it is passed (tested with a codeword, Claude Code 2.1.354), so the fold removes those snapshot records from the copy; otherwise old memory text would survive every fold. A folded session does not restore appended memory by itself, so every turn on one passes =MAINMEMORY.md= again. The library is taken from =DUCTOR_OFFLINE_COMPACT_LIB=, else =~/.local/lib/dotcortex=, else the system checkout. The seam cannot fold in the middle of one long turn.
 
 The reviewed Codex subscription policy supersedes the historical idle-expiry
 assumption for verified ChatGPT connections from 2026-10-21T01:10:02Z. The
@@ -34,13 +36,13 @@ Rules the seam keeps:
 
 - Main sessions only (=sessions.json=); background task workers are one-shot and are not compacted.
 - At most once per idle period: the =last_active= value a session was compacted at is persisted in =<ductor home>/idle_compaction.json=, so a restart never repeats it.
-- A session already past its cache window is skipped and marked; compacting it would pay the uncached price the seam exists to avoid.
+- A Codex or Antigravity session already past its cache window is skipped and marked; compacting it would pay the uncached price the seam exists to avoid. A Claude session is still folded, since the offline fold costs nothing.
 - The per-session lock is held for the whole compaction and a busy chat defers, so a user message waits instead of racing a second writer onto the transcript.
 - The compaction does not touch =last_active=, so Ductor's own session freshness still counts from the last real turn.
 - Codex verifies its native ChatGPT subscription route on the same =app-server= connection. Verified subscriptions suppress idle-expiry compaction under the reviewed assurance. API-key, custom and unverified routes remain suppressed conservatively. Neither case sends =thread/resume= or =thread/compact/start=; suppression is never reported as completed compaction.
 - Settings come from an optional =idle_compaction= object in =config.json= (=AgentConfig= ignores unknown keys): =enabled=, =claude_idle_minutes=, =claude_cache_minutes=, =codex_idle_minutes=, =codex_cache_minutes=, =tick_seconds=, =timeout_seconds=.
 
-Both mechanisms were proven on throwaway sessions before this module was written (2026-09-26, kikin): Claude =/compact= in print mode emitted =compact_boundary= (22,638 → 2,856 tokens), kept the session id and still recalled a planted word; the Codex app-server compaction completed and the resumed thread still recalled its planted word.
+The Codex app-server compaction was proven on a throwaway session before this module was written (2026-09-26, kikin): it completed and the resumed thread still recalled its planted word. The Claude offline path replaced =/compact= on 2026-12-30 and was first run on Honey Badger.
 
 ** Seam module
 #+BEGIN_SRC python :tangle all/.local/share/dotcortex/ductor-seams/idle_compact.py
@@ -52,8 +54,11 @@ runs the compaction turn at the cached price and leaves a small context for
 the next turn.  The provider decides when the cache expires, so each provider
 has its own idle threshold:
 
-- Claude: ``/compact`` through the normal CLI path (``claude -p --resume``),
-  which keeps the session id.  Default 55 minutes idle (1-hour cache).
+- Claude: the fleet's OFFLINE compactor (DotCortex ``offline_compact.index_fold``),
+  never ``/compact``.  A copy of the transcript is folded locally (no model
+  call), installed under a new session id and the chat is pointed at it; the
+  original stays.  Due at 55 minutes idle, at 85 of 100 of the context window,
+  or when the session has hit "Prompt is too long".
 - Codex: ``thread/compact/start`` through a short-lived ``codex app-server``.
   Conservative default 25/30 minute evaluation window for Codex routes.
   Verified ChatGPT subscriptions suppress this idle-cache action; the reviewed
@@ -76,11 +81,15 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import importlib.util
 import logging
 import os
+import re
 import shutil
 import subprocess
-from dataclasses import dataclass
+import sys
+import uuid
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -94,6 +103,260 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _STATE_FILE = "idle_compaction.json"
+
+# -- offline compaction (Claude) ------------------------------------------------
+_COMPACTED_FILE = "offline_compaction.json"
+_WORK_DIR = "offline-compact"
+_CONVERSATION_CEILING = 70_000  # R-0070: conversation kept above the fixed harness
+_SIZE_PERCENT = 85  # R-0449
+_KEEP_RUNS = 5
+_FALLBACK_FIXED = 45_000  # the library's own floor when nothing was measured
+
+
+def _library_root() -> Path:
+    """The override, else a stowed checkout, else the system checkout."""
+    override = os.environ.get("DUCTOR_OFFLINE_COMPACT_LIB")
+    if override:
+        return Path(override)
+    stowed = Path.home() / ".local/lib/dotcortex"
+    if (stowed / "offline_compact.py").is_file():
+        return stowed
+    return Path("/usr/local/share/dotcortex/DotCortex/all/.local/lib/dotcortex")
+
+
+def _library(name: str) -> Any:
+    """Load a module from the installed fleet library (never a private copy)."""
+    key = f"dotcortex_{name}"
+    if key in sys.modules:
+        return sys.modules[key]
+    root = _library_root()
+    spec = importlib.util.spec_from_file_location(key, root / f"{name}.py")
+    if spec is None or spec.loader is None:
+        msg = f"offline compaction library missing: {name}"
+        raise RuntimeError(msg)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[key] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(key, None)
+        raise
+    return module
+
+
+def _project_dir(workspace: Path) -> Path:
+    return Path.home() / ".claude/projects" / re.sub(r"[^A-Za-z0-9]", "-", str(workspace))
+
+
+def _context_of(line: bytes) -> tuple[int, bool] | None:
+    """(input tokens, hit the limit) for a main-chain assistant record."""
+    if b'"assistant"' not in line:
+        return None
+    try:
+        record = json.loads(line)
+    except ValueError:
+        return None
+    if record.get("type") != "assistant" or record.get("isSidechain"):
+        return None
+    message = record.get("message") or {}
+    if message.get("model") == "<synthetic>":
+        content = message.get("content")
+        text = " ".join(
+            str(part.get("text", "")) for part in content if isinstance(part, dict)
+        ) if isinstance(content, list) else str(content or "")
+        return (0, True) if text.strip().startswith("Prompt is too long") else None
+    usage = message.get("usage") or {}
+    total = sum(int(usage.get(k) or 0) for k in (
+        "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+    return (total, False) if total else None
+
+
+def _first_context(path: Path, start: int = 0) -> int | None:
+    with path.open("rb") as handle:
+        handle.seek(start)
+        for line in handle:
+            found = _context_of(line)
+            if found and not found[1]:
+                return found[0]
+    return None
+
+
+def _last_context(path: Path, start: int = 0) -> tuple[int, bool]:
+    with path.open("rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        handle.seek(max(start, handle.tell() - 8 * 1024 * 1024))
+        lines = handle.read().split(b"\n")
+    for line in reversed(lines):
+        found = _context_of(line)
+        if found:
+            return found
+    return (0, False)
+
+
+def _load_compacted(home: Path) -> dict[str, dict[str, Any]]:
+    try:
+        data = json.loads((home / _COMPACTED_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _fixed_overhead(home: Path, source: Path, sid: str) -> int:
+    """Tokens every reload carries regardless (system prompt, memory, CLAUDE.md)."""
+    record = _load_compacted(home).get(sid, {})
+    known = record.get("fixed")
+    if not (isinstance(known, int) and known > 0):
+        return _first_context(source) or _FALLBACK_FIXED
+    # The fixed load moves when the memory or instruction files change: the
+    # first turn after the fold shows what it is now, less what the fold kept.
+    first = _first_context(source, int(record.get("bytes") or 0))
+    kept = int(record.get("kept") or 0)
+    return first - kept if first and first > kept else known
+
+
+def _measure(home: Path, source: Path, sid: str, model: str) -> tuple[int, str | None]:
+    """(conversation tokens above the fixed harness, urgent reason or None).
+
+    Uses the provider's own token counts.  The library's estimate counts the
+    stored system-prompt snapshot as conversation, so it cannot gate a fold.
+    """
+    if not source.is_file():
+        return 0, None
+    # A folded session still holds its history, old errors included: only what
+    # was appended after installation says anything about its size now.
+    installed = _load_compacted(home).get(sid, {}).get("bytes")
+    tokens, too_long = _last_context(source, int(installed or 0))
+    if too_long:
+        return _CONVERSATION_CEILING, "prompt-too-long"
+    if not tokens:
+        return 0, None
+    conversation = tokens - _fixed_overhead(home, source, sid)
+    window = 1_000_000 if "[1m]" in model or tokens > 200_000 else 200_000
+    full = tokens >= window * _SIZE_PERCENT // 100
+    return conversation, "context-size" if full and conversation >= _CONVERSATION_CEILING else None
+
+
+def _drop_snapshots(path: Path) -> int:
+    """Remove stored system-prompt snapshots from the folded copy.
+
+    On resume the CLI reuses a stored snapshot and ignores what it is passed, so
+    a folded session would keep the old memory text, one copy per resume.  Each
+    removed record's children are re-parented to its parent.
+    """
+    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    gone = {
+        r["uuid"]: r.get("parentUuid")
+        for r in records
+        if r.get("uuid") and (r.get("attachment") or {}).get("type") == "prompt_snapshot"
+    }
+    if not gone:
+        return 0
+    kept = []
+    for record in records:
+        if record.get("uuid") in gone:
+            continue
+        for key in ("parentUuid", "logicalParentUuid", "leafUuid"):
+            while record.get(key) in gone:
+                record[key] = gone[record[key]]
+        kept.append(record)
+    path.write_text(
+        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in kept), encoding="utf-8")
+    return len(gone)
+
+
+def _offline_fold(home: Path, source: Path, sid: str) -> tuple[str | None, str]:
+    """Fold a COPY of *source* and install it as a new session.
+
+    Returns (new session id, "done") or (None, "not-needed" / "failed").
+    The original transcript is never written.
+    """
+    oc = _library("offline_compact")
+    settings = _library("compaction_settings")
+    root = home / _WORK_DIR
+    run = root / f"{datetime.now(UTC):%Y%m%dT%H%M%S}-{uuid.uuid4().hex[:8]}"
+    run.mkdir(parents=True)
+    for directory in (root, run):
+        os.chmod(directory, 0o700)
+    copy = run / "source.jsonl"
+    shutil.copyfile(source, copy)
+    os.chmod(copy, 0o600)
+    digest = hashlib.sha256(copy.read_bytes()).digest()
+    fixed = _fixed_overhead(home, copy, sid)
+    out = run / "compacted.jsonl"
+    result = oc.index_fold(
+        copy, out, run / "archive",
+        ceiling_tokens=fixed + _CONVERSATION_CEILING,
+        fixed_overhead_tokens=fixed,
+        harness={"harness_tokens": fixed},
+        pointer_source=str(source),
+        pinned_uuids=oc.load_pins(sid),
+        facts=oc.load_facts(sid),
+    )
+    report = result.report or {}
+    if not result.ok:
+        shutil.rmtree(run, ignore_errors=True)
+        if result.reason == "no-elision-needed":
+            return None, "not-needed"
+        logger.warning("Offline compaction refused session=%s reason=%s", sid, result.reason)
+        return None, "failed"
+    if not settings.human_relocation_accepted(report) or report.get("identity_preserved") is not True:
+        logger.warning("Offline compaction refused session=%s reason=human-words-or-identity", sid)
+        return None, "failed"
+    if hashlib.sha256(source.read_bytes()).digest() != digest:
+        logger.warning("Offline compaction refused session=%s reason=source-changed", sid)
+        return None, "failed"
+    _drop_snapshots(out)
+    new_sid = str(uuid.uuid4())
+    installed = oc.install_as_session(out, source.parent, new_sid)
+    records = _load_compacted(home)
+    records[new_sid] = {"from": sid, "fixed": fixed, "bytes": installed.stat().st_size,
+                        "kept": int(report.get("est_tokens_after") or 0),
+                        "at": datetime.now(UTC).isoformat()}
+    tmp = home / f"{_COMPACTED_FILE}.tmp"
+    tmp.write_text(json.dumps(records, indent=1), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(home / _COMPACTED_FILE)
+    logger.info(
+        "Offline compaction installed session=%s from=%s est_tokens %s -> %s ceiling_met=%s",
+        new_sid, sid, report.get("est_tokens_before"), report.get("est_tokens_after"),
+        report.get("ceiling_met"),
+    )
+    # The original session file stays; only old work directories are trimmed.
+    for old in sorted(p for p in root.iterdir() if p.is_dir())[:-_KEEP_RUNS]:
+        if not (old / "archive").exists():
+            shutil.rmtree(old, ignore_errors=True)
+    return new_sid, "done"
+
+
+def _with_memory(orch: Orchestrator, request: AgentRequest) -> AgentRequest:
+    """A compacted session does not restore the appended memory by itself.
+
+    The CLI keeps whatever the first resume after compaction passes, so every
+    turn on a compacted session passes MAINMEMORY again (later copies are
+    ignored by the CLI, the first one wins).
+    """
+    home = orch._paths.sessions_path.parent
+    if not request.resume_session or request.resume_session not in _load_compacted(home):
+        return request
+    from ductor_bot.workspace.loader import read_mainmemory
+
+    memory = read_mainmemory(orch._paths)
+    existing = request.append_system_prompt or ""
+    if not memory.strip() or memory in existing:
+        return request
+    return replace(request, append_system_prompt=f"{memory}\n\n{existing}" if existing else memory)
+
+
+def _carry_memory(orch: Orchestrator) -> None:
+    service = orch._cli_service
+    for name in ("execute", "execute_streaming"):
+        original = getattr(service, name)
+
+        async def wrapped(request: AgentRequest, *args: Any, _original: Any = original,
+                          **kwargs: Any) -> Any:
+            return await _original(_with_memory(orch, request), *args, **kwargs)
+
+        setattr(service, name, wrapped)
 _SUBSCRIPTION_CACHE_SOURCE = "https://x.com/thsottiaux/status/2112712984644784534"
 _SUBSCRIPTION_CACHE_EFFECTIVE = 1792545002.0  # 2026-10-21T01:10:02Z
 _SUBSCRIPTION_ROUTE_ENV = frozenset({
@@ -175,6 +438,7 @@ class IdleCompactor:
     # -- lifecycle ------------------------------------------------------------
 
     def start(self) -> None:
+        _carry_memory(self._orch)
         settings = self._settings()
         if not settings.enabled:
             logger.info("Idle compaction disabled in config")
@@ -241,6 +505,17 @@ class IdleCompactor:
             live_ids.add(sid)
             if state.get(sid) == session.last_active:
                 continue  # already compacted for this idle period
+            if session.provider == "claude":
+                conversation, why = await asyncio.to_thread(
+                    _measure, self._home,
+                    _project_dir(self._orch._paths.workspace) / f"{sid}.jsonl",
+                    sid, session.model or "",
+                )
+                if why:
+                    logger.info("Offline compaction due reason=%s session=%s", why, sid)
+                    if await self._compact_locked(session, settings) != "deferred":
+                        state[sid] = session.last_active
+                    continue
             window = settings.window(session.provider, session.model or "unknown")
             if window is None:
                 continue
@@ -248,7 +523,8 @@ class IdleCompactor:
             idle = (datetime.now(UTC) - datetime.fromisoformat(session.last_active)).total_seconds()
             if idle < compact_after:
                 continue
-            if idle >= cache_expires:
+            # Offline compaction costs no tokens, so Claude is still folded late.
+            if idle >= cache_expires and session.provider != "claude":
                 logger.info(
                     "Idle compaction skipped provider=%s session=%s reason=cache_expired idle=%ds",
                     session.provider,
@@ -319,29 +595,31 @@ class IdleCompactor:
 
     async def _compact_claude(self, session: SessionData, settings: IdleCompactSettings) -> str:
         key = session.session_key
-        request = AgentRequest(
-            prompt="/compact",
-            model_override=session.model or None,
-            provider_override="claude",
-            effort_override=session.reasoning_effort or None,
-            chat_id=key.chat_id,
-            topic_id=key.topic_id,
-            transport=key.transport,
-            process_label="idle-compact",
-            resume_session=session.session_id,
-            timeout_seconds=settings.timeout_seconds,
-        )
-        response = await self._orch._cli_service.execute(request)
-        if response.is_error:
-            logger.warning("Claude idle compaction error: %s", response.result[:200])
+        source = _project_dir(self._orch._paths.workspace) / f"{session.session_id}.jsonl"
+        if not source.is_file():
+            logger.warning("Offline compaction: no transcript session=%s", session.session_id)
             return "failed"
-        if response.session_id and response.session_id != session.session_id:
-            logger.warning(
-                "Claude idle compaction returned a new session id %s (kept %s)",
-                response.session_id,
-                session.session_id,
+        conversation, _ = await asyncio.to_thread(
+            _measure, self._home, source, session.session_id, session.model or "")
+        if conversation < _CONVERSATION_CEILING:
+            logger.info(
+                "Offline compaction skipped session=%s reason=conversation-under-floor tokens=%d floor=%d",
+                session.session_id, conversation, _CONVERSATION_CEILING,
             )
-        return "done"
+            return "not-needed"
+        new_sid, outcome = await asyncio.to_thread(
+            _offline_fold, self._home, source, session.session_id)
+        if new_sid is None:
+            return outcome
+        manager = self._orch._sessions
+        async with manager._lock:
+            sessions = await manager._load()
+            current = sessions.get(key.storage_key)
+            if current is None or current.session_id != session.session_id:
+                return "replaced"
+            current.session_id = new_sid
+            await manager._save(sessions)
+        return outcome
 
     async def _compact_antigravity(self, session: SessionData, settings: IdleCompactSettings) -> str:
         key = session.session_key
@@ -2672,6 +2950,7 @@ directory, or DOTCORTEX_DUCTOR_SEAMS) against the installed ductor_bot.
 from __future__ import annotations
 
 import shutil
+import uuid
 import asyncio
 import json
 import tempfile
@@ -2685,6 +2964,7 @@ import importlib.util
 import os
 import sys
 from unittest import mock
+from ductor_bot.cli.types import AgentRequest
 from ductor_bot.session.key import SessionKey
 
 try:
@@ -2738,10 +3018,14 @@ class FakeLockPool:
 @dataclass
 class FakeCLI:
     calls: list = field(default_factory=list)
+    folded: list = field(default_factory=list)
 
     async def execute(self, request):
         self.calls.append(request)
         return SimpleNamespace(is_error=False, result="", session_id=request.resume_session)
+
+    async def execute_streaming(self, request, **_kwargs):
+        return await self.execute(request)
 
 
 def ago(minutes: float) -> str:
@@ -2809,6 +3093,13 @@ class IdleCompactTests(unittest.IsolatedAsyncioTestCase):
             return "done"
 
         comp._compact_codex = fake_codex
+
+        async def fake_claude(session, settings):
+            # Claude never goes through the CLI; OfflineClaudeTests runs it for real.
+            cli.folded.append(session.session_id)
+            return "done"
+
+        comp._compact_claude = fake_claude
         return comp, cli, codex_calls, tmp
 
     async def tick(self, comp):
@@ -2819,8 +3110,8 @@ class IdleCompactTests(unittest.IsolatedAsyncioTestCase):
         comp, cli, _, _ = self.make([s])
         await self.tick(comp)
         await self.tick(comp)
-        self.assertEqual([r.prompt for r in cli.calls], ["/compact"])
-        self.assertEqual(cli.calls[0].resume_session, "c1")
+        self.assertEqual(cli.folded, ["c1"])
+        self.assertEqual(cli.calls, [])
 
     async def test_claude_not_before_threshold(self):
         comp, cli, _, _ = self.make([FakeSession("c1", "claude", ago(40))])
@@ -2921,12 +3212,13 @@ class IdleCompactTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("thread/resume", client.calls)
         self.assertNotIn("thread/compact/start", client.calls)
 
-    async def test_expired_cache_is_skipped_and_marked(self):
+    async def test_expired_cache_skips_codex_but_still_folds_claude(self):
         comp, cli, codex, tmp = self.make(
             [FakeSession("x1", "codex", ago(31)), FakeSession("c1", "claude", ago(61), chat_id=2)]
         )
         await self.tick(comp)
-        self.assertEqual((codex, cli.calls), ([], []))
+        # The offline fold costs no model call, so a late Claude fold still pays.
+        self.assertEqual((codex, cli.calls, cli.folded), ([], [], ["c1"]))
         self.assertEqual(set(json.loads((tmp / "idle_compaction.json").read_text())), {"x1", "c1"})
 
     async def test_new_activity_rearms(self):
@@ -2935,7 +3227,7 @@ class IdleCompactTests(unittest.IsolatedAsyncioTestCase):
         await self.tick(comp)
         s.last_active = ago(57)  # a later turn, idle again
         await self.tick(comp)
-        self.assertEqual(len(cli.calls), 2)
+        self.assertEqual(len(cli.folded), 2)
 
     async def test_busy_chat_defers(self):
         comp, cli, _, _ = self.make([FakeSession("c1", "claude", ago(56))], busy=True)
@@ -2957,8 +3249,9 @@ class IdleCompactTests(unittest.IsolatedAsyncioTestCase):
         comp, cli, _, tmp = self.make([s])
         await self.tick(comp)
         comp_b = ic.IdleCompactor(comp._orch)
+        comp_b._compact_claude = comp._compact_claude
         await self.tick(comp_b)
-        self.assertEqual(len(cli.calls), 1)
+        self.assertEqual(len(cli.folded), 1)
 
     async def test_other_providers_ignored(self):
         comp, cli, codex, _ = self.make([FakeSession("g1", "gemini", ago(500))])
@@ -3086,6 +3379,158 @@ class SubscriptionIdleTests(IdleCompactTests):
         client.request.assert_not_awaited()
         client.wait_compaction.assert_not_awaited()
         client.close.assert_awaited_once()
+
+
+_LIB = Path(os.environ.get("DUCTOR_OFFLINE_COMPACT_LIB", Path(__file__).resolve().parents[3] / "lib/dotcortex"))
+_FIXED = 100_000
+
+
+def _transcript(path: Path, turns: int, last_input: int, tail: list | None = None) -> None:
+    """A small synthetic Claude transcript: turns with one large tool result each."""
+    records, parent = [], None
+
+    def add(kind, content, usage=None, model="m"):
+        nonlocal parent
+        uid = str(uuid.uuid4())
+        message = {"role": kind, "content": content}
+        if kind == "assistant":
+            message |= {"model": model, "id": f"msg_{uid[:8]}", "usage": {"input_tokens": usage or 0}}
+        records.append({"type": kind, "uuid": uid, "parentUuid": parent, "isSidechain": False,
+                        "sessionId": path.stem, "timestamp": ago(120), "cwd": "/w", "message": message})
+        parent = uid
+
+    def snapshot():
+        nonlocal parent
+        uid = str(uuid.uuid4())
+        records.append({"type": "attachment", "uuid": uid, "parentUuid": parent, "isSidechain": False,
+                        "sessionId": path.stem, "timestamp": ago(120), "cwd": "/w",
+                        "attachment": {"type": "prompt_snapshot", "systemPrompt": ["old-memory " * 500]}})
+        parent = uid
+
+    for n in range(turns):
+        if n in (0, turns - 1):
+            snapshot()
+        used = _FIXED if n == 0 else last_input
+        add("user", f"question number {n}")
+        add("assistant", [{"type": "tool_use", "id": f"t{n}", "name": "Bash", "input": {"command": "ls"}}], used)
+        add("user", [{"type": "tool_result", "tool_use_id": f"t{n}", "content": "row of output\n" * 4000}])
+        add("assistant", [{"type": "text", "text": f"answer number {n}"}], used)
+    for text in tail or []:
+        add("assistant", [{"type": "text", "text": text}], model="<synthetic>")
+    path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+
+
+@unittest.skipUnless((_LIB / "offline_compact.py").is_file(), "offline compaction library not found")
+class OfflineClaudeTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        env = mock.patch.dict(os.environ, {"HOME": str(self.tmp), "DUCTOR_OFFLINE_COMPACT_LIB": str(_LIB)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.home = self.tmp / ".ductor"
+        self.workspace = self.home / "workspace"
+        (self.workspace / "memory_system").mkdir(parents=True)
+        self.memory = self.workspace / "memory_system" / "MAINMEMORY.md"
+        self.memory.write_text("remembered-fact\n")
+        (self.home / "config.json").write_text(json.dumps({"idle_compaction": {"enabled": True}}))
+        self.projects = ic._project_dir(self.workspace)
+        self.projects.mkdir(parents=True)
+        self.sid = str(uuid.uuid4())
+        self.source = self.projects / f"{self.sid}.jsonl"
+
+    def make(self, last_active):
+        from ductor_bot.config import AgentConfig
+        from ductor_bot.session.manager import SessionManager
+
+        (self.home / "sessions.json").write_text(json.dumps({"tg:1": {
+            "chat_id": 1, "transport": "tg", "provider": "claude", "model": "sonnet[1m]",
+            "last_active": last_active,
+            "provider_sessions": {"claude": {"session_id": self.sid, "message_count": 5}}}}))
+        self.manager = SessionManager(self.home / "sessions.json", AgentConfig())
+        self.cli = FakeCLI()
+        orch = SimpleNamespace(
+            _paths=SimpleNamespace(sessions_path=self.home / "sessions.json",
+                                   config_path=self.home / "config.json",
+                                   workspace=self.workspace, mainmemory_path=self.memory),
+            _sessions=self.manager, _lock_pool=FakeLockPool(), _cli_service=self.cli,
+            is_chat_busy=lambda chat_id, topic_id=None: False,
+        )
+        return ic.IdleCompactor(orch), orch
+
+    def visible_chars(self, path):
+        oc = ic._library("offline_compact")
+        records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        chain, _ = oc.main_chain(records)
+        view = oc.loader_visible_positions(records, chain, set())
+        return sum(len(json.dumps(records[p].get("message", ""))) for p in view.positions)
+
+    async def session(self):
+        return (await self.manager.list_all())[0]
+
+    async def test_fold_switches_session_without_any_model_call(self):
+        _transcript(self.source, 6, _FIXED + 90_000)
+        before = self.source.read_bytes()
+        idle_since = ago(56)
+        comp, _ = self.make(idle_since)
+        await comp._tick(comp._settings())
+        session = await self.session()
+        self.assertNotEqual(session.session_id, self.sid)
+        self.assertEqual((session.message_count, session.last_active), (5, idle_since))
+        folded = self.projects / f"{session.session_id}.jsonl"
+        # The file keeps its history; what the loader reads is what shrank.
+        self.assertLess(self.visible_chars(folded), self.visible_chars(self.source) / 20)
+        self.assertEqual(self.source.read_bytes(), before)
+        self.assertEqual(self.cli.calls, [])
+        for _ in range(3):  # a folded session still holds its history: no refold
+            await comp._tick(comp._settings())
+        self.assertEqual((await self.session()).session_id, session.session_id)
+
+    async def test_folded_session_holds_no_stale_system_prompt(self):
+        _transcript(self.source, 6, _FIXED + 90_000)
+        comp, _ = self.make(ago(56))
+        await comp._tick(comp._settings())
+        folded = self.projects / f"{(await self.session()).session_id}.jsonl"
+        self.assertIn("prompt_snapshot", self.source.read_text(encoding="utf-8"))
+        self.assertNotIn("prompt_snapshot", folded.read_text(encoding="utf-8"))
+        records = [json.loads(line) for line in folded.read_text(encoding="utf-8").splitlines()]
+        known = {r.get("uuid") for r in records}
+        self.assertEqual([r for r in records if r.get("parentUuid") and r["parentUuid"] not in known], [])
+
+    async def test_under_the_floor_is_left_alone(self):
+        _transcript(self.source, 6, _FIXED + 30_000)
+        comp, _ = self.make(ago(56))
+        await comp._tick(comp._settings())
+        self.assertEqual((await self.session()).session_id, self.sid)
+        self.assertEqual(list(self.projects.glob("*.jsonl")), [self.source])
+
+    async def test_prompt_too_long_folds_without_waiting(self):
+        _transcript(self.source, 6, _FIXED + 5_000, tail=["Prompt is too long"])
+        comp, _ = self.make(ago(1))
+        await comp._tick(comp._settings())
+        self.assertNotEqual((await self.session()).session_id, self.sid)
+
+    async def test_memory_is_passed_again_only_on_folded_sessions(self):
+        _transcript(self.source, 6, _FIXED + 90_000)
+        comp, orch = self.make(ago(56))
+        ic._carry_memory(orch)
+        await comp._tick(comp._settings())
+        new = (await self.session()).session_id
+        for sid in (new, self.sid):
+            await orch._cli_service.execute_streaming(AgentRequest(prompt="hi", resume_session=sid))
+        self.assertIn("remembered-fact", self.cli.calls[0].append_system_prompt)
+        self.assertIsNone(self.cli.calls[1].append_system_prompt)
+
+    def test_fixed_load_is_measured_again_after_a_fold(self):
+        _transcript(self.source, 2, 40_000)
+        self.home.mkdir(exist_ok=True)
+        record = {self.sid: {"from": "x", "fixed": 273_000, "kept": 5_000, "bytes": 0}}
+        (self.home / "offline_compaction.json").write_text(json.dumps(record))
+        # The first turn after the fold shows the load shrank from 273k.
+        self.assertEqual(ic._fixed_overhead(self.home, self.source, self.sid), _FIXED - 5_000)
+        record[self.sid]["bytes"] = self.source.stat().st_size  # no turn since the fold
+        (self.home / "offline_compaction.json").write_text(json.dumps(record))
+        self.assertEqual(ic._fixed_overhead(self.home, self.source, self.sid), 273_000)
 
 
 if __name__ == "__main__":
