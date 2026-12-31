@@ -469,6 +469,9 @@ KITTEN_PY = os.path.expanduser("~/kitten-venv/bin/python")
 MODEL = os.environ.get("HONEY_VOICE_MODEL", "KittenML/kitten-tts-nano-0.8-int8")
 VOICE = os.environ.get("HONEY_VOICE", "")
 SPEED = os.environ.get("HONEY_VOICE_SPEED", "1.2")
+# A seat can be given another voice in this optional machine-local file (no relaunch needed).
+VOICE_MAP = "/etc/honey-voices.json"
+os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
 MAX_CHARS = int(os.environ.get("HONEY_VOICE_MAX_CHARS", "0") or 0)  # 0 = speak the whole reply (2026-10-07)
 NORMALIZER = (
     os.environ.get("VOICE_TEXT_NORMALIZER")
@@ -483,6 +486,55 @@ model_id, voice, speed, out = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.
 audio = KittenTTS(model_id).generate(sys.stdin.read(), voice=voice, speed=speed)
 open(out, "wb").write((np.clip(audio, -1.0, 1.0) * 32767).astype("<i2").tobytes())
 """
+
+SYNTH_KOKORO = r"""
+import os
+import sys
+import numpy as np
+from kokoro_onnx import Kokoro
+folder, voice, out = sys.argv[1], sys.argv[2], sys.argv[3]
+model = Kokoro(os.path.join(folder, "kokoro-v1.0.onnx"), os.path.join(folder, "voices-v1.0.bin"))
+audio, _ = model.create(sys.stdin.read(), voice=voice, speed=1.0, lang="en-gb" if voice.startswith("b") else "en-us")
+open(out, "wb").write((np.clip(audio, -1.0, 1.0) * 32767).astype("<i2").tobytes())
+"""
+
+
+def chosen_voice():
+    """This seat's entry in VOICE_MAP, or None for the Kitten voice in HONEY_VOICE."""
+    seat = os.path.basename(os.environ.get("TELEGRAM_STATE_DIR", "")).rsplit("-", 1)[-1]
+    try:
+        with open(VOICE_MAP) as f:
+            entry = json.load(f).get(seat)
+    except (OSError, ValueError, AttributeError):
+        return None
+    return entry if isinstance(entry, dict) else None
+
+
+def synthesize(text, pick, pcm, ogg):
+    """Write ``ogg``. A chosen voice that fails is reported, never replaced by another."""
+    engine = (pick or {}).get("engine")
+    if engine == "command":
+        r = subprocess.run(pick["command"], input=text.encode(), capture_output=True, timeout=900)
+        if r.returncode != 0 or not r.stdout:
+            log("FAIL synth rc=%d" % r.returncode)
+            return False
+        with open(ogg, "wb") as f:
+            f.write(r.stdout)
+        return True
+    if engine == "kokoro":
+        argv = [KITTEN_PY, "-c", SYNTH_KOKORO, pick["model_dir"], pick["voice"], pcm]
+    else:
+        argv = [KITTEN_PY, "-c", SYNTH, MODEL, VOICE, SPEED, pcm]
+    r = subprocess.run(argv, input=text.encode(), capture_output=True, timeout=900)
+    if r.returncode != 0:
+        log("FAIL synth rc=%d" % r.returncode)
+        return False
+    r = subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "s16le", "-ar", "24000", "-ac", "1",
+                        "-i", pcm, "-c:a", "libopus", "-b:a", "32k", ogg], capture_output=True, timeout=120)
+    if r.returncode != 0:
+        log("FAIL ffmpeg rc=%d" % r.returncode)
+        return False
+    return True
 
 
 def log(msg):
@@ -562,22 +614,15 @@ def render_and_send(text, chat_id, reply_to):
     with tempfile.TemporaryDirectory(prefix="honey-voice-") as tmp:
         pcm, ogg = os.path.join(tmp, "reply.pcm"), os.path.join(tmp, "reply.ogg")
         t0 = time.time()
-        r = subprocess.run([KITTEN_PY, "-c", SYNTH, MODEL, VOICE, SPEED, pcm],
-                           input=text.encode(), capture_output=True, timeout=600)
-        if r.returncode != 0:
-            log("FAIL synth rc=%d" % r.returncode)
-            return
-        r = subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "s16le", "-ar", "24000", "-ac", "1",
-                            "-i", pcm, "-c:a", "libopus", "-b:a", "32k", ogg], capture_output=True, timeout=120)
-        if r.returncode != 0:
-            log("FAIL ffmpeg rc=%d" % r.returncode)
+        pick = chosen_voice()
+        if not synthesize(text, pick, pcm, ogg):
             return
         try:
             ok = send_voice(tok, chat_id, ogg, reply_to)
         except Exception as e:
             log("FAIL send %s" % e.__class__.__name__)
             return
-        log("OK voice=%s chars=%d secs=%.1f sent=%s" % (VOICE, len(text), time.time() - t0, ok))
+        log("OK voice=%s chars=%d secs=%.1f sent=%s" % ((pick or {}).get("seat", VOICE), len(text), time.time() - t0, ok))
         if ok:
             speak_aloud(chat_id, ogg)
 
