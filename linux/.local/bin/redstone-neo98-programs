@@ -1,0 +1,655 @@
+#!/usr/bin/env python3
+"""Redstone 9X's Windows programs, and the games of games.ssv, in Neo98's Windows 98.
+
+  redstone-neo98-programs list      which of Redstone's programs Windows 98 can run, and why not
+  redstone-neo98-programs link      put them, and the installed games, in its Start menu
+  redstone-neo98-programs share     only the games of ~/Games: run them from there, copy nothing
+  redstone-neo98-programs unlink    take them all out again
+  redstone-neo98-programs games     the games, one a line, as sanctuary-enter lists them
+  redstone-neo98-programs game ID   what the launcher needs to start one: its disc, its shortcut
+"""
+import fcntl
+import filecmp
+import os
+import re
+import shutil
+import struct
+import sys
+from pathlib import Path
+
+HOME = Path.home()
+GUESTS = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share") / "dotcortex/guests"
+REPO = Path(os.environ.get("DOTCORTEX_ROOT") or HOME / "DotCortex")
+GROUP = "Redstone 9X"
+FOLDERS = ("BOWEP", "MSGAMES", "W2KGAMES", "ENCARTA")
+STAGES = ("wep/expanded", "media/msgames", "media/encarta94", "w2k")
+GAMES = REPO / "linux/.config/redstone-neo98/games.ssv"
+DISCS = GUESTS / "sanctuary-redstone-neo98/media/games"
+SHARE = Path(os.environ.get("NEO98_SHARE") or HOME / "Games")
+ROOM_SHARE = "/run/dotcortex/games"                      # where the room has it (sanctuary-distrobox.org)
+SHARED = GUESTS / "sanctuary-redstone-neo98/home/.config/redstone-neo98/shared-games"
+# Encarta's INI entries, as redstone-9x-encarta-provision wrote them into the prefix.
+SECTIONS = {
+    "WIN.INI": ("Fonts", "Encarta", "mci extensions", "Microsoft Multimedia Catalog"),
+    "SYSTEM.INI": ("Drivers", "mci", "MSACM"),
+}
+START_MENUS = ("Start Menu/Programs", "Startmenü/Programme", "Menú Inicio/Programas")
+
+
+def die(message):
+    sys.exit("redstone-neo98-programs: " + message)
+
+
+def here_of(path):
+    """A link into the room's Games folder, as this side sees it."""
+    if path.is_symlink() and os.readlink(path).startswith(ROOM_SHARE + "/"):
+        return SHARE / os.path.relpath(os.readlink(path), ROOM_SHARE)
+    return path
+
+
+def find(root, relative):
+    """A path below root, each part matched without regard to case, as Windows does. None if absent."""
+    here = Path(root)
+    for part in str(relative).replace("\\", "/").split("/"):
+        if not part:
+            continue
+        if not (here / part).exists():
+            try:
+                part = next(name for name in os.listdir(here) if name.lower() == part.lower())
+            except (StopIteration, OSError):
+                return None
+        here = here_of(here / part)
+    return here if here.exists() else None
+
+
+def drive_c(needed=True):
+    given = os.environ.get("NEO98_WIN98_ROOT")
+    record = GUESTS / "sanctuary-redstone-neo98/home/.config/neo98/machine-path"
+    if not given:
+        if not record.is_file():
+            if not needed:
+                return None
+            die("Windows 98 is not set up yet. Start sanctuary-redstone-neo98 once and let it install.")
+        given = record.read_text().splitlines()[0]
+    if not find(given, "WINDOWS/EXPLORER.EXE"):
+        die("no Windows 98 in " + given)
+    return Path(given)
+
+
+def redstone():
+    """The Redstone room on this machine whose prefix holds the programs, and that prefix's drive C:."""
+    rooms = [os.environ["NEO98_REDSTONE"]] if os.environ.get("NEO98_REDSTONE") else \
+        ["sanctuary-redstone-9x", "sanctuary-redstone-nt"]
+    for room in rooms:
+        prefix = GUESTS / room / "home/.wine-redstone/drive_c"
+        if any((prefix / name).is_dir() for name in FOLDERS):
+            return GUESTS / room, prefix
+    die("no Redstone Wine prefix with " + ", ".join(FOLDERS) + " found under " + str(GUESTS))
+
+
+# --- can Windows 98 run it? ---------------------------------------------------------------------------
+
+class Image:
+    """The parts of a program or DLL file that decide it: its kind, what it imports, what it exports."""
+
+    def __init__(self, path):
+        self.data = data = Path(path).read_bytes()
+        self.kind, self.sections = "other", []
+        if data[:2] != b"MZ" or len(data) < 64:
+            return
+        at = struct.unpack_from("<I", data, 60)[0]
+        if data[at:at + 2] == b"NE":
+            self.kind = "ne"
+        if data[at:at + 4] != b"PE\0\0":
+            return
+        machine, count = struct.unpack_from("<HH", data, at + 4)
+        optional, size = at + 24, struct.unpack_from("<H", data, at + 20)[0]
+        if machine != 0x14c or struct.unpack_from("<H", data, optional)[0] != 0x10b:
+            self.kind = "64-bit"
+            return
+        self.kind = "pe"
+        self.directories = optional + 96
+        for index in range(count):
+            virtual, address, raw_size, raw = struct.unpack_from("<IIII", data, optional + size + index * 40 + 8)
+            self.sections.append((address, max(virtual, raw_size), raw))
+
+    def offset(self, address):
+        for start, size, raw in self.sections:
+            if start <= address < start + size:
+                return address - start + raw
+        raise ValueError("address outside the file")
+
+    def text(self, address):
+        at = self.offset(address)
+        return self.data[at:self.data.index(b"\0", at)].decode("latin-1")
+
+    def word(self, address):
+        return struct.unpack_from("<I", self.data, self.offset(address))[0]
+
+    def imports(self):
+        """{dll: [name or ordinal, ...]}"""
+        found, address = {}, struct.unpack_from("<I", self.data, self.directories + 8)[0]
+        while address:
+            names, _, _, dll, table = struct.unpack_from("<IIIII", self.data, self.offset(address))
+            if not dll:
+                break
+            wanted, thunk = found.setdefault(self.text(dll).upper(), []), names or table
+            while value := self.word(thunk):
+                wanted.append(value & 0xffff if value >> 31 else self.text(value + 2))
+                thunk += 4
+            address += 20
+        return found
+
+    def exports(self):
+        address = struct.unpack_from("<I", self.data, self.directories)[0]
+        if not address:
+            return set()
+        base, functions, names, table, name_table = struct.unpack_from("<IIIII", self.data, self.offset(address) + 16)
+        found = {base + index for index in range(functions) if self.word(table + index * 4)}
+        return found | {self.text(self.word(name_table + index * 4)) for index in range(names)}
+
+
+class Judge:
+    def __init__(self, root):
+        self.system = [find(root, "WINDOWS/SYSTEM"), find(root, "WINDOWS")]
+        self.known = {}
+
+    def exports(self, dll, folder):
+        for place in [folder, *self.system]:
+            path = place and find(place, dll)
+            if path:
+                if path not in self.known:
+                    self.known[path] = Image(path).exports()
+                return self.known[path]
+        return None
+
+    def reason(self, program):
+        """None when Windows 98 can run the program, else why not."""
+        try:
+            image = Image(program)
+            if image.kind == "ne":
+                return None
+            if image.kind != "pe":
+                return "not a Windows program" if image.kind == "other" else image.kind + " program"
+            for dll, wanted in image.imports().items():
+                dll = dll if "." in dll else dll + ".DLL"
+                offered = self.exports(dll, program.parent)
+                if offered is None:
+                    return "needs " + dll
+                for name in wanted:
+                    if name not in offered:
+                        return "needs %s in %s" % (name if isinstance(name, str) else "#%d" % name, dll)
+                    if dll == "USER32.DLL" and name in ("RegisterClassW", "RegisterClassExW"):
+                        return "Unicode program for Windows NT"
+        except (struct.error, ValueError, IndexError):
+            return "damaged program file"
+        return None
+
+
+# --- the menu both rooms share ------------------------------------------------------------------------
+
+def slugs(launcher):
+    """slug -> file name, read from the case statement of a Wine launcher."""
+    found = {}
+    for line in (REPO / "linux/.local/bin" / launcher).read_text().splitlines():
+        case = re.match(r"\s*([a-z0-9|]+)\)\s+(?:DIR=\"\$\{(\w+)\}\";\s+)?EXE=\"?([^\";\s]+)", line)
+        argument = re.search(r"ARG='([^']+)'", line)
+        for slug in case.group(1).split("|") if case else ():
+            found[slug] = ("WINDOWS" if case.group(2) == "WINDIR" else "", case.group(3), argument and argument.group(1))
+    return found
+
+
+def menu():
+    """(groups, label, path below C:, argument) for every entry of the IceWM menu that is one of our programs."""
+    wep, w2k, encarta = slugs("redstone-9x-wep"), slugs("redstone-9x-w2k"), slugs("redstone-9x-encarta")
+    groups = []
+    for line in (REPO / "linux/.icewm/menu").read_text().splitlines():
+        line = line.strip()
+        opened = re.match(r'menu\s+"([^"]+)".*\{$', line)
+        if opened:
+            groups.append(opened.group(1))
+        elif line == "}" and groups:
+            groups.pop()
+        entry = re.match(r'prog\s+"([^"]+)"\s+\S+\s+redstone-9x-(wep|w2k|msgames|encarta)\s+(.+)$', line)
+        if not entry:
+            continue
+        label, kind, rest = entry.groups()
+        argument = None
+        if kind == "msgames":
+            era, program = rest.split(None, 1)
+            path = "MSGAMES/%s/%s" % (era, program.strip('"'))
+        else:
+            table, home = {"wep": (wep, "BOWEP"), "w2k": (w2k, "W2KGAMES"), "encarta": (encarta, "ENCARTA")}[kind]
+            if rest.strip() not in table:
+                continue
+            folder, program, argument = table[rest.strip()]
+            path = "%s/%s" % (folder or home, program)
+        yield groups[1:], label, path, argument
+
+
+def verdicts(root, prefix):
+    """The menu entries whose program is installed, each with the reason it cannot run, or None."""
+    judge = Judge(root)
+    for groups, label, path, argument in menu():
+        program = find(prefix, path)
+        if path.startswith("WINDOWS/"):                  # Windows 98 may have its own, such as WRITE.EXE
+            program = find(root, path) or program
+        if program:
+            yield groups, label, path, argument, judge.reason(program)
+
+
+# --- shortcuts ----------------------------------------------------------------------------------------
+
+def shortcut(target, folder, argument, depth):
+    """A Windows 98 .lnk that names its target by path; the shell fills in the rest."""
+    def text(value):
+        data = value.encode("cp1252")
+        return struct.pack("<H", len(data)) + data
+    volume = struct.pack("<IIII", 17, 3, 0, 16) + b"\0"             # fixed disk, no serial number, no label
+    base = target.encode("cp1252") + b"\0"
+    link = struct.pack("<IIIIIII", 28 + len(volume) + len(base) + 1, 28, 1, 28,
+                       28 + len(volume), 0, 28 + len(volume) + len(base)) + volume + base + b"\0"
+    flags = 0x02 | 0x08 | 0x10 | (0x20 if argument else 0)          # link info, relative path, folder, argument
+    header = struct.pack("<I16sIIQQQIIIHHII", 0x4c, bytes.fromhex("0114020000000000c000000000000046"),
+                         flags, 0x20, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0)
+    return header + link + text("..\\" * depth + target[3:]) + text(folder) \
+        + (text(argument) if argument else b"") + struct.pack("<I", 0)
+
+
+def start_menu(root):
+    for place in START_MENUS:
+        found = find(root, "WINDOWS/" + place)
+        if found:
+            return found
+    die("no Start menu in " + str(root))
+
+
+def file_name(label):
+    return re.sub(r'[\\/:*?"<>|]+', " -", label).strip()
+
+
+# --- link and unlink ----------------------------------------------------------------------------------
+
+class Closed:
+    """Hold Neo98's own lock on drive C:, so that Windows cannot be running or start meanwhile."""
+
+    def __init__(self, root):
+        self.path = str(root.resolve()) + ".host-lock"
+
+    def __enter__(self):
+        self.handle = open(self.path, "a")
+        try:
+            fcntl.flock(self.handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            die("Windows 98 is running. Shut it down first.")
+
+    def __exit__(self, *_):
+        self.handle.close()
+
+
+def link_folders(root, prefix):
+    for name in FOLDERS:
+        source, target = prefix / name, root / name
+        if not source.is_dir():
+            continue
+        if target.is_symlink():
+            target.unlink()
+        elif target.exists():
+            print("kept    C:\\%s is a folder of its own" % name)
+            continue
+        target.symlink_to(source)
+        print("folder  C:\\%s -> %s" % (name, source))
+
+
+def copy_shared(root, room, prefix):
+    staged = {}
+    for stage in STAGES:
+        for folder, _, names in os.walk(room / stage):
+            for name in names:
+                staged.setdefault(name.upper(), []).append(Path(folder) / name)
+    windows = find(prefix, "windows")
+    for source_name, target_name in (("", "WINDOWS"), ("system", "WINDOWS/SYSTEM"), ("Fonts", "WINDOWS/FONTS")):
+        source, target = windows and find(windows, source_name), find(root, target_name)
+        if not source or not target:
+            continue
+        for item in sorted(source.iterdir()):
+            originals = staged.get(item.name.upper(), ())
+            if not item.is_file() or not any(filecmp.cmp(item, one, shallow=False) for one in originals):
+                continue
+            if find(target, item.name) or (target_name == "WINDOWS" and find(root, "WINDOWS/SYSTEM/" + item.name)):
+                continue
+            shutil.copyfile(item, target / item.name.upper())
+            print("file    C:\\%s\\%s" % (target_name.replace("/", "\\"), item.name.upper()))
+
+
+def read_ini(path):
+    return path.read_text(encoding="cp1252", errors="surrogateescape").splitlines() if path else []
+
+
+def section(lines, name):
+    """Where the section's own lines start and end, or None."""
+    for start, line in enumerate(lines):
+        if line.strip().lower() == "[%s]" % name.lower():
+            end = next((n for n in range(start + 1, len(lines)) if lines[n].lstrip().startswith("[")), len(lines))
+            return start + 1, end
+    return None
+
+
+def merge_ini(root, prefix):
+    windows = find(prefix, "windows")
+    source = windows and find(windows, "ENCARTA.INI")
+    if not source:
+        return
+    def moved(line):
+        return re.sub(r"(?i)(=|\s)F:\\", r"\g<1>D:\\", line)
+    target = find(root, "WINDOWS")
+    if not find(target, "ENCARTA.INI"):
+        (target / "ENCARTA.INI").write_bytes("\r\n".join(map(moved, read_ini(source)) ).encode("cp1252") + b"\r\n")
+        print("ini     C:\\WINDOWS\\ENCARTA.INI")
+    for name, sections in SECTIONS.items():
+        ours, theirs, added = read_ini(find(target, name)), read_ini(find(windows, name)), 0
+        for title in sections:
+            span = section(theirs, title)
+            if not span:
+                continue
+            wanted = [line for line in theirs[slice(*span)] if "=" in line and not line.lstrip().startswith(";")]
+            if title == "Fonts":
+                wanted = [line for line in wanted if re.match(r"V\d Lucida Sans", line)]
+            place = section(ours, title)
+            if not place:
+                ours += ["", "[%s]" % title]
+                place = (len(ours), len(ours))
+            present = {line.split("=", 1)[0].strip().lower() for line in ours[slice(*place)] if "=" in line}
+            fresh = [moved(line) for line in wanted if line.split("=", 1)[0].strip().lower() not in present]
+            ours[place[0]:place[0]] = fresh
+            added += len(fresh)
+        if added:
+            path = find(target, name) or target / name
+            if path.exists():
+                shutil.copy2(path, path.with_name(path.name + ".before-redstone"))
+            path.write_bytes(("\r\n".join(ours) + "\r\n").encode("cp1252", errors="surrogateescape"))
+            print("ini     C:\\WINDOWS\\%s: %d entries" % (name, added))
+
+
+def make_shortcuts(root, prefix):
+    top = start_menu(root) / GROUP
+    if top.is_dir():
+        shutil.rmtree(top)
+    made = left = 0
+    for groups, label, path, argument, reason in verdicts(root, prefix):
+        if reason or not find(root, path):
+            left += 1
+            continue
+        folder = top.joinpath(*map(file_name, groups))
+        folder.mkdir(parents=True, exist_ok=True)
+        target = "C:\\" + path.replace("/", "\\")
+        depth = len(folder.relative_to(root).parts)
+        (folder / (file_name(label) + ".lnk")).write_bytes(
+            shortcut(target, target.rsplit("\\", 1)[0], argument, depth))
+        made += 1
+    there = installed(root)
+    for game, program in there.items():
+        game_shortcut(root, game, program)
+    print("menu    Programs > %s: %d programs, %d games%s" % (GROUP, made, len(there), ", %d stay with Wine (see list)" % left if left else ""))
+
+
+# --- games --------------------------------------------------------------------------------------------
+
+def games():
+    """{id: (title, [names or paths of the program], arguments)}"""
+    found = {}
+    for line in GAMES.read_text().splitlines():
+        if line.strip() and not line.startswith("#"):
+            name, title, _, full, recipe, arguments = (cell.strip() for cell in line.split(" | "))
+            programs = [one.strip() for cell in (full, recipe) if cell != "-" for one in cell.split(",")]
+            found[name] = (title, programs, "" if arguments == "-" else arguments)
+    return found
+
+
+def installed(root):
+    """{id: path below C: of the program} for the games Windows 98 has.
+
+    A game is looked for in C:\\GAMES\\<id>, then in every folder outside WINDOWS that has a word of
+    its title in the path, because names such as MAIN.EXE say nothing by themselves."""
+    files, top, found = {}, str(root), {}
+    if SHARED.is_file():                                 # as "share" found them: asking the share would wait for it
+        for line in SHARED.read_text().splitlines():
+            game, _, path = line.partition("\t")
+            if (root / "GAMES" / game).is_symlink():
+                found[game] = path
+    skip = {"windows", "recycled", *(name.lower() for name in FOLDERS)}
+    for folder, folders, names in os.walk(top):
+        if folder == top:
+            folders[:] = [one for one in folders if one.lower() not in skip]
+        for name in names:
+            if name.lower().endswith((".exe", ".com", ".bat")):
+                files.setdefault(name.lower(), []).append(os.path.relpath(os.path.join(folder, name), top))
+    for game, (title, programs, _) in games().items():
+        if game in found:
+            continue
+        words = [word for word in re.findall(r"[a-z0-9]{3,}", title.lower()) if word not in ("the", "for", "and", "star", "wars")]
+        home = "games/%s/" % game
+        for program in programs:
+            if ":" in program:
+                path = find(root, program.partition(":")[2])
+                places = [os.path.relpath(path, top)] if path else []
+            else:
+                places = files.get(program.lower(), [])
+                places = [one for one in places if one.lower().startswith(home)] or [
+                    one for one in places if not one.lower().startswith("games/")
+                    and any(word in os.path.dirname(one).lower() for word in words)]
+            if places:
+                found[game] = min(places, key=len)
+                break
+        else:                                            # C:\GAMES\<id> holds one program: that is it
+            names = [os.path.basename(one) for paths in files.values() for one in paths
+                     if os.path.dirname(one).lower() == home.rstrip("/")]
+            one = only_program(names)
+            if one:
+                found[game] = files[one.lower()][0] if len(files[one.lower()]) == 1 else next(
+                    path for path in files[one.lower()] if os.path.dirname(path).lower() == home.rstrip("/"))
+    return found
+
+
+def disc(game):
+    """The disc's path as the room sees it, or None."""
+    for path in (DISCS / (game + end) for end in (".iso", ".cue", "")):
+        if path.is_symlink() and os.readlink(path).startswith(ROOM_SHARE + "/"):
+            return os.readlink(path)
+        if path.exists():
+            return path
+    return None
+
+
+# --- the games of ~/Games -----------------------------------------------------------------------------
+
+def plain(text):
+    return re.sub(r"[^a-z0-9]", "", text.lower())
+
+
+def title_words(title):
+    """The words a folder or disc of the game must carry: those before the colon, if they say anything."""
+    for part in (title.partition(":")[0], title):
+        words = [word for word in re.findall(r"[a-z0-9]{3,}", part.lower())
+                 if word not in ("the", "for", "and", "iii", "star", "wars")]
+        if words:
+            return words
+    return [plain(title)]
+
+
+def about(text, game, words):
+    return plain(text) == plain(game) or all(word in plain(text) for word in words)
+
+
+def only_program(names):
+    """The one program in a game's folder that is not there to install or set it up, if there is only one."""
+    helpers = r"setup|inst|unin|autorun|regist|readme|config|update|patch|dx|directx|launch|server|editor|crash|test"
+    found = [name for name in names if name.lower().endswith(".exe") and not re.search(helpers, name.lower())]
+    return found[0] if len(found) == 1 else None
+
+
+def number(text):
+    """Which part of a series a name speaks of: 2 for "II" or "2"."""
+    parts = re.findall(r"(?<![a-z])(iii|ii|iv)(?![a-z])|(?<!\d)([2-9])(?!\d|d\b)", text.lower())
+    return next(({"ii": "2", "iii": "3", "iv": "4"}.get(roman, digit) for roman, digit in parts), "1")
+
+
+def shared():
+    """({id: (folder, program)}, {id: disc}), all as paths below ~/Games."""
+    programs, inside, discs, top = {}, {}, [], str(SHARE)
+    for folder, folders, names in os.walk(top):
+        below = os.path.relpath(folder, top)
+        folders[:] = sorted(one for one in folders if one.lower() not in ("windows", "windows nt", "dosdevices", "retropie")
+                            and not one.startswith(".") and below.count("/") < 6)
+        for name in names:
+            path = os.path.normpath(os.path.join(below, name))
+            if name.lower().endswith((".exe", ".com", ".bat")):
+                programs.setdefault(name.lower(), []).append(path)
+                inside.setdefault(below, []).append(name)
+            elif name.lower().endswith((".iso", ".cue")):
+                discs.append(path)
+    places, media = {}, {}
+    for game, (title, names, _) in games().items():
+        words, found = title_words(title), []
+        for name in names:
+            for path in programs.get(name.lower(), []) if ":" not in name else []:
+                parts = path.split("/")[:-1]
+                if not parts or not (about("/".join(parts), game, words) or plain(game) in map(plain, parts)):
+                    continue
+                # The deepest folder with the title in its name is the game's; its program may lie further down.
+                depth = next((n for n in range(len(parts), 0, -1) if about(parts[n - 1], game, words)), len(parts))
+                found.append(("/".join(parts[:depth]), path))
+            if found:
+                places[game] = min(found, key=lambda one: (len(one[1]), one))
+                break
+        else:                                            # its folder is there, with a program of another name
+            for folder in sorted(inside, key=len):
+                last = folder.rsplit("/", 1)[-1]
+                one = only_program(inside[folder])
+                if one and about(last, game, words) and (number(last) == number(title) or plain(last) == plain(game)):
+                    places[game] = folder, folder + "/" + one
+                    break
+        fitting = [path for path in discs if (plain(Path(path).stem) == plain(game) or (
+            about(Path(path).stem, game, words) and number(Path(path).stem) == number(title)))]
+        if fitting:
+            media[game] = min(fitting, key=lambda one: (len(one), one))
+    return places, media
+
+
+def drop_shared(root):
+    for folder in (root / "GAMES", DISCS):
+        for path in folder.iterdir() if folder.is_dir() else ():
+            if path.is_symlink() and os.readlink(path).startswith(ROOM_SHARE + "/"):
+                path.unlink()
+    SHARED.unlink(missing_ok=True)
+
+
+def share_games(root):
+    """Give Windows the games of ~/Games as C:\\GAMES\\<id>, where they are: saves stay in that one place."""
+    if not SHARE.is_dir() or not next(SHARE.iterdir(), None):
+        print("games   %s is empty or not reachable, so its games stay as they were" % SHARE)
+        return
+    drop_shared(root)
+    there = installed(root)
+    places, media = shared()
+    lines = []
+    for game, (folder, program) in places.items():
+        target = root / "GAMES" / game
+        if game in there or target.exists():
+            print("kept    %s is installed in Windows 98" % games()[game][0])
+            continue
+        target.parent.mkdir(exist_ok=True)
+        target.symlink_to(ROOM_SHARE + "/" + folder)
+        lines.append("%s\tGAMES/%s/%s\n" % (game, game, os.path.relpath(program, folder)))
+        print("game    C:\\GAMES\\%s -> %s" % (game, SHARE / folder))
+    for game, path in media.items():
+        if game not in there and game not in places and not disc(game):
+            DISCS.mkdir(parents=True, exist_ok=True)
+            (DISCS / (game + Path(path).suffix.lower())).symlink_to(ROOM_SHARE + "/" + path)
+            print("disc    %s: %s" % (game, SHARE / path))
+    SHARED.parent.mkdir(parents=True, exist_ok=True)
+    SHARED.write_text("".join(lines))
+    print("games   %d of %d run from %s" % (len(lines), len(games()), SHARE))
+
+
+def game_shortcut(root, game, program):
+    title, _, arguments = games()[game]
+    folder = start_menu(root) / GROUP / "Games"
+    folder.mkdir(parents=True, exist_ok=True)
+    target = "C:\\" + program.replace("/", "\\")
+    data = shortcut(target, target.rsplit("\\", 1)[0], arguments, len(folder.relative_to(root).parts))
+    path = folder / (file_name(title) + ".lnk")
+    if not path.is_file() or path.read_bytes() != data:
+        path.write_bytes(data)
+    return "C:\\" + str(path.relative_to(root)).replace("/", "\\")
+
+
+def list_games():
+    root = drive_c(needed=False)
+    there = installed(root) if root else {}
+    for game, (title, *_) in games().items():
+        note = "" if game in there else ", disc ready to install" if disc(game) else ", not installed"
+        print("sanctuary-redstone-neo98:%s\t%s \u2014 Neo98 game%s" % (game, title, note))
+
+
+def prepare_game(game):
+    """Print the disc and the shortcut. Exit code 3: only the disc, to install it from."""
+    if game not in games():
+        die("no game %s in %s" % (game, GAMES))
+    root, title, programs = drive_c(), *games()[game][:2]
+    program, medium = installed(root).get(game), disc(game)
+    print(medium or "")
+    if program and not find(root, program):
+        die("%s is in %s, which this machine does not reach now." % (title, here_of(root / "GAMES" / game)))
+    if program:
+        print(game_shortcut(root, game, program))
+        return
+    say = "%s is not in Windows 98 yet: no %s in C:\\GAMES\\%s, nor in a folder named after it." % (
+        title, " or ".join(programs), game)
+    if medium:
+        print("%s Opening Windows with its disc, to install it." % say, file=sys.stderr)
+        sys.exit(3)
+    die("%s Its disc goes in %s as %s.iso." % (say, DISCS, game))
+
+
+def main():
+    command = sys.argv[1] if len(sys.argv) > 1 else ""
+    if command in ("-h", "--help"):
+        print(__doc__)
+        return
+    if command == "games" and len(sys.argv) == 2:
+        list_games()
+        return
+    if command == "game" and len(sys.argv) == 3:
+        prepare_game(sys.argv[2])
+        return
+    if command not in ("list", "link", "share", "unlink") or len(sys.argv) != 2:
+        sys.exit("usage: redstone-neo98-programs list|link|share|unlink|games|game ID")
+    root = drive_c()
+    if command == "share":
+        with Closed(root):
+            share_games(root)
+        return
+    if command == "unlink":
+        with Closed(root):
+            for name in FOLDERS:
+                if (root / name).is_symlink():
+                    (root / name).unlink()
+            shutil.rmtree(start_menu(root) / GROUP, ignore_errors=True)
+            drop_shared(root)
+        return
+    room, prefix = redstone()
+    if command == "list":
+        for groups, label, path, _, reason in verdicts(root, prefix):
+            print("%-5s %s%s" % ("no" if reason else "yes", " > ".join([*groups, label]), "  (%s)" % reason if reason else ""))
+        return
+    with Closed(root):
+        link_folders(root, prefix)
+        copy_shared(root, room, prefix)
+        merge_ini(root, prefix)
+        share_games(root)
+        make_shortcuts(root, prefix)
+
+
+if __name__ == "__main__":
+    main()

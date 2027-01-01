@@ -1,0 +1,438 @@
+#!/usr/bin/env python3
+"""caddy-sanctuary-serve [--check]: every sanctuary of sanctuary-enter as a desktop in the browser."""
+import html
+import http.client
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+HOME = Path.home()
+RUN = Path(os.environ.get("CADDY_SANCTUARY_RUN") or HOME / ".local/state/caddy-sanctuary/run")
+DOOR = RUN / "sanctuary.sock"
+ROOMS = RUN / "rooms"
+CONFIG = Path(os.environ.get("CADDY_SANCTUARY_CONFIG") or HOME / ".config/caddy-sanctuary/xpra")
+# Rebuilds a login's environment (Guix profiles, ~/.local/bin), then runs sanctuary-enter.
+ENTER = [str(HOME / ".local/bin/sanctuary-menu-launch"), "enter"]
+PEERS = os.environ.get("CADDY_SANCTUARY_PEERS", "").split()
+MOST = int(os.environ.get("CADDY_SANCTUARY_MOST") or 4)  # rooms open here at once
+LOCK, STARTED = threading.Lock(), {}                     # slug -> (process, display) of the last start
+
+
+def connect(path, timeout=None):
+    """A connection to a unix socket, or None when nobody answers."""
+    link = socket.socket(socket.AF_UNIX)
+    link.settimeout(timeout)
+    for _ in range(100):
+        try:
+            link.connect(str(path))
+            return link
+        except BlockingIOError:                          # Xpra's short queue is full, as when a page loads its files
+            time.sleep(0.05)
+        except OSError:
+            break
+    link.close()
+    return None
+
+
+def live(path):
+    link = connect(path, 3)
+    if link:
+        link.close()
+    return bool(link)
+
+
+# --- the rooms ----------------------------------------------------------------------------------------
+
+class Listing:
+    """The lines of `sanctuary-enter --list`, kept for a few seconds."""
+    lock, when, rooms = threading.Lock(), 0, {}
+
+    @classmethod
+    def read(cls):
+        with cls.lock:
+            if time.monotonic() - cls.when > 10:
+                done = subprocess.run([*ENTER, "--list"], capture_output=True, text=True, timeout=30)
+                rooms, seen = {}, set()
+                for line in done.stdout.splitlines():
+                    profile, _, title = line.partition("\t")
+                    name, _, desktop = profile.partition(":")
+                    if not title:
+                        continue
+                    slug = re.sub(r"[^a-z0-9]+", "-", name.lower().removeprefix("sanctuary-"))
+                    if name in seen:                     # the first desktop listed is the default one
+                        slug += "-" + re.sub(r"[^a-z0-9]+", "-", desktop.lower())
+                    seen.add(name)
+                    rooms[slug] = (profile, title)
+                cls.rooms, cls.when = rooms, time.monotonic()
+            return cls.rooms
+
+
+def room_socket(slug):
+    return ROOMS / (slug + ".sock")
+
+
+def launcher_of(profile, verb=None):
+    """The launcher of a room and its text; with a verb, only if it has that one."""
+    path = shutil.which(profile.partition(":")[0] + "-launch", path=str(HOME / ".local/bin"))
+    text = Path(path).read_text() if path else ""
+    return (path, text) if not verb or re.search(r"^  %s\)" % verb, text, re.M) else (None, "")
+
+
+def sanctuary_of(slug):
+    return Listing.read().get(slug, (slug,))[0].partition(":")[0]
+
+
+def open_rooms(slug):
+    """The rooms that are open or starting here, without this one: (of the same sanctuary, of others)."""
+    found = {path.stem for path in ROOMS.glob("*.sock") if live(path)}
+    found |= {other for other, (process, _) in list(STARTED.items()) if process.poll() is None}
+    same = {other for other in found - {slug} if sanctuary_of(other) == sanctuary_of(slug)}
+    return same, sorted(found - {slug} - same)
+
+
+def in_use(slug, profile):
+    """Whether the sanctuary is open already, on the desk or here, where its Xephyr may still be coming."""
+    return bool(open_rooms(slug)[0]) or not subprocess.run([str(HOME / ".local/bin/sanctuary-library"), "is-open", profile],
+                              stdin=subprocess.DEVNULL, timeout=30).returncode
+
+
+def free_display():
+    """A display nobody has. One given to a room that is still starting has no lock file yet."""
+    given = {display for process, display in STARTED.values() if process.poll() is None}
+    return next(":%d" % n for n in range(110, 200)
+                if ":%d" % n not in given and not os.path.exists("/tmp/.X11-unix/X%d" % n) and not os.path.exists("/tmp/.X%d-lock" % n))
+
+
+def start(slug, profile, size):
+    ROOMS.mkdir(exist_ok=True)
+    path = room_socket(slug)
+    path.unlink(missing_ok=True)
+    display = free_display()
+    env = dict(os.environ, XPRA_USER_CONF_DIRS=str(CONFIG), SANCTUARY_XEPHYR_NORESET="1",
+               XAUTHORITY=os.environ.get("XAUTHORITY") or str(HOME / ".Xauthority"))
+    # The distribution's Xpra must not load Guix's GStreamer plugins; Guix's Xpra brings its own.
+    if os.path.realpath(shutil.which("xpra") or "").startswith("/usr/"):
+        env["GST_PLUGIN_SYSTEM_PATH"] = "/usr/lib/x86_64-linux-gnu/gstreamer-1.0"
+    command = [
+        "xpra", "start-desktop", display, "--daemon=no", "--exit-with-children=yes",
+        "--bind=auto", "--bind=%s" % path, "--socket-permissions=600", "--html=on", "--mdns=no",
+        "--resize-display=%s" % size, "--min-quality=70", "--min-speed=40", "--video-scaling=off", "--av-sync=no",
+        "--start-new-commands=no", "--file-transfer=no", "--open-files=no", "--open-url=no", "--printing=no",
+        "--webcam=no", "--microphone=no", "--notifications=no", "--system-tray=no",
+        "--start-child=%s" % shlex.join([*ENTER, profile])]
+    with open(ROOMS / (slug + ".log"), "w") as log:
+        STARTED[slug] = (subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env,
+                                          start_new_session=True), display)
+
+
+def stop(slug, profile):
+    """End a room. A launcher that knows how to end its session cleanly is asked first."""
+    path = room_socket(slug)
+    if not live(path):
+        return
+    launcher, _ = launcher_of(profile, "stop")
+    if launcher:
+        subprocess.run([launcher, "stop"], timeout=60, stdin=subprocess.DEVNULL)
+    subprocess.run(["pkill", "-u", str(os.getuid()), "-f", "--", "--bind=%s " % re.escape(str(path))])
+
+
+def state(slug):
+    if live(room_socket(slug)):
+        return "live"
+    process, _ = STARTED.get(slug, (None, 0))
+    if not process:
+        return "closed"
+    return "starting" if process.poll() is None else "ended"
+
+
+def last_words(slug):
+    """What the launcher said, without Xpra's own lines."""
+    try:
+        lines = (ROOMS / (slug + ".log")).read_text(errors="replace").splitlines()
+    except OSError:
+        return ""
+    theirs = r"\d{4}-\d\d-\d\d |>|The XKEYBOARD|Errors from xkbcomp|Warning: |\s|$"
+    ours = [line for line in lines if not re.match(theirs, line)]
+    return "\n".join(ours[-8:])
+
+
+# --- peers --------------------------------------------------------------------------------------------
+
+def peer_socket(alias):
+    return RUN / ("peer-%s.sock" % alias)
+
+
+def keep_peer(alias):
+    """Forward the peer's gateway socket to this machine, for as long as the gateway runs."""
+    while True:
+        subprocess.run(["ssh", "-N", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
+                        "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
+                        "-o", "StreamLocalBindUnlink=yes", "-L", "%s:%s" % (peer_socket(alias), DOOR), alias],
+                       stdin=subprocess.DEVNULL)
+        time.sleep(30)
+
+
+class UnixClient(http.client.HTTPConnection):
+    def __init__(self, path):
+        super().__init__("localhost", timeout=15)
+        self.path = path
+
+    def connect(self):
+        self.sock = connect(self.path, self.timeout)
+        if not self.sock:
+            raise OSError("not reachable")
+
+
+def peer_rooms(alias):
+    """The peer's rooms, or None when it cannot be reached."""
+    try:
+        client = UnixClient(peer_socket(alias))
+        client.request("GET", "/list.json")
+        return json.load(client.getresponse())
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+
+
+# --- pages --------------------------------------------------------------------------------------------
+
+STYLE = """<style>
+:root{color-scheme:light dark;background:Canvas}body{font:15px system-ui,sans-serif;margin:2rem auto;max-width:44rem;padding:0 1rem}
+h1{font-size:1.3rem}h2{font-size:1rem;margin-top:2rem}ul{list-style:none;padding:0}
+li a{display:flex;justify-content:space-between;gap:1rem;padding:.7rem .9rem;margin:.4rem 0;border:1px solid #8886;
+border-radius:6px;color:inherit;text-decoration:none}li a:hover,li a:focus{border-color:currentColor}
+small{opacity:.7}button{font:inherit;padding:.5rem 1rem}pre{white-space:pre-wrap;border-left:3px solid #8886;padding-left:.8rem}
+</style>"""
+
+ROOM_SCRIPT = """<script>
+const say = text => { document.getElementById('state').textContent = text; };
+const wait = async () => {
+  for (;;) {
+    const now = await (await fetch('state')).text();
+    if (now === 'live') return location.reload();
+    if (now === 'ended') return location.reload();
+    await new Promise(done => setTimeout(done, 700));
+  }
+};
+const start = async () => {
+  document.getElementById('start').hidden = true;
+  say('Starting…');
+  const move = document.body.dataset.state === 'desk' ? '&move' : '';
+  const answer = await fetch('start?size=' + innerWidth + 'x' + innerHeight + move, {method: 'POST', headers: {'X-Sanctuary': 'start'}});
+  if (answer.status === 409 || answer.status === 429) return location.reload();   // the page says why
+  if (answer.ok) return wait();
+  say('This sanctuary could not start.');
+  document.getElementById('start').hidden = false;
+};
+document.getElementById('start').onclick = start;
+if (document.body.dataset.state === 'starting') wait();
+if (document.body.dataset.state === 'closed' && window !== window.top) start();   // opened from Caddy
+</script>"""
+
+
+def page(title, body, attributes=""):
+    return ('<!DOCTYPE html><html lang="en"><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width"><title>%s</title>%s<body %s>%s</body></html>'
+            % (html.escape(title), STYLE, attributes, body))
+
+
+def items(rooms, prefix=""):
+    return "<ul>%s</ul>" % "".join(
+        '<li><a href="%s%s/"><span>%s</span><small>%s</small></a></li>'
+        % (prefix, html.escape(slug), html.escape(room["title"]), "open" if room["live"] else "") for slug, room in rooms.items())
+
+
+def sorted_items(rooms, prefix=""):
+    """The rooms, and folded below them the games of Neo98."""
+    games = {slug: room for slug, room in rooms.items() if slug.startswith("redstone-neo98-")}
+    return items({slug: room for slug, room in rooms.items() if slug not in games}, prefix) + (
+        "<details><summary>Neo98 games (%d)</summary>%s</details>" % (len(games), items(games, prefix)) if games else "")
+
+
+def own_rooms():
+    return {slug: {"title": title, "live": live(room_socket(slug))} for slug, (_, title) in Listing.read().items()}
+
+
+def front_page():
+    body = "<h1>Sanctuaries</h1>" + (sorted_items(own_rooms()) if Listing.read() else "" if PEERS else "<p>No sanctuaries here yet.</p>")
+    for alias in PEERS:
+        rooms = peer_rooms(alias)
+        body += "<h2>%s</h2>" % html.escape(alias)
+        body += sorted_items(rooms, alias + "/") if rooms else "<p>%s</p>" % ("Not reachable." if rooms is None else "No sanctuaries yet.")
+    return page("Sanctuaries", body)
+
+
+def full(count):
+    return "%d sanctuaries are open here, and that is the most at once. Leave one of them first." % count
+
+
+def room_page(slug, profile, title):
+    now, words, button = state(slug), "", "Start"
+    others = open_rooms(slug)[1] if now in ("closed", "ended") else []
+    if len(others) >= MOST:
+        now, button = "full", "Try again"
+        words = "<p id=state>%s</p>%s" % (html.escape(full(len(others))), items({
+            other: {"title": Listing.read().get(other, ("", other))[1], "live": True} for other in others}, "../"))
+    elif now in ("closed", "ended") and in_use(slug, profile):
+        now, button = "desk", "Open it here"
+        words = "<p id=state>Open in another place. Opening it here ends that session.</p>"
+    elif now == "ended":
+        said = last_words(slug)
+        words = "<p id=state>This sanctuary has closed.</p>" + ("<pre>%s</pre>" % html.escape(said) if said else "")
+        button = "Start it again"
+    elif now == "closed":
+        words = "<p id=state>This sanctuary is closed.</p>"
+    else:
+        words = "<p id=state>Starting…</p>"
+    hidden = " hidden" if now == "starting" else ""
+    return page(title, "<h1>%s</h1>%s<p><button id=start%s>%s</button></p>%s"
+                % (html.escape(title), words, hidden, button, ROOM_SCRIPT), 'data-state="%s"' % now)
+
+
+# --- the door -----------------------------------------------------------------------------------------
+
+class Door(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+    request_queue_size = 64
+
+
+class Visit(socketserver.BaseRequestHandler):
+    """One connection. Pages are answered here; a room's traffic is passed to its Xpra server as it is."""
+
+    def handle(self):
+        head = b""
+        self.request.settimeout(30)
+        try:
+            while b"\r\n\r\n" not in head:
+                data = self.request.recv(65536)
+                if not data or len(head) > 65536:
+                    return
+                head += data
+            head, _, rest = head.partition(b"\r\n\r\n")
+            first, *lines = head.decode("latin-1").split("\r\n")
+            method, target, _ = first.split(" ", 2)
+        except (OSError, ValueError):
+            return
+        try:
+            self.route(method, target, lines, rest)
+        except OSError:
+            pass
+
+    def answer(self, status, body="", kind="text/html; charset=utf-8", extra=""):
+        data = body.encode()
+        self.request.sendall(("HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nCache-Control: no-store\r\n"
+                              "%sConnection: close\r\n\r\n" % (status, kind, len(data), extra)).encode() + data)
+
+    def route(self, method, target, lines, rest):
+        path, _, query = target.partition("?")
+        slug, slash, inner = path.lstrip("/").partition("/")
+        if not slug:
+            return self.answer("200 OK", front_page())
+        if path == "/list.json":
+            return self.answer("200 OK", json.dumps(own_rooms()), "application/json")
+        peer = slug in PEERS
+        if not peer and slug not in Listing.read():
+            return self.answer("404 Not Found", page("Sanctuaries", "<p>No sanctuary of that name.</p>"))
+        if not slash:
+            return self.answer("302 Found", extra="Location: %s/\r\n" % slug)
+        if peer:
+            return self.pass_on(peer_socket(slug), method, target, slug, lines, rest) \
+                or self.answer("502 Bad Gateway", page(slug, "<h1>%s</h1><p>Not reachable.</p>" % html.escape(slug)))
+        profile, title = Listing.read()[slug]
+        if inner == "stop":
+            if method != "POST" or not any(line.lower().replace(" ", "") == "x-sanctuary:stop" for line in lines):
+                return self.answer("403 Forbidden")
+            stop(slug, profile)
+            return self.answer("204 No Content")
+        if inner == "state":
+            return self.answer("200 OK", state(slug), "text/plain")
+        if inner == "start":
+            if method != "POST" or not any(line.lower().replace(" ", "") == "x-sanctuary:start" for line in lines):
+                return self.answer("403 Forbidden")
+            size = re.fullmatch(r"size=(\d{3,4})x(\d{3,4})(&move)?", query)
+            width, height = map(int, size.groups()[:2]) if size else (1280, 960)
+            if profile.startswith("xpra-"):               # these keep the size of their own Xpra server
+                width, height = 1920, 1080
+            with LOCK:
+                if state(slug) not in ("live", "starting"):
+                    others = open_rooms(slug)[1]
+                    if len(others) >= MOST:
+                        return self.answer("429 Too Many Requests", full(len(others)), "text/plain; charset=utf-8")
+                    if in_use(slug, profile) and not (size and size.group(3)):
+                        return self.answer("409 Conflict", "It is open in another place.", "text/plain; charset=utf-8")
+                    start(slug, profile, "%dx%d" % (min(max(width, 640), 3840) // 8 * 8, min(max(height, 480), 2160)))
+            return self.answer("204 No Content")
+        if self.pass_on(room_socket(slug), method, target, slug, lines, rest):
+            return None
+        if inner == "connect.html":                      # where Xpra's page goes when the room has ended
+            return self.answer("302 Found", extra="Location: ./\r\n")
+        if inner:
+            return self.answer("503 Service Unavailable")
+        return self.answer("200 OK", room_page(slug, profile, title))
+
+    def pass_on(self, path, method, target, slug, lines, rest):
+        """Hand the request, and what follows on the connection, to another server. False if it is not there."""
+        there = connect(path, 10)
+        if not there:
+            return False
+        upgrade = any(line.lower().startswith("upgrade:") for line in lines)
+        if not upgrade:                                  # one request a connection, so that each is routed
+            lines = [line for line in lines if not line.lower().startswith(("connection:", "keep-alive:"))]
+            lines.append("Connection: close")
+        head = "\r\n".join(["%s %s HTTP/1.1" % (method, target[len(slug) + 1:]), *lines]) + "\r\n\r\n"
+        self.request.settimeout(None)
+        there.settimeout(None)
+        with there:
+            there.sendall(head.encode("latin-1") + rest)
+            back = threading.Thread(target=self.copy, args=(there, self.request), daemon=True)
+            back.start()
+            self.copy(self.request, there)
+            back.join()
+        return True
+
+    @staticmethod
+    def copy(source, target):
+        try:
+            while data := source.recv(65536):
+                target.sendall(data)
+        except OSError:
+            pass
+        try:
+            target.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+def main():
+    if sys.argv[1:] == ["--check"]:
+        sys.exit(0 if live(DOOR) else 3)
+    if sys.argv[1:]:
+        print("Usage: caddy-sanctuary-serve [--check]", file=sys.stderr)
+        sys.exit(2)
+    for program in ("xpra", ENTER[0]):
+        if not shutil.which(program):
+            print("caddy-sanctuary-serve: missing " + program, file=sys.stderr)
+            sys.exit(69)
+    os.umask(0o077)
+    RUN.mkdir(parents=True, exist_ok=True)
+    RUN.chmod(0o700)
+    if live(DOOR):
+        print("caddy-sanctuary-serve: already live: %s" % DOOR, file=sys.stderr)
+        return
+    DOOR.unlink(missing_ok=True)
+    for alias in PEERS:
+        threading.Thread(target=keep_peer, args=(alias,), daemon=True).start()
+    with Door(str(DOOR), Visit) as door:
+        door.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

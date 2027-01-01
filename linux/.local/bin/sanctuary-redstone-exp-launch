@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SANCTUARY="sanctuary-redstone-exp"
+CONTAINER="sanctuary-redstone-9x"
+DISPLAY_NUM=":103"
+GUEST_HOME="${XDG_DATA_HOME:-$HOME/.local/share}/dotcortex/guests/${CONTAINER}/home"
+PROFILE_NAME="${REDSTONE_EXP_PROFILE:-room-win4wine}"
+PROFILE="${HOME}/.guix-extra-profiles/${PROFILE_NAME}/${PROFILE_NAME}"
+PREFIX="${REDSTONE_EXP_PREFIX:-${GUEST_HOME}/.wine-redstone-exp}"
+TREE="${GUEST_HOME}/.local/share/win4wine"
+STATE="${GUEST_HOME}/.local/state/win4wine"
+
+usage() {
+  cat <<EOF
+sanctuary-redstone-exp-launch - Redstone with the Windows XP Explorer desktop (win4wine)
+
+Usage:
+  sanctuary-redstone-exp-launch             Open the desktop
+  sanctuary-redstone-exp-launch preflight   Check readiness without changing anything
+  sanctuary-redstone-exp-launch stop        End the session
+
+Prefix: ${PREFIX}  (override: REDSTONE_EXP_PREFIX)
+Normally invoked via: sanctuary-enter ${SANCTUARY}
+EOF
+}
+
+preflight() {
+  local failures=0
+  check() {   # check <what> <how to get it> <test...>
+    if "${@:3}" >/dev/null 2>&1; then printf 'PASS  %s\n' "$1"
+    else printf 'FAIL  %s missing: %s\n' "$1" "$2" >&2; failures=$((failures + 1)); fi
+  }
+  check "win4wine's Wine" "Guix profile ${PROFILE_NAME}" test -x "${PROFILE}/bin/wine"
+  check "win4wine's session" "Guix profile ${PROFILE_NAME}" test -f "${PROFILE}/share/win4wine/session/supervisor.py"
+  check "container ${CONTAINER}" "distrobox-sanctuaries-create ${CONTAINER}" podman container exists "${CONTAINER}"
+  check "XP prefix ${PREFIX}" "win4wine's prefix/create.py" test -f "${PREFIX}/xp-shell.json"
+  check "Xephyr" "loom nala:apply" command -v Xephyr
+  (( failures == 0 ))
+}
+
+in_room() {   # in_room <name> <commands>: in the container, never with room-windows-compat, whose Wine is another
+  # From a file: sanctuary-exec's command passes through several shells. And not as "sh -c",
+  # because Redstone 9X's teardown ends every "podman exec … ${CONTAINER} sh -c".
+  mkdir -p "${STATE}"
+  cat > "${STATE}/$1.sh" <<EOF
+for profile in core desktop-common ${PROFILE_NAME}; do
+  GUIX_PROFILE="${HOME}/.guix-extra-profiles/\$profile/\$profile"
+  [ ! -r "\$GUIX_PROFILE/etc/profile" ] || . "\$GUIX_PROFILE/etc/profile"
+  [ ! -d "\$GUIX_PROFILE/lib/locale" ] || export GUIX_LOCPATH="\$GUIX_PROFILE/lib/locale"
+done
+export PATH="${PROFILE}/bin:\$PATH" WINEPREFIX="${PREFIX}" XDG_DATA_DIRS="\${XDG_DATA_DIRS:+\$XDG_DATA_DIRS:}/usr/local/share:/usr/share"
+$2
+EOF
+  sanctuary-exec "${CONTAINER}" bash "${STATE}/$1.sh"
+}
+
+refresh_tree() {
+  local source
+  source="$(readlink -f "${PROFILE}/share/win4wine")"
+  [[ "$(cat "${TREE}/.store-source" 2>/dev/null)" != "${source}" ]] || return 0
+  rm -rf "${TREE:?}.new"
+  mkdir -p "$(dirname "${TREE}")"
+  cp -a "${source}" "${TREE}.new"
+  chmod -R u+w "${TREE}.new"
+  printf '%s\n' "${source}" > "${TREE}.new/.store-source"
+  rm -rf "${TREE:?}"
+  mv "${TREE}.new" "${TREE}"
+}
+
+write_session() {
+  mkdir -p "${STATE}"
+  cat > "${STATE}/session.json" <<EOF
+{
+  "wine": "${PROFILE}/bin/wine",
+  "prefix": "${PREFIX}",
+  "state": "${STATE}",
+  "locale": "en_US.UTF-8",
+  "shutdown_command": ["true"],
+  "reboot_command": ["true"],
+  "removable": false,
+  "permission_prompt": false,
+  "network_places": false,
+  "lock_screen": false,
+  "lock_on_suspend": false,
+  "screen_saver": false,
+  "welcome_screen": false,
+  "debug": "-all"
+}
+EOF
+}
+
+desktop() {
+  preflight || { echo "${SANCTUARY}: not ready" >&2; exit 1; }
+  local host_display="${DISPLAY:?no host display}" geometry
+  refresh_tree
+  write_session
+  if pgrep -u "$(id -u)" -f "^Xephyr ${DISPLAY_NUM} " >/dev/null; then stop; fi
+  rm -f "/tmp/.X${DISPLAY_NUM#:}-lock"
+
+  mapfile -t geometry < <(sanctuary-xephyr-geometry)
+  Xephyr "${DISPLAY_NUM}" "${geometry[@]}" -br -ac -dpi 96 -no-host-grab &
+  xephyr_pid=$!
+  trap 'kill ${xephyr_pid} 2>/dev/null || true' EXIT
+  timeout 10 sh -c "until DISPLAY=${DISPLAY_NUM} xdpyinfo >/dev/null 2>&1; do sleep 0.1; done" \
+    || { echo "${SANCTUARY}: Xephyr ${DISPLAY_NUM} did not become ready" >&2; exit 1; }
+  sanctuary-xephyr-place "${DISPLAY_NUM}" "${host_display}" "${SANCTUARY}"
+  sanctuary-clip-bridge "${host_display}" "${DISPLAY_NUM}" &
+  clip_pid=$!
+  trap 'kill ${xephyr_pid} ${clip_pid} 2>/dev/null || true' EXIT
+
+  DISPLAY="${DISPLAY_NUM}" in_room desktop "unset WAYLAND_DISPLAY WIN4WINE_IPC SESSION_MANAGER
+export XDG_SESSION_TYPE=x11 GDK_BACKEND=x11 QT_QPA_PLATFORM=xcb NO_AT_BRIDGE=1 GTK_USE_PORTAL=0
+exec dbus-run-session -- python3 '${TREE}/session/supervisor.py' --config '${STATE}/session.json'"
+}
+
+supervisor() { pgrep -u "$(id -u)" -f "^python3 ${TREE}/session/supervisor.py "; }
+
+stop() {   # as at a log off: the supervisor ends the programs, then Wine, which writes its registry
+  supervisor | xargs -r kill -TERM 2>/dev/null || true
+  for _ in $(seq 100); do supervisor >/dev/null || break; sleep 0.2; done
+  ! supervisor >/dev/null || in_room stop "timeout 20 wineserver -k; timeout 20 wineserver -w" || true
+  pkill -u "$(id -u)" -f "^Xephyr ${DISPLAY_NUM} " 2>/dev/null || true
+}
+
+case "${1:-desktop}" in
+  -h|--help|help) usage ;;
+  desktop) desktop ;;
+  preflight) preflight ;;
+  stop) stop ;;
+  *) usage >&2; exit 2 ;;
+esac
